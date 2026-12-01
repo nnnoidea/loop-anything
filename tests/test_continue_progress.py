@@ -33,7 +33,7 @@ class ContinueProgressTests(unittest.TestCase):
                 self.assertEqual(c.store.get(c.id)['tasks']['external']['execution_id'],original)
                 current=c.store.get(c.id)
                 with c.store.edit(c.id) as run:
-                    run['settings'].update(max_parallel=2,bindings={'produce':'default'})
+                    run['settings']['bindings']={'produce':'default'}
                     run['inputs']['recipient_path']='saved'
                 current=c.store.get(c.id)
                 for _ in range(2):
@@ -77,13 +77,12 @@ class ContinueProgressTests(unittest.TestCase):
     def test_continuation_keeps_settings_but_honors_explicit_start_overrides(self):
         c=self.case();old=c.store.get(c.id)
         with c.store.edit(c.id) as run:
-            run['settings']['max_parallel']=2
             run['settings']['bindings']={'produce':'default'}
             run['inputs'].update(saved='kept',override='before')
         old=c.store.get(c.id)
         new=c.store.create(old['loop_key'],'continue',timeline_id=old['timeline_id'],continue_run_id=old['id'],
                            bindings={},inputs={'override':'after'},notification_route='workspace')
-        self.assertEqual(new['settings']['max_parallel'],2)
+        self.assertEqual(new['settings']['completion_rule'],old['settings']['completion_rule'])
         self.assertEqual(new['settings']['bindings'],{})
         self.assertEqual(new['settings']['notification_route'],'workspace')
         self.assertEqual(new['inputs'],{'saved':'kept','override':'after'})
@@ -108,6 +107,26 @@ class ContinueProgressTests(unittest.TestCase):
         view=RunTools(c.store,c.id).call('read_task',{'task_id':task['id']})
         self.assertEqual(view['routes'][0]['plan'],'follow')
         self.assertNotIn('return-to-steward',[r['route_id'] for r in view['route_receipts']])
+
+    def test_routing_after_method_change_sees_current_nodes_and_existing_work(self):
+        from loop_anything.runtime.agent_prompt import task_material
+        c=self.case()
+        old=c.read()
+        bp=copy.deepcopy(c.bp)
+        bp.update(version='with-routing',flow_agent={'kind':'agent'})
+        bp['nodes']['init']['routes']=[{'id':'next','event':'completed','flow_agent':True}]
+        key=c.store.publish(bp,c.implementations)['key']
+        c.id=c.store.create(key,'continue',timeline_id=old['timeline_id'],continue_run_id=old['id'])['id']
+        c.engine.tick(c.id)
+        run=c.read()
+        entry=next(e for e in run['executions'] if e['task_id']==run['loop_definition']['seed']['id'])
+        c.submit(entry,{'outputs':{'a':'A','b':'B'}})
+        c.engine.tick(c.id)
+        run=c.read()
+        decision=next(e for e in run['executions'] if e['node']=='$flow_agent')
+        material=task_material(c.store,run,decision)
+        self.assertEqual(set(material['available_nodes']),set(bp['nodes']))
+        self.assertIn({'id':'external','node':'wait','status':'waiting'},material['arrangements'])
 
     def test_retained_plan_uses_original_method_after_source_cleanup(self):
         from loop_anything.runtime.run_library import delete_run

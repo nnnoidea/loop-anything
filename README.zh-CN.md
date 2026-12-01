@@ -20,20 +20,21 @@ Loop Anything 用**可视化流程**和**按职责拆分的 Skill**，把这套�
 
 ## 把长 Skill 拆开，让每一段都容易修改
 
-平台 Skill 会引导构建 Agent 理清职责：共同目标、约束和推进规则留在 Loop 说明里，各节点保留自己的方法、输入输出和执行方式。
+整套业务 Skill 共用一个入口，写清目标、共同约束和交付标准。业务节点说明本步如何产出结果。需要根据结果判断下一步时，路由 Agent 按自己的推进说明做决定。
 
 说明如何按职责组织，示意如下：
 
 ```mermaid
 flowchart TB
     source["已有的长 Skill"] --> builder["平台 Skill 指导 Agent 拆分"]
-    builder --> loop["Loop 说明：共同目标、约束与推进规则"]
+    builder --> loop["Loop 主入口：目标、共同约束与交付标准"]
     loop -. 按需引用 .-> research["研究节点<br/>研究方法与判断依据"]
     loop -. 按需引用 .-> experiment["实验节点<br/>脚本与执行契约"]
-    loop -. 按需引用 .-> analysis["分析节点<br/>结果解读与后续决策"]
+    loop -. 按需引用 .-> analysis["分析节点<br/>解读结果，给出证据"]
+    loop -. 按需引用 .-> route["路由 Agent<br/>依据证据选择下一步"]
     classDef agent fill:#eee9f7,stroke:#8061bc,color:#302244
     classDef script fill:#e8f1f8,stroke:#367db5,color:#193b55
-    class research,analysis agent
+    class research,analysis,route agent
     class experiment script
 ```
 
@@ -57,8 +58,8 @@ flowchart TB
 
 - [安装与开始使用](docs/installation.md)：让 Agent 完成平台与 Skill 配置，也可先本地预览。
 - [使用手册](docs/user-guide.md)：查看进度、结果和运行操作。
-- [平台 Skill](skills/loop-anything-platform/SKILL.md)：给 Agent 的构建与运行指南。
-- [轻量派单 Skill](skills/loop-anything-dispatch/SKILL.md)：只给其他 Agent 派任务，无需运行完整平台。
+- [平台 Skill](skills/loop-anything-platform/SKILL.md) 指导构建者设计、编辑和验证 Loop 定义。
+- [派单与结果](skills/loop-anything-platform/references/dispatch.md) 和[本机调度](skills/loop-anything-platform/references/local-scheduling.md)是平台 Skill 的按需参考。
 - [开发说明](docs/development.md)：参与开发、测试和构建。
 
 ## 安装与空间

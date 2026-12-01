@@ -37,6 +37,7 @@ elif task['objective']=='等待 GPU 样本':
     if a['waits']:
         wait=a['waits'][0]
         assert wait['evidence']['gpu']['data']['free']==8
+        assert any(step['title']=='检查 GPU 资源' and step['status']=='waiting' for step in a['saved_steps'])
         call('acknowledge_wait',session_id=a['session_id'],session_token=a['session_token'],wait_id=wait['id'])
         append('capacity','资源就绪',[{'steps':[{'title':'可用 GPU 已达 8 张','status':'done'}]}])
     else:

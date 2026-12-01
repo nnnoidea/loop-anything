@@ -164,7 +164,7 @@ function refreshMonitorTrends() {
     const stamp = [m.sample?.at, m.data_state, m.error && Math.floor(monitoringData.at/m.interval)].join('/');
     if (chart.dataset.stamp===stamp) continue;
     chart.dataset.stamp=stamp;
-    platformCall('read_monitor_history',{monitor_id:id,metric:metric.key,limit:60}).then(({points})=>{
+    platformCall('read_monitor',{view:'history',monitor_id:id,metric:metric.key,limit:60}).then(({points})=>{
       if (chart.isConnected && chart.dataset.stamp===stamp)
         chart.innerHTML = monitorPlot(points,metric) || '暂无有效历史采样';
     }).catch(()=>{
@@ -350,7 +350,7 @@ function monitorPlot(points,metric){
   return `<figure class="monitor-trend interactive-chart"><figcaption>${esc(label)}${metric.unit?'（'+esc(metric.unit)+'）':''}</figcaption><svg viewBox="0 0 560 126" data-interactive-chart tabindex="0" role="group" aria-label="${esc(label)}历史观测，使用方向键查看采样"><path d="M42 97H512" class="monitor-axis" fill="none"/><path d="${path}" class="monitor-series" fill="none"/>${good.map(p=>chartPoint(x(p),y(p),2,label,new Date(p.at*1000).toLocaleString(),p.value+unit,'monitor-point')).join('')}<text x="35" y="${min===max?63:29}" text-anchor="end">${esc(tick(max))}</text>${min===max?'':`<text x="35" y="94" text-anchor="end">${esc(tick(min))}</text>`}<text x="42" y="118">${esc(time(first))}</text><text x="512" y="118" text-anchor="end">${esc(time(last))}</text></svg>${chartTooltip(true)}</figure>`;
 }
 async function openMonitorDetail(id){
-  const [value,history]=await Promise.all([platformCall('read_monitor',{monitor_id:id}),platformCall('read_monitor_history',{monitor_id:id})]);
+  const [value,history]=await Promise.all([platformCall('read_monitor',{monitor_id:id}),platformCall('read_monitor',{view:'history',monitor_id:id})]);
   const m=value.monitor,script=m.script.script,metrics=monitorMetrics({metrics:script.metrics||[],sample:m.sample})
     .map(metric=>metric.group?{...metric,label:metric.group+' · '+metric.label}:metric);
   $('detail-title').textContent=script.description||m.script.id||'监控详情';

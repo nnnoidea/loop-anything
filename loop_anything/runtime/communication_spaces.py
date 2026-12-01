@@ -114,6 +114,6 @@ def join_instructions(comm, group_id):
     config=comm.settings();group=config['groups'].get(group_id)
     if not group:raise Invalid('Unknown group')
     return {'group_id':group_id,'team_link':group['link'],'instructions':
-        '派单：安装 loop-anything-dispatch Skill，join 保存这个团队链接。接单：安装并运行平台，'
-        'communication_config(operation=team,link=...) 接入；由用户确认主要任务后配置具名 Agent。'
+        '在 Loop Anything 中用这个团队链接加入团队：'
+        'communication_config(operation=team,link=...)。用 communication_status 查看成员、request_assistance 派单。需要在本机接单时，由用户确认主要任务后配置具名 Agent。'
         '内部表结构自动管理，无需记表 ID。NAS 使用接收机器上的实际挂载路径。'}

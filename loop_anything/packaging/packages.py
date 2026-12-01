@@ -33,6 +33,27 @@ def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
+def manifest_bytes(document):
+    return (json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
+
+
+def manifest_matches(path, document):
+    """Match the registered JSON, preserving type distinctions and rejecting ambiguous edits."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('Duplicate manifest field')
+        return fields
+
+    try:
+        expected = manifest_bytes(document)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > max(MAX_BYTES, len(expected)):
+            return False
+        return manifest_bytes(json.loads(path.read_bytes(), object_pairs_hook=unique_fields)) == expected
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def file_hash(content):
     return hashlib.sha256(content).hexdigest()
 
@@ -52,6 +73,7 @@ def validate_skill_files(bp, files=None):
     skills = [bp.get('handbook', {})]
     for node in bp['nodes'].values():
         skills.extend(node.get('skills', []))
+        skills.extend({'path': r['skill_path']} for r in node.get('routes', []) if 'skill_path' in r)
     for skill in skills:
         if 'path' in skill:
             path = member_path(skill['path'])
@@ -142,7 +164,7 @@ def make_archive(document, assets=None):
         if total > MAX_BYTES:
             raise Invalid('Package exceeds 20 MiB uncompressed limit')
         manifest['files'][name] = {'sha256': file_hash(data), 'executable': executable}
-    encoded = json_bytes(manifest)
+    encoded = manifest_bytes(manifest)
     if total + len(encoded) > MAX_BYTES:
         raise Invalid('Package exceeds 20 MiB uncompressed limit')
     out = io.BytesIO()
@@ -265,8 +287,7 @@ def smoke(document, root, configuration=None):
                                       for p in os.get_exec_path())
         return bool(shutil.which(command, path=search_path))
     manifest_file = root / MANIFEST
-    add('manifest', MANIFEST, not root.is_symlink() and not manifest_file.is_symlink() and
-        same_file(manifest_file, file_hash(json_bytes(document))), 'Installed manifest must match the registered definition.')
+    add('manifest', MANIFEST, not root.is_symlink() and manifest_matches(manifest_file, document), 'Installed manifest must match the registered definition.')
     for name in report['unbound_nodes']:
         add('implementation', name, False, 'Node has no implementation implementation; package remains valid and shareable.', name)
     for name, metadata in document.get('files', {}).items():
@@ -340,18 +361,28 @@ def install(store, data):
     # A single transaction serializes installation across platform processes.
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
+        existing = db.execute('SELECT document, root FROM loop_packages WHERE key=?', (key,)).fetchone()
+        if existing and (json.loads(existing[0]) != document or existing[1] != str(root) and not getattr(store,'hosting_team',False)):
+            raise Conflict('Package identity already installed with different content/location')
+        manifest = root / MANIFEST
+        encoded = manifest_bytes(document)
         if root.exists() or root.is_symlink():
-            if root.is_symlink() or (root / MANIFEST).is_symlink() or not (root / MANIFEST).is_file():
+            if root.is_symlink():
                 raise Conflict('Existing package directory is not a valid installation')
-            if (root / MANIFEST).read_bytes() != json_bytes(document):
-                raise Conflict('Installed package manifest changed; do not overwrite')
-            if any(c['kind'] == 'asset' and c['status'] == 'fail' for c in smoke(document, root)['checks']):
-                raise Conflict('Installed assets changed; do not overwrite or repair')
+            for check in smoke(document, root)['checks']:
+                if check['kind'] in ('manifest', 'asset') and check['status'] == 'fail':
+                    raise Conflict('Installed package file changed; do not overwrite: ' + check['target'])
+            if manifest.read_bytes() != encoded:
+                with tempfile.TemporaryDirectory(prefix='.install-', dir=str(parent)) as temporary:
+                    replacement = Path(temporary) / MANIFEST
+                    replacement.write_bytes(encoded)
+                    shutil.copymode(manifest, replacement)
+                    replacement.replace(manifest)
         else:
             with tempfile.TemporaryDirectory(prefix='.install-', dir=str(parent)) as temporary:
                 staging = Path(temporary) / 'package'
                 staging.mkdir()
-                (staging / MANIFEST).write_bytes(json_bytes(document))
+                (staging / MANIFEST).write_bytes(encoded)
                 for name, (content, executable) in assets.items():
                     target = staging / name
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -360,9 +391,6 @@ def install(store, data):
                 staging.rename(root)
         # Keep the author's document untouched; cwd resolution is installation metadata.
         bound = effective_implementations(document, root)
-        existing = db.execute('SELECT document, root FROM loop_packages WHERE key=?', (key,)).fetchone()
-        if existing and (json.loads(existing[0]) != document or existing[1] != str(root) and not getattr(store,'hosting_team',False)):
-            raise Conflict('Package identity already installed with different content/location')
         db.execute('INSERT OR IGNORE INTO loop_packages(key,digest,root,document) VALUES (?,?,?,?)',
                    (key,fingerprint,str(root),json.dumps(document)))
         if getattr(store,'hosting_team',False):db.execute('UPDATE loop_packages SET root=? WHERE key=?',(str(root),key))

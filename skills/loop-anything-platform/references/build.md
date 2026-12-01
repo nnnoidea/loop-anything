@@ -4,7 +4,7 @@ Compose platform mechanisms for the user's workflow and reuse existing implement
 
 ## Start from an existing Skill or incomplete rules
 
-When building a Loop, encode known branches as rules. Where the user leaves the next step open or it depends on judgment, declare a [decision route](flow-agent.md) for that case and describe the question, goal and constraints in the Loop handbook. If this route covers the remaining cases, make its condition mutually exclusive with the fixed branches. The Run evaluates the routes as authored.
+When building a Loop, encode known branches as rules. Where the user leaves the next step open or it depends on judgment, declare a [decision route](flow-agent.md) for that case and write the decision question and evidence criteria in the routing Agent’s instructions. If this route covers the remaining cases, make its condition mutually exclusive with the fixed branches. The Run evaluates the routes as authored.
 
 ## Three instruction layers and on-demand reading
 
@@ -12,15 +12,19 @@ Organize business guidance as a main Loop Skill with node references, divided by
 
 | Layer | Purpose |
 | --- | --- |
-| Platform Skill | Discover capabilities and construction choices; reference common build/run/wait/communication/report operations. |
-| Loop Skill (handbook) | Preserve applicable goals, overall business methods, node responsibilities, shared constraints, progression decisions, and completion criteria; point to relevant node/platform references. |
-| Node reference | Context, methods, script entry points, inputs/outputs, success criteria, and recovery for this responsibility; reference shared rules in the handbook and generic operations in platform topics. |
+| Platform Skill | Guides the author in choosing platform mechanisms and preparing each role’s dispatch. Bind business methods to nodes and routing policies to decision routes. |
+| Loop Skill entry (handbook) | State the common purpose, constraints that apply across roles, deliverable and criteria for a satisfactory outcome. Describe what the roles hand off to one another. |
+| Role-specific instructions within the Loop Skill | Each business node owns its inputs, method and expected output. The routing Agent owns how to choose a successor, request more evidence, wait or conclude at each declared decision point. Identify that point by its source event or route ID. |
 
 When importing a Skill, preserve its business reasoning and decision methods, then move stage-specific operations into references. The handbook must still explain the business, not become a list of fields, files, or architecture. Each reference identifies when to read it and its real path. Maintain implementation lists, contracts, and steps in their responsible documents rather than duplicating them.
 
-Use [author Skill file bindings](build-reference.md#author-skill-files-and-references) for the handbook and node files. Link the same bound node file from the handbook; distinguish tool arguments from stored fields. Existing node SKILL.md files need not be renamed, copied, separately registered, or independently installed. Resolve platform references from the installed Skill/context, not hardcoded author-machine paths. Short inline instructions remain supported.
+Use [author Skill file bindings](build-reference.md#author-skill-files-and-references) for the handbook and node files. Existing node SKILL.md files need not be renamed, copied, separately registered, or independently installed. Resolve platform references from the installed Skill/context, not hardcoded author-machine paths. A node can supply its method through inline instructions, a bound Skill, or both.
 
-Read by role: building agents use platform construction guidance, handbook, and affected node references; flow agents read the complete handbook plus relevant references; node agents use shared business rules and their current node reference, consulting platform operations when needed. Script nodes need an execution contract, not an extra agent to read it. Neither preload every reference nor prohibit further reading when relevant.
+Bind the common text as the handbook and each required method or reference in the node’s skills array. The platform delivers the text of these files at dispatch. Link material whose relevance depends on a decision made during execution. For example, a research node that can conclude from existing evidence only needs the experiment specification when it proposes an experiment. Put a short decision rule in the route’s instructions, or bind its dedicated Markdown with skill_path. Keep the closure procedure and its references with the role that performs it. For example, a data restriction applies to both roles, the scoring method belongs to the scoring node, and deciding whether the scores justify another trial belongs to the routing Agent. A fixed transition after scoring belongs in the route declaration.
+
+For example, a researcher can report that a question is answered and submit the evidence for review. If the reviewer owns Run closure, give the reviewer the checks and action for ending the Run. A mechanical completion rule can close the Run automatically.
+
+Keep the default Agent prompt when the node instructions and its Skill explain the work. Override it for a candidate that needs a different startup message or input format. The Agent receives its objective, constraints, role instructions, inputs, sources and output contract. Earlier Timeline entries and business state are available on demand. Refer to these reads in the method when the work depends on them.
 
 Skills hold reusable methods/rules. Read current goals, constraints, state and results from Run settings, Tasks and records. Explicit event routes may request a routing Agent decision for selected events.
 
@@ -28,7 +32,7 @@ Propose separation based on the goal. Do not force splitting, extra nodes, or a 
 
 ## Separate platform and author responsibilities
 
-Read returned authoring_context when creating/copying a Loop or reading a complete definition. The platform already persists Timeline state, schedules dependencies, enforces concurrency/scope, snapshots executions, and recovers after restart. Declared mechanisms handle batches, routes, retries, waits, notifications, and completion. It also displays structure, tasks, results, provenance, and history. Authors provide business methods, contracts, real implementations, and external adaptations.
+Read returned authoring_context when creating/copying a Loop or reading a complete definition. The platform already persists Timeline state, schedules dependencies, checks execution ownership and scope, snapshots executions, and recovers after restart. Declared mechanisms handle batches, routes, retries, waits, notifications, and completion. It also displays structure, tasks, results, provenance, and history. Authors provide business methods, contracts, real implementations, and external adaptations.
 
 Inspect activation, configuration, and limits through read_capabilities(capability=...) or the same [capability guide](platform-capabilities.md). Prefer declarations for existing mechanisms. When capability is genuinely missing, identify the absent semantics and minimum adapter rather than rebuilding scheduling, ownership, storage, or viewers in the business package.
 

@@ -475,6 +475,10 @@ class WorkRuntime:
             waits=[w for w in current_waits if w['id'] in ready_ids and w['state']=='ready']
             pending_waits=[w for w in current_waits if w['state']=='waiting' or
                            (w['state']=='ready' and w['id'] not in ready_ids)]
+            saved_steps = []
+            if assignment and assignment['kind'] == 'plan' and (session.get('native_session') or session.get('reply') or waits):
+                from loop_anything.runtime.web_assignments import plan_progress
+                _, saved_steps, _ = plan_progress(db, assignment['timeline_id'])
         if not waits and not assignment:
             with transaction(self.store) as db:
                 current=get(db,'session',ident)
@@ -490,24 +494,30 @@ class WorkRuntime:
                     if assignment and doc.get('native_session'):
                         current['native_session']=doc['native_session']
                     put(db,'session',current)
-        context={'workspace_id':self.engine.communication.settings()['instance_id'],'session_id':ident,'session_token':session['token'],'waits':waits,
-                 'platform_url':getattr(self.engine,'platform_url',None),
-                 'platform_client':str(platform_skill_directory()/'scripts/call.py')}
-        prompt='继续当前会话。先读取关联 Timeline 的最新目标、限制和进度。等待已满足仅表示需要判断，不能重复启动已有工作。目标或限制修改后检查并向用户汇报，由用户决定额外调整。处理完用 acknowledge_wait 确认收到等待结果。\n'+json.dumps(context,ensure_ascii=False)
+        context = {'waits': [{k: w[k] for k in ('id', 'timeline_id', 'message', 'sources', 'condition', 'evidence') if k in w}
+                             for w in waits],
+                   'workspace_id': self.engine.communication.settings()['instance_id'], 'session_id': ident,
+                   'session_token': session['token'], 'platform_url': getattr(self.engine, 'platform_url', None),
+                   'platform_client': str(platform_skill_directory() / 'scripts/call.py')}
         unknown=False
         try:
             if assignment:
                 from loop_anything.runtime import web_assignments
                 from pathlib import Path
                 if assignment['kind']=='plan':
+                    if saved_steps:
+                        context['saved_steps'] = saved_steps
                     context['schedule_directory']=assignment.get('schedule_directory') or schedule_directory(self.store)
                     if session.get('reply'):
                         context['pending_waits']=pending_waits
-                config,prompt=web_assignments.launch(session,context)
+                config,prompt=web_assignments.launch(self.store,session,context)
                 directory=Path(self.store.filename).resolve().parent/'agent-work'/ident
                 directory.mkdir(parents=True,exist_ok=True)
                 config['cwd']=str(directory)
             else:
+                prompt = ('等待条件已满足。根据 waits 中的条件和证据继续原会话，先核对关联 Timeline 的目标、限制与已有工作。'
+                          '目标或限制有变化时向用户汇报，再按其决定调整。处理后用 acknowledge_wait 确认。\n'
+                          + json.dumps(context, ensure_ascii=False))
                 config=resume_config(session['implementation'],session['native_session'])
                 config['native_session']=session['native_session']
             process=ProcessSession(call,config,changed)

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -159,18 +160,31 @@ class CommunicationTests(unittest.TestCase):
         base=fixture.RuntimeTests();base.setUp()
         try:
             gid=self.groups();self.agent(self.b,groups=[gid]);self.agent(self.b,'local-helper')
+            base.bp['nodes']['init']['inputs']['question']={'type':'string'}
+            base.bp['seed']['inputs']['question']={'literal':'compare-the-two-trials'}
             base.implementations['init']={'options': {'default': {'kind':'agent','dispatch':{'location':'group','agent_id':'papers'}}}, 'default': 'default'}
+            base.bp['flow_agent']=base.implementations['init']['options']['default']
+            base.bp['nodes']['init']['routes']=[{'id':'review','event':'completed','flow_agent':True,
+                                                 'instructions':'Wait for inspection before scheduling.'}]
             from loop_anything.packaging.packages import make_archive,install
+            del base.bp['nodes']['init']['instructions']
             base.bp['nodes']['init']['skills']=[{'name':'method','path':'skills/method/SKILL.md'}]
             content=b'# Method\n'+b'x'*1100000
             key=install(self.a.store,make_archive({'loop_definition':base.bp,'implementations':base.implementations},{'skills/method/SKILL.md':(content,False)}))['key']
             self.a.config('bind_loop',loop_key=key,group_id=gid)
             runid=self.a.store.create(key,'remote')['id']
+            gate=dict(id='hold-wait',target={'node':'wait'},phase='before',action='pause',frequency='always')
+            self.engines[0].change_settings(runid,self.a.store.get(runid)['settings']['revision'],{'hooks':[gate]})
             def remote(command,prompt,*args,**kw):
                 context=json.loads(prompt.split('\n',1)[1])
-                if context['kind']=='assistance':return self.worker(command,prompt,*args,**kw)
-                self.assertEqual(Path(context['context']['task']['skills'][0]['resolved_path']).read_bytes(),content)
                 comm=self.b if self.b.authorized(context) else self.c
+                catalog=comm.scoped_definitions(context['request_id'],context['token'])['tools']
+                self.assertEqual(set(context['tools']), {t['name'] for t in catalog})
+                self.assertEqual(context['tools']['complete']['arguments']['result'],context['result_schema'])
+                self.assertNotIn('start_run',context['tools'])
+                if context['kind']=='assistance':return self.worker(command,prompt,*args,**kw)
+                self.assertNotIn('arguments',context['tools']['progress'])
+                self.assertEqual(set(context['timeline']), {'objective', 'constraints'})
                 def source(tool,arguments):
                     response=comm.worker_call(context['request_id'],context['token'],'source_call',{'tool':tool,'arguments':arguments})
                     ident=response['call']['id'];deadline=time.monotonic()+4
@@ -180,13 +194,32 @@ class CommunicationTests(unittest.TestCase):
                         if call['state']=='completed':return call['result']
                         time.sleep(.01)
                     raise AssertionError('source call timeout')
-                child=comm.worker_call(context['request_id'],context['token'],'request_assistance',{'location':'local','agent_id':'local-helper','message':'无需群组的本机帮助'})['request']
-                until=time.monotonic()+5
-                while comm.get(child['id'])['state'] not in ('completed','failed') and time.monotonic()<until:time.sleep(.01)
-                self.assertEqual(comm.worker_call(context['request_id'],context['token'],'read_assistance',{'request_id':child['id']})['request']['result']['papers'],['one'])
-                info=source('read_task',{'task_id':'init'})
-                source('report_task',{'task_id':'init','event':'completed','report_id':'done',
-                    'envelope':{'outputs':{'a':'A','b':'B'},'settings':{'objective':'remote'}}})
+                if context.get('flow_trigger'):
+                    self.assertEqual(context['flow_trigger']['instructions'],'Wait for inspection before scheduling.')
+                    self.assertEqual(context['settings']['hooks'],[gate])
+                    self.assertEqual(context['hook_firings'],[])
+                    self.assertIsInstance(context['available_nodes']['init'],str)
+                    node=source('read_loop',{'node_id':'init'})['value']['node']
+                    self.assertEqual(node['inputs']['question'],{'type':'string'})
+                    history=source('read_work_timeline',{'timeline_id':context['timeline_id'],'limit':1})
+                    self.assertEqual(history['timeline']['id'],context['timeline_id'])
+                    source('report_task',{'task_id':context['task_id'],'event':'completed','report_id':'routed',
+                                          'envelope':{'outputs':{'decision':'wait for inspection'}}})
+                else:
+                    self.assertEqual(context['instructions'],'')
+                    self.assertNotIn('Wait for inspection before scheduling.',prompt)
+                    self.assertEqual(context['inputs']['question'],'compare-the-two-trials')
+                    self.assertEqual(prompt.count('compare-the-two-trials'),1)
+                    self.assertEqual(set(context['output_contract']),{'a','b'})
+                    self.assertNotIn('outputs',context['context']['task'])
+                    self.assertEqual(Path(context['context']['task']['skills'][0]['resolved_path']).read_bytes(),content)
+                    child=comm.worker_call(context['request_id'],context['token'],'request_assistance',{'location':'local','agent_id':'local-helper','message':'无需群组的本机帮助'})['request']
+                    until=time.monotonic()+5
+                    while comm.get(child['id'])['state'] not in ('completed','failed') and time.monotonic()<until:time.sleep(.01)
+                    self.assertEqual(comm.worker_call(context['request_id'],context['token'],'read_assistance',{'request_id':child['id']})['request']['result']['papers'],['one'])
+                    info=source('read_task',{'task_id':'init'})
+                    source('report_task',{'task_id':'init','event':'completed','report_id':'done',
+                        'envelope':{'outputs':{'a':'A','b':'B'},'settings':{'objective':'remote'}}})
                 source('finish',{})
                 comm.worker_call(context['request_id'],context['token'],'complete',{'result':{}})
                 return subprocess.CompletedProcess(command,0,'','')
@@ -194,6 +227,8 @@ class CommunicationTests(unittest.TestCase):
                 self.engines[0].tick(runid)
                 # The source package is transferred in multiple acknowledged NAS messages.
                 self.cycle(lambda:any(r['kind']=='node_execution' and r['state']=='completed' for r in self.a.requests()),timeout=30)
+                self.engines[0].tick(runid)
+                self.cycle(lambda:sum(r['kind']=='node_execution' and r['state']=='completed' for r in self.a.requests())==2,timeout=30)
             run=self.a.store.get(runid)
             self.assertEqual(run['records']['a'][0]['value'],'A')
             self.assertEqual(run['agent_sessions'],[])
@@ -203,7 +238,11 @@ class CommunicationTests(unittest.TestCase):
 
     def test_assistance_wait_releases_owner_and_wakes_same_task_once(self):
         import test_timeline_runtime as fixture
+        from concurrent.futures import ThreadPoolExecutor
         from loop_anything.interfaces.agent_tasks import RunTools
+        from loop_anything.runtime.agent_prompt import task_context
+        from loop_anything.runtime.host_runtime import run_command
+        from loop_anything.runtime.tool_mailbox import ToolMailbox
         base=fixture.RuntimeTests();base.setUp()
         try:
             key=self.a.store.publish(base.bp,base.implementations)['key']
@@ -213,8 +252,43 @@ class CommunicationTests(unittest.TestCase):
                 current['executions'][0]['implementation'].update(command=[sys.executable,'-c','pass'],resume_command=[sys.executable,'-c','pass','{{session_id}}','{{prompt}}'])
             RunTools(self.a.store,runid,token).call('register_agent_session',{'execution_id':run['executions'][0]['id'],'provider':'custom','session_id':'wait-original-session'})
             self.agent(self.a)
-            req=self.a.request({'location':'local','agent_id':'papers','message':'查论文',
-                'source':{'run_id':runid,'task_id':'init'},'token':token})['request']
+            box = ToolMailbox(self.a.store, self.root/'mail', self.engines[0])
+            run = self.a.store.get(runid)
+            dispatched = task_context(self.a.store, run, run['executions'][0], 'nas://'+str(box.root), None)
+            self.assertEqual(dispatched['tools']['request_assistance']['bound'], ['source','token'])
+            identity = {k:dispatched[k] for k in ('run_id','task_id','execution_id','token','scope_task','loop_key','platform_url','platform_client','self')}
+            with patch.dict(os.environ, LOOP_ANYTHING_SPACES=str(self.root/'spaces.json')), ThreadPoolExecutor(1) as pool:
+                def invoke(name, arguments=None, *flags):
+                    argv = [sys.executable, identity['platform_client'], name, '--arguments', json.dumps(arguments or {}), *flags]
+                    future = pool.submit(run_command, argv, '', 10, context=identity)
+                    while not future.done():
+                        box.tick()
+                        time.sleep(.01)
+                    response = future.result()
+                    self.assertTrue(response.stdout, response.stderr.replace(token,'[token]'))
+                    return json.loads(response.stdout)
+
+                help_info = invoke('list', {}, '--name', 'request_assistance')
+                self.assertEqual(set(help_info['bound']), {'source','token'})
+                self.assertTrue(help_info['ok'])
+                task = invoke('read_task', {'run_id':runid, 'task_id':'init'})
+                self.assertEqual(task['outputs'], dispatched['output_contract'])
+                self.assertEqual(task['inputs'], dispatched['inputs'])
+                self.assertEqual(invoke('read_run', {'run_id':runid, 'view':'plans'})['plans'], run['loop_definition'].get('plans', {}))
+                invoke('communication_status')
+                ask = {'location':'local','agent_id':'papers','message':'查论文'}
+                different_source = invoke('request_assistance', dict(ask, source={'run_id':runid}))
+                self.assertFalse(different_source['ok'])
+                self.assertIn('operation rights', different_source['error']['message'])
+                req = invoke('request_assistance', ask)['request']
+                self.assertEqual(self.a.get(req['id'])['source'], {'run_id':runid,'task_id':'init'})
+                repeated = invoke('request_assistance', dict(ask,source={},request_id=req['id']))['request']
+                self.assertEqual(repeated['id'], req['id'])
+                self.assertEqual(len(self.a.store.list()), 1)
+                standalone = self.a.request(dict(ask,agent_id='unregistered'))['request']['collaboration']['run_id']
+                invoke('list_runs')
+                separate = invoke('request_assistance',dict(ask,collaboration_id=standalone))['request']
+                self.assertEqual(separate['collaboration']['run_id'], standalone)
             self.a.wait_assistance(runid,token,'init',[req['id']],seconds=30)
             RunTools(self.a.store,runid,token).call('finish',{})
             with patch('loop_anything.runtime.host_runtime.run_command',side_effect=self.worker):

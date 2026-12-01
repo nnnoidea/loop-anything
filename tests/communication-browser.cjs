@@ -48,7 +48,7 @@ const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('pla
   const workspaceRead=async()=>await (await page.request.post(base+'/api/tools',{data:{tool:'communication_workspace',arguments:{}},headers:{'X-Loop-Anything':'workspace'}})).json();
   assert.deepEqual(Object.values((await workspaceRead()).configuration.agents)[0].groups,[],'Joining must not expose local Agents');
   await page.locator('[data-comm-guide]').click();await page.locator('#comm-join-guide').waitFor();
-  const guide=await page.locator('#comm-join-guide').inputValue();assert(guide.includes('loop-anything-dispatch')&&guide.includes('团队链接'));assert(!guide.includes(nas)&&!guide.includes('urllib.request'));
+  const guide=await page.locator('#comm-join-guide').inputValue();assert(guide.includes('request_assistance')&&guide.includes('团队链接'));assert(!guide.includes(nas)&&!guide.includes('urllib.request'));
   await page.screenshot({path:path.join(root,'join-instructions.png'),fullPage:true});await page.locator('#communication-dialog [data-comm-close]').click();
   const peerCode="from loop_anything.runtime.store import Store\nfrom loop_anything.runtime.communication import service\nimport sys\nc=service(Store(sys.argv[1]));sid=c.config('space',path=sys.argv[2])['space_id'];c.config('group',space_id=sid,name='另一台机器创建的群组',create=True)";
   execFileSync(python,['-c',peerCode,path.join(root,'peer.db'),nas]);

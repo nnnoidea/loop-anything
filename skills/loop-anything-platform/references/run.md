@@ -48,7 +48,7 @@ Discover these operations through read_capabilities(capability="run_library"). O
 Agents using different entries connect to the same platform instance and Timeline. A Run does not belong to a chat session; changing entry neither creates a Run nor requires old chat history.
 
 1. Read a known Run ID directly. Otherwise use list_runs by initiator, keyword, Loop, status, or dates; it defaults to recent activity. Follow next_offset; see [Run management](#run-lists-attribution-and-management). Ask the user to distinguish ambiguous candidates instead of assuming the latest is correct.
-2. Without a token, read_timeline retrieves business objectives, constraints, state, progress entries and the saved result index. read_run(view=snapshot) retrieves execution status, Run settings and the Loop handbook. Use next_tasks, read_task, read_record, and read_plans for details; read_run for full facts/history. Reading does not acquire operation rights or stop other agents.
+2. Without a token, read_timeline retrieves business objectives, constraints, state, progress entries and the saved result index. read_run(view=snapshot) retrieves execution status, Run settings and the Loop handbook. Use next_tasks, read_task, read_record, and read_run(view=plans) for details; read_run for full facts/history. Reading does not acquire operation rights or stop other agents.
 3. For specific controls use submit_run_request and read its receipt. For authorized planning use acquire_run, make Run-scoped edits and finish.
 4. Platform-awakened nodes keep their prompt identity and cannot widen scope through another entry. Existing results remain; changing the objective does not automatically invalidate old Tasks.
 
@@ -89,8 +89,8 @@ Replace the tool name and supply its parameters via --arguments. read_task retur
 
 ### Completing one invocation
 
-1. With the operation token, read_task for output-port contracts, inputs, and author Skills. Respect scope_task: null means global scope; otherwise only that Task and descendants. Read read_timeline for business progress and record indexes, read_run(view=snapshot) for the handbook and execution overview, and next_tasks for actionable work; focused work need not read the whole Timeline first.
-2. Do the author's work. Read read_task.routes first: declared rules may only need results/parameters, after which the platform creates Tasks when accepting the event. Inspect receipt.routes; do not schedule those Tasks again. Use add_task/build_plan for ad hoc work; scheduling alone does not submit the current result.
+1. Use the supplied objective, constraints, Skill texts, input values and sources, and output contract. source_records identifies committed output versions. Read additional evidence with read_record or read_timeline. Read read_run(view=snapshot) for current arrangements. A null scope_task means global scope. A task scope covers that Task and its descendants.
+2. Do the author's work. Look up a declared route with read_task when its details affect the result. The platform creates matching Tasks when it accepts the report. receipt.routes lists those Tasks. Use add_task or build_plan for additional work.
 3. report_task(event=completed) with a stable report_id, all envelope.outputs in one submission. With routes, results and generated Tasks validate and commit together. Only ok:true and accepted:true confirm success. Correct failed submissions without duplicating downstream work.
 4. next_tasks checks work/issues in your scope. After completing this Task, resolving issues, or explicitly waiting via defer_task, leave scheduled downstream work to Engine. You need not empty the list; ready children can dispatch before their parent agent calls finish.
 5. finish, verify ok:true and finished:true, then exit. This releases the identity; it neither submits results nor means the Run objective is fulfilled. See terminal-state rules below.
@@ -109,7 +109,7 @@ python3 scripts/call.py finish --arguments '{"run_id":"RUN_ID","token":"TOKEN"}'
 
 Check JSON ok for every call; script failure exits with code 2. A text claim of completion cannot replace a successful receipt. If a timeout leaves the outcome unknown, read current state before choosing the next action; do not blindly resubmit or change keys to recreate Tasks. Current tools do not require seal.
 
-When an author Skill includes resolved_path, read SKILL.md there and resolve its references relative to that directory. read_loop/read_run(view=snapshot) provide the Loop Skill; read_task provides node Skills. Use the agent's own tools for ordinary file reads and script execution.
+Dispatched file bindings include the entry text. Resolve conditional references relative to resolved_path. read_loop/read_run(view=snapshot) provide the Loop Skill; read_task provides node Skills. Use the agent's own tools for ordinary file reads and script execution.
 
 ## Starting from the user's Agent
 
@@ -131,8 +131,8 @@ These are platform-tool checks, not OS isolation. External files/services use us
 ## Common runtime operations
 
 - read_run(view=snapshot) shows current execution, settings and the Loop handbook; next_tasks lists actionable work and issues. read_timeline.records lists IDs, types, and latest revisions; read_record fetches bodies. Healthy running/waiting scripts do not need agent takeover.
-- For each actionable Task, read_task first, then report_task(event=completed) with full results under current contracts. Results take effect immediately. Do not submit script, event, or approval results on their behalf.
-- read_plans lists templates; build_plan takes name, stable key, and values. It schedules unconditional/true-when steps; steps.<step>.skip=true explicitly omits one. Omission creates no Task, skipped placeholder, or fake output. Receipt.omitted and scheduling records explain why. Consumers must explicitly supply reusable input sources for omitted producers. Reusing a key requires identical parameters/scheduling; it cannot silently withdraw prior Tasks. Explicitly cancel unnecessary existing Tasks while preserving facts.
+- Submit completed work with report_task(event=completed) and the declared outputs. Use read_task if you need the task details. Results take effect immediately. Do not submit script, event, or approval results on their behalf.
+- read_run(view=plans) lists templates; build_plan takes name, stable key, and values. It schedules unconditional/true-when steps; steps.<step>.skip=true explicitly omits one. Omission creates no Task, skipped placeholder, or fake output. Receipt.omitted and scheduling records explain why. Consumers must explicitly supply reusable input sources for omitted producers. Reusing a key requires identical parameters/scheduling; it cannot silently withdraw prior Tasks. Explicitly cancel unnecessary existing Tasks while preserving facts.
 - edit_tasks groups changes in one transaction. changes is an ordered list of {"tool":"add_task","arguments":{...}}, using add_task, build_plan, or change_task. preview:true returns before/after Tasks, actual generated IDs, and omission reasons without persistence/dispatch. Commit with preview:false; any failure rolls back the group. The commit receipt returns only run_id, revision, and applied; read the Timeline for details. Preview respects scope. To add a successor to a freshly expanded batch, obtain IDs from preview.changes[].after, add them to add_task.after, and preview again; do not duplicate the ID-generation algorithm. This transaction excludes report_task, change_settings, and finish; a helper's multiple calls are not one transaction.
 - `build_plan` accepts an optional `round` label. A task-creation route can set `round: {"$":"task.round"}` to copy the triggering Task's label.
 - For existing Tasks without a round, `submit_run_request` with operation `set_task_rounds` and arguments `{"rounds":{"TASK_ID":"Round label"}}` replaces the Run's display labels for such Tasks. Use an empty map to clear the labels. The labels are only used by the workspace view.
@@ -203,7 +203,7 @@ Branch failure counts remain separate. Global fallback inherits the longest unre
 
 ## Unified event and result reporting
 
-report_task takes task_id, event, and stable report_id. Agents first read_task for the actual lifecycle, phase, and last_transition. Scripts/observers use execution_id from their context. Awakened nodes supply run_id and their prompt token; scoped tool_url supplies identity automatically. Clients use a temporary Run operation scope for authorized changes. completed includes all envelope.outputs, plus state and operations for atomic progress and arrangements. Global reports may fill missing semantic settings; changing existing goals uses update_timeline. progress and similar events use detail without prematurely publishing results or scheduling work.
+report_task takes task_id, event, and stable report_id. Use read_task if you need the latest lifecycle state or transition. Scripts/observers use execution_id from their context. Awakened nodes supply run_id and their prompt token; scoped tool_url supplies identity automatically. Clients use a temporary Run operation scope for authorized changes. completed includes all envelope.outputs, plus state and operations for atomic progress and arrangements. Global reports may fill missing semantic settings; changing existing goals uses update_timeline. progress and similar events use detail without prematurely publishing results or scheduling work.
 
 ```json
 {"task_id":"TASK_ID","report_id":"STABLE_DELIVERY_ID","event":"completed","envelope":{"outputs":{"result":"Actual result"}}}

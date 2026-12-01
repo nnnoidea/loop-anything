@@ -285,13 +285,12 @@ def stop_plan(store, ident):
     return {'id':ident,'state':'stopped'}
 
 
-def launch(session,context):
+def launch(store,session,context):
     a=session['assignment']
     directory=platform_skill_directory()
-    reference='work.md' if a['kind']=='plan' else 'loop-review.md'
     context.update(timeline_id=a['timeline_id'],scope=a['scope'])
     if a['scope']:context.update({k:a['scope'][k] for k in ('loop_id','loop_key') if k in a['scope']})
-    context['assignment']={'kind':a['kind'],'objective':a['title'],'reply':session.get('reply'),
+    context['assignment']={'kind':a['kind'],'reply':session.get('reply'),'objective':a['title'],
                            'report_key':session['id']+':report'}
     if session.get('reply') and a['kind']=='plan':
         context['assignment']['reply_after_stop']=session.get('reply_after_stop',False)
@@ -306,37 +305,49 @@ def launch(session,context):
     command=base+['--skip-git-repo-check','--json','--model',a['model']]+([native['id']] if native else [])+['-']
     config=dict(kind='agent',command=command,agent_cli='codex')
     if native:config['cwd']=native.get('cwd')
-    # Supply the same shipped operator guidance on the first turn and after a wake.
-    instruction=(directory/'references'/reference).read_text(encoding='utf-8')
-    contract=(PLAN if a['kind']=='plan' else REVIEW)
-    prompt=('You are the server Agent executing a user request. Use the platform Skill at '+str(directory/'SKILL.md')+
-            '. Invoke the supplied platform_client with Python, TOOL --arguments JSON. Check ok on each response. '
-            'Read this Timeline before acting. Write for the user in their language. Use the supplied session_id and '
-            'session_token for waits; this work session is already registered. Never copy tokens into Timeline entries. Acknowledge handled ready waits before exiting.\n'
-            +instruction+'\n'+contract+'\n'+json.dumps(context,ensure_ascii=False))
-    return config,prompt
+    if session.get('reply'):
+        opening = 'Act on the latest user instruction in assignment.reply.'
+    elif context.get('waits'):
+        opening = 'Continue from the satisfied conditions and evidence in waits.'
+    elif native:
+        opening = 'Continue the registered session from its saved progress.'
+    else:
+        opening = 'Carry out the user objective in assignment.objective.'
+
+    from loop_anything.interfaces.platform_tools import PlatformTools
+    from loop_anything.runtime.agent_prompt import tool_context
+    from loop_anything.capabilities import CAPABILITIES
+    if a['kind'] == 'review':
+        detailed = set(CAPABILITIES['run_facts'][1]) | {'read_timeline'}
+        instructions = (directory / 'references/loop-review.md').read_text(encoding='utf-8')
+    elif native or session.get('reply') or context.get('waits'):
+        instructions = ('Use saved_steps and read_work_timeline(newest_first=true) to continue existing work. '
+                        'Check ready evidence before starting more work. ' + PLAN_REPORT)
+        if session.get('reply'):
+            instructions += (' Keep applicable waits, cancel obsolete ones with cancel_wait and use a new key for replacements. '
+                             'After a stop restart a stopped step only when requested. Record how you handled this reply.')
+    else:
+        instructions = 'Read the Timeline objective and constraints. Record the initial steps and start the work. ' + PLAN_REPORT
+
+    if a['kind'] == 'plan':
+        detailed = set(CAPABILITIES['work_waits'][1]) | {'read_work_timeline', 'append_timeline', 'start_run'}
+        context['reference'] = str(directory / 'references/work.md')
+        instructions += ' Use the current session credentials for waits and acknowledge handled ready waits before exit.'
+    context.update(tool_context(PlatformTools(store).definitions(), {}, detailed))
+    first = 'waits' if context.get('waits') and not session.get('reply') else 'assignment'
+    payload = {first: context[first], **context,
+               'instructions': instructions + ' Use python3 PLATFORM_CLIENT TOOL --arguments JSON with platform_client. '
+                               'Write in the user’s language and keep credentials out of reports.'}
+    return config, opening + '\n' + json.dumps(payload, ensure_ascii=False)
 
 
-PLAN="""Carry out the arrangement, not just an outline. To display the plan, call append_timeline(kind=progress)
-initially, at each meaningful change and before exiting. Use a distinct stable key for each update, a short text
-describing what is happening, and refs=[{"steps":[{"title":"…","status":"active","note":"…"}]}].
-Send the full current ordered step list each time. Status is pending, active, waiting, needs_input, done or skipped.
-Include the actual wait condition or decision in note. When relevant add the real run_id and optional task_id to the step. When handing a later step to the local scheduler, use the supplied schedule_directory for registration and start.
-Register wait_for on the returned schedule ID (kind=schedule; condition alias.terminal == true for a one-off).
-On wake inspect last_result, status and error. Never start another copy just to resume the plan.
-Register wait_for when required, then exit; only mark done
-when evidenced. If clarification or consent is needed, use needs_input, write the question and exit.
-When assignment.reply is present, treat it as the latest user instruction. Read the saved Timeline first.
-Review assignment.pending_waits and ready waits against the new instruction. Keep waits that still apply,
-cancel obsolete ones through cancel_wait, and avoid repeating work already carried out. Use a new key
-for a replacement wait after cancellation. If assignment.reply_after_stop is true, the user stopped
-the previous arrangement. Act on the new instruction and restart stopped steps only if it asks you to."""
-REVIEW="""Perform the full review now. Use list_runs with the supplied scope, follow every page, then query_run_facts
-and drill down for evidence. Follow the reporting instructions above to generate the ReadableDocs HTML.
-Submit the Agent-readable record and the HTML together with append_timeline(kind=progress,key=assignment.report_key,
-review=assignment.review,review_html=the exported HTML text) on the supplied optimization Timeline.
-Set review.run_count to the number of Runs actually checked. Reuse past facts when appropriate."""
-
+PLAN_REPORT = ('Use append_timeline(kind=progress) with a distinct stable key, short progress text and '
+               'refs=[{"steps":[{"title":"…","status":"active","note":"…"}]}]. Save the current ordered steps '
+               'when progress changes and before exit. Status: pending, active, waiting, needs_input, done or skipped. '
+               'Include relevant Run/Task IDs and the next action. Register wait_for on the reached condition, then exit. '
+               'For local schedules use schedule_directory and wait on the returned schedule ID. '
+               'If repeated Agent checks are needed, agree their interval and stopping condition with the user. '
+               'If user input is needed, save the question with needs_input.')
 
 def finished(db,session):
     if session['assignment']['kind']=='review':

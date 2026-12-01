@@ -1,9 +1,9 @@
-"""Load the exact standalone dispatch implementation shipped to Agents."""
+"""Use the same team transport as the packaged client scripts."""
 import importlib.util
 import sys
 from loop_anything.paths import platform_skill_directory
 
-path = platform_skill_directory().parent / 'loop-anything-dispatch/scripts/team_transport.py'
+path = platform_skill_directory() / 'scripts/team_transport.py'
 spec = importlib.util.spec_from_file_location('_loop_anything_team_transport', path)
 core = importlib.util.module_from_spec(spec)
 sys.modules.setdefault(spec.name, core)

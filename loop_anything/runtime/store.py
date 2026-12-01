@@ -313,6 +313,7 @@ class Store:
         run.pop('_storage', None)
         if not isinstance(run.get('agent_sessions'),list) or not isinstance(run.get('timeline_id'),str) or not run['timeline_id']:
             raise Invalid('Run needs a Timeline reference and agent sessions')
+        run['settings'].pop('max_parallel', None)
         self.load_method(db,run)
         from loop_anything.runtime.timelines import materialize_retained
         materialize_retained(run)

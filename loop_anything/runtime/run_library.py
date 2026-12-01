@@ -214,18 +214,20 @@ def delete_run(store, run_id, metadata_revision, _db=None):
     return {'deleted':True,'run_id':run_id}
 
 
-def pristine_package(root, document, digest):
+def pristine_package(root, document):
     """Only remove an unchanged installation, never incidental outputs or user edits."""
-    from loop_anything.packaging.packages import MAX_BYTES
-    expected={'loop.json':digest,**{name:meta['sha256'] for name,meta in document['files'].items()}}
+    from loop_anything.packaging.packages import MANIFEST, MAX_BYTES, manifest_matches
+    if not manifest_matches(root / MANIFEST, document):return False
+    expected=document['files']
     expected_dirs={parent.as_posix() for name in expected for parent in Path(name).parents if str(parent)!='.'}
     found=set()
     for directory, dirs, files in os.walk(root,followlinks=False):
         if any((Path(directory)/name).is_symlink() or (Path(directory)/name).relative_to(root).as_posix() not in expected_dirs for name in dirs):return False
         for name in files:
             path=Path(directory)/name;relative=path.relative_to(root).as_posix()
+            if relative == MANIFEST:continue
             if relative not in expected or path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_BYTES:return False
-            if hashlib.sha256(path.read_bytes()).hexdigest()!=expected[relative]:return False
+            if hashlib.sha256(path.read_bytes()).hexdigest()!=expected[relative]['sha256']:return False
             found.add(relative)
     return found==set(expected)
 
@@ -272,7 +274,7 @@ def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, de
             db.execute('BEGIN IMMEDIATE')
             if not db.execute('SELECT 1 FROM loop_packages WHERE key=?',(key,)).fetchone():
                 try:
-                    if pristine_package(root,package_document,digest):shutil.rmtree(root,ignore_errors=True)
+                    if pristine_package(root,package_document):shutil.rmtree(root,ignore_errors=True)
                 except OSError:pass  # Retain files when their ownership cannot be established.
             db.commit()
     retained=bool(delete and root and root.exists())

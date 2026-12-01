@@ -2,6 +2,7 @@
 import io
 import json
 import sys
+from uuid import uuid4
 from pathlib import Path
 import zipfile
 from loop_anything.runtime.model import Invalid
@@ -24,16 +25,27 @@ def install_skills(data, directory, replace=False):
             raise Invalid('Skill destination parent is not a directory: ' + str(target))
         if target.exists() and (not target.is_file() or (target.read_bytes() != content and not replace)):
             raise Invalid('Skill already differs at %s; choose another directory or use --replace to update generated files' % target)
+    retired = []
+    for old_name in ('loop-anything-local', 'loop-anything-dispatch'):
+        entry = root / old_name / 'SKILL.md'
+        if entry.parent.is_symlink() or entry.is_symlink():
+            raise Invalid('Skill destination contains a symbolic link: ' + str(entry))
+        if entry.exists():
+            if not replace or not entry.is_file():
+                raise Invalid('Previous Skill entry at %s; use --replace to retire it' % entry)
+            retired.append(entry)
     for relative, content in files.items():
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
+    for entry in retired:
+        # Keep the user's original text outside Skill discovery.
+        entry.rename(entry.with_name('SKILL.' + uuid4().hex + '.retired'))
     return {'directory': str(root), 'skills': folders,
-            'check': ([sys.executable, str(root / 'loop-anything-platform' / 'scripts' / 'call.py'), 'check']
-                      if 'loop-anything-platform' in folders else [sys.executable,'-m','loop_anything','client','local','--help'])}
+            'check': [sys.executable, str(root / 'loop-anything-platform/scripts/call.py'), 'check']}
 
 
-def bundle(url, installation_url=None, only=None):
+def bundle(url, installation_url=None):
     source = platform_skill_directory()
     files = {}
     name = 'loop-anything-platform'
@@ -42,29 +54,21 @@ def bundle(url, installation_url=None, only=None):
         if not path.is_file() or path.suffix not in ('.md', '.py', '.json', '.mjs', '.txt'):
             continue
         files[prefix + path.relative_to(source).as_posix()] = path.read_bytes()
-    dispatch = source.parent / 'loop-anything-dispatch'
-    for path in dispatch.rglob('*'):
-        if path.is_file() and path.suffix in ('.md','.py','.json'):
-            files['platform/loop-anything-dispatch/'+path.relative_to(dispatch).as_posix()]=path.read_bytes()
-    local=source.parent/'loop-anything-local/SKILL.md'
-    files['platform/loop-anything-local/SKILL.md']=local.read_bytes()
     from loop_anything.authoring_guidance import render_guide
     files[prefix + 'references/platform-capabilities.md'] = render_guide().encode('utf-8')
     files[prefix + 'platform-source.json'] = json.dumps({'platform_url':url},ensure_ascii=False,indent=2).encode('utf-8')
-    entry = ('# Loop Anything · Agent Skills\n\n'
+    entry = ('# Loop Anything · Platform Skill\n\n'
              '**English** | [简体中文](README.zh-CN.md)\n\n'
-             'Skills for Loop Anything, organized by capability: platform work, dispatch, and local scheduling/execution. Use local and team spaces through one application; operations-only use can load these Skills without installing the runtime.\n\n'
-             '- [Platform Skill](platform/loop-anything-platform/SKILL.md): build and run Loops, inspect existing work, and configure receivers. Read references as needed.\n'
-             '- [Dispatch Skill](platform/loop-anything-dispatch/SKILL.md): dispatch and read results through one team link; only receiving requires a running platform.\n'
-             '- [Local scheduling Skill](platform/loop-anything-local/SKILL.md): personal timers, conditions, and team receiving; can run independently of the workspace.\n'
-             '- Business handbooks and node Skills ship with Loop packages and are read through platform tools when working on a Task.\n\n')
-    entry_zh = ('# Loop Anything · Agent Skills\n\n'
+             '[Build and validate a Loop](platform/loop-anything-platform/SKILL.md). '
+             'The same package includes references for [named-agent dispatch](platform/loop-anything-platform/references/dispatch.md) '
+             'and [local scheduling](platform/loop-anything-platform/references/local-scheduling.md). '
+             'During a Run each role receives its business instructions in its assignment.\n\n')
+    entry_zh = ('# Loop Anything · 平台 Skill\n\n'
                 '[English](README.md) | **简体中文**\n\n'
-                '本包是 Loop Anything 按能力组织的 Skill：平台工作、派单、本机调度与执行。通过一个软件使用本地和团队空间；仅操作已有平台时可直接使用 Skill，无需安装运行程序。Skill 正文为英文。\n\n'
-                '- [平台 Skill](platform/loop-anything-platform/SKILL.md)：构建、运行 Loop，查看已有工作，配置接单端；详细说明按需读取。\n'
-                '- [独立派单 Skill](platform/loop-anything-dispatch/SKILL.md)：一个团队链接即可派单、查结果；仅接单需要运行平台。\n'
-                '- [本机调度 Skill](platform/loop-anything-local/SKILL.md)：个人定时/条件任务与团队接单，可独立于工作台运行。\n'
-                '- 业务说明及节点 Skill 随 Loop 包交付，处理任务时通过平台工具读取。\n\n')
+                '[构建与验证 Loop](platform/loop-anything-platform/SKILL.md)。'
+                '同一包内附[具名 Agent 派单](platform/loop-anything-platform/references/dispatch.md)与'
+                '[本机调度](platform/loop-anything-platform/references/local-scheduling.md)参考。'
+                '运行时，平台随任务下发各节点的业务指令。\n\n')
     if installation_url:
         entry += '[Download the platform installer](' + installation_url + '). Follow the README.md in the extracted package.\n'
         entry_zh += '[下载平台安装包](' + installation_url + ')。首次安装步骤见解压后的 README.zh-CN.md。\n'
@@ -80,7 +84,6 @@ def bundle(url, installation_url=None, only=None):
                  '更新 Skill 不修改个人空间选择，不上传本地工作；接单和定时任务须明确启动。本包导出来源：'+url+'。\n')
     files['README.md'] = entry.encode('utf-8')
     files['README.zh-CN.md'] = entry_zh.encode('utf-8')
-    if only=='local':files={k:v for k,v in files.items() if k.startswith('platform/loop-anything-local/')}
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as archive:
         for name, content in sorted(files.items()):

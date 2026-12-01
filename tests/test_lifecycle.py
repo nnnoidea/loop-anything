@@ -36,6 +36,29 @@ class LifecycleTests(unittest.TestCase):
             self.settle()
         return next(e for e in self.base.read()['executions'] if e['task_id'] == 'job')
 
+    def test_ready_analysis_starts_while_external_jobs_wait(self):
+        external = {'kind': 'external', 'command': ['submit'], 'observe': ['check']}
+        self.base.implementations['produce']['options']['default'] = external
+        jobs = [task_spec('job-' + str(i), 'produce', {'source': {'record': 'a'}}, {'text': 'model-' + str(i)})
+                for i in range(4)]
+        gate = task_spec('gate', 'wait', outputs={'text': 'evidence'})
+        analysis = self.base.join()
+        analysis['inputs']['a'] = {'record': 'evidence'}
+
+        def submitted(command, request, *args, **kwargs):
+            report = {'event': 'submitted', 'external_id': json.loads(request)['task_id'], 'poll_after': 3600}
+            return subprocess.CompletedProcess(command, 0, json.dumps(report), '')
+
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=submitted):
+            self.base.initialize([*jobs, gate, analysis])
+            self.settle()
+        self.assertEqual(self.base.read()['tasks']['join']['status'], 'blocked')
+        self.engine.event(self.base.id, 'evidence-arrived', 'signal', {'text': 'ready'})
+        self.engine.tick(self.base.id)
+        tasks = self.base.read()['tasks']
+        self.assertEqual([tasks[job['id']]['status'] for job in jobs], ['waiting'] * len(jobs))
+        self.assertEqual(tasks['join']['status'], 'decision')
+
     def test_agent_reports_are_atomic_idempotent_and_do_not_release_scope(self):
         e = self.base.start()
         tools = RunTools(self.store, self.base.id, e['token'])
@@ -436,8 +459,6 @@ assert client.report(context,'progress',report_id='late')['stale']
             if row['event'] in ('failed','process_error'):row['to']='retry'
         self.base.implementations['produce']={'options': {'default': {'kind':'agent','command':['agent'],'lifecycle':matrix}}, 'default': 'default'}
         ids=('with_finish','without_finish')
-        self.base.initialize([task_spec(id,'produce',{'source':{'record':'a'}},{'text':id}) for id in ids])
-        owner=self.base.read()['agent_sessions'][0];RunTools(self.store,self.base.id,owner['token']).call('finish',{})
         def handler(command,request,*args,**kwargs):
             context=json.loads(request.split('Run context:\n',1)[1]);tools=RunTools(self.store,self.base.id,context['token'])
             if context['task_id']=='with_finish':
@@ -446,7 +467,8 @@ assert client.report(context,'progress',report_id='late')['stale']
                 tools.call('finish',{})
             raise CommandNotStopped('Test: process still exists')
         with patch('loop_anything.runtime.timeline_runtime.run_command',side_effect=handler):
-            self.engine.tick(self.base.id);self.settle()
+            self.base.initialize([task_spec(id,'produce',{'source':{'record':'a'}},{'text':id}) for id in ids])
+            self.settle()
         self.engine.tick(self.base.id);run=self.base.read()
         for id in ids:
             e=next(e for e in run['executions'] if e['task_id']==id)

@@ -1,13 +1,8 @@
----
-name: loop-anything-local
-description: Use the Loop Anything client to schedule timed tasks or script-based condition checks, invoke scripts or agents, inspect or stop personal schedules, and receive tasks from a team server. Personal jobs need no web interface, server, or business Loop. Use loop-anything-dispatch to send work and loop-anything-platform to operate or build Loops with the same client.
----
-
 # Local scheduling
 
-This Skill covers local scheduling and receiving within the unified client. Default installation is `python3 install.py` and includes the local server and client. Use the returned Python path with `-m loop_anything client local`. The same client operates Loops through `client tool`; install `loop-anything-platform` for Loop operation instructions when needed. macOS installation starts the local platform; receiving and personal tasks still require an explicit start. Use `-m loop_anything client local` for personal registrations.
+Use `loop-anything client local` to register and explicitly start personal timers, condition checks, and team receivers. The command comes with the standard installation (`python3 install.py`). The examples below use the Python path returned by the installer.
 
-Without `--root`, use the local platform registry from personal spaces settings (or the local platform’s default .schedules directory). An explicit `--root` selects standalone scheduling; a cluster can use a personal NAS directory. Use `list` to find, reuse, or update existing registrations. Registration does not start work. `start` the specific ID only when execution is requested. Moving machines or reloading the Skill must not automatically start historical jobs.
+Without `--root`, use the local platform registry from personal spaces settings (or the local platform’s default .schedules directory). An explicit `--root` selects standalone scheduling; a cluster can use a personal NAS directory. Use `list` to find, reuse, or update existing registrations. Registration does not start work. `start` the specific ID only when execution is requested. Moving machines or reloading the client must not automatically start historical jobs.
 
 The local platform webpage and `client local` without `--root` use the same personal task registry. This remains local even when the default tool space is team. An explicit `--root` chooses another standalone registry; those jobs are not automatically shared or copied into a platform. Reading the registry never starts work.
 
@@ -47,7 +42,7 @@ Check an external condition and execute once when it holds:
 
 When supporting 规划托管, prefer a Run/Task/monitor wake or a deterministic `check`. A schedule that repeatedly launches an Agent merely to look for change requires the user's agreed cadence and stopping condition. Explain why no reliable trigger works and wait for the user's decision before registering or starting it; reuse explicit instructions already given. Ordinary scheduled work that the user actually requested can proceed.
 
-Wake an agent only for actions requiring judgment; scripts perform recurring checks. Use `client tool <TOOL> --url <NAS_OR_HTTP_URL>` or the existing platform Skill's `call.py` with its saved connection to submit team-platform operations. Do not access the service database directly.
+Wake an agent only for actions requiring judgment; scripts perform recurring checks. Use `client tool <TOOL> --url <NAS_OR_HTTP_URL>` or the bundled `scripts/call.py` with its saved connection to submit team-platform operations. Do not access the service database directly.
 
 ## Act as a team receiver
 

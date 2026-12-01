@@ -6,7 +6,7 @@ import time
 from urllib.parse import urlparse, unquote
 import uuid
 
-_path=Path(__file__).resolve().parents[2]/'loop-anything-dispatch/scripts/team_transport.py'
+_path=Path(__file__).with_name('team_transport.py')
 _spec=importlib.util.spec_from_file_location('_loop_tool_files',_path)
 files=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(files)
 

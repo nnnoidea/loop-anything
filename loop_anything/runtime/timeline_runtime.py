@@ -315,10 +315,6 @@ class TimelineRuntime:
                     elif e['wake_at'] <= time.time():
                         e['status'] = tasks['status'] = 'executing'
                         jobs.append((copy.deepcopy(e), copy.deepcopy(run), True))
-                def occupies_slot(w):
-                    return w['status'] in {'executing', 'decision'} or (w['status'] == 'waiting' and
-                        (selected(run, w)[1] or {}).get('kind') in ('external', 'loop'))
-                active = sum(occupies_slot(w) for w in run['tasks'].values())
                 candidates = sorted(run['tasks'].values(), key=lambda task: scope_for(run, task) is not None)
                 for tasks in candidates:
                     if run.get('superseded_by'):break
@@ -353,8 +349,6 @@ class TimelineRuntime:
                         tasks.update(status='fault', budget_error=str(exc))
                         Store.log(run, 'budget_exhausted', tasks['id'])
                         continue
-                    if implementation['kind'] not in ('event', 'approval', 'timer') and active >= run['settings']['max_parallel']:
-                        continue
                     e = self.new_execution(run, tasks, implementation, values, sources)
                     # A called Run has no inline starter. Leave its manual entry
                     # claimable, just like a decision with no automatic executor.
@@ -379,8 +373,6 @@ class TimelineRuntime:
                     if e['status'] in ('decision', 'approval', 'waiting'):
                         e['started_at'] = time.time()
                     tasks['status'] = e['status']
-                    if e['status'] in ('executing', 'decision') or implementation['kind']=='loop':
-                        active += 1
                     Store.log(run, 'dispatched', tasks['id'] + ' → ' + e['node'], e['id'], {'sources': sources, 'origin': tasks['origin']})
                 if not run.get('superseded_by'):self.diagnose(run)
                 tasks = task_list(run, self)
@@ -748,13 +740,13 @@ class TimelineRuntime:
         with self.store.edit(run_id) as run:
             e = self.engine.execution(run, execution_id)
             if e['implementation']['kind'] == 'agent':
-                raise Invalid('Agent results must use read_task and report_task')
+                raise Invalid('Submit Agent results with report_task')
             self.check_owner(run, e, token)
             self.report_in_run(run, e, {'event': 'completed', 'report_id': 'submit:' + digest(envelope), 'envelope': envelope}, 'submission')
 
     def execute(self, run_id, e, snapshot, observe=False, invocation=None, reconnect=False):
         from loop_anything.runtime.executors import RemotePending
-        from loop_anything.runtime.agent_prompt import process_prompt, DEFAULTS
+        from loop_anything.runtime.agent_prompt import DEFAULTS, process_prompt
         implementation = self.engine.implementation(e['implementation'])
         if implementation.get('dispatch'):
             try:
@@ -783,7 +775,8 @@ class TimelineRuntime:
             elif implementation['kind'] == 'agent':
                 context = task_context(self.store, snapshot, e, getattr(self.engine, 'platform_url', None),
                                        owner_for(snapshot, e['token']).get('scope_task'))
-                request_text = process_prompt(implementation,context,implementation.get('prompt',DEFAULTS['task']),2)
+                template = DEFAULTS['routing' if context.get('flow_trigger') else 'task']
+                request_text = process_prompt(implementation, context, implementation.get('prompt', template))
             else:
                 from loop_anything.runtime.shared_resources import resolve as resolve_resources
                 node = node_for(snapshot, e['node'])
@@ -791,7 +784,7 @@ class TimelineRuntime:
                            'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
                            'inputs': e['inputs'], 'parameters': e['parameters'], 'external_id': e.get('external_id'),
                            'timeline': snapshot, 'handbook': snapshot['loop_definition']['handbook'],
-                           'node_instructions': node['instructions'], 'output_contract': node['outputs'],
+                           'node_instructions': node.get('instructions', ''), 'output_contract': node['outputs'],
                            'resources': resolve_resources(self.store, node),
                            'platform_url': getattr(self.engine, 'platform_url', None),
                            'report_client': str(platform_skill_directory() / 'scripts/report.py'),
@@ -982,7 +975,7 @@ class TimelineRuntime:
         guard_write(run, operator_token)
         if set(change) & SEMANTIC_FIELDS:
             raise Invalid('Use update_timeline for objective/constraints and follow its check notice')
-        allowed = SEMANTIC_FIELDS | ENDING_FIELDS | {'max_parallel', 'hooks', 'bindings', 'fallback_node', 'global_agent_node', 'notification_command', 'notification_route'}
+        allowed = SEMANTIC_FIELDS | ENDING_FIELDS | {'hooks', 'bindings', 'fallback_node', 'global_agent_node', 'notification_command', 'notification_route'}
         if set(change) - allowed:
             raise Invalid('Unknown Programmable Timeline field')
         if run['status'] in ('completed', 'terminated'):

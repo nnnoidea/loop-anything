@@ -201,7 +201,8 @@ class RuntimeTests(unittest.TestCase):
 
     def test_hook_only_change_does_not_fire_semantic_replanning(self):
         self.initialize([task_spec('wait', 'wait', outputs={'text': 'signal'})])
-        self.engine.change_settings(self.id, 1, {'max_parallel': 2})
+        hook = {'id': 'hold-join', 'target': {'node': 'join'}, 'action': 'pause', 'phase': 'before', 'frequency': 'once'}
+        self.engine.change_settings(self.id, 1, {'hooks': [hook]})
         self.engine.tick(self.id)
         self.assertNotIn('join', self.read()['tasks'])
         update_work(self.store,self.id,{'constraints':'new meaning'})

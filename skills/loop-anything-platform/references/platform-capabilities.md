@@ -16,7 +16,7 @@ During design discussion, proactively select features relevant to the user goal 
 | Different tools, compute, or machine environments | Mix execution methods in one Loop | Divide by responsibility/resource: prepare data on the platform host, train externally, use receiving clients for other environments, and dispatch specialists through the named directory when needed. | [Candidates](#implementation_selection), [executors](#headless_execution), [communication](#agent_communication) |
 | A team shares NAS and machines change often | Use one server and unified clients | The server keeps state machines/runtime facts; clients edit/run through NAS/HTTP tools and can explicitly start local receiving or personal jobs. | [Team service](#team_service), [execution](#headless_execution) |
 | Local timers or conditions should awaken an agent | Independent local scheduling | Register a timer/condition without building a Loop. Keep definitions; start only on explicit request. A different machine can inspect them without restarting them. | [Local scheduling](#local_scheduling) |
-| Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Keep shared objectives/rules at Loop level and node methods/tools/contracts at their relevant nodes, read on demand. For example, share experiment goals while separating training operations from evaluation methods. | [Author Skills](#author_skills) |
+| Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Read the relevant references on demand. | [Author Skills](#author_skills) |
 | Multiple Loops consult the same reference or knowledge base | Shared resources with their own usage Skills | Register the resource once, then declare its ID on the nodes that can benefit from it. Let the node decide when to query. | [Shared resources](shared-resources.md) |
 | Analysis occasionally needs papers or specialist advice | Temporary named helpers | Keep required steps in the main workflow. Request optional help during execution, suspend if needed, and resume the original session with results. | [Assistance](#agent_communication), [session resume](#assistance_session_resume) |
 | Research/debugging reveals new information or direction | Revise future work during a Run | Preserve existing facts/results and adjust future Tasks, parameters, or dependencies. The first plan need not enumerate every path. | [Task edits](#task_edits), [Run control](#run_control) |
@@ -45,7 +45,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: operator
 - Platform handles: Persists independent goals, constraints, Loop-defined business state, shared results and execution references; Run/Loop changes preserve work without an Agent handoff workflow.
-- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_business_state; completed report envelopes can atomically commit state and task operations. Use stable work_key for experiments. Register the actual session, retain startup request IDs, and follow edit notices.
+- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_business_state; completed report envelopes can atomically commit state and task operations. Use stable work_key for experiments. Keep startup request IDs and follow edit notices.
 - Configuration: `create_timeline`, `start_run.timeline_id/continue_run_id`, `update_timeline`
 - Limits: No automatic task freeze or rearrangement. Routine multi-Run sharing is outside the current scope.
 - Tools: export_timeline, import_timeline, read_work_result, read_work_results, read_business_state, create_timeline, list_timelines, resolve_continuation, read_work_timeline, update_timeline, append_timeline, register_work_session, start_run
@@ -88,17 +88,17 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Author provides: Supply a JSON-check script and explicit start/interval; Loop-owned scripts remain supported.
 - Configuration: `register_monitor`, `start_monitor`, `read_monitor`, `stop_monitor`
 - Limits: Registration never starts execution. Stale or failed readings are unknown. Stopping monitoring does not stop the experiment.
-- Tools: read_monitor_dashboard, read_monitor_history, register_monitor, list_monitor_scripts, start_monitor, read_monitor, list_monitors, set_monitor_visibility, stop_monitor, restart_monitor
+- Tools: read_monitor_dashboard, register_monitor, list_monitor_scripts, start_monitor, read_monitor, list_monitors, set_monitor_visibility, stop_monitor, restart_monitor
 - Reference: [references/work.md](work.md)
 
 ## run_facts
 
 - Activation: operator
 - Platform handles: Projects compact facts for selected Runs and computes counts and timings in the requested groups. The same filters retrieve the underlying rows.
-- Author provides: Choose the Run cohort, sources, grouping and interpretation for the user question. A complete Loop review is a Skill workflow. Trigger it manually, by an agreed plan or on the requested schedule; save conclusions using ordinary Timeline entries.
+- Author provides: Follow the selected Runs from dispatch to outcome. Inspect recorded Agent actions for behavior claims, including successful attempts. Trigger it manually, by an agreed plan or on the requested schedule; save conclusions using ordinary Timeline entries.
 - Configuration: `list_runs`, `query_run_facts`, `read_execution_attempt`, `append_timeline`
 - Limits: Run selection uses creation or activity dates. Attempt versions follow the executed method. Missing times stay unknown; external turnaround includes queueing.
-- Tools: list_runs, query_run_facts, read_execution_attempt, read_observations, read_work_timeline, append_timeline
+- Tools: list_runs, query_run_facts, read_execution_attempt, read_execution_session, read_run, read_task, read_record, read_assistance, read_observations, read_business_state, read_work_timeline, append_timeline
 - Reference: [references/loop-review.md](loop-review.md)
 
 ## run_library
@@ -125,7 +125,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: configured
 - Platform handles: One server persists team Loops, Runs, and state machines. --db selects its storage independently of the NAS --team-dir mailbox. Clients operate it over NAS/HTTP and optionally execute work locally; the server web UI is optional.
-- Author provides: Install once with python3 install.py, without choosing a role or deployment mode. Configure team operation after installation: select server storage with --db and one NAS root with --team-dir; api/, executors/, and agents/ separate tool calls, process work, and named-agent communication. The service connects agents/ automatically without publishing agents. Platform and dispatch Skills accept the same root link using each machine’s mount path. Operations-only use still supports portable Skills without the runtime.
+- Author provides: Install once with python3 install.py, without choosing a role or deployment mode. Configure team operation after installation: select server storage with --db and one NAS root with --team-dir; api/, executors/, and agents/ separate tool calls, process work, and named-agent communication. The service connects agents/ automatically without publishing agents. Platform tools and client dispatch accept the same root link using each machine’s mount path.
 - Configuration: `serve --team-dir`, `serve --no-web`, `client tool`, `call.py --url`, `call.py result`
 - Limits: Only one service opens the database, using DELETE journaling; a separate mailbox lock prevents different databases from consuming one directory. The server database is selected independently of the NAS mailbox. Platform data must be preserved when moving machines; NAS messages alone are not a backup. NAS must support locking/durable writes. Timeout does not cancel requests; a processing crash returns outcome_unknown without automatic replay. Validate real NAS behavior in deployment.
 - Tools: list_loops, list_runs, read_capabilities
@@ -145,17 +145,17 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: operator
 - Platform handles: Shares a small scheduling, pure-transition, and process-management core for timers, script conditions, and local CLIs without a service, Run, or web UI.
-- Author provides: Use the same client with loop-anything-local, optionally using NAS for persistent definitions; explicitly select IDs with client local start.
+- Author provides: Use client local, optionally using NAS for persistent definitions; explicitly select IDs with client local start.
 - Configuration: `client local --root register/list/show/start/stop`
 - Limits: Definitions persist; processes stop with their machine. Loading/moving machines does not restart them. Intervals run after completion; conditions fire once by default. Optional until is the exclusive deadline for new checks and actions, separate from a command timeout. Failure stops with a saved error; receiver communication errors retry at the configured interval.
 - Tools: Provided by the runtime; no separate call required
-- Reference: [references/team-runtime.md](team-runtime.md)
+- Reference: [references/local-scheduling.md](local-scheduling.md)
 
 ## flow_agent
 
 - Activation: declared
 - Platform handles: Built-in flow decisions awaken on explicit event routes, reusing execution, sessions, wait/resume, and Timeline writes without extra authored flow nodes.
-- Author provides: At build time, declare the event and question for each decision. For remaining cases, use a condition complementary to the fixed plan routes. Keep business criteria in the handbook and configure how the Agent runs.
+- Author provides: At build time, declare the event and question for each decision. For remaining cases, use a condition complementary to the fixed plan routes. Put the next-step question and evidence criteria in the decision route’s instructions or its bound skill_path. Configure its executor separately.
 - Configuration: `Loop.flow_agent`, `nodes.*.routes.flow_agent`, `read_task.flow_decisions`, `build_plan/edit_tasks/report_task/finish`
 - Limits: Configuring an executor alone does not trigger it. Without a matching route no agent is called. Decisions can arrange work across the Run. All matching routes fire. Read fired/skipped receipts and reuse tasks that the rules already created.
 - Tools: set_loop, put_node, acquire_run, read_timeline, read_task, build_plan, edit_tasks, report_task, finish, test_loop
@@ -225,7 +225,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: automatic/operator
 - Platform handles: Queries default to compact status/full result. Base logs remain on the executor and paginate on demand (logs_pending means waiting). Resumption/follow-up preserve business context, results, and original session without embedding full communication archives.
-- Author provides: Read status/structured results first. Pass NAS paths only with confirmed shared access, even with Base communication. Use dispatch references/artifacts.md for optional cloud attachments when needed. Page through logs only for diagnostics.
+- Author provides: Read status/structured results first. Pass NAS paths only with confirmed shared access, even with Base communication. Use references/artifacts.md for optional cloud attachments when needed. Page through logs only for diagnostics.
 - Configuration: `read_assistance.include_logs`, `read_assistance.include_details`, `read_assistance.max_chars`, `read_assistance.after/offset`
 - Limits: Logs default to 4000 characters per page, maximum 16000. Successful native-session execution keeps no duplicate full terminal transcript. Scripts, failures, and sessionless execution retain diagnostics. Structured business results are not automatically shortened.
 - Tools: read_assistance, request_assistance, control_assistance
@@ -255,7 +255,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: configured/operator
 - Platform handles: Checks the native session/exact resume command before waiting; replies/deadlines resume that session and Task with results and fresh credentials.
-- Author provides: Configure managed CLI/resume_command and register the actual session. finish only after wait_assistance succeeds; remote nodes also complete their execution request.
+- Author provides: Configure the managed CLI and its resume command. Manually register a session ID when the host cannot capture it. finish only after wait_assistance succeeds; remote nodes also complete their execution request.
 - Configuration: `wait_assistance`, `register_agent_session`, `implementations.*.resume_command`
 - Limits: Original machine/agent/session stay fixed. Missing data or resume failure blocks explicitly, never starts a new conversation. Current resumption uses macOS/Linux terminals; retain CLI session files.
 - Tools: wait_assistance, register_agent_session, communication_execute, read_assistance
@@ -274,8 +274,8 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## agent_communication
 
 - Activation: configured/operator
-- Platform handles: All dispatch reuses loop-anything-dispatch; only receiving needs a running platform. Replies persist in full. Pass NAS artifacts only with shared access; native Feishu attachments are optional and automatically handle oversized inline messages. Base coalesces state, updates heartbeats in place, and archives acknowledged messages in the cloud. Requests/results remain for optional manual cleanup; clients do not auto-copy full bodies. One NAS/Base team link supplies directory/result views. NAS shares the platform --team-dir root; named-agent traffic lives under agents/, while api/ and executors/ keep their own protocols. Each request retains its original team association. Enabled Base wins; NAS is used only without Base, never to reroute failures. Existing Runs/requests retain transport. Names and IDs resolve through the directory; script wait timeouts do not cancel requests.
-- Author provides: Set the receiving default with communication_config(operation=team,link=...), then expose agents after user-confirmed duties. Send-only clients use the independent Skill's join/leave/agents/submit/read/wait/control. Loop nodes retain scoped entries for registration/dispatch; wait_assistance then finish when needed.
+- Platform handles: Platform tools and client dispatch share the publication protocol. A running platform receives requests. Replies persist in full. Pass NAS artifacts only with shared access; native Feishu attachments are optional and automatically handle oversized inline messages. Base coalesces state, updates heartbeats in place, and archives acknowledged messages in the cloud. Requests/results remain for optional manual cleanup; clients do not auto-copy full bodies. One NAS/Base team link supplies directory/result views. NAS shares the platform --team-dir root; named-agent traffic lives under agents/, while api/ and executors/ keep their own protocols. Each request retains its original team association. Enabled Base wins; NAS is used only without Base, never to reroute failures. Existing Runs/requests retain transport. Names and IDs resolve through the directory; script wait timeouts do not cancel requests.
+- Author provides: Set the receiving default with communication_config(operation=team,link=...), then expose agents after user-confirmed duties. Use request_assistance on the connected platform, or client dispatch with a team link. Loop nodes retain scoped entries for registration/dispatch; wait_assistance then finish when needed.
 - Configuration: `communication_config`, `implementations.*.dispatch`, `request_assistance`, `wait_assistance`
 - Limits: Dispatch fixes one machine/agent; receivers persist then execute without another source grant. The source owns the business Run. Recovery pins the original session; disconnection never auto-reruns work. Validate actual NAS/Base environments.
 - Tools: communication_workspace, communication_status, communication_config, request_assistance, read_assistance, control_assistance, wait_assistance, communication_execute
@@ -294,9 +294,9 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## task_scheduler
 
 - Activation: automatic
-- Platform handles: Checks inputs/after dependencies, pause points, implementation selection, concurrency, and scope, then dispatches ready Tasks.
+- Platform handles: Checks inputs/after dependencies, pause points, implementation selection, and scope, then dispatches ready Tasks.
 - Author provides: Declare Tasks, sources, and dependencies; configure routes when successors should be generated automatically.
-- Configuration: `plans.*.steps.*.inputs`, `plans.*.steps.*.after`, `settings.max_parallel`, `nodes.*.routes`
+- Configuration: `plans.*.steps.*.inputs`, `plans.*.steps.*.after`, `nodes.*.routes`
 - Limits: Dependency edges advance existing Tasks only; missing business work is not inferred by default.
 - Tools: next_tasks, change_settings
 - Reference: [references/run.md](run.md)
@@ -398,7 +398,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Author provides: Define reusable work structure, batch parameters, input mapping, and optional steps.
 - Configuration: `plans.*.parameters`, `plans.*.steps`, `steps.*.each/when`, `inputs.*.from/collect`
 - Limits: Omission produces no placeholder output; consumers need explicit reusable sources. Plan when applies to a step before that step's each expansion.
-- Tools: put_step, build_plan, read_plans, preview_plan
+- Tools: put_step, build_plan, read_run, preview_plan
 - Reference: [references/build-reference.md](build-reference.md)
 
 ## event_routes
@@ -495,7 +495,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: declared
 - Platform handles: Closes the Run and stops remaining work through completion_rule or termination_signal.
-- Author provides: Declare decidable conditions or persist a confirmed completion judgment in settings.
+- Author provides: Declare a mechanical completion rule when possible. When a role decides closure, put its checks and settings action in that role’s instructions.
 - Configuration: `settings.completion_rule`, `settings.termination_signal`
 - Limits: Business output satisfied/status, an empty Task list, or finish does not end a Run by itself.
 - Tools: change_settings, read_run
@@ -525,7 +525,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: declared
 - Platform handles: Returns author methods and installed paths by Loop/node binding, preserving relative package structure.
-- Author provides: Write domain methods, required evidence, inputs/outputs, and completion criteria.
+- Author provides: Keep common goals and constraints in the Loop entry, task methods with their business nodes, and next-step policy with the routing Agent.
 - Configuration: `Loop.handbook`, `nodes.*.skills`, `put_asset`
 - Limits: Attaching a script asset does not register an implementation; the platform does not invent business methods.
 - Tools: read_loop, read_run, read_task, put_asset
@@ -555,7 +555,7 @@ An existing Skill needs situational decisions about what happens next. Get it ru
     "event_routes",
     "scopes"
   ],
-  "prerequisites": "The Loop handbook keeps full objectives, rules, and completion conditions. set_loop accepts the loop fields below. Complete flow_agent with the actual user CLI or dispatch. With kind only, acquire_run(run_id,task_id) claims a pending decision; it will not run automatically. No extra node, port, or intermediary plan is required.",
+  "prerequisites": "The Loop handbook states the shared goal, constraints and expected outcome. Each decision route carries its own inline instructions or binds the applicable policy file. set_loop accepts the loop fields below. Complete flow_agent with the actual user CLI or dispatch. With kind only, acquire_run(run_id,task_id) claims a pending decision; it will not run automatically. No extra node, port, or intermediary plan is required.",
   "loop": {
     "flow_agent": {
       "kind": "agent"
@@ -568,7 +568,7 @@ An existing Skill needs situational decisions about what happens next. Get it ru
       "flow_agent": true
     }
   ],
-  "execution": "The platform saves source Task/execution/report, event, conditions, and exact result-version references. The flow agent reads the full handbook, read_task.trigger, and source route_receipts, schedules successors, submits the full decision output, and calls finish. read_task(source_task) returns flow_decisions; read_task(decision_task)/read_record retrieve full results.",
+  "execution": "The platform saves source Task/execution/report, event, conditions, and exact result-version references. The flow agent reads shared constraints, its routing instructions for flow_trigger.route_id, the cited evidence, and source route_receipts, schedules successors, submits the full decision output, and calls finish. read_task(source_task) returns flow_decisions; read_task(decision_task)/read_record retrieve full results.",
   "scope": "Built-in decisions have global scheduling scope in the current Run. Thinking does not lock Timeline; writes use the current execution scope. One event can explicitly match both rule and agent routes; do not reschedule work already created by rules. No declared route means no flow-agent call.",
   "verification": [
     "test_loop",
@@ -591,7 +591,7 @@ Independently installed machines need to discover a shared team and expose named
   "configuration": [
     "The receiver calls communication_config(operation=team,link=BASE_LINK_OR_NAS_DIRECTORY), returning the joined team ID and current default. Base is preferred; NAS is the fallback. A new NAS team needs create=true; Base tables are managed automatically.",
     "operation=agent configures local CLI, cwd, resume_command, and team scope after the user confirms duties. Joining a team does not expose agents automatically.",
-    "Send-only users install loop-anything-dispatch and join the same link without running a platform.",
+    "client dispatch can join the same team link and submit work without running a local service.",
     "Bind Loops to the team and retain scoped call entries. The web shows members, work, and results. Shared-space discovery and single-root team links use explicit identities."
   ],
   "loop_configuration": {

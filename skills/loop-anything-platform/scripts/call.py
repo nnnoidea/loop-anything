@@ -64,7 +64,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', nargs='?', default='list')
     parser.add_argument('--arguments', default='{}', help='JSON object or @UTF8_JSON_FILE')
-    parser.add_argument('--name', help='Set the local human display name with the profile command')
+    parser.add_argument('--name', help='With list, show one tool and its full arguments. With profile, set the local display name.')
     parser.add_argument('--created-by', help='Override human attribution for a new Run or standalone collaboration')
     parser.add_argument('--url', help='Target for new work/discovery; cannot override existing work')
     parser.add_argument('--space',choices=['local','team'],help='Choose a configured space for this call')
@@ -101,11 +101,24 @@ def main():
             finally:temporary.unlink(missing_ok=True)
         print(json.dumps({'user_name':profile.get('user_name',''),'path':str(profile_path)},ensure_ascii=False))
         return
-    if args.name is not None:parser.error('--name is only for profile')
+    if args.name is not None and args.tool != 'list':parser.error('--name is for list or profile')
     if args.created_by is not None and args.tool not in ('start_run','start_collaboration','request_assistance','submit_run_request'):
         parser.error('--created-by is only for creating Runs or standalone collaboration')
     values = load_json(args.arguments)
     if not isinstance(values,dict):parser.error('Arguments must be an object')
+    if args.tool == 'list' and args.name is not None:
+        values['name'] = args.name
+    bindings = {}
+    if os.environ.get('LOOP_ANYTHING_WORK') and not (args.url or args.space or args.work):
+        bindings = json.loads(os.environ.get('LOOP_ANYTHING_TOOL_ARGS', '{}'))
+        defaults = bindings.get(args.tool, {})
+        if 'source' in defaults:
+            if values.get('source') == {}:
+                values.pop('source')
+            if values.get('collaboration_id') or values.get('context_id') or values.get('source', defaults['source']) != defaults['source']:
+                defaults = {}
+        if values.get('run_id', defaults.get('run_id')) == defaults.get('run_id'):
+            values = {**defaults, **values}
     if args.if_changed and (args.tool!='list_runs' or 'known_revisions' not in values):
         parser.error('--if-changed needs list_runs with known_revisions')
     snapshot=os.environ.get('LOOP_ANYTHING_OBSERVATION_READ')
@@ -176,6 +189,14 @@ def main():
     except (ValueError,OSError,KeyError) as exc:
         parser.error(str(exc))
     finally:ledger.close()
+    name = json.loads(saved_args).get('name') if saved_tool == 'list' else None
+    if name is not None and 'tools' in result:
+        tool = next((t for t in result['tools'] if t['name'] == name), None)
+        if tool is None:
+            parser.error(f'Tool is not listed by this endpoint: {name}')
+        bound = list(bindings.get(name, {}))
+        result = {'ok': True, **tool, 'bound': bound,
+                  'required': [k for k in tool['inputSchema'].get('required', []) if k not in bound]}
     if args.output and result.get('ok') and 'base64' in result:
         with Path(args.output).open('xb') as output:
             output.write(base64.b64decode(result.pop('base64')))

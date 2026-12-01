@@ -30,14 +30,14 @@ with tempfile.TemporaryDirectory() as folder:
         archive.writestr(prefix + 'README.md',
                          '# Loop Anything installation package\n\n'
                          '**English** | [简体中文](README.zh-CN.md)\n\n'
-                         'Ask your Agent to follow the [installation and upgrade guide](docs/installation.md) (Chinese) to configure the platform and Skills.\n\n'
-                         'For everyday use, see the [user guide](docs/user-guide.md) (Chinese). For building and running Loops, use the English [platform Skill](skills/loop-anything-platform/SKILL.md).\n\n'
+                         'Ask your Agent to follow the [installation and upgrade guide](docs/installation.md) (Chinese) to configure the platform and its Skill.\n\n'
+                         'For everyday use, see the [user guide](docs/user-guide.md) (Chinese). For designing and validating Loop definitions, use the English [platform Skill](skills/loop-anything-platform/SKILL.md).\n\n'
                          '**For the installation agent:** install Loop Anything with `python3 install.py`: local platform, task tools, and team connections in one application. No role selection is needed. Configure addresses and the personal default with `loop-anything spaces`; automatic selection uses recorded addresses, preferring team when both exist. Spaces determine where work belongs; execution machines are configured separately. Receiving and schedules require an explicit start.\n')
         archive.writestr(prefix + 'README.zh-CN.md',
                          '# Loop Anything 安装包\n\n'
                          '[English](README.md) | **简体中文**\n\n'
                          '请让你的 Agent 按[安装与升级说明](docs/installation.md)完成平台和 Skill 配置。\n\n'
-                         '日常使用见[使用手册](docs/user-guide.md)，构建与运行见[平台 Skill](skills/loop-anything-platform/SKILL.md)。\n\n'
+                         '日常使用见[使用手册](docs/user-guide.md)，设计与验证 Loop 定义见[平台 Skill](skills/loop-anything-platform/SKILL.md)。\n\n'
                          '**给安装 Agent：** 执行 `python3 install.py` 安装 Loop Anything，一次具备本地工作台、任务工具和团队连接能力，无需选择安装角色。用 `loop-anything spaces` 配置地址与个人默认，自动按已记录地址选择，两个都有时优先团队。空间决定工作归属，执行机器单独配置。接单和定时任务需要明确启动。\n')
         for name in ('install.py', 'pyproject.toml'):
             archive.write(root / name, prefix + name)
@@ -60,13 +60,5 @@ with tempfile.TemporaryDirectory() as folder:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(skills.read(name))
     print(entry / 'README.md')
-
-# A sender can install just this Skill, without the wheel or a running platform.
-with zipfile.ZipFile(output / 'loop-anything-dispatch.zip','w',zipfile.ZIP_DEFLATED) as archive:
-    dispatch = root / 'skills/loop-anything-dispatch'
-    for path in dispatch.rglob('*'):
-        if path.is_file() and path.suffix in ('.md','.py'):
-            archive.write(path,'loop-anything-dispatch/'+path.relative_to(dispatch).as_posix())
-
-with zipfile.ZipFile(output / 'loop-anything-local.zip','w',zipfile.ZIP_DEFLATED) as archive:
-    archive.write(root/'skills/loop-anything-local/SKILL.md','loop-anything-local/SKILL.md')
+    for name in ('loop-anything-local.zip', 'loop-anything-dispatch.zip'):
+        (output / name).unlink(missing_ok=True)

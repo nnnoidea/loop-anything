@@ -58,7 +58,7 @@ A user can give a one-off arrangement that calls existing Loops. Keep the goal a
 - Use a Run or Task result when it exists. For an external condition use an existing monitor or a script that can check it. A readiness script may poll; the Agent exits while waiting. Keep any semantic decision for the wake-up turn.
 - Register only the branch that has actually been reached. For example, wait for evaluation to finish, read the score once, and only if it improved register a wait for at least eight available GPUs. In wait_for.message write both the trigger and next action in the user's language, e.g. “等评测完成后比较基线；若提升，再等 8 张 GPU”。 Keep the receipt, finish any held scope and exit. After waking, read the Timeline and act on the evidence, then acknowledge the wait.
 - If there is no reliable signal, first offer a concrete one (a user reply or a ready file, for example). If repeated Agent inspection is the viable fallback, explain the gap and offer manual continuation or polling with a specific cadence and stopping condition. Record the pending choice on the Timeline and wait for the reply before registering or starting the polling job. Do not start a sleep/read loop inside an Agent. A user's explicit instructions such as “每半小时检查一次，直到今晚八点” already supply the decision.
-- Record the agreed fallback on the Timeline with append_timeline(kind=decision). Apply the agreed interval and stop condition through the existing scheduler; a wall-clock cutoff maps to until, with the user's timezone. A single command timeout governs one invocation. [Local schedules](../../loop-anything-local/SKILL.md) describes the runner.
+- Record the agreed fallback on the Timeline with append_timeline(kind=decision). Apply the agreed interval and stop condition through the existing scheduler; a wall-clock cutoff maps to until, with the user's timezone. A single command timeout governs one invocation. [Local schedules](local-scheduling.md) describes the runner.
 
 When a later plan step depends on a scheduled action, register and start it once in the host registry (`loop-anything client local --root <schedule_directory> …` for a web plan). Keep its ID. The scheduler’s `start` runs in the foreground: launch it as a separate host process with its own output, so the Agent can exit immediately. Before exiting use the existing `wait_for` with `sources={"job":{"kind":"schedule","id":"SCHEDULE_ID"}}` and `condition={"op":"eq","args":[{"path":"job.terminal"},true]}` for a one-off job. The platform observes the registry while the Agent is away. On wake inspect `job.status`, `job.last_result`, and `job.error`, acknowledge the wait, and continue. For a recurring schedule select the relevant result or stop condition. A registered schedule must be explicitly started. Use a stable schedule ID for retries.
 
@@ -153,7 +153,7 @@ For a changing set of measurements, omit the fixed `metrics` definition and
 return `metric_groups: [{label, metrics: [{key, label, unit}]}]` alongside the
 sample values. The table and stat views group the measurements by label.
 Keep metric keys stable across samples to preserve their trends.
-Viewers can override the instance view in their browser. `read_monitor_history`
+Viewers can override the instance view in their browser. `read_monitor(view=history)`
 returns up to 240 recent checks. Pass `metric` to read just its timestamp/value
 points, with missing or failed readings returned as gaps. Native Loop external observers keep their existing contract and link
 to the corresponding Run rather than duplicating its execution interface.

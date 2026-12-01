@@ -64,6 +64,7 @@ python3 -m loop_anything --db ./state/runs.sqlite3 run <安装返回的key> --po
 ```
 
 纯Loop 定义不传 `--include` 即可；可多次指定 `--include`。文件路径相对于 definition.json 所在目录。
+pack 和 install 写出的 `loop.json` 采用两空格缩进，方便按行搜索。包标识 `pkg-...` 由清单内容计算。重新安装相同内容的包时，已通过完整性校验的清单会按当前排版写入。
 pack 不覆盖已有输出。install 返回内容标识 `pkg-...` 和缺失绑定，不启动 Run。
 `run` 持有单 Engine 锁，通过预检后创建 Run，并在前台启动现有本地平台服务。
 不需要服务器桌面或浏览器；Run 完成后服务仍保持运行，Ctrl+C 停止服务但保留数据库。

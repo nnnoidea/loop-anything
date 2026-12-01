@@ -1,8 +1,8 @@
-> 历史记录：其中有关兼容、升级旧格式的描述已被 2026-11-16 的项目级“不做兼容设计”约束取代，不作为当前接口或设计依据。当前约束见 [SEMANTICS.md](../SEMANTICS.md)。
+> 历史记录：其中有关兼容、升级旧格式的描述已被 2026-11-16 的项目级“不做兼容设计”约束取代，不作为当前接口或设计依据。当前接口与升级说明见[安装指南](installation.md#安装后的命令与-skill)。
 
 # Agent 通信群组与远程执行修改计划
 
-本文保存原实施方案与历史验收；当前派单/接单分离、团队链接及 NAS / 飞书 Base 用法见 [通信手册](../skills/loop-anything-platform/references/communication.md) 和 [独立派单 Skill](../skills/loop-anything-dispatch/SKILL.md)。
+本文保存原实施方案与历史验收；当前派单/接单分离、团队链接及 NAS / 飞书 Base 用法见 [通信手册](../skills/loop-anything-platform/references/communication.md) 和 [派单参考](../skills/loop-anything-platform/references/dispatch.md)。
 
 日期：2026-10-09
 

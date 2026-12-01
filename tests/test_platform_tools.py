@@ -69,6 +69,21 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual(draft['loop_definition']['nodes']['initialize']['instructions'],task['instructions'])
         self.assertTrue(self.tools.call('validate_loop',{'draft_id':self.draft['draft_id']})['valid'])
 
+    def test_skill_only_entry_can_submit_and_be_scheduled_again(self):
+        self.edit('set_loop', handbook='Work with the supplied inputs.')
+        self.edit('put_node', node_id='initialize', instructions='', skills=[{'name':'Method'}])
+        draft_id = self.draft['draft_id']
+        self.assertFalse(self.tools.call('validate_loop', {'draft_id':draft_id})['valid'])
+        self.edit('put_node', node_id='initialize', skills=[{'name':'Method','content':'Deliver the result.'}])
+        key = self.tools.call('publish_loop', {'draft_id':draft_id,'revision':self.draft['revision']})['key']
+        started = runtime_run(self.store, {'key':key,'title':'Skill only'})
+        scope = {k:started[k] for k in ('run_id','token')}
+        created = self.tools.call('add_task', dict(scope, node_id='initialize', key='next', inputs={}))
+        self.assertEqual(created['tasks'][0]['node'], 'initialize')
+        receipt = self.tools.call('report_task', dict(scope, task_id=started['entry_task_id'],
+                                  event='completed', report_id='done', envelope={'outputs':{}}))
+        self.assertTrue(receipt['accepted'])
+
     def test_removal_cleans_generated_types_and_protects_shared_and_published_types(self):
         self.edit('set_loop',handbook='A draft with shared output types.')
         for node in ('a','b'):
@@ -268,7 +283,7 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual([], bp['nodes']['convert']['skills'])
         self.assertEqual(bp['nodes']['finish']['skills'], info['skills'])
         with zipfile.ZipFile(io.BytesIO(bundle('http://localhost:1234'))) as archive:
-            self.assertEqual(['platform/loop-anything-dispatch/SKILL.md','platform/loop-anything-local/SKILL.md','platform/loop-anything-platform/SKILL.md'], [n for n in archive.namelist() if n.endswith('/SKILL.md')])
+            self.assertEqual(['platform/loop-anything-platform/SKILL.md'], [n for n in archive.namelist() if n.endswith('/SKILL.md')])
             self.assertFalse(any(n.startswith('author/') for n in archive.namelist()))
             connection = json.loads(archive.read('platform/loop-anything-platform/platform-source.json'))
             self.assertEqual({'platform_url': 'http://localhost:1234'}, connection)
@@ -401,7 +416,8 @@ class PlatformToolTests(unittest.TestCase):
             self.assertTrue(snapshot['read_only'])
             self.assertEqual(rid,snapshot['run_id'])
             self.tools.call('next_tasks',{'run_id':rid})
-            self.tools.call('read_plans',{'run_id':rid})
+            plans = self.tools.call('read_run',{'run_id':rid,'view':'plans'})
+            self.assertEqual(plans,{'plans':self.store.get(rid)['loop_definition']['plans']})
             task = self.tools.call('read_task',{'run_id':rid,'task_id':terminal['entry_task_id']})
             raw = self.tools.call('read_run',{'run_id':rid})
             self.assertNotIn(terminal['token'],json.dumps(raw))
