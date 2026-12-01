@@ -14,7 +14,7 @@ loop-anything tool list_loops --space team
 loop-anything client local list
 ```
 
-The three Skills organize instructions by capability: platform work, dispatch, and local scheduling/receiving. `client tool` exposes the full transport options of `call.py`; `client local` uses the existing local scheduler. Work origins are bound automatically; exporting/updating Skills never changes addresses or defaults. Receiving and personal jobs require an explicit start.
+The platform Skill links to [dispatch](dispatch.md) and [local scheduling](local-scheduling.md) when a Loop design needs them. `client tool` exposes the full transport options of `call.py`; `client local` uses the existing local scheduler. Work origins are bound automatically; exporting/updating Skills never changes addresses or defaults. Receiving and personal jobs require an explicit start.
 
 ## Host the team platform after installation
 
@@ -58,7 +58,7 @@ Retrying an ID requires identical arguments; the service executes it once. A cra
 
 ## Execute nodes on clients
 
-Register and explicitly start the client's receiver using the [local Skill](../../loop-anything-local/SKILL.md), then read names, IDs, and online status through `list_executors`. The protocol calls a receiving client an executor; this is not another installation role. Configure through authoring tools:
+Register and explicitly start the client's receiver using the [local scheduling reference](local-scheduling.md), then read names, IDs, and online status through `list_executors`. The protocol calls a receiving client an executor; this is not another installation role. Configure through authoring tools:
 
 ```json
 {"draft_id":"RETURNED_DRAFT_ID","revision":1,"node_id":"analyze","kind":"agent","executor":"RETURNED_EXECUTOR_ID","command":["codex","exec","-"],"cwd":"/nas/project"}

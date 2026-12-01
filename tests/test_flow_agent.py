@@ -144,6 +144,6 @@ class FlowAgentTests(unittest.TestCase):
         execution = next(e for e in run['executions'] if e['task_id'] == task_id)
         context = task_context(self.store, run, execution, 'http://127.0.0.1:8767', None)
         handbook = agent.call('read_run', {'view':'snapshot'})['handbook']
-        self.assertEqual(context['handbook'], handbook)
+        self.assertEqual(context['handbook'], dict(handbook, text=content))
         self.assertEqual(Path(handbook['resolved_path']).read_text(), content)
         self.assertFalse(context['skills'])

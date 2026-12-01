@@ -1,6 +1,6 @@
 # 安装与升级
 
-安装 Loop Anything，一次具备本地工作台、任务工具和团队连接能力。日常按本地空间、团队空间使用，无需选择服务端或客户端。本文可在平台和 Skill 尚未安装时直接读取；日常构建、运行、通信和通知使用[平台 Skill](../skills/loop-anything-platform/SKILL.md)。
+安装 Loop Anything 后即可使用本地工作台、任务工具和团队连接。构建与验证 Loop 时使用[平台 Skill](../skills/loop-anything-platform/SKILL.md)。
 
 ## 安装 Loop Anything
 
@@ -9,7 +9,7 @@
 3. 在源码或 ZIP 解压目录执行 `python3 install.py`（Windows 使用 `py -3 install.py`）。安装器创建独立环境，返回启动文件和 Python 路径，并登记 `loop-anything` 命令。升级保留已有个人地址、任务登记目录与启动配置；需要时可提供团队地址、默认空间和端口参数，默认无需填写。
 4. 打开返回的 Loop Anything 启动文件。macOS 默认使用后台服务，关闭 Agent、终端或网页不会停止平台；Windows/Linux 使用前台启动器，需保持其进程运行。默认安装记录实际本地地址。
 5. 可选：执行 `loop-anything spaces --team-url <团队地址>`，或在本地网页「设置 → 常规」配置团队地址。未手动指定默认时，只记录一个地址就使用它，两个都有时优先团队。切换不上传、合并或迁移已有工作。
-6. 将平台操作、派单和本机调度 Skill 导出到当前 Agent 的 Skill 目录：
+6. 将平台 Skill 导出到当前 Agent 的 Skill 目录。派单和本机调度参考随同安装。
 
 ```sh
 "<安装器返回的 Python 路径>" -m loop_anything skills --install-dir "<Agent Skill目录>" --url "<实际 NAS 或 HTTP 地址>"
@@ -99,7 +99,7 @@ python3 -m loop_anything serve --demo --open
 
 升级前确认没有在途操作，再用新源码或安装包执行原安装命令。统一执行 `python3 install.py`，保留原 `--prefix`；安装器自动沿用已保存的后台服务配置，不再接收安装角色或部署模式参数。先正常停止本机调度和接单进程，升级后按需要明确启动。macOS 安装器先验证设置并备份原程序环境，再停止旧服务、更新并启动；可用性检查、安装或启动失败时恢复原环境、plist 和启动文件，只重新启动升级前正在运行的服务。如果恢复也失败，会保留备份并明确报告位置。不会以新库替代原平台数据。Windows/Linux 保留原前台启动器的平台数据和启动命令；显式 --port 只修改该命令的端口，不猜测自定义任务登记目录对应哪个数据库。前台平台先退出进程再升级。
 
-升级后也要更新 Agent 实际加载的 Skill，保留原 `--url` 或 `--only local` 并在导出命令中加 `--replace`；已有内容不同且未指定更新时会明确报告冲突。随后重新加载 Skill；连接服务的客户端执行 `scripts/call.py check`，仅本机调度用 `client local --help` 核对入口。仅替换源码不会自动刷新 Agent 的 Skill。
+升级后用原地址再次执行 Skill 导出命令并加 `--replace`。它会更新平台 Skill，并将已安装的两个旧入口文件改名留存。重新加载 Skill 后，使用 `loop-anything check` 检查连接。
 
 安装器不转换旧数据格式，也不以新建空库替代已有平台数据。
 
@@ -142,7 +142,7 @@ curl -kfsS --max-time 5 https://服务器地址/api/health
 
 `--db` 是服务端的数据位置，可在服务器本地或其他持久目录；`--team-dir` 仅用于请求、回执、执行派发和传输分片。Loop 包、运行配置与结果留在服务端，接收端通过通信取得声明的脚本和 Skill。省略 `--db` 时，新部署使用本机默认数据库。已有数据库须通过 `--db` 明确指定；不提供旧格式转换。
 
-NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制，`agents/` 保存具名 Agent 目录、派单、求助和回复。服务端启动时自动连接 `agents/` 团队；具名 Agent 的职责与开放范围仍按用户确认配置。独立派单 Skill 的 `join` 和平台 `communication_config(operation=team,link=...)` 都填写同一个根目录或 `nas:///...` 链接，无需单独记子目录地址。
+NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制，`agents/` 保存具名 Agent 目录、派单、求助和回复。服务端启动时自动连接 `agents/` 团队；具名 Agent 的职责与开放范围仍按用户确认配置。`client dispatch join` 和平台 `communication_config(operation=team,link=...)` 都填写同一个根目录或 `nas:///...` 链接，无需单独记子目录地址。
 
 NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目录。新建或重新连接统一 NAS 入口时，用于后续 NAS 派单；飞书 Base 的优先级不变。已退出的具名通信团队不会因服务重启而被自动重新启用。
 
@@ -150,9 +150,9 @@ NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目�
 
 ## 安装后的命令与 Skill
 
-安装一次即可使用 `loop-anything tool` 操作平台，使用 `loop-anything client local` 管理本机任务及接单。三个 Skill 按平台工作、派单、本机调度组织说明，不代表不同安装方式。
+安装一次即可用 `loop-anything tool` 操作平台、`loop-anything client local` 管理本机任务和接单，以及 `loop-anything client dispatch` 通过团队链接派单和查结果。
 
 导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
 
 
-当前 0.6.19 使用 API revision 10。平台不为旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
+当前工作区的工具 API revision 为 12。旧调用 `read_plans` 和 `read_monitor_history` 分别迁移到 `read_run(view=plans)` 和 `read_monitor(view=history)`。平台不为旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。

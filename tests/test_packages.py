@@ -181,6 +181,32 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(data, make_archive(loaded, installed_assets(loaded, root)))
         self.assertEqual(1, len(self.store.catalog()))
 
+    def test_manifest_format_does_not_change_package_identity(self):
+        from loop_anything.runtime.run_library import manage_loop
+
+        data = make_archive(document(), assets())
+        manifest, _, key, _ = read_archive(data)
+        compact = json_bytes(manifest)
+        old_zip = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(data)) as current, zipfile.ZipFile(old_zip, 'w') as old:
+            formatted = current.read('loop.json')
+            self.assertIn(b'\n  "loop_definition": {\n', formatted)
+            for name in current.namelist():
+                old.writestr(name, compact if name == 'loop.json' else current.read(name))
+        installed = install(self.store, old_zip.getvalue())
+        self.assertEqual(installed['key'], key)
+        root = Path(installed['root'])
+        path = root / 'loop.json'
+        self.assertEqual(path.read_bytes(), formatted)
+
+        path.write_bytes(compact)
+        self.assertTrue(smoke(manifest, root)['startable'])
+        self.assertEqual(path.read_bytes(), compact)
+        self.assertEqual(install(self.store, data)['key'], key)
+        self.assertEqual(path.read_bytes(), formatted)
+        self.assertFalse(manage_loop(self.store, key=key, delete=True)['package_files_retained'])
+        self.assertFalse(root.exists())
+
     def test_repack_does_not_silently_drop_declared_assets(self):
         manifest = read_archive(make_archive(document(), assets()))[0]
         with self.assertRaises(Invalid):

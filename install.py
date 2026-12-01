@@ -159,7 +159,7 @@ def main():
     else:
         print('Foreground launcher: keep its terminal running. Ctrl+C exits.')
     print('CLI Python: ' + str(python))
-    print('Install the Agent Skills for platform operations, dispatch, and local execution (also after upgrades):')
+    print('Install the platform Skill for Loop authors (add --replace when upgrading):')
     print(str(python) + ' -m loop_anything skills --install-dir <Agent-Skill-directory>')
     print('Open Loop Anything to manage your work. Team addresses and defaults can be configured after installation.')
     print('Personal addresses and default space are stored on this machine, separate from Skill files.')

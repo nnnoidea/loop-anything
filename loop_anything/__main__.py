@@ -21,6 +21,7 @@ def client_main(argv):
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('tool', add_help=False, help='Call service tools over NAS/HTTP; tool --help lists connection options')
     commands.add_parser('spaces', add_help=False, help='View/configure personal local and team spaces')
+    commands.add_parser('dispatch', add_help=False, help='Dispatch to named agents and read results; dispatch --help lists operations')
     commands.add_parser('local', add_help=False, help='Register, inspect, start or stop local jobs and receivers; local --help lists options')
     if not argv or argv[0] in ('-h', '--help'):
         parser.print_help()
@@ -32,9 +33,10 @@ def client_main(argv):
     if argv[0] == 'local':
         from loop_anything.runtime.local_tasks import main as local_main
         return local_main(argv[1:])
-    if argv[0] == 'tool':
+    if argv[0] in ('tool', 'dispatch'):
         import subprocess
-        client = platform_skill_directory() / 'scripts/call.py'
+        script = 'dispatch.py' if argv[0] == 'dispatch' else 'call.py'
+        client = platform_skill_directory() / 'scripts' / script
         raise SystemExit(subprocess.call([sys.executable, str(client), *argv[1:]]))
     parser.parse_args(argv)
 
@@ -94,10 +96,9 @@ def main():
     resource.add_argument('registration', help='JSON resource registration with its expected revision')
     skills = commands.add_parser('skills', help='Export the platform Skill')
     skills.add_argument('--url', default=DEFAULT_URL)
-    skills.add_argument('--only',choices=['local'],help='Export only standalone local scheduling, without a platform connection')
     destination = skills.add_mutually_exclusive_group(required=True)
     destination.add_argument('--output', help='Export a ZIP')
-    destination.add_argument('--install-dir', help='Install Skill folders directly into your Agent skill directory')
+    destination.add_argument('--install-dir', help='Install the Loop authoring Skill into your Agent skill directory')
     skills.add_argument('--replace', action='store_true', help='Update generated Skill files at --install-dir, preserving other files')
     check = commands.add_parser('check', help='Read-only connection check; never calls a model or starts a Run')
     check.add_argument('--url')
@@ -182,7 +183,7 @@ def main():
         from loop_anything.packaging.skill_bundle import bundle, install_skills
         if args.replace and not args.install_dir:
             parser.error('--replace requires --install-dir')
-        data = bundle(args.url,only=args.only)
+        data = bundle(args.url)
         if args.install_dir:
             print(json.dumps(install_skills(data, args.install_dir, replace=args.replace), ensure_ascii=False, indent=2))
             return

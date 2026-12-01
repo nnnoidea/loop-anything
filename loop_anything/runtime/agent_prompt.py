@@ -4,20 +4,19 @@ from pathlib import Path
 from loop_anything.paths import platform_skill_directory
 from loop_anything.packaging.packages import resolve_skill
 from loop_anything.runtime.model import Invalid
+from loop_anything.runtime.tool_client import task_assistance_args
 
-DEFAULTS = {
-    'task': """Loop Anything has work for you. This session handles its current Run tasks only; do not use it to edit the reusable Loop definition. Loop construction belongs to a separate external Agent or source-file editing. Follow the author handbook and node Skills in the context. If the author provides wrapper scripts, use those entry points. The resources field lists this node’s declared shared resources. Read the selected resource’s Skill before using its location.
-For direct platform calls, use python3 PLATFORM_CLIENT TOOL --arguments JSON with the context's platform_client. The process automatically carries an immutable work/platform binding; do not select or reconstruct a URL. Returned work_id identifies work when a separate Agent continues it; include run_id and token for Run tools. Discovery tools use their own schema. Call read_capabilities to find existing mechanisms and references before writing helpers. The platform_guide is available when needed.
-When using platform tools directly, read the wake-up task with read_task and inspect the relevant Timeline state. Reads do not reserve work or create a separate decision snapshot. scope_task=null grants global permission, otherwise modify only that Task and descendants. Report completed with report_task using your execution identity, a stable report_id and envelope containing declared outputs; arranging future work does not complete the current task. Check ok=true and, for reports, accepted=true after each call. After completing or deferring your task and handling in-scope issues, call finish (or the author's wrapper that does so). Exit only after finish succeeds. Ready descendants can remain for Engine dispatch. Reports preserve the inputs and sources captured for their execution.
-Declared node routes expand plans automatically from accepted events and mapped output parameters. Read routes with read_task, provide their required outputs, and inspect report receipt.routes; do not separately arrange the same work.
-If this CLI exposes its native conversation ID, record it early with register_agent_session for execution_id (Codex tools can read CODEX_THREAD_ID from their environment). Use only the actual current CLI ID; do not guess or search unrelated sessions.
-Communication uses the independent dispatch_skill and its shared publishing protocol; managed nodes retain this scoped platform entry for Run association. Read each member description (user-confirmed main task) before selecting help. For standalone work, start_collaboration provides a built-in Loop and supports adopting a real local caller session/PID; ordinary standalone request_assistance automatically tracks results in a built-in Run. Inside this Run keep using source={run_id,task_id}; do not start another collaboration. communication_status discovers explicitly exposed local named Agents and the Run group. request_assistance creates optional help with source={run_id,task_id} and token; read_assistance reads its request_id; scoped workers retain their execution credentials. Reads default to compact status/results; use include_logs only for diagnosis and advance after/offset from log_cursor/log_offset. Local help needs no group. pending/offered is not unavailable: the origin enforces the acceptance deadline (default 300 seconds). Do not cancel or recreate requests solely because a few seconds or reads show no grant; defer with wait_assistance or keep the request active. wait_assistance can defer this task until replies arrive. First register the actual native session and configure an exact resume command; after acceptance call finish. The platform resumes that SAME CLI session and Task with assistance_results and fresh credentials. Old tokens are obsolete. Missing sessions are an explicit error, never a reason to silently start a fresh conversation. Never build a polling loop, publish ordinary sessions as members, or treat help replies as your own completed output.
-The self field identifies this platform machine and workspace; instance_id routing uses workspace_id, not machine_id.
-For files and large answers, use NAS paths only when both parties have shared access, with purpose and shared-relative paths when mounts differ. Otherwise use Feishu attachments or accessible cloud links; ordinary replies can be submitted inline. Preserve complete artifacts. Feishu native attachments are optional when shared access is unavailable or a cloud copy is requested; see dispatch_skill references/artifacts.md.
+ROUTING_INTRO = ("Use the triggered route’s instructions, source_records and candidate purposes to choose the next step. "
+                 "For a selected node's input contract use read_loop with node_id (and key=loop_key if the tool takes key). "
+                 "Plan definitions are available through read_run(view=plans). settings.hooks and hook_firings "
+                 "describe dispatch rules at this wake-up. Record the decision in report_task.")
+TASK_INTRO = ("Perform the assigned work using the enclosed handbook, role instructions, inputs, evidence and "
+              "output_contract. Use the author's submission wrapper when supplied.")
+TOOL_GUIDANCE = """source_records identifies committed output versions. Earlier business evidence is available through read_timeline. Call python3 PLATFORM_CLIENT TOOL --arguments JSON; the client supplies the fields marked bound in tools. For direct completion use the task’s completion event, a stable report_id and envelope.outputs. Finish after the report is accepted.
 Run context:
-{{context}}""",
+{{context}}"""
 
-}
+DEFAULTS = {'task': TASK_INTRO + ' ' + TOOL_GUIDANCE, 'routing': ROUTING_INTRO + ' ' + TOOL_GUIDANCE}
 
 
 def render_prompt(implementation, mode, context):
@@ -41,7 +40,7 @@ def receiver_context(value, team_root=None, mounted_root=None, resource_root=Non
     from loop_anything.runtime.tool_client import module
     value=copy.deepcopy(value);root=platform_skill_directory()
     helpers={'platform_client':root/'scripts/call.py','report_client':root/'scripts/report.py',
-             'client':root/'scripts/communication.py','dispatch_skill':root.parent/'loop-anything-dispatch/SKILL.md'}
+             'client':root/'scripts/communication.py','dispatch_script':root/'scripts/dispatch.py'}
     for key,path in helpers.items():
         if key in value:value[key]=str(path)
     if 'platform_guide' in value:
@@ -86,45 +85,145 @@ def mask_prompt(text, *tokens):
 
 
 def author_context(store, key, definition, node_id=None, resources=None):
-    resource_key,handbook=resources if resources else (key,definition.get('handbook',{}))
-    def skill(value):
-        return resolve_skill(store.filename, resource_key, value) if resource_key else value
-    root = platform_skill_directory()
+    from loop_anything.runtime.communication import service
+    from loop_anything.runtime.shared_resources import resolve as resolve_resources
     from loop_anything.capabilities import service_info
     from loop_anything.authoring_guidance import authoring_context
-    from loop_anything.runtime.communication import service
-    context = {'self': service(store).self_info(), 'platform': service_info(), 'platform_responsibilities': authoring_context(), 'capability_tool': 'read_capabilities', 'loop_key': key, 'platform_client': str(root / 'scripts/call.py'),
-               'platform_guide': str(root / 'references/run.md'),
-               'dispatch_skill': str(root.parent / 'loop-anything-dispatch/SKILL.md'),
-               'handbook': skill(handbook)}
-    if node_id:
-        from loop_anything.runtime.shared_resources import resolve as resolve_resources
+    package, handbook = resources or (key, definition.get('handbook', {}))
+    context = dict(loop_key=key, handbook=resolve_skill(store.filename, package, handbook) if package else handbook)
+    if node_id is None:
+        root = platform_skill_directory()
+        context.update(self=service(store).self_info(), capability_tool='read_capabilities',
+                       platform_client=str(root / 'scripts/call.py'), platform_guide=str(root / 'references/run.md'),
+                       dispatch_script=str(root / 'scripts/dispatch.py'),
+                       platform=service_info(), platform_responsibilities=authoring_context())
+    else:
         node = definition['nodes'][node_id]
-        context.update(node_id=node_id, instructions=node['instructions'],
-                       skills=[skill(s) for s in node.get('skills', [])], routes=node.get('routes', []),
+        context.update(node_id=node_id, instructions=node.get('instructions', ''),
+                       skills=[resolve_skill(store.filename, package, s) if package else s for s in node.get('skills', [])],
                        resources=resolve_resources(store, node))
     return context
+
+
+def task_material(store, run, execution):
+    """Business material for the same task, whether launched locally or by a named agent."""
+    from loop_anything.runtime.lifecycle import definition
+    from loop_anything.runtime.flow_agent import route_receipts
+    from loop_anything.runtime.timeline_runtime import record_version
+    from loop_anything.runtime.timelines import logical_node, task_resources
+    task = run['tasks'][execution['task_id']]
+    origin = task.get('origin', {})
+    node = run['loop_definition']['nodes'][execution['node']]
+    context = author_context(store, run['loop_key'], run['loop_definition'], execution['node'],
+                             task_resources(run, execution['node']))
+    if origin.get('routing_skill'):
+        context['skills'].append(resolve_skill(store.filename, origin['routing_package'],
+                                              {'name': origin['flow_agent']['route_id'], 'path': origin['routing_skill']}))
+    for skill in (context['handbook'], *context['skills']):
+        if 'resolved_path' in skill:
+            skill['text'] = Path(skill['resolved_path']).read_text(encoding='utf-8')
+
+    timeline = {k: run['timeline'][k] for k in ('objective', 'constraints')}
+    lifecycle = definition(execution['implementation'])
+    state = execution.get('lifecycle_state', lifecycle['initial'])
+    context.update(report_transitions=[r for r in lifecycle['transitions'] if r['from'] == state],
+                   timeline=timeline, inputs=execution['inputs'],
+                   sources=execution['sources'], parameters=execution['parameters'],
+                   output_contract={port: run['loop_definition']['records'][spec['record_type']]
+                                    for port, spec in node['outputs'].items()})
+    trigger = origin.get('flow_agent')
+    if trigger:
+        context.pop('inputs')  # The decision task's only input is flow_trigger.
+        candidates = {name: n.get('description') or n.get('label') or n.get('instructions') or name
+                      for name, n in run['loop_definition']['nodes'].items()
+                      if not n.get('builtin') and name not in run.get('retained_nodes', {})}
+        context.update(flow_trigger=trigger, available_nodes=candidates, available_plans=list(run['loop_definition'].get('plans', {})),
+                       settings={k: run['settings'][k] for k in ('revision', 'hooks', 'completion_rule', 'termination_signal')},
+                       hook_firings=run['hook_firings'], route_receipts=route_receipts(run, trigger['task_id']),
+                       arrangements=[{'id': t['id'], 'node': logical_node(run, t['spec']['node']), 'status': t['status']}
+                                     for t in run['tasks'].values()])
+        records = {}
+        for port, ref in trigger['records'].items():
+            record = record_version(run, ref['record'], ref['revision'])
+            if record is not None:
+                records[port] = dict(ref, value=record['value'])
+    else:
+        producer = next((e for e in run['executions'] if e['id'] == origin.get('execution')), {})
+        records = producer.get('record_refs', {})
+    context['source_records'] = records
+    return context
+
+
+TASK_TOOLS = {'report_task', 'finish'}
+ROUTING_TOOLS = {'add_task'}
+REQUEST_TOOLS = {'complete', 'native_session', 'read_context', 'progress', 'source_result'}
+
+
+def tool_context(definitions, context, detailed=TASK_TOOLS):
+    """List the entire endpoint. Expand common calls and bind identities independently of display."""
+    if context.get('flow_trigger'):
+        detailed = detailed | ROUTING_TOOLS
+    tools = {}
+    for tool in definitions:
+        name = tool['name']
+        schema = tool['inputSchema']
+        arguments = dict(schema['properties'])
+        required = schema.get('required', [])
+        bound = [k for k in ('run_id', 'timeline_id') if k in required and k in context]
+        if name == 'communication_status' and 'run_id' in arguments and 'run_id' in context:
+            bound.append('run_id')
+        if name == 'request_assistance' and 'source' in arguments:
+            bound.extend(task_assistance_args(context))
+        if 'run_id' in required and 'token' in arguments and 'token' in context:
+            bound.append('token')
+        if name in ('read_task', 'report_task') and 'task_id' in context:
+            bound.append('task_id')
+        if name == 'register_agent_session' and 'execution_id' in context:
+            bound.append('execution_id')
+        if name not in detailed:
+            summary = tool['description'].partition('. ')[0].rstrip('.') + '.'
+            tools[name] = {'description': summary}
+            if bound:
+                tools[name]['bound'] = bound
+            continue
+        if name == 'report_task' and 'output_contract' in context:
+            ports = {port: {'description': 'Value follows output_contract.' + port}
+                     for port in context['output_contract']}
+            outputs = {'type':'object', 'properties':ports, 'required':list(ports), 'additionalProperties':False}
+            envelope = arguments['envelope']
+            arguments['envelope'] = {**envelope, 'properties':{**envelope['properties'], 'outputs':outputs}}
+        tools[name] = dict(description=tool['description'], bound=bound,
+                           additionalProperties=schema.get('additionalProperties', True),
+                           required=[k for k in required if k not in bound], arguments=arguments)
+    return {'tools': tools,
+            'tool_help': 'If you need a tool’s parameters, use python3 PLATFORM_CLIENT list --name TOOL. The client supplies bound fields.'}
 
 
 def task_context(store, run, execution, platform_url, scope_task):
     from loop_anything.runtime.communication_views import summary
     from loop_anything.runtime.native_sessions import provider_for
     from loop_anything.runtime.communication import service
-    from loop_anything.runtime.timelines import task_resources
-    return dict(**author_context(store, run['loop_key'], run['loop_definition'], execution['node'], task_resources(run,execution['node'])),
-                timeline_id=run.get('timeline_id'), timeline=run.get('timeline'),
-                run_id=run['id'], created_by=run.get('created_by',''), execution_id=execution['id'], task_id=execution['task_id'],
-                token=execution['token'], scope_task=scope_task, platform_url=platform_url,
-                execution_executor=execution['implementation'].get('executor'),
-                flow_trigger=run['tasks'][execution['task_id']].get('origin', {}).get('flow_agent'),
-                assistance_results=[summary(r) for r in run['tasks'].get(execution['task_id'],{}).get('assistance_results',[])],
-                assistance_resume=({'previous_execution_id':execution['assistance_resume']['execution_id'],
-                                    'native_session':execution['assistance_resume']['native_session'],
-                                    'instruction':'Continue this exact saved CLI session using assistance_results and fresh task state. Earlier platform tokens are obsolete; use only the current token.'} if execution.get('assistance_resume') else None),
-                communication={'group_id':service(store).run_group(run),'discovery_tool':'communication_status','request_tool':'request_assistance'},
-                execution_session={'interactive': bool(execution['implementation'].get('terminal')), 'output_recorded': True,
-                                   'output_retention':'Live output; successful native-session executions retain session identity instead of duplicate transcripts.',
-                                   'provider':provider_for(execution['implementation']),
-                                   'native_session':execution.get('native_session'), 'registration_tool':'register_agent_session',
-                                   'finish_closes_terminal': bool(execution['implementation'].get('terminal'))},
-                lifecycle=execution['implementation'].get('lifecycle'), state=execution.get('lifecycle_state'))
+    from loop_anything.interfaces.platform_tools import PlatformTools
+    task = run['tasks'][execution['task_id']]
+    context = task_material(store, run, execution)
+    root = platform_skill_directory()
+    context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=service(store).self_info(),
+                   platform_client=str(root / 'scripts/call.py'))
+    if execution['implementation'].get('prompt'):
+        context.update(platform_guide=str(root / 'references/run.md'), capability_tool='read_capabilities')
+    context.update(run_id=run['id'], created_by=run.get('created_by', ''), execution_id=execution['id'],
+                   token=execution['token'], scope_task=scope_task, platform_url=platform_url,
+                   execution_executor=execution['implementation'].get('executor'),
+                   communication={'group_id': service(store).run_group(run), 'discovery_tool': 'communication_status',
+                                  'request_tool': 'request_assistance'},
+                   execution_session={'provider': provider_for(execution['implementation']),
+                                      'native_session': execution.get('native_session'),
+                                      'registration_tool': 'register_agent_session'})
+    if execution.get('assistance_resume'):
+        resume = execution['assistance_resume']
+        context.update(assistance_results=[summary(r) for r in task.get('assistance_results', [])],
+                       assistance_resume={'previous_execution_id': resume['execution_id'],
+                                          'native_session': resume['native_session'],
+                                          'instruction': 'Continue the registered session with these replies and the current token.'})
+    context.update(tool_context(PlatformTools(store).definitions(), context))
+    return context

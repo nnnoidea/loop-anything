@@ -110,7 +110,7 @@ class RoutingRegressionTests(unittest.TestCase):
     def test_scoped_tool_catalog_is_covered_including_read_asset(self):
         work=self.ledger.choose('list',{})
         for kind in ('node_execution','assistance'):
-            scope=SimpleNamespace(authorized=lambda _:True,get=lambda _: {'kind':kind},store=None)
+            scope=SimpleNamespace(authorized=lambda _:True,get=lambda _: {'kind':kind,'result_schema':{'type':'object'}},store=None)
             definitions=Communication.scoped_definitions(scope,'request','token')['tools']
             for definition in definitions:self.assertIn(definition['name'],self.routing.KNOWN_TOOLS)
         self.assertEqual(self.ledger.choose('read_asset',{'path':'handbook.md'},work=work['id'])['id'],work['id'])

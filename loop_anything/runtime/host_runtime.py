@@ -46,11 +46,20 @@ def lock_database(filename, resource='database'):
 def run_command(command, request_text, timeout, cwd=None, stop=None, session=None, context=None, *, started=None, observation_as_of=None):
     env=dict(os.environ);env.pop('LOOP_ANYTHING_WORK',None)
     env.pop('LOOP_ANYTHING_OBSERVATION_READ',None)
+    env.pop('LOOP_ANYTHING_TOOL_ARGS', None)
     if context is not None:
         if observation_as_of is not None:
             env['LOOP_ANYTHING_OBSERVATION_READ']=json.dumps({'timeline_id':context['timeline_id'],'as_of':observation_as_of})
-        from loop_anything.runtime.tool_client import module
+        from loop_anything.runtime.tool_client import module, task_assistance_args
         env['LOOP_ANYTHING_WORK']=module('routing').bind_context(context) or 'unavailable-work-origin'
+        if context.get('platform_url'):
+            defaults = {name: {k: context[k] for k in tool.get('bound', ()) if k in context}
+                        for name, tool in (context.get('tools') or {}).items() if tool.get('bound')}
+            assistance = task_assistance_args(context)
+            if assistance:
+                defaults['request_assistance'] = assistance
+            if defaults:
+                env['LOOP_ANYTHING_TOOL_ARGS'] = json.dumps(defaults)
     if session is not None:
         session.environment=env
         return session.run(command, request_text, timeout, cwd, stop)

@@ -234,7 +234,7 @@ class RunAgentTests(unittest.TestCase):
         self.assertEqual(self.read()['settings']['constraints'], before['constraints'])
         with self.assertRaises(Invalid):
             self.tools.call('change_settings', {'revision': 1, 'change': {'authorization': 'Do anything'}})
-        self.tools.call('change_settings', {'revision': 1, 'change': {'max_parallel': 3}})
+        self.tools.call('change_settings', {'revision': 1, 'change': {'notification_route': 'workspace'}})
         self.assertEqual(2, self.tools.call('read_run', {'view':'snapshot'})['settings']['revision'])
         self.assertEqual(before['constraints'], self.read()['settings']['constraints'])
         self.complete('init', settings={'objective': 'Latest state'}, tasks=[task_spec('finish', 'finish', {'value': {'literal': 'ok'}})])

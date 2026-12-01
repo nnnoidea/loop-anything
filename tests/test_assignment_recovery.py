@@ -1,4 +1,5 @@
 """User-visible waits, interrupted work and reports from independent callers."""
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,34 @@ class AssignmentRecoveryTests(unittest.TestCase):
         plan=web.start(self.store,dict(kind='plan',text='等待 GPU 后继续',request_id='plan'))
         with self.store.connection() as db:
             return plan,work.get(db,'session',plan['id'])
+
+    def test_reviews_receive_their_workflow_and_plans_reference_their_guide(self):
+        plan,session = self.plan()
+        guides = self.c.root / 'references'
+        guides.mkdir()
+        marker = 'Contents of a long reference.'
+        for kind, name in [('plan', 'work.md'), ('review', 'loop-review.md')]:
+            reference = guides / name
+            reference.write_text(marker)
+            assignment = dict(session['assignment'], kind=kind, scope={'loop_id': self.c.key}, count=1)
+            for native in (None, {'id': 'previous-session', 'cwd': str(self.c.root)}):
+                with self.subTest(kind=kind, native=native), patch.object(web, 'platform_skill_directory', return_value=self.c.root):
+                    context = {'waits': []}
+                    command, prompt = web.launch(self.store,dict(session, assignment=assignment, native_session=native), context)
+                    self.assertEqual(context['timeline_id'], plan['timeline_id'])
+                    payload = json.loads(prompt.split('\n', 1)[1])
+                    self.assertEqual(set(payload['tools']), {t['name'] for t in self.c.tools.definitions()})
+                    if kind == 'review':
+                        self.assertEqual(payload['tools']['query_run_facts']['required'], ['run_ids', 'source'])
+                        self.assertEqual(payload['tools']['read_observations']['required'], ['timeline_id'])
+                        self.assertIn(marker, payload['instructions'])
+                        self.assertNotIn('reference', payload)
+                    else:
+                        self.assertIn('arguments',payload['tools']['wait_for'])
+                        self.assertNotIn('arguments',payload['tools']['query_run_facts'])
+                        self.assertEqual(payload['reference'], str(reference))
+                        self.assertNotIn(marker, prompt)
+                    self.assertEqual('resume' in command['command'], bool(native))
 
     def test_plan_completion_times_follow_platform_reports(self):
         plan,_=self.plan()
@@ -140,7 +169,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
             self.assertEqual(resumed['native_session'],native)
             self.assertEqual(resumed['assignment']['timeline_id'],tid)
             self.assertEqual(web.finished(db,resumed)[0],'failed')
-        config,_=web.launch(resumed,{})
+        config,_=web.launch(self.store,resumed,{})
         self.assertIn('resume',config['command'])
         self.assertIn(native['id'],config['command'])
         self.call('append_timeline',dict(timeline_id=tid,key='reply-result',kind='progress',text='新指令已处理',
@@ -169,7 +198,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
         self.assertEqual((card()['state'],card()['timeline_id']),('queued',plan['timeline_id']))
         with self.store.connection() as db:
             resumed=work.get(db,'session',s['id'])
-        command,_=web.launch(resumed,{})
+        command,_=web.launch(self.store,resumed,{})
         self.assertIn('resume',command['command'])
         self.assertIn(native['id'],command['command'])
         with self.assertRaises(Conflict):web.follow_up(self.store,s['id'],dict(text='继续',confirmed_stopped=True))

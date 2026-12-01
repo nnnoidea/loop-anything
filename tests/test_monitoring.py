@@ -106,13 +106,13 @@ class MonitoringTests(unittest.TestCase):
             for i in range(245):monitoring.record_sample(db,m['id'],str(i),{'count':i},None)
             monitoring.record_sample(db,m['id'],'error',None,'timeout')
             monitoring.record_sample(db,m['id'],'error',None,'timeout')
-        rows=self.tools.call('read_monitor_history',{'monitor_id':m['id'],'limit':240})['samples']
+        rows=self.tools.call('read_monitor',{'view':'history','monitor_id':m['id'],'limit':240})['samples']
         self.assertEqual(len(rows),240)
         self.assertEqual(rows[0]['data']['count'],6)
         self.assertIsNone(rows[-1]['data'])
         self.assertEqual(rows[-1]['error'],'timeout')
         self.assertEqual(rows[-1]['call_id'],'error')
-        projected=self.tools.call('read_monitor_history',{'monitor_id':m['id'],'metric':'count','limit':2})
+        projected=self.tools.call('read_monitor',{'view':'history','monitor_id':m['id'],'metric':'count','limit':2})
         self.assertEqual(projected['points'],[{'at':rows[-2]['at'],'value':244},{'at':rows[-1]['at'],'value':None}])
 
     def test_sampling_health_does_not_claim_external_business_failure(self):
@@ -162,7 +162,7 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual({m['id'] for m in public['monitors']},{visible['id'],internal['id']})
         self.tools.call('set_monitor_visibility',{'monitor_id':internal['id'],'show_on_dashboard':False})
         self.assertEqual(self.tools.call('read_monitor',{'monitor_id':internal['id']})['monitor'],before)
-        samples=self.tools.call('read_monitor_history',{'monitor_id':internal['id']})['samples']
+        samples=self.tools.call('read_monitor',{'view':'history','monitor_id':internal['id']})['samples']
         self.assertEqual([(s['call_id'],s['data']) for s in samples],[(before['sample']['call_id'],{'count':1})])
         self.assertEqual(self.tools.call('read_wait',{'wait_id':wait['id']})['wait']['state'],'ready')
 

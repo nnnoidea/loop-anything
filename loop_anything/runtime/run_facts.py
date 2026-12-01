@@ -18,7 +18,7 @@ def wall_seconds(intervals):
 def read_attempt(store, run_id, execution_id):
     # The attempt PK resolves retries without opening the full Run or its command/prompt.
     fields=('task_id','node','attempt','status','created_at','started_at','completed_at','implementation_id',
-            'error','observation_error','sources','record_refs','activity_progress','activity_progress_at')
+            'error','observation_error','sources','record_refs','communication_id','activity_progress','activity_progress_at')
     columns=','.join(f"json_extract(document,'$.{key}') AS {key}" for key in fields)
     with store.connection() as db:
         row=db.execute(f"SELECT {columns},json_extract(document,'$.implementation.kind') AS kind FROM timeline_parts WHERE run_id=? AND section='attempts' AND item=?",

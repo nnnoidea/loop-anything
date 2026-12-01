@@ -1,4 +1,4 @@
-"""Personal platform addresses. Standalone Skills and the installed client share this file."""
+"""Personal platform addresses. Portable tools and the installed client share this file."""
 import json
 import os
 from pathlib import Path

@@ -290,23 +290,28 @@ def resume(engine, run_id, execution_id, arguments):
         db.commit()
     def execute():
         from loop_anything.interfaces.agent_tasks import owner_for, release_in_run
-        from loop_anything.runtime.agent_prompt import task_context,process_prompt
+        from loop_anything.interfaces.platform_tools import PlatformTools
+        from loop_anything.runtime.agent_prompt import TASK_TOOLS, ROUTING_TOOLS, process_prompt, tool_context
+        from loop_anything.runtime.flow_agent import NODE as FLOW_AGENT
         from loop_anything.runtime.executors import RemotePending
         error=None;deferred=False
         try:
             config=engine.implementation(dict(execution['implementation'],command=command,cwd=cwd))
             current=engine.store.get(run_id)
-            if not owner_for(current,token):raise Conflict('Resume ownership expired before startup')
-            context=task_context(engine.store,current,dict(execution,token=token),getattr(engine,'platform_url',None),execution['task_id'])
-            context.update(source_execution_id=execution_id, task_status=current['tasks'][execution['task_id']]['status'], user_message=message)
-            prompt=('Continue this exact saved CLI conversation for the user. All earlier platform tokens are obsolete. '
-                'Use only the fresh Run context below and re-read read_task/read_timeline before acting. '
-                'The native session identity is already recorded; do not register the historical execution again. '
-                'The source execution and committed outputs are history; do not repeat completed work or overwrite results merely because this conversation resumed. '
-                'Explain results when asked; make new tasks or explicit corrections only when requested and within this Task branch. '
-                'Finish this continuation by calling the platform finish tool; it releases this conversation scope and closes this terminal, without marking the historical Task complete. '
-                'Use platform_client with run_id/token from this context for existing Run tools.\nRun context:\n{{context}}')
-            prompt=process_prompt(config,context,prompt)
+            active_owner = owner_for(current,token)
+            if not active_owner:raise Conflict('Resume ownership expired before startup')
+            from loop_anything.paths import platform_skill_directory
+            context = dict(user_message=message, task_status=current['tasks'][execution['task_id']]['status'],
+                           run_id=run_id, task_id=execution['task_id'], execution_id=execution_id,
+                           source_execution_id=execution_id, scope_task=active_owner['scope_task'], token=token,
+                           self=engine.communication.self_info(), loop_key=current['loop_key'],
+                           timeline_id=current['timeline_id'], platform_url=getattr(engine, 'platform_url', None),
+                           platform_client=str(platform_skill_directory() / 'scripts/call.py'))
+            detailed = TASK_TOOLS | ROUTING_TOOLS if execution['node'] == FLOW_AGENT else TASK_TOOLS
+            context.update(tool_context(PlatformTools(engine.store).definitions(), context, detailed))
+            context['instructions'] = ('Use the fresh token and read_task or read_timeline for current evidence. '
+                                       'Preserve committed work. Make requested changes within scope_task and call finish when done.')
+            prompt = process_prompt(config, context, 'Respond to user_message in this saved session.\nRun context:\n{{context}}')
             session.native_id=ident
             def state():
                 latest=engine.store.get(run_id)

@@ -194,6 +194,22 @@ class RoutingHTTPTests(unittest.TestCase):
             try:
                 local,local_nas=start('local');team,team_nas=start('team')
                 configure(local_url=local,team_url=team,default_space='local')
+                flags=['--request-id','monitor-help']
+                invoke('list',flags=[*flags,'--url',team_nas,'--name','read_monitor','--wait','0'])
+                deadline=time.monotonic()+10
+                monitor_help=invoke('result',flags=flags)
+                while monitor_help.get('pending') and time.monotonic()<deadline:
+                    time.sleep(.1)
+                    monitor_help=invoke('result',flags=flags)
+                self.assertEqual(monitor_help['name'],'read_monitor')
+                self.assertIn('history',monitor_help['inputSchema']['properties']['view']['enum'])
+                self.assertNotIn('tools',monitor_help)
+                add_help = invoke('list', flags=['--url',local,'--name','add_task'])
+                self.assertIn('token', add_help['required'])
+                self.assertIn('submit_run_request', add_help['inputSchema']['properties']['token']['description'])
+                control = invoke('list', flags=['--url',local,'--name','control_assistance'])['inputSchema']['properties']
+                self.assertEqual(set(control['action']['enum']), {'cancel','input','followup','confirm_stopped','retry_notification'})
+                self.assertIn('retry_notification', control['notification_id']['description'])
                 t=invoke('create_timeline',{'title':'local'})
                 script={'command':[sys.executable,'-c','print("{}")'],'description':'original'}
                 monitor=invoke('register_monitor',{'script_id':'same-name','revision':0,'script':script})
@@ -222,6 +238,33 @@ class RoutingHTTPTests(unittest.TestCase):
                         process=run_command([sys.executable,str(CLIENT),'read_run','--arguments',json.dumps({'run_id':run['id']})],'',10,session=session,context={'platform_url':local,'run_id':run['id'],'loop_key':key})
                         self.assertEqual(process.returncode,0,process.stderr)
                         self.assertEqual(json.loads(process.stdout)['platform_url'],local)
+                    from loop_anything.runtime.agent_prompt import tool_context
+                    from loop_anything.interfaces.platform_tools import PlatformTools
+                    context = {'platform_url':local, 'run_id':run['id'], 'timeline_id':run['timeline_id'],
+                               'token':'unusable-as-a-run-token', 'instructions':'read_business_state',
+                               'handbook':{}, 'skills':[], 'output_contract':{}}
+                    context.update(tool_context(PlatformTools(store).definitions(), context))
+                    for name in ('read_business_state', 'read_capabilities'):
+                        self.assertNotIn('token', context['tools'][name].get('bound', []))
+                        process = run_command([sys.executable,str(CLIENT),name],'',10,context=context)
+                        self.assertEqual(process.returncode,0,process.stderr)
+                        self.assertTrue(json.loads(process.stdout)['ok'])
+                    def describe(name):
+                        return run_command([sys.executable,str(CLIENT),'list','--name',name],'',10,context=context)
+                    info = describe('change_settings')
+                    self.assertEqual(info.returncode,0,info.stderr)
+                    detail = json.loads(info.stdout)
+                    self.assertNotIn('arguments',context['tools']['change_settings'])
+                    self.assertEqual(detail['name'],'change_settings')
+                    self.assertEqual(set(detail['bound']),{'run_id','token'})
+                    self.assertEqual(detail['required'],['revision','change'])
+                    self.assertIn('change',detail['inputSchema']['properties'])
+                    self.assertNotIn(context['token'],info.stdout)
+                    self.assertNotIn('tools',detail)
+                    task_help = json.loads(describe('add_task').stdout)
+                    self.assertIn('token', task_help['bound'])
+                    self.assertNotIn('token', task_help['required'])
+                    self.assertNotEqual(describe('missing_tool').returncode,0)
                     self.assertEqual(os.environ['LOOP_ANYTHING_WORK'],'')
                     missing=run_command([sys.executable,str(CLIENT),'create_timeline','--arguments','{"title":"must not leak"}'],'',10,context={'run_id':'unroutable'})
                     self.assertNotEqual(missing.returncode,0)

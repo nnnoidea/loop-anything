@@ -13,7 +13,7 @@ from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.team_transport import core
 
-SCRIPTS=Path(__file__).resolve().parents[1]/'skills/loop-anything-dispatch/scripts'
+SCRIPTS=Path(__file__).resolve().parents[1]/'skills/loop-anything-platform/scripts'
 sys.path.insert(0,str(SCRIPTS))
 from dispatch import Client
 

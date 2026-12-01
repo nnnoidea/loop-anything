@@ -20,13 +20,20 @@ with urlopen(c["platform_url"]+"/api/tools",timeout=10) as f: catalog=json.load(
 names=[d["name"] for d in catalog["tools"]]
 assert len(names)==len(set(names)) and "read_capabilities" in names,catalog
 if c["kind"]=="node_execution": assert "resolve_refs" in names and "add_task" in names
+def lookup(name):
+ return subprocess.run([sys.executable,c["platform_client"],"list","--name",name],capture_output=True,text=True)
+detail=lookup("read_assistance")
+assert detail.returncode==0,(detail.stdout,detail.stderr)
+detail=json.loads(detail.stdout)
+assert detail["name"]=="read_assistance" and "include_logs" in detail["inputSchema"]["properties"]
+assert "tools" not in detail and lookup("create_loop").returncode!=0
 def call(tool,a):
  body={"tool":"communication_execute","arguments":{"request_id":c["request_id"],"token":c["token"],"tool":tool,"arguments":a}}
  r=Request(c["platform_url"]+"/api/tools",data=json.dumps(body).encode(),headers={"Content-Type":"application/json","X-Loop-Anything":"workspace"})
  with urlopen(r,timeout=10) as f: result=json.load(f)
  assert result.get("ok"),result
  return result
-client=Path(c['dispatch_skill']).parent/'scripts/dispatch.py'
+client=Path(c['dispatch_script'])
 probe=subprocess.run([sys.executable,str(client),'agents','--tool-url',c['platform_url']],capture_output=True,text=True)
 assert probe.returncode==0,(probe.stdout,probe.stderr)
 assert json.loads(probe.stdout)['self']==c['self']
@@ -100,7 +107,7 @@ class CommunicationHTTPTests(unittest.TestCase):
                 self.assertNotIn('command',json.dumps(public))
                 self.assertNotIn(str(root/'nas'),json.dumps(public))
                 # The client carries origin metadata even without cc-connect on either side.
-                client=Path(__file__).resolve().parents[1]/'skills/loop-anything-dispatch/scripts/dispatch.py'
+                client=Path(__file__).resolve().parents[1]/'skills/loop-anything-platform/scripts/dispatch.py'
                 response=subprocess.run([sys.executable,str(client),'submit','--platform-url',urls[1],'--arguments',json.dumps({'location':'local','agent_id':'papers','message':'works without notification bridge'})],
                     env=dict(os.environ,PATH='',LOOP_ANYTHING_IDENTITY_DIR=str(root/'identity'),CC_PROJECT='entrance',CC_SESSION_KEY='feishu:oc_isolated:root:om_isolated'),capture_output=True,text=True,timeout=10)
                 self.assertEqual(response.returncode,0,response.stderr);accepted=json.loads(response.stdout);self.assertTrue(accepted['ok'])

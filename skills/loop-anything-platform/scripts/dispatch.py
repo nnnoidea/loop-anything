@@ -167,7 +167,7 @@ class Client:
             if type(seconds) not in (float,int) or not 1<=seconds<=2592000:raise ValueError('wait_seconds must be 1–2592000')
             target=choose(self.agent_directory(team)['agents'],args.get('agent_id'),args.get('instance_id'),args.get('capability'),args.get('agent_name'))
             now=time.time();gid=team['id']
-            row={'id':ident,'origin':self.config['origin'],'origin_name':'派单 Skill','group_id':gid,'scope_group_id':gid,
+            row={'id':ident,'origin':self.config['origin'],'origin_name':'Loop Anything 客户端','group_id':gid,'scope_group_id':gid,
                  'location':'group','kind':'assistance','source':{},'message':args['message'],'context':args.get('context',{}),
                  'state':'pending','created_at':now,'deadline':now+seconds,'dispatch_client':True,'agent_label':target.get('name',target['id']),
                  'session':args.get('session',{'mode':'new'}),'result_schema':args.get('result_schema',{'type':'object'}),
@@ -232,11 +232,8 @@ def main():
         def invoke(arguments):
             data=json.dumps({'tool':tool,'arguments':arguments}).encode()
             if url.startswith('nas:'):
-                import importlib.util
-                path=Path(__file__).resolve().parents[2]/'loop-anything-platform/scripts/platform_transport.py'
-                spec=importlib.util.spec_from_file_location('_loop_platform_transport',path)
-                client=importlib.util.module_from_spec(spec);spec.loader.exec_module(client)
-                result=client.fetch(url,data)
+                from platform_transport import fetch
+                result=fetch(url,data)
             else:
                 req=Request(url,data,{'Content-Type':'application/json','X-Loop-Anything':'workspace'})
                 with urlopen(req,timeout=30) as response:result=json.load(response)

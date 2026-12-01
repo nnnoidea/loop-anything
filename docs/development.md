@@ -11,7 +11,7 @@ loop_anything/
   packaging/         Loop 包和平台 Skill 的导入导出
   web/               可视化界面
   examples/          随平台安装的模拟 Loop 与节点实现
-skills/              可独立安装到 Agent 的平台操作 Skill、调用脚本及连接文件
+skills/              供构建 Agent 安装的平台 Skill、调用脚本及连接文件
 tests/               行为测试及浏览器验收
   scenarios/         主动运行、保留结果的模拟场景验收
 scripts/             构建脚本
@@ -34,7 +34,7 @@ macOS 安装器默认使用 launchd 用户服务；测试或临时环境安装�
 
 Agent 读取不修改 Run，也不记录读取版本。写入复用 `Store.edit` 短事务，检查实际执行身份、Task 子树范围、必需输入输出和依赖；失败整组回滚。相同 Task 与原生 CLI 会话的执行占用、尚未退出的本地或远端进程保护仍保留，避免重复执行实际工作。业务状态由 Loop 解释，平台保存内容、历史和精确引用。
 
-`client tool` 转交现有 `skills/loop-anything-platform/scripts/call.py`，`client local` 转交 `runtime/local_tasks.py`；客户端入口不创建 Store，不注册服务或自动启动任务。仅保留 `client local` 入口。Skill 工具客户端只在 `skills/loop-anything-platform/scripts/call.py` 维护；导出直接收集 Skill 目录，不另复制一套不同命名的源码。示例脚本位于 `loop_anything/examples/simulated_tasks.py`，随当前包发布。
+`client tool` 转交现有 `skills/loop-anything-platform/scripts/call.py`，`client local` 转交 `runtime/local_tasks.py`；客户端入口不创建 Store，不注册服务或自动启动任务。`client dispatch` 调用同一 Skill 下的 `scripts/dispatch.py`。Skill 工具客户端只在 `skills/loop-anything-platform/scripts/call.py` 维护；导出直接收集 Skill 目录，不另复制一套不同命名的源码。示例脚本位于 `loop_anything/examples/simulated_tasks.py`，随当前包发布。
 
 ## 验证
 

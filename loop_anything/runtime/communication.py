@@ -26,11 +26,11 @@ PRIVATE = {'access_token', 'worker_token', 'source_token', 'launch', 'pending_re
 CHILD_FIELDS=('id','origin','parent_request','kind','source','source_summary','state','message','result','error',
               'native_session','output_source','created_at','revision','agent_id','agent_label','executor','executor_name','location',
               'group_id','scope_group_id','progress','history','deadline','cancellation','selection_decision','notification_origin','notification_route','notification_level','notification_binding','notification_policy','notification_level_explicit','notification_conversation')
-RPC_TOOLS = {'read_loop', 'read_task', 'read_timeline', 'read_record', 'read_plans', 'read_capabilities',
+RPC_TOOLS = {'read_loop', 'read_task', 'read_timeline', 'read_record', 'read_capabilities',
              'next_tasks', 'report_task', 'finish', 'build_plan', 'change_task',
              'edit_tasks', 'notify', 'defer_task', 'change_settings', 'register_agent_session',
              'communication_status', 'request_assistance', 'read_assistance', 'wait_assistance', 'read_asset', 'read_context'}
-RPC_TOOLS.update({'read_business_state','read_run','resolve_refs','add_task','send_event','command','resolve_request'})
+RPC_TOOLS.update({'read_business_state','read_work_timeline','read_run','resolve_refs','add_task','send_event','command','resolve_request'})
 
 
 def clean(value):
@@ -833,21 +833,15 @@ class Communication:
                         if owner_for(current,e['token']):release_in_run(current,e['token'])
 
     def submit_node(self, run_id, execution, snapshot):
-        from loop_anything.interfaces.agent_tasks import RunTools
-        tools = RunTools(self.store, run_id, execution['token'])
-        info = tools.call('read_task', {'task_id': execution['task_id']})
-        node = snapshot['loop_definition']['nodes'][execution['node']]
+        from loop_anything.runtime.agent_prompt import task_material
         from loop_anything.runtime.timelines import task_resources
-        resource_key,handbook=task_resources(snapshot,execution['node'])
-        context = {'task': clean(info), 'handbook': handbook,
-                   'inputs': execution['inputs'], 'output_contract': {k: snapshot['loop_definition']['records'][v['record_type']] for k,v in node['outputs'].items()}}
-        context['scope_task']=next((o.get('scope_task') for o in snapshot['agent_sessions'] if o['token']==execution['token']),None)
-        from loop_anything.packaging.packages import load_installed, resolve_skill
-        document, root = load_installed(self.store.filename,resource_key)
-        context['asset_manifest'] = list(document.get('files', {}))
-        context['handbook']=resolve_skill(self.store.filename,resource_key,context['handbook'])
-        context.update(loop_key=snapshot['loop_key'],node_id=execution['node'],parameters=execution['parameters'])
-        if info.get('flow_trigger') is not None:context['flow_trigger']=info['flow_trigger']
+        from loop_anything.packaging.packages import load_installed
+        context = task_material(self.store, snapshot, execution)
+        context['task'] = {k: context.pop(k) for k in ('skills', 'sources', 'resources')}
+        context['scope_task'] = next((o.get('scope_task') for o in snapshot['agent_sessions'] if o['token']==execution['token']), None)
+        resource_key, _ = task_resources(snapshot, execution['node'])
+        document, _ = load_installed(self.store.filename, resource_key)
+        context.update(asset_manifest=list(document.get('files', {})), timeline_id=snapshot['timeline_id'])
         dispatch = dict(execution['implementation']['dispatch'])
         continuation=execution.get('assistance_resume')
         previous_request=None
@@ -860,7 +854,7 @@ class Communication:
             session=dict(mode='resume',request_id=remote['request_id'],instance_id=remote['instance_id'],native_id=continuation['native_session']['id'])
         context['assistance_results']=[request_summary(r) for r in snapshot['tasks'][execution['task_id']].get('assistance_results',[])]
         if continuation:context['assistance_resume']={'previous_execution_id':continuation['execution_id'],'native_session':continuation['native_session']}
-        result = self.request(dict(dispatch, request_id='node-' + execution['id'], message=node['instructions'],session=session,
+        result = self.request(dict(dispatch, request_id='node-' + execution['id'], message=context['instructions'] or context['node_id'],session=session,
                                    context=context, result_schema={'type':'object'},
                                    source={'run_id':run_id,'task_id':execution['task_id'],'execution_id':execution['id']},
                                    token=execution['token']), node=True,continuation_from=previous_request)
@@ -1219,7 +1213,7 @@ class Communication:
         from loop_anything.runtime.native_sessions import Capture, provider_for
         from loop_anything.paths import platform_skill_directory
         from loop_anything.runtime.executors import RemotePending
-        from loop_anything.runtime.agent_prompt import process_prompt
+        from loop_anything.runtime.agent_prompt import ROUTING_INTRO, REQUEST_TOOLS, process_prompt, tool_context
         row = self.get(ident);row['launch']=self.engine.implementation(row['launch'])
         if reconnect or row.get('terminal_id') in getattr(self.engine,'remote_recovery',{}):
             session=self.engine.terminals.attach(row['terminal_id'],[row['worker_token']])
@@ -1257,30 +1251,44 @@ class Communication:
         context['platform_url']=scoped_url(base,ident,row['worker_token'])
         context['platform_client']=str(platform_skill_directory()/'scripts/call.py')
         context['platform_guide']=str(platform_skill_directory()/'references/communication.md')
-        context['dispatch_skill']=str(platform_skill_directory().parent/'loop-anything-dispatch/SKILL.md')
+        context['dispatch_script']=str(platform_skill_directory()/'scripts/dispatch.py')
         context.update(row['source'])
         context['self'] = self.self_info()
         if row['launch'].get('executor'):context['execution_executor']=row['launch']['executor']
         if row.get('collaboration'):context['collaboration']=copy.deepcopy(row['collaboration'])
         if row.get('source_reference'):context['source_reference']=row['source_reference']
-        context.update({k:row['context'][k] for k in ('handbook','inputs','scope_task','loop_key','node_id','parameters','resource_root','assistance_results','assistance_resume','flow_trigger') if k in row['context']})
-        task_info=row['context'].get('task')
-        if not isinstance(task_info,dict):task_info={}
-        context.update({k:task_info.get(k) for k in ('skills','instructions','resources')})
-        prompt = ('You are executing a named Agent request. Use the supplied client to report progress and structured results; '
-                  'When assistance_resume is present, continue the exact saved CLI session and use assistance_results. All earlier platform tokens are obsolete; use only this fresh context. '
-                  'read_assistance defaults to compact status and results; request include_logs only for diagnosis, then advance after/offset from log_cursor/log_offset within max_chars. Do not replay full logs or request histories. '
-                  'For files and large answers, use shared NAS references only when both parties can access them; otherwise use Feishu attachments or accessible cloud links. Ordinary replies can be submitted inline. Preserve complete artifacts; include their purpose and shared-relative path when mounts differ. Use Feishu attachments when shared access is unavailable or a cloud copy is requested; see dispatch_skill references/artifacts.md. '
-                  'your final chat text is not a result. The client accepts --context FILE, or --url URL --request ID --token TOKEN, '
-                  'then TOOL --arguments JSON. For assistance call complete with {"result":...}. For node_execution call '
-                  'the source read_task/report_task/finish tools using source_call {"tool":...,"arguments":...}; '
-                  'then call complete with {"result":{}} after source finish is accepted. Read source context only as authorized. '
-                  'The resources field lists shared resources declared for this node. Read the selected resource’s Skill before using its location. '
-                  'The dispatch_skill exposes the shared lightweight publishing protocol. For optional help on this executor, call communication_status/request_assistance/read_assistance through this scoped client. These use the executor local directory or this request group. Source calls return a call handle: only state=completed confirms acceptance; poll source_result if pending. '
-                  'For a node waiting on assistance, call source wait_assistance with task_id/request_ids/seconds, then source finish and complete with an empty result. The platform continues the same Task with replies; do not keep a CLI occupied just to poll. '
-                  'read_context reads associated Loop/task context without granting writes, including for assistance; it may return a pending call handle. '
-                  'The self field identifies this executor machine and workspace, not the source platform; instance_id routing uses workspace_id. '
-                  'Use native_session to register {"provider":...,"id":...} if available.\n{{context}}')
+        supplied = row['context']
+        task_info = supplied.get('task')
+        if not isinstance(task_info, dict):
+            task_info = {}
+        if row['kind'] == 'node_execution':
+            detailed = {'report_task', 'finish', 'source_result', 'complete'}
+            context.update({k: supplied[k] for k in ('timeline', 'timeline_id', 'handbook', 'instructions', 'inputs', 'output_contract',
+                           'scope_task', 'loop_key', 'node_id', 'parameters', 'resource_root', 'assistance_results',
+                           'assistance_resume', 'flow_trigger', 'source_records', 'available_nodes', 'available_plans', 'report_transitions', 'arrangements', 'route_receipts',
+                           'settings', 'hook_firings') if k in supplied})
+            context['context'] = {'task': {k: task_info[k] for k in ('resources', 'sources') if k in task_info}}
+            context['context']['task']['skills'] = [{k: v for k, v in skill.items() if k != 'text'}
+                                                   for skill in task_info.get('skills', [])]
+            context.update(skills=task_info.get('skills', []), resources=task_info.get('resources', []))
+            if not row['launch'].get('prompt'):
+                context.pop('platform_guide')
+            prompt = ('Execute the source task from the supplied handbook, skills, inputs, source evidence and output_contract. '
+                      'Use the scoped platform_client for report_task and confirm accepted=true, or register a wait for needed replies. '
+                      'Then finish at the source. After it confirms finish, call complete with {"result":{}} on this request. '
+                      'If a source call is pending, get its receipt with source_result before continuing. ')
+            if context.get('flow_trigger'):
+                prompt = ROUTING_INTRO + ' ' + prompt
+            if context.get('assistance_resume'):
+                prompt = 'Continue the exact registered session with assistance_results and the fresh token. ' + prompt
+        else:
+            detailed = REQUEST_TOOLS
+            context.update({k: task_info[k] for k in ('skills', 'instructions', 'resources') if k in task_info})
+            prompt = ('Answer the request in message using the caller’s context. Use read_context for additional '
+                      'authorized evidence if needed. Deliver the answer with complete and {"result":...} matching result_schema. ')
+        context.update(tool_context(self.scoped_definitions(ident, row['worker_token'])['tools'], context, detailed))
+        prompt += ('Call python3 PLATFORM_CLIENT TOOL --arguments JSON using platform_client. '
+                   'Use the supplied tools for this execution.\n{{context}}')
         prompt=process_prompt(row['launch'],context,row['launch'].get('prompt',prompt))
         error = None;deferred=False;uncertain=False
         try:
@@ -1487,20 +1495,32 @@ class Communication:
         from loop_anything.interfaces.communication_tools import definitions
         from loop_anything.interfaces.agent_tasks import RunTools
         allowed={'communication_status','request_assistance','read_assistance','control_assistance','communication_execute','read_capabilities'}
-        if self.get(ident)['kind']=='node_execution':allowed.add('wait_assistance')
+        row = self.get(ident)
+        node = row['kind'] == 'node_execution'
+        if node:allowed.add('wait_assistance')
         result=[d for d in definitions() if d['name'] in allowed]
+        from loop_anything.interfaces.agent_tasks import object_schema
+        text = {'type': 'string'}
+        worker_tools = [
+            ('complete', 'Submit the request result matching result_schema. A node execution must first finish its source task.',
+             object_schema({'result': row['result_schema']})),
+            ('progress', 'Record the supplied JSON object as progress on this request.', {'type': 'object', 'properties': {}}),
+            ('native_session', 'Manually record this request’s native session if the host cannot capture it from CLI output.',
+             object_schema({'provider': {'enum': ['codex', 'claude', 'custom']}, 'id': text})),
+            ('source_result', 'Read the receipt of a pending source call by its returned call_id.',
+             object_schema({'id': text})),
+        ]
+        result.extend(dict(name=name, description=description, inputSchema=schema) for name, description, schema in worker_tools)
         result.append({'name':'read_context','description':'Read the provided context and the associated Loop/task context without acquiring write rights. No Loop is required.','inputSchema':{'type':'object','properties':{},'additionalProperties':False}})
         for definition in result:
             if definition['name']=='communication_execute':continue
             for key in ('run_id','token','source'):definition['inputSchema']['properties'].pop(key,None)
             definition['inputSchema']['required']=[k for k in definition['inputSchema'].get('required',[]) if k not in ('run_id','token','source')]
-        node=self.get(ident)['kind']=='node_execution'
         result += [d for d in RunTools(self.store,'').definitions() if d['name']=='read_capabilities' or node and d['name'] in RPC_TOOLS]
         if node:
-            from loop_anything.interfaces.agent_tasks import object_schema
             from loop_anything.interfaces.work_tools import definitions as work_definitions
-            result += [d for d in work_definitions() if d['name']=='read_business_state']
-            result += [dict(name='read_loop',description='Read this request’s source Loop definition.',inputSchema=object_schema({}),annotations={'readOnlyHint':True}),
+            result += [d for d in work_definitions() if d['name'] in ('read_business_state','read_work_timeline')]
+            result += [dict(name='read_loop',description='Read this request’s source Loop definition or select one node by node_id.',inputSchema=object_schema({'node_id':text}, []),annotations={'readOnlyHint':True}),
                        dict(name='read_asset',description='Read a source Loop package asset chunk. The platform normally transfers package resources automatically.',inputSchema=object_schema({'path':{'type':'string'},'offset':{'type':'integer','minimum':0}},['path']),annotations={'readOnlyHint':True})]
         from loop_anything.capabilities import service_info
         return {'tools':result,'service':service_info(),'instructions':'This URL is scoped to the active communication request. Ordinary platform tools operate the source Run. Do not pass source credentials. Pending tool replies are not confirmation; poll source_result using the execution client. Assistance completes through communication_execute/complete.'}
@@ -1548,7 +1568,7 @@ class Communication:
                         result={'context':{'run':{k:run[k] for k in ('id','title','status')},
                                           'settings':{k:run['settings'].get(k) for k in ('objective','intent','guidance','constraints')},
                                           'loop_definition':clean(run['loop_definition']),'task':clean(task)}}
-                    elif tool == 'read_business_state':
+                    elif tool in ('read_business_state','read_work_timeline'):
                         from loop_anything.interfaces.platform_tools import PlatformTools
                         run=self.store.get(row['source']['run_id'])
                         if call['arguments'].get('timeline_id')!=run['timeline_id']:raise Conflict('Read only the assigned Timeline')
@@ -1578,7 +1598,13 @@ class Communication:
                         result = communicate(self.store,tool,args)
                     elif tool == 'read_loop':
                         run = self.store.get(row['source']['run_id'])
-                        result = {'loop_definition': clean(run['loop_definition'])}
+                        definition = run['loop_definition']
+                        if 'node_id' in call['arguments']:
+                            node = call['arguments']['node_id']
+                            if node not in definition['nodes']:raise Invalid('Unknown node_id')
+                            result = {'value': {'node': clean(definition['nodes'][node])}}
+                        else:
+                            result = {'loop_definition': clean(definition)}
                     else:
                         result = RunTools(self.store, row['source']['run_id'], row['source_token']).call(tool, call['arguments'])
                     answer = dict(call, state='completed', result=clean(result))

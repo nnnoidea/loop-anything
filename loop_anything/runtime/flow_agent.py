@@ -42,8 +42,8 @@ def materialize(run, root=None):
     bp['records'][RECORD] = {}
     bp['nodes'][NODE] = {
         'builtin': 'flow_agent', 'label': '流程决策',
-        'instructions': '完整读取 Loop handbook，依据触发事件及相关记录决定下一步。'
-                        '先读取当前任务安排和来源事件的 routes 回执，复用已有安排；'
+        'instructions': '根据随任务提供的共同约束、路由规则、来源事件和证据决定下一步。'
+                        '核对随附的任务安排和路由回执，复用已有安排；'
                         '用既有任务工具安排或调整工作，将决定、业务理由及证据引用完整提交到 decision。'
                         '完成后 finish。等待交给平台，不能用持续轮询代替等待。',
         'inputs': {'trigger': {'type': 'object'}},
@@ -68,11 +68,16 @@ def prepare(run, execution, report, route, context):
                'report_id': report['report_id'], 'route_id': route['id'], 'event': report['event'],
                'transition': copy.deepcopy(context['transition']), 'detail': copy.deepcopy(report.get('detail', {})),
                'records': records}
+    if route.get('instructions'):
+        trigger['instructions'] = route['instructions']
     spec = {'id': ident, 'node': NODE, 'inputs': {'trigger': {'literal': trigger}},
             'outputs': {'decision': {'id': ident + '.decision'}}, 'parent_id': source['id']}
     if 'round' in source['spec']:
         spec['round'] = source['spec']['round']
     origin = {'flow_agent': trigger, 'execution': execution['id'], 'route_id': route['id'], 'report_id': report['report_id']}
+    if 'skill_path' in route:
+        from loop_anything.runtime.timelines import task_resources
+        origin.update(routing_skill=route['skill_path'], routing_package=task_resources(run, execution['node'])[0])
     return spec, origin
 
 

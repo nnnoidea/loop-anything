@@ -4,13 +4,21 @@
 
 ## 用当前 Agent 启动 Run
 
-在平台所在机器上，由实际执行启动的 Agent 使用平台 Skill。先用 `list_loops` 和 `read_loop` 确认安装的 Loop key、作者说明和所需输入。网页的「复制启动要求」可把所选 Loop 交给这个 Agent。
+在平台所在机器上，由实际执行启动的 Agent 使用平台工具。先用 `list_loops` 和 `read_loop` 确认安装的 Loop key、作者说明和所需输入。网页的「复制启动要求」可把所选 Loop 交给这个 Agent。
 
 1. 调用 `start_run`，提供 `request_id`、Loop 的 `key`、`title` 以及目标或已有 `timeline_id`。返回 Run 和 Timeline 的标识。当前对话需要条件唤醒时，用 `register_work_session` 和 `wait_for` 登记。
 2. 用 `read_run(view="snapshot")` 查询执行，用 `read_timeline` 了解业务进度。通过 `submit_run_request` 执行明确的运行控制。需要编排时可调用 `acquire_run` 取得临时操作身份，完成后调用 `finish`。
 3. Loop 的规则、依赖和业务节点负责常规推进。需要语义判断时，在构建 Loop 时声明 `flow_agent: true` 路由。若只在固定规则未覆盖时调用 Agent，就把这些情况写成互补条件。平台执行所有命中的路由，记录触发依据和决定。
 
 例如，执行 `python3 scripts/call.py start_run --arguments @启动参数.json`，参数可写成 `{"key":"research@1","title":"复核第一轮实验","request_id":"research-round-1","timeline_id":"已有 Timeline 的 ID"}`。直接接入 HTTP 时，通过 `POST /api/runs` 启动，通过 `POST /api/tools` 查询和控制，POST 使用 JSON 和 `X-Loop-Anything: workspace`。Skill 客户端继续将已有工作的调用发往原平台。
+
+节点方法可直接写在 `instructions`，也可只绑定带 `content` 或 `path` 的 Skill。决策路由上的 `instructions` 随本次触发交给路由 Agent，需要引用文件时可用 `skill_path`。
+
+每个 Task 的派发带上执行身份和工具入口、目标与限制、共同手册、本角色指令和 Skill、任务输入及来源、参数、输出契约和当前可报告的事件。较早的业务进度用 `read_timeline` 查，业务状态用 `read_business_state` 查，指定版本的来源正文用 `read_record` 查。
+
+路由另外收到本次触发和证据、候选节点的职责、计划名、已有任务和路由回执，以及当前 Run 的派发和结束规则。选定节点后，需要完整输入契约时用 `read_loop` 指定 `node_id`，本机平台入口同时传 `key=loop_key`。计划定义通过 `read_run(view=plans)` 获取。
+
+节点派发的 `tools` 列出当前入口的全部工具。本机节点展开报告和结束工具的参数，路由额外展开 `add_task`。具名接单端还展开请求完成和回执工具。宿主自动捕获可识别的原生会话；无法捕获且需要恢复时可手动登记。其余工具保留一句用途，使用 `python3 PLATFORM_CLIENT list --name 工具名` 可查看完整参数。`bound` 列出客户端自动填写的字段，`required` 列出调用方需要填写的必填字段。
 
 ## 网页与 Agent 的分工
 
@@ -22,9 +30,9 @@
 
 平台原样执行用户提供的 argv，按需使用其 cwd/timeout；Agent 未配置 timeout 时不限时。提示词通过标准输入传入。Agent 候选的可选 `prompt` 字符串完整替换默认内容；只有 `{{context}}` 展开成 JSON，不拼接额外指令。缺少该字段时使用平台默认，显式空字符串则发送空内容。
 
-后台上下文提供 run_id、execution_id、task_id、token、scope_task、platform_url、platform_client、platform_guide、loop_key、handbook，以及当前节点的 node_id、instructions、skills。安装包中绑定的 Skill 包含实际 resolved_path，可按其目录找到 references 和封装脚本；完整业务状态仍通过作者脚本或平台工具读取。
+后台上下文提供 run_id、execution_id、task_id、token、scope_task、platform_url、platform_client、loop_key、handbook，以及当前节点的 node_id、instructions、skills。默认派发已包含本节点所需入口正文和工具参数，可按绑定文件所在目录取得条件引用和封装脚本；完整业务状态仍通过作者脚本或平台工具读取。
 
-节点候选的唤醒提示词在网页中只读展示，由 Agent 通过平台工具修改，随 Loop 分享；修改只影响新版本，既有 Run 及执行保留原配置。不再提供网页对话提示词。需要节点 Skill 时可 read_loop/read_task。
+节点候选的唤醒提示词在网页中只读展示，由 Agent 通过平台工具修改，随 Loop 分享；修改只影响新版本，既有 Run 及执行保留原配置。不再提供网页对话提示词。每个节点直接使用任务下发的共同约束与本角色指令。
 
 实际唤醒记录保存发送内容，网页在执行尝试下只读查看，平台令牌已遮蔽；以后修改提示词不改写历史。
 
@@ -68,7 +76,7 @@
 
 ## 跨入口继续同一 Run
 
-终端或聊天桥接背后的 Agent 连接同一个平台实例。list_runs 定位已有运行；read_timeline/next_tasks/read_task/read_record/read_plans 无 token 时仅从当前快照读取，不取得写入权。客户端通过 submit_run_request 提交修改；托管执行使用提供的身份和原有工具，完成后 finish。托管节点使用唤醒身份，错误或过期 token 不会自动放宽范围。read_timeline 的 read_only=true 明确表示没有操作权，带令牌读取仍按原范围展示。显式无效令牌报错。Run 目标、约束、决定、结果和任务是共同上下文，聊天记录与通知目的地不承担状态同步。
+终端或聊天桥接背后的 Agent 连接同一个平台实例。list_runs 定位已有运行；read_timeline/next_tasks/read_task/read_record/read_run(view=plans) 无 token 时仅从当前快照读取，不取得写入权。客户端通过 submit_run_request 提交修改；托管执行使用提供的身份和原有工具，完成后 finish。托管节点使用唤醒身份，错误或过期 token 不会自动放宽范围。read_timeline 的 read_only=true 明确表示没有操作权，带令牌读取仍按原范围展示。显式无效令牌报错。Run 目标、约束、决定、结果和任务是共同上下文，聊天记录与通知目的地不承担状态同步。
 
 ## 本机具名外援与群组远端 Agent
 
@@ -78,7 +86,7 @@
 
 ### Agent 的轻量入口与通信读取
 
-平台 Skill 按持续工作、独立外援、查询已有任务和组网场景选择入口，详细调用与连接说明按需加载。升级平台后需同步导出/更新 Agent 实际加载的 Skill，并保留连接地址。
+平台 Skill 指导构建和验证 Loop，按需链接通信和本机调度参考。升级后用原连接地址更新 Agent 实际加载的 Skill。
 
 通信查询默认返回精简状态和结果；仅排错时设置 read_assistance 的 include_logs（4000 字符默认、16000 上限），沿 log_cursor/log_offset 继续；include_details 单独请求原始上下文和历史。追问保留原始业务上下文及最近结果，外援续跑不携带完整通信档案；原 session 身份与结果契约保持不变。
 
@@ -94,6 +102,6 @@ Loop 编辑可直接使用平台工具，无需口令或解锁。旧包的编辑
 
 call.py 只将聊天入口的渠道、Bot project和完整session key作为chat_context随request_assistance/start_run传递；不探测cc-connect、读取配置或查询飞书，也不提前注册会话。平台保存并复用来源、选择出口与回退，发送适配器直接调用cc-connect，不自行查询飞书、读取Bot凭据或预检渠道权限。配置或桥接不可用仅形成通知错误，任务仍可执行。显式通知出口独立于聊天入口；原话题不静默改投，未知送达不重复发送。
 
-## 独立派单
+## 向具名 Agent 派单
 
-只向具名 Agent 派任务、查结果和追问可单独安装 `skills/loop-anything-dispatch`，无需发布端运行平台。接单机器运行平台；团队连接使用 NAS 目录或飞书 Base 链接，内部表自动管理。托管节点同样复用派单协议，但沿用限定入口登记请求与当前 Task 的关联；等待后恢复原 session 仍由原平台负责。命令见[独立派单 Skill](../skills/loop-anything-dispatch/SKILL.md)。
+已连接平台的会话可直接用 `communication_status` 找成员、`request_assistance` 派单、`read_assistance` 查结果。只有团队链接时，同一个客户端也可以通过 NAS 或飞书 Base 提交请求。托管节点使用随任务下发的限定工具，平台据此关联当前 Task，并在等待结束后恢复原 session。详见[派单与结果](../skills/loop-anything-platform/references/dispatch.md)。

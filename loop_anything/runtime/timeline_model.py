@@ -134,8 +134,10 @@ def validate_v2(bp, implementations):
             location = ['nodes', name]
             if not re.fullmatch(r'[a-zA-Z0-9_-]+', name):
                 raise Invalid('Invalid node id')
-            if not node.get('instructions'):
-                raise Invalid('Node operation instructions required: ' + name)
+            if not node.get('instructions') and not any(
+                    isinstance(skill, dict) and (skill.get('content') or skill.get('path'))
+                    for skill in node.get('skills', [])):
+                raise Invalid('Node needs instructions or a Skill with content or a path: ' + name)
             if 'description' in node and not isinstance(node['description'], str):
                 location = ['nodes', name, 'description']
                 raise Invalid('Node description must be text')
@@ -251,7 +253,7 @@ def check_task(bp, tasks):
 
 def settings_defaults(title):
     return {'revision': 1, 'objective': '', 'constraints': '',
-            'max_parallel': 4, 'hooks': [], 'fallback_node': None, 'bindings': {}, 'completion_rule': None, 'termination_signal': ''}
+            'hooks': [], 'fallback_node': None, 'bindings': {}, 'completion_rule': None, 'termination_signal': ''}
 
 
 def validate_settings(settings):
@@ -268,8 +270,6 @@ def validate_settings(settings):
         raise Invalid('termination_signal must be text explaining why the Run should end')
     if any(not isinstance(settings.get(k, ''), str) for k in SEMANTIC_FIELDS):
         raise Invalid('Objective and constraints must be natural-language text')
-    if type(settings['max_parallel']) is not int or not 1 <= settings['max_parallel'] <= 8:
-        raise Invalid('Parallelism must be between 1 and 8')
 
 
 def validate_result(bp, node_id, outputs):

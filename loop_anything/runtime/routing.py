@@ -29,15 +29,17 @@ def validate_routes(bp):
             here = location + [index]
             flow = isinstance(route, dict) and route.get('flow_agent') is True
             required = {'id', 'event', 'flow_agent'} if flow else {'id', 'event', 'plan', 'values'}
-            allowed = required | ({'when'} if flow else {'each', 'when', 'steps', 'round'})
+            allowed = required | ({'when', 'instructions', 'skill_path'} if flow else {'each', 'when', 'steps', 'round'})
             if not isinstance(route, dict) or not required <= set(route) or set(route) - allowed:
-                raise Invalid('Route needs id/event and either flow_agent=true (+when) or plan/values (+each/when/steps/round)', path=here)
+                raise Invalid('Route needs id/event and either flow_agent=true (+when/instructions/skill_path) or plan/values (+each/when/steps/round)', path=here)
             for field in ('id', 'event'):
                 if not isinstance(route[field], str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', route[field]):
                     raise Invalid('Route ' + field + ' must be a nonempty identifier', path=here + [field])
             if route['id'] in ids:
                 raise Invalid('Route IDs must be unique within the node', path=here + ['id'])
             ids.add(route['id'])
+            if 'instructions' in route and not isinstance(route['instructions'], str):
+                raise Invalid('Routing instructions must be text', path=here + ['instructions'])
             if flow and not bp.get('flow_agent'):
                 raise Invalid('Configure the Loop flow_agent for this route', path=here)
             if not flow and (not isinstance(route['plan'], str) or route['plan'] not in bp.get('plans', {})):

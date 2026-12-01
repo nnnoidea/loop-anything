@@ -17,15 +17,13 @@ def definitions():
         ('query_run_facts','Read compact facts for selected Runs. Omit group_by for individual rows; [] gives totals. Group and filter on this source’s fields, e.g. attempts by node/version/status, history by kind/event or observations by subject/status. Pagination applies to output rows after aggregation. Filters match exact scalar values. Times are seconds; missing values are unknown.',
          {'run_ids':{'type':'array','items':T},'source':{'enum':['runs','tasks','attempts','history','diagnostics','notifications','observations']},
           'filters':O,'group_by':{'type':'array','items':T},'order_by':T,'descending':{'type':'boolean'},'offset':N,'limit':{'type':'integer','minimum':1,'maximum':200}},['run_ids','source'],True),
-        ('read_execution_attempt','Read the timing, progress, error and result references for one exact execution, including earlier attempts.',{'run_id':T,'execution_id':T},['run_id','execution_id'],True),
+        ('read_execution_attempt','Read timing, progress, errors, result references and any delegated request ID for this exact attempt. Use read_execution_session for its recorded actions.',{'run_id':T,'execution_id':T},['run_id','execution_id'],True),
         ('read_observations','Read the saved views and effective observation arrangements for a Timeline.',{'timeline_id':T},['timeline_id'],True),
         ('update_run_method','Hot-apply an installed version or opt in/out of published updates. Patch named observations; null disables, inherit restores Loop defaults. Existing tasks keep their method.',{'run_id':T,'token':T,'key':T,'follow':{'type':'boolean'},'observations':O,'inherit':{'type':'array','items':T}},['run_id','token'],False),
         ('refresh_observation','Generate the current view now, without sending a notification. Confirm a stopped process only when explicitly recovering an interrupted attempt.',{'run_id':T,'token':T,'name':T,'confirmed_stopped':{'type':'boolean'}},['run_id','token','name'],False),
         ('read_monitor_dashboard','Read Run states, saved result charts, monitor samples and pending waits without starting checks. Use dashboard_only=true for the web dashboard: only explicitly displayed monitors and their registered definitions, with no internal execution samples or waits.',
          {'offset':N,'limit':{'type':'integer','minimum':1,'maximum':100},'run_group':{'enum':['active','finished']},
           'charts_only':{'type':'boolean'},'include_charts':{'type':'boolean'},'dashboard_only':{'type':'boolean'}},[],True),
-        ('read_monitor_history','Read up to 240 retained checks for one monitor. Supply metric to receive only its timestamp/value points, with gaps for failed or missing readings.',
-         {'monitor_id':T,'metric':T,'limit':{'type':'integer','minimum':1,'maximum':240}},['monitor_id'],True),
         ('create_timeline','Create work context without a Loop/Run. Only objective and constraints are fixed user semantic fields.',
          {'objective':TEXT,'constraints':TEXT,'title':TEXT},[],False),
         ('export_timeline','Download complete Timeline progress, business record history, saved results and progress entries. Never exports sessions, implementations or executable authority; external files remain references.',
@@ -40,7 +38,9 @@ def definitions():
          {'timeline_id':T,'id':T,'revision':{'type':'integer','minimum':1},'as_of':N},['timeline_id','id'],True),
         ('read_work_results','Read a filtered page of formal result versions in commit order. Use the observation results cutoff for a pinned read.',page,['timeline_id'],True),
         ('read_business_state','Read Loop-defined current or historical business records through a Timeline; omitted type/id lists current records with explicit pagination.',
-         dict(page,revision=N),['timeline_id'],True),
+         dict(page, type={**T,'description':'Loop-defined business state type'},
+              id={**T,'description':'ID in the Timeline state index. Progress entry keys identify Timeline entries.'},
+              revision={**N,'description':'Version of this state record; omit to read its current value.'}),['timeline_id'],True),
         ('update_timeline','Edit objective/constraints at the read revision. Follow the returned notice: inspect the whole Timeline, especially running tasks, and report to the user. Does NOT pause, cancel, invalidate, or reschedule any work.',
          {'timeline_id':T,'revision':N,'change':O,'message':TEXT},['timeline_id','revision','change'],False),
         ('append_timeline','Append a note, progress or decision. Stable key deduplicates. References identify evidence. For a Loop review supply review={loop_id,run_count} and the standalone ReadableDocs HTML as review_html. The HTML is served separately from the Timeline text.',
@@ -50,7 +50,7 @@ def definitions():
         ('register_work_session','Register this exact server Agent session and actual Agent PID, with implementation and resumable native identity. Does not start a Run or launch another Agent. Retain returned session token.',
          {'native_session':O,'implementation':O,'process_id':{'type':'integer','minimum':2}},['native_session','implementation','process_id'],False),
         ('read_work_session','Inspect your session and ready waits; does not resume anything.',SESSION,list(SESSION),True),
-        ('resolve_continuation','Explicitly resolve a continued Task: retry_monitor restarts only the original failed observer; retry starts new work only after confirming the original job stopped; cancel stops this wait, not the original job.',
+        ('resolve_continuation','Resolve a task after Run continuation. retry_monitor restarts its failed observer. retry starts new work after confirmed stop. cancel stops this wait and leaves the original job alone.',
          dict(run_id=T,task_id=T,operation={'enum':['retry_monitor','retry','cancel']},reason=T,confirmed_stopped={'type':'boolean'}),
          ['run_id','task_id','operation','reason'],False),
         ('resume_work_session','Explicitly retry a failed/unknown wake after confirming the previous process stopped. Does not acknowledge pending events.',
@@ -68,7 +68,8 @@ def definitions():
          {'request_id':T,'script_id':T,'script':O,'parameters':O,'run_id':T,'interval':{'type':'number','exclusiveMinimum':0},
           'show_on_dashboard':{'type':'boolean'}},
          ['request_id','interval'],False),
-        ('read_monitor','Read latest sample, sample time, execution state and errors.',{'monitor_id':T},['monitor_id'],True),
+        ('read_monitor','Read one monitor’s current status or historical samples. The default latest view returns the monitor and its last sample. In the history view, metric selects timestamp/value points with gaps for failed or missing readings.',
+         {'monitor_id':T, 'view':{'enum':['latest','history']}, 'metric':T, 'limit':{'type':'integer','minimum':1,'maximum':240}},['monitor_id'],True),
         ('list_monitors','List monitor instances; optional run_id filters.',{'run_id':T},[],True),
         ('set_monitor_visibility','Change whether an existing instance appears on the web dashboard. Sampling and waits continue independently.',
          {'monitor_id':T,'show_on_dashboard':{'type':'boolean'}},['monitor_id','show_on_dashboard'],False),
@@ -99,9 +100,12 @@ def call(store,name,a):
             if name=='update_run_method':return run_methods.configure(store,db,run,a)
             guard_write(run,a['token'])
             return observations.refresh(db,run,a['name'],a.get('confirmed_stopped',False))
-    if name in ('read_monitor_dashboard','read_monitor_history'):
+    if name=='read_monitor_dashboard':
         from loop_anything.runtime import monitoring
-        return monitoring.overview(store,**a) if name=='read_monitor_dashboard' else monitoring.history(store,**a)
+        return monitoring.overview(store,**a)
+    if name=='read_monitor' and a.get('view') == 'history':
+        from loop_anything.runtime import monitoring
+        return monitoring.history(store,a['monitor_id'],limit=a.get('limit',120),metric=a.get('metric'))
     if name in ('export_timeline','import_timeline'):
         from loop_anything.runtime import timeline_transfer
         return getattr(timeline_transfer,name)(store,**a)
@@ -131,7 +135,10 @@ def call(store,name,a):
             return result
         if name=='list_monitor_scripts':return {'scripts':work.rows(db,'monitor_script')}
         if name=='list_monitors':return {'monitors':[v for v in work.rows(db,'monitor') if not a.get('run_id') or v.get('run_id')==a['run_id']]}
-        if name=='read_monitor':return {'monitor':work.get(db,'monitor',a['monitor_id'])}
+        if name=='read_monitor':
+            if 'limit' in a or 'metric' in a:
+                raise Invalid('Use view=history with limit or metric')
+            return {'monitor':work.get(db,'monitor',a['monitor_id'])}
         if name in ('set_monitor_visibility','stop_monitor','restart_monitor'):
             value=work.get(db,'monitor',a['monitor_id'])
             if name=='set_monitor_visibility':value['show_on_dashboard']=a['show_on_dashboard']

@@ -76,17 +76,44 @@ class InstallationTests(unittest.TestCase):
                     self.assertEqual(saved['local_registry'],str((Path(folder)/'existing.db').resolve())+'.schedules')
                 else:self.assertFalse(self.personal.exists())
 
-    def test_local_skill_export_needs_no_platform_connection(self):
+    def test_one_offline_skill_includes_dispatch_and_scheduling(self):
+        import sys
         with tempfile.TemporaryDirectory() as folder:
-            result=install_skills(bundle('unused',only='local'),folder)
-            self.assertEqual(result['skills'],['loop-anything-local'])
-            self.assertFalse((Path(folder)/'loop-anything-platform').exists())
-            self.assertEqual(result['check'][-2:],['local','--help'])
+            root = Path(folder)
+            installed = install_skills(bundle('unused'), root)
+            self.assertEqual(installed['skills'], ['loop-anything-platform'])
+            skill = root / 'loop-anything-platform'
+            self.assertEqual(list(root.rglob('SKILL.md')), [skill / 'SKILL.md'])
+            for name in ('local-scheduling.md', 'dispatch.md', 'artifacts.md'):
+                self.assertTrue((skill / 'references' / name).is_file())
+            for name in ('call.py', 'dispatch.py'):
+                result = subprocess.run([sys.executable, str(skill / 'scripts' / name), '--help'],
+                                        cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_skill_upgrade_retires_old_entries_and_preserves_user_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = [root / name for name in ('loop-anything-local', 'loop-anything-dispatch')]
+            for directory in old:
+                directory.mkdir()
+                (directory / 'SKILL.md').write_text('previous entry')
+                (directory / 'personal.json').write_text('personal')
+            data = bundle('unused')
+            with self.assertRaisesRegex(Invalid, '--replace'):
+                install_skills(data, root)
+            self.assertFalse((root / 'loop-anything-platform').exists())
+            install_skills(data, root, replace=True)
+            install_skills(data, root, replace=True)
+            self.assertEqual(list(root.rglob('SKILL.md')), [root / 'loop-anything-platform/SKILL.md'])
+            for directory in old:
+                self.assertEqual(next(directory.glob('*.retired')).read_text(), 'previous entry')
+                self.assertEqual((directory / 'personal.json').read_text(), 'personal')
 
     def test_build_identity_includes_portable_runtime_code(self):
         from loop_anything.capabilities import _source_build
         with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder);scripts=root/'loop-anything-dispatch/scripts';scripts.mkdir(parents=True)
+            root=Path(folder);scripts=root/'loop-anything-platform/scripts';scripts.mkdir(parents=True)
             source=scripts/'team_transport.py';source.write_text('VERSION=1')
             with patch('loop_anything.paths.platform_skill_directory',return_value=root/'loop-anything-platform'):
                 before=_source_build()
