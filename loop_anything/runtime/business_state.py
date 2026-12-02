@@ -178,7 +178,7 @@ def read_result(store,timeline_id,id,revision=None,as_of=None):
         return {'timeline_id':timeline_id,'record':json.loads(row[0])}
 
 
-def save_results(db,run):
+def save_results(db,run,store):
     for versions in run['records'].values():
         for record in versions:
             row=db.execute('SELECT document FROM work_results WHERE timeline_id=? AND id=? AND revision=?',
@@ -193,6 +193,8 @@ def save_results(db,run):
                     'type':record['type'],'revision':record['revision'],'task_id':record.get('tasks'),
                     'node':run.get('retained_nodes',{}).get(node,{}).get('node_id',node)})
                 db.execute('INSERT INTO work_results VALUES (?,?,?,?)',(run['timeline_id'],record['id'],record['revision'],json.dumps(record,ensure_ascii=False,allow_nan=False)))
+                from loop_anything.runtime.work_goals import result_committed
+                result_committed(db, store, run['timeline_id'], record)
 
 
 def arrangements(db,timeline_id,tasks=None):

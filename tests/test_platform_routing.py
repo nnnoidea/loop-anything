@@ -158,6 +158,14 @@ class RoutingTests(unittest.TestCase):
         for tool,args in [('read_run',{'run_id':'prior-run'}),('read_monitor',{'monitor_id':'monitor'}),('read_assistance',{'request_id':'assistance'})]:
             self.assertEqual(self.ledger.choose(tool,args,work=work)['url'],'http://127.0.0.1:1111')
 
+    def test_goal_need_wake_keeps_target_timeline_on_its_original_platform(self):
+        work=self.routing.bind_context({'platform_url':'http://127.0.0.1:1111','workspace_id':'origin','waits':[{
+            'id':'wait','timeline_id':'tl','sources':{'price':{'kind':'need','id':'need-a'}},
+            'evidence':{'price':{'id':'need-a','goal_id':'goal-a','target':{'timeline_id':'training','id':'model','revision':2}}}}]})
+        self.spaces.configure({'default_space':'team'})
+        args={'timeline_id':'training','id':'model','revision':2}
+        self.assertEqual(self.ledger.choose('read_work_result',args,work=work)['url'],'http://127.0.0.1:1111')
+
     def test_nested_cross_platform_references_cannot_escape_work(self):
         a=self.ledger.choose('list',{},space='local');b=self.ledger.choose('list',{},space='team')
         self.ledger.remember(a['id'],[('draft','draft'),('session','session'),('timeline','timeline')])

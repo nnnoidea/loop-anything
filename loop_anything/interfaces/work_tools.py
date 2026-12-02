@@ -13,7 +13,29 @@ SESSION={'session_id':T,'session_token':T}
 
 def definitions():
     page = {'timeline_id':T,'type':T,'id':T,'offset':N,'limit':{'type':'integer','minimum':1,'maximum':200},'as_of':N}
+    label = {'type':'string','pattern':r'\S'}
+    strings = {'type':'array','items':label,'uniqueItems':True}
+    goal_fields = dict(title=label,objective=label,constraints=TEXT,group_route=TEXT,timeline_ids=strings,
+                       members={'type':'array','items':object_schema({'name':label,'route':TEXT},['name'])})
+    record = object_schema(dict(timeline_id=T,id=T,revision={'type':'integer','minimum':1}))
     entries=[
+        ('list_goal_needs','List team posts and referenced outputs across goals.',{},[],True),
+        ('list_work_goals','List goals and subgoals owned by this workspace.',{},[],True),
+        ('read_work_goal','Read a goal, inherited context, linked Timelines, needs, notification states and contributions from its goal tree.',
+         {'goal_id':T},['goal_id'],True),
+        ('create_work_goal','Create a shared objective or subgoal. Use a stable key. Members are attribution names with optional explicit personal notification outlets; group_route handles open requests.',
+         dict(goal_fields,key=T,parent_goal_id=T),['key','title','objective'],False),
+        ('update_work_goal','Update selected goal fields at its current revision. Member and Timeline lists replace the corresponding list.',
+         dict(goal_id=T,revision=N,change={**object_schema(goal_fields,[]),'minProperties':1}),['goal_id','revision','change'],False),
+        ('publish_goal_result','Publish an immutable contribution. Include a shared file/link, a pinned Timeline record, or cite earlier results by source_result_ids. No Run or need is required.',
+         dict(goal_id=T,key=T,author=label,title=label,summary=label,artifact=TEXT,record=record,timeline_id=T,
+              source_result_ids=strings,kind={'enum':['result','progress','decision']}),['goal_id','key','author','title','summary'],False),
+        ('list_timeline_outputs','List planned and committed output identities for this Timeline. Use the id and revision to attach a need.',
+         dict(timeline_id=T),['timeline_id'],True),
+        ('open_goal_need','Post a team request. Optionally set target to the exact Timeline output you are waiting for, including a planned output. A commit is an upstream report. Inspect it before deciding whether the requested condition holds. When opened from a task Timeline, pass its id as consumer_timeline_id.',
+         dict(goal_id=T,key=T,requester=label,text=label,target=record,consumer_timeline_id=T),['goal_id','key','requester','text'],False),
+        ('retry_goal_notice','Retry a failed reminder for the current action. Verify delivery first when status is unknown.',
+         dict(goal_id=T,notice_id=T),['goal_id','notice_id'],False),
         ('query_run_facts','Read compact facts for selected Runs. Omit group_by for individual rows; [] gives totals. Group and filter on this source’s fields, e.g. attempts by node/version/status, history by kind/event or observations by subject/status. Pagination applies to output rows after aggregation. Filters match exact scalar values. Times are seconds; missing values are unknown.',
          {'run_ids':{'type':'array','items':T},'source':{'enum':['runs','tasks','attempts','history','diagnostics','notifications','observations']},
           'filters':O,'group_by':{'type':'array','items':T},'order_by':T,'descending':{'type':'boolean'},'offset':N,'limit':{'type':'integer','minimum':1,'maximum':200}},['run_ids','source'],True),
@@ -32,7 +54,7 @@ def definitions():
          {'document':O,'request_id':T},['document','request_id'],False),
         ('list_timelines','List Timelines by recent business progress with a compact preview and Loop group counts. Groups use Loop identity across versions; unbound=true selects temporary work without an associated Run. Follow next_offset for further pages.',
          {'loop_id':T,'unbound':{'type':'boolean'},'limit':{'type':'integer','minimum':1,'maximum':100},'offset':N},[],True),
-        ('read_work_timeline','Read current intent, Loop-defined business state, saved results, related Run links and paged history. Set newest_first=true to read newest to oldest using the returned cursor as after. Execution state is available through read_run(view=snapshot). No handoff or original chat transcript is required.',
+        ('read_work_timeline','Read current intent, Loop-defined business state, saved results, upstream dependencies with progress and pinned report summaries, related Run links and paged history. Set newest_first=true to read newest to oldest using the returned cursor as after. Execution state is available through read_run(view=snapshot). No handoff or original chat transcript is required.',
          {'timeline_id':T,'after':N,'newest_first':{'type':'boolean'},'limit':{'type':'integer','minimum':1,'maximum':200}},['timeline_id'],True),
         ('read_work_result','Read an exact saved result through its Timeline, including imported results; no original Run or Loop is required. Omit revision for the latest saved version.',
          {'timeline_id':T,'id':T,'revision':{'type':'integer','minimum':1},'as_of':N},['timeline_id','id'],True),
@@ -55,7 +77,7 @@ def definitions():
          ['run_id','task_id','operation','reason'],False),
         ('resume_work_session','Explicitly retry a failed/unknown wake after confirming the previous process stopped. Does not acknowledge pending events.',
          dict(SESSION,confirmed_stopped={'const':True}),[*SESSION,'confirmed_stopped'],False),
-        ('wait_for','Persist a wait for named Run/Task/monitor/schedule sources and a deterministic condition. source={kind:run|task|monitor|schedule,id,task_id?,max_age?}; condition reads sources by alias using path/op/args. A run source follows its Timeline current Run across continuation; a task source observes that exact Task and its committed output versions. A schedule source reads the current platform host registry and exposes status, terminal, last_result and error. For a managed plan, use message to describe the trigger and what to do after waking. Keeps this exact session. Finish active Run turns and exit the Agent process so it can be resumed. Does not create a Loop.',
+        ('wait_for','Persist a wait for named Run/Task/monitor/schedule/need sources and a deterministic condition. source={kind:run|task|monitor|schedule|need,id,task_id?,max_age?}; condition reads sources by alias using path/op/args. A run source follows its Timeline current Run across continuation; a task source observes that exact Task and its committed output versions. A need source exposes ready when the report arrives, its report summary and exact target for read_work_result. Check the producer’s conclusion and artifact before proceeding. A schedule source reads the current platform host registry and exposes status, terminal, last_result and error. For a managed plan, use message to describe the trigger and what to do after waking. Keeps this exact session. Finish active Run turns and exit the Agent process so it can be resumed. Does not create a Loop.',
          dict(SESSION,timeline_id=T,key=T,sources=O,condition=O,message=TEXT),[*SESSION,'timeline_id','key','sources','condition'],False),
         ('read_wait','Read state, evidence or query error of a wait.',{'wait_id':T},['wait_id'],True),
         ('cancel_wait','Cancel your wait, without cancelling observed Runs or monitors.',dict(SESSION,wait_id=T),[*SESSION,'wait_id'],False),
@@ -81,6 +103,17 @@ def definitions():
 
 
 def call(store,name,a):
+    from loop_anything.runtime import work_goals
+    if name=='list_goal_needs':return work_goals.needs_board(store)
+    if name=='list_work_goals':return work_goals.goal_list(store)
+    if name=='read_work_goal':return work_goals.read_goal(store,a['goal_id'])
+    if name in ('create_work_goal','update_work_goal'):return work_goals.save_goal(store,a,name=='create_work_goal')
+    if name=='publish_goal_result':return work_goals.publish(store,a)
+    if name=='list_timeline_outputs':return work_goals.timeline_outputs(store,a['timeline_id'])
+    if name=='open_goal_need':return work_goals.open_need(store,a)
+    if name=='retry_goal_notice':
+        from loop_anything.runtime.goal_notices import retry
+        return retry(store,**a)
     if name=='read_execution_attempt':
         from loop_anything.runtime.run_facts import read_attempt
         return read_attempt(store,**a)

@@ -347,7 +347,7 @@ class Store:
         from loop_anything.runtime import timelines
         timelines.persist(db, run)
         from loop_anything.runtime import business_state
-        business_state.save_results(db,run)
+        business_state.save_results(db,run,self)
         business_state.save_arrangements(db,run)
         header = {k: v for k, v in run.items() if k not in self.PARTS and k not in ('loop_definition', 'implementations', 'timeline', 'business_state', 'records', 'arrangements')}
         header['settings'] = {k:v for k,v in run['settings'].items() if k not in ('objective','constraints')}

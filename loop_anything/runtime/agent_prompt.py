@@ -206,6 +206,11 @@ def task_context(store, run, execution, platform_url, scope_task):
     from loop_anything.interfaces.platform_tools import PlatformTools
     task = run['tasks'][execution['task_id']]
     context = task_material(store, run, execution)
+    from loop_anything.runtime.work_goals import for_timeline
+    with store.connection() as db:
+        goals = for_timeline(db, run['timeline_id'])
+    if goals:
+        context['goals'] = goals
     root = platform_skill_directory()
     context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=service(store).self_info(),
                    platform_client=str(root / 'scripts/call.py'))

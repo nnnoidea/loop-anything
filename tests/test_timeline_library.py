@@ -41,6 +41,13 @@ class TimelineLibraryTests(unittest.TestCase):
             self.assertEqual([t['id'] for t in loose['timelines']],[temp])
             self.assertIsNone(loose['timelines'][0]['loop_id'])
 
+    def test_duplicate_titles_are_detected_across_picker_pages(self):
+        for title in ('训练模型','评测','训练模型'):
+            self.tools.call('create_timeline',{'title':title})
+        for offset in range(3):
+            timeline, = self.tools.call('list_timelines',{'limit':1,'offset':offset})['timelines']
+            self.assertEqual(timeline['duplicate_title'],timeline['title']=='训练模型')
+
     def test_existing_timeline_moves_from_temporary_group_after_run_association(self):
         ident=self.tools.call('create_timeline',{'title':'Work','objective':'Keep goal'})['timeline']['id']
         before=self.tools.call('read_work_timeline',{'timeline_id':ident})['timeline']

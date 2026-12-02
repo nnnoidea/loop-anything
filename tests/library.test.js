@@ -11,7 +11,7 @@ vm.runInContext(fs.readFileSync('loop_anything/web/loop_graph.js','utf8'),contex
 vm.runInContext(fs.readFileSync('loop_anything/web/navigation.js','utf8'),context);
 function run(code){return vm.runInContext(code,context);}
 test('routes round-trip versions, tabs, draft and Run identities with escaped keys',()=>{
-  for(const route of [{type:'timelines'},{type:'timeline',id:'工作/一'},{type:'run-list'},{type:'monitors'},{type:'schedules'},{type:'communication',tab:'requests'},{type:'catalog'},{type:'loop',key:'版本@1/a <b>',tab:'prepare'},{type:'editor',id:'draft-1'},{type:'editor',id:'draft-1',node:'训练/一'},{type:'editor',id:'draft-1',node:'训练/一',implementation:'远端/a'},{type:'run',id:'run-1'}]){
+  for(const route of [{type:'needs'},{type:'needs',id:'项目/一'},{type:'goals',id:'项目/一',need:'need-A'},{type:'timelines'},{type:'timeline',id:'工作/一'},{type:'run-list'},{type:'monitors'},{type:'schedules'},{type:'communication',tab:'requests'},{type:'catalog'},{type:'loop',key:'版本@1/a <b>',tab:'prepare'},{type:'editor',id:'draft-1'},{type:'editor',id:'draft-1',node:'训练/一'},{type:'editor',id:'draft-1',node:'训练/一',implementation:'远端/a'},{type:'run',id:'run-1'}]){
     assert.deepEqual(JSON.parse(run(`JSON.stringify(parseRoute(routeHash(${JSON.stringify(route)})))`)),route);
   }
   assert.equal(run("parseRoute('#run-legacy').type"),'home');

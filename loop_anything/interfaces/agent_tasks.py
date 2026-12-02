@@ -656,11 +656,15 @@ class RunTools:
         if name == 'next_tasks':
             return task_list(run, self.runtime, owner)
         if name == 'read_timeline':
+            from loop_anything.runtime.work_goals import for_timeline, need_summaries
             from loop_anything.runtime.business_state import overview
             with self.store.connection() as db:
+                db.execute('BEGIN')
+                goals=for_timeline(db,run['timeline_id'])
+                dependencies=need_summaries(db,consumer_timeline_id=run['timeline_id'])
                 rows=db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence DESC LIMIT 51',(run['timeline_id'],)).fetchall()
             entries=[json.loads(row[0]) for row in reversed(rows[:50])]
-            return {'entries':entries,'entries_complete':len(rows)<=50,
+            return {'goals':goals,'dependencies':dependencies,'entries':entries,'entries_complete':len(rows)<=50,
                     'business_state':overview(run['business_state'],run['loop_definition'].get('state') or run.get('timeline',{}).get('state_definition')),
                     'timeline_id':run['timeline_id'],'timeline':run['timeline'],
                     'records':[{'id':rid,'type':versions[-1]['type'],'revision':versions[-1]['revision']} for rid,versions in run['records'].items() if versions],

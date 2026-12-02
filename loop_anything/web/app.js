@@ -125,6 +125,9 @@ function showPage() {
   $('workspace').hidden = page !== 'runs' || !run;
   $('runs-page').hidden=page!=='run-list';
   $('work-overview-page').hidden=page!=='overview';
+  $('goals-section').hidden=page!=='goals'&&page!=='needs';
+  $('goals-page').hidden=page!=='goals';
+  $('needs-page').hidden=page!=='needs';
   $('timelines-page').hidden=page!=='timelines';
   $('timeline-page').hidden=page!=='timeline';
   const inWork=['overview','timelines','timeline','run-list','runs','monitors','schedules'].includes(page);
@@ -147,6 +150,8 @@ async function refresh() {
   if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
   if(page==='timeline')safely(refreshObservations);
   if(page==='timelines')safely(()=>showWorkLibrary(true));
+  if(page==='goals')safely(()=>refreshGoals());
+  if(page==='needs')safely(()=>showNeedsBoard(activeRoute,true));
   if(page==='overview')refreshWorkOverview();
   if(page==='monitors')refreshMonitoring();
   if(page==='schedules')refreshSchedules();
