@@ -31,6 +31,16 @@ Organize instructions by responsibility and read on demand to reduce irrelevant 
 
 Read the relevant mechanism when implementing a design. activation=automatic means platform-managed; declared/configured requires author declarations or user configuration; operator requires an explicit operation.
 
+## work_goals
+
+- Activation: operator
+- Platform handles: Connects long-lived team objectives to separate task Timelines, immutable contributions, team posts and output availability.
+- Author provides: Link the concrete Timelines, publish an outcome or a pinned result, and post a need. For a known output select its Timeline, id and revision. Pass the downstream consumer_timeline_id. A waiting Agent can wake on answer.ready, review answer.report and read answer.target to judge whether it can proceed.
+- Configuration: `create_work_goal`, `read_work_goal`, `publish_goal_result`, `open_goal_need`, `wait_for`
+- Limits: A shared goal does not replace the active Run of a Timeline. A named chat outlet needs an explicit destination. Participant names identify contributions in the shared workspace.
+- Tools: list_goal_needs, list_work_goals, read_work_goal, create_work_goal, update_work_goal, publish_goal_result, list_timeline_outputs, open_goal_need, retry_goal_notice, wait_for
+- Reference: [references/work.md](work.md)
+
 ## timeline_business_state
 
 - Activation: configured
@@ -54,7 +64,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## work_waits
 
 - Activation: operator
-- Platform handles: Checks Run, Task, monitor and scheduled task conditions and resumes the exact native server session with evidence.
+- Platform handles: Checks Run, Task, collaboration need, monitor and scheduled task conditions and resumes the exact native server session with evidence.
 - Author provides: For 规划托管, register the current branch trigger with wait_for, explain the next action in message, finish scopes and exit. Use a script check for external signals. When no reliable trigger exists, agree any repeated Agent inspections with the user before scheduling. Acknowledge handled events.
 - Configuration: `wait_for`, `cancel_wait`, `acknowledge_wait`
 - Limits: Active or unknown processes are never resumed concurrently. Failed or unavailable sessions need explicit recovery.

@@ -213,6 +213,8 @@ class Communication:
                     # new Runs but cannot resume or resend the original work.
                     db.execute("UPDATE runs SET document=json_set(document,'$.identity_read_only',1,'$.source_workspace_id',?)", (config['instance_id'],))
                     db.execute("UPDATE communication_requests SET document=json_set(document,'$.identity_read_only',1)")
+                    db.execute("""UPDATE work_objects SET document=json_set(document,'$.status','superseded')
+                        WHERE kind='goal_notice' AND json_extract(document,'$.status')!='delivered'""")
                     db.execute("UPDATE communication_deliveries SET document=json_set(document,'$.identity_read_only',1)")
                     config['instance_id']=workspace_id()
                     config['machine_id']=self.machine_identity.read()['machine_id']

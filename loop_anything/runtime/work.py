@@ -280,6 +280,9 @@ def observe_in_db(store,db,source,retained=None,registry=None):
                 values[key]=json.loads(row[0])['value']
             return dict(retained['state'],**{field:values})
         source=dict(source,id=ident)
+    if kind=='need':
+        from loop_anything.runtime.work_goals import observe as observe_need
+        return observe_need(db,source['id'])
     if kind=='schedule':
         from loop_anything.runtime.local_tasks import TaskRegistry
         state=TaskRegistry(registry or schedule_directory(store)).show(source['id'])['runtime']
@@ -305,7 +308,7 @@ def observe_in_db(store,db,source,retained=None,registry=None):
         if task is None:raise Invalid('Unknown observed Task')
         return dict(status=task['status'],revision=task['revision'],
                     outputs={port:record['value'] for port,record in timelines.output_records(run,task).items()})
-    raise Invalid('Wait source must be run, task, monitor or schedule')
+    raise Invalid('Wait source must be run, task, monitor, schedule or need')
 
 
 def register_wait(store,a):
@@ -313,7 +316,7 @@ def register_wait(store,a):
     if not a['sources']:raise Invalid('Wait needs sources')
     validate_expression(a['condition'])
     for alias,source in a['sources'].items():
-        if not isinstance(source,dict) or set(source)-{'kind','id','task_id','max_age'} or source.get('kind') not in ('run','task','monitor','schedule') or not source.get('id'):
+        if not isinstance(source,dict) or set(source)-{'kind','id','task_id','max_age'} or source.get('kind') not in ('run','task','monitor','schedule','need') or not source.get('id'):
             raise Invalid('Invalid wait source')
         if 'max_age' in source and (type(source['max_age']) not in (int,float) or source['max_age']<=0 or not math.isfinite(source['max_age'])):raise Invalid('Invalid max_age')
     with transaction(store) as db:
@@ -326,6 +329,9 @@ def register_wait(store,a):
         if prior:
             if prior['fingerprint']!=fingerprint:raise Conflict('Wait key already used; cancel it before registering a new key')
             return prior
+        for source in a['sources'].values():
+            if source['kind']=='need' and not get(db,'need',source['id']).get('target'):
+                raise Invalid('只有关联产物的需求可以登记等待')
         value=dict(id=ident,session_id=session['id'],timeline_id=a['timeline_id'],sources=a['sources'],
                    condition=a['condition'],message=a.get('message',''),fingerprint=fingerprint,
                    state='waiting',created_at=time.time(),next_at=0,error=None)
@@ -384,6 +390,8 @@ class WorkRuntime:
     def __init__(self,engine):
         self.engine=engine;self.store=engine.store
         with transaction(self.store) as db:
+            from loop_anything.runtime import goal_notices
+            goal_notices.recover(db)
             observations.recover(db,self.store)
             for kind in ('monitor','session'):
                 for value in rows(db,kind):
@@ -409,6 +417,8 @@ class WorkRuntime:
             if item['state']=='waiting' and (item.get('cursor')!=high or
                     (item.get('next_at') is not None and item['next_at']<=time.time())):
                 poll_wait(self.store,item['id'],changes_only=True)
+        from loop_anything.runtime import goal_notices
+        goal_notices.dispatch(self.engine)
         observations.release_receipts(self.engine)
         for job in observations.collect(self.store):
             self.engine.futures.add(self.engine.pool.submit(observations.execute,self.engine,job))
@@ -457,34 +467,36 @@ class WorkRuntime:
             from loop_anything.runtime.native_sessions import active_native
             native=session['native_session']
             if native and active_native(db,native['provider'],native['id'],self.store):return
+            queued=session['state']=='queued'
             call=uid('wake')
             session.update(state='running',wake=call)
             put(db,'session',session)
-        self.engine.futures.add(self.engine.pool.submit(self.resume,session,waits))
+        self.engine.futures.add(self.engine.pool.submit(self.resume,session,waits,queued))
 
-    def resume(self,session,waits):
+    def resume(self,session,waits,queued=False):
         from loop_anything.runtime.native_sessions import resume_config
         from loop_anything.runtime.process_session import ProcessSession
         from loop_anything.runtime.host_runtime import run_command,CommandNotStopped
         from loop_anything.paths import platform_skill_directory
         ident=session['id'];call=session['wake']
         assignment=session.get('assignment')
-        with self.store.connection() as db:
+        with transaction(self.store) as db:
+            current = get(db, 'session', ident)
+            if current.get('wake') != call:
+                return
             current_waits=[v for v in rows(db,'wait') if v['session_id']==ident]
             ready_ids={w['id'] for w in waits}
             waits=[w for w in current_waits if w['id'] in ready_ids and w['state']=='ready']
+            if not waits and not (assignment and queued):
+                current.update(state='idle',wake=None)
+                put(db,'session',current)
+                return
             pending_waits=[w for w in current_waits if w['state']=='waiting' or
                            (w['state']=='ready' and w['id'] not in ready_ids)]
             saved_steps = []
             if assignment and assignment['kind'] == 'plan' and (session.get('native_session') or session.get('reply') or waits):
                 from loop_anything.runtime.web_assignments import plan_progress
                 _, saved_steps, _ = plan_progress(db, assignment['timeline_id'])
-        if not waits and not assignment:
-            with transaction(self.store) as db:
-                current=get(db,'session',ident)
-                if current.get('wake')==call:
-                    current.update(state='idle',wake=None);put(db,'session',current)
-            return
         def changed(doc):
             with transaction(self.store) as db:
                 current=get(db,'session',ident)

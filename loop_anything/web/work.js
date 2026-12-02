@@ -33,6 +33,10 @@ function workOverviewHTML(runs,schedules){
         <header><h2>需要处理</h2></header>
         ${runs.attention.length?`<ul class="overview-run-list">${runs.attention.map(row=>overviewRun(row,true)).join('')}</ul>`:'<p class="muted">当前没有待处理的节点。</p>'}
       </section>
+      <section class="overview-panel">
+        <header><h2>团队需求</h2>${navLink({type:'needs'},'需求看板 →')}</header>
+        ${runs.goal_needs?.length?`<ul class="overview-run-list">${runs.goal_needs.map(n=>`<li><div>${navLink({type:'goals',id:n.goal_id,need:n.id},n.text)}<small>${esc(n.goal_title)} · ${esc(needStatus(n))} · ${esc(n.requester)}</small></div></li>`).join('')}</ul>`:'<p class="muted">还没有团队需求。</p>'}
+      </section>
       <section class="overview-panel overview-schedules">
         <header><h2>定时任务</h2>${navLink({type:'schedules'},'查看任务 →')}</header>
         ${schedules?.length?`<ul>${schedules.slice(0,3).map(overviewSchedule).join('')}</ul>`:
@@ -297,6 +301,24 @@ function observationHTML(data,featured){
 function workEntryHTML(e,id,data){
   return `<article class="work-entry"><div class="work-entry-meta"><strong>${esc(workEntryLabels[e.kind]||e.kind)}</strong><time>${esc(runDate(e.at))}</time></div><p>${esc(e.text)}</p>${evidenceHTML(e.refs,id,data,e.source_timeline_id)}</article>`;
 }
+function taskDependenciesHTML(data){
+  const needs=data.dependencies||[],goals=data.goals||[];
+  if(!needs.length&&!goals.length)return '';
+  return `<section class="work-history"><header class="dependency-heading"><h3>上游依赖</h3>
+    <button type="button" data-task-dependency="${esc(data.timeline.id)}" data-goal-id="${esc(goals.length===1?goals[0].id:'')}">关联上游产物</button></header>
+    ${needs.length?needs.map(n=>{
+      const ref=n.target,up=n.upstream;
+      const task=up.task;
+      return `<article class="goal-row"><strong>${esc(n.text)}</strong>
+        <p>${esc(needStatus(n))} · ${navLink({type:'timeline',id:ref.timeline_id},up.title)} · ${esc(ref.id)} · v${esc(ref.revision)}</p>
+        ${up.run_status?`<small>上游当前 Run · ${navLink({type:'run',id:up.run_id},labels[up.run_status]||up.run_status)}
+          ${task?' · 产出任务 '+navLink({type:'run',id:up.run_id,task:task.id},labels[task.status]||task.status):''}</small>`:''}
+        ${task?.error?`<p>${esc(task.error)}</p>`:''}
+        ${up.progress?`<p>${up.progress.scope==='task'?'产出任务进度':'上游 Timeline 动态'} · ${esc(up.progress.text)}
+          <small>${esc(runDate(up.progress.at))} ${esc(up.progress.author||'')} ${up.progress.goal_id?navLink({type:'goals',id:up.progress.goal_id},'来源目标'):''}</small></p>`:''}
+        ${needReportHTML(n)}</article>`;
+    }).join(''):'<p class="muted">还没有关联上游产物。</p>'}</section>`;
+}
 function timelineSections(data,id){
   const active=data.runs.find(r=>r.id===data.timeline.active_run_id);
   const titles=new Set(),duplicates=new Set();
@@ -316,11 +338,13 @@ function timelineSections(data,id){
     .sort((a,b)=>b.at-a.at).filter(e=>e.at!==p?.at || e.kind!==p?.kind).slice(0,4);
   return {
     'work-intent':`<div class="timeline-intent progress-intent"><p>${esc(data.timeline.objective||'尚未记录目标')}</p>${data.timeline.constraints?`<details><summary>工作限制</summary><p>${esc(data.timeline.constraints)}</p></details>`:''}</div>`,
+    'work-goals':(data.goals||[]).map(g=>navLink({type:'goals',id:g.id},'协作目标 · '+g.title)).join(' · '),
     'work-run-relation':active?`<div class="run-relation"><strong>${timelineRunLabel(active.status)}</strong>${runLink(active)}</div>`:
       `<p class="empty-relation">${others.length?'暂无当前 Run':'本平台暂无关联 Run'}</p>`,
     'work-focus':featured?'':`<section class="progress-focus"><div class="focus-label">${esc(p?workEntryLabels[p.kind]:'当前进展')}${p?.at?`<time>${esc(runDate(p.at))}</time>`:''}</div>
       <h3>${esc(p?.text||'尚未提交业务进展')}</h3>${evidenceHTML(p?.refs,id,data,p?.source_timeline_id)}${p?.evidence?.length?`<details class="focus-evidence"><summary>判断依据 · ${p.evidence.length}</summary>${evidenceHTML(p.evidence,id,data)}</details>`:''}${sourceTaskLink(data,p?.run_id,p?.task_id)}
       </section>`,
+    'work-dependencies':taskDependenciesHTML(data),
     'timeline-observations':observationHTML(data.observations,featured),
     'work-trail':trail.length?`<section class="work-history progress-trail"><h3>近期工作脉络</h3>${trail.map(e=>workEntryHTML(e,id,data)).join('')}</section>`:'',
     'work-state':businessStateCards(data.business_state,id,data),

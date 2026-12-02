@@ -65,7 +65,8 @@ def workbench_runs(store):
         attention=[dict(r) for r in db.execute(header+active+
             " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 4")]
         recent=[dict(r) for r in db.execute(RUN_HEADER+finished+" ORDER BY last_activity_at DESC,id LIMIT 4")]
-        return dict(active=current,active_total=total,attention=attention,recent=recent)
+        from loop_anything.runtime.work_goals import need_summaries
+        return dict(active=current,active_total=total,attention=attention,recent=recent,goal_needs=need_summaries(db,limit=5))
 
 
 def overview(store, offset=0, limit=20, run_group='', charts_only=False, include_charts=True, dashboard_only=False):

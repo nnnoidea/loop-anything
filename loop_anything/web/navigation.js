@@ -7,6 +7,8 @@ function routeHash(route){
   if(route.type==='settings')return '#settings/'+(route.tab||'general');
   if(route.type==='communication')return '#communication/'+(route.tab||'agents');
   if(route.type==='overview'||route.type==='home')return '#work/overview';
+  if(route.type==='needs')return routeHash({type:'goals',id:route.id})+'/needs';
+  if(route.type==='goals')return '#work/goals'+[route.id,route.need].filter(Boolean).map(v=>'/'+encodeURIComponent(v)).join('');
   if(route.type==='timelines')return '#work/timelines';
   if(route.type==='timeline')return '#work/timelines/'+encodeURIComponent(route.id);
   if(route.type==='run-list')return '#work/runs'+(route.loopId?'/'+encodeURIComponent(route.loopId):'');
@@ -26,6 +28,11 @@ function parseRoute(hash){
   if(parts[0]==='settings')return {type:'settings',tab:Object.hasOwn(settingsLabels,parts[1])?parts[1]:'general'};
   if(parts[0]==='communication')return {type:'communication',tab:['agents','requests'].includes(parts[1])?parts[1]:'agents'};
   if(parts[0]==='work'){
+    if(parts[1]==='goals'){
+      if(parts[2]==='needs')return {type:'needs'};
+      if(parts[3]==='needs')return {type:'needs',id:decodeURIComponent(parts[2])};
+      return {type:'goals',id:decodeURIComponent(parts[2]||''),need:decodeURIComponent(parts[3]||'')};
+    }
     if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2])};
     if(parts[1]==='runs'&&parts[2])return {type:'run-list',loopId:decodeURIComponent(parts[2])};
     if(parts[1]==='monitors'&&parts[2]==='finished')return {type:'monitors',group:'finished'};
@@ -107,6 +114,8 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
     if(route.type==='settings'){page='settings';await renderSettings(route.tab||'general');}
     else if(route.type==='communication'){page='communication';await renderCommunication();}
     else if(route.type==='overview'||route.type==='home'){page='overview';refreshWorkOverview(true);}
+    else if(route.type==='needs'){page='needs';await showNeedsBoard(route);}
+    else if(route.type==='goals'){page='goals';await showGoals(route);}
     else if(route.type==='timelines'){page='timelines';await showWorkLibrary();}
     else if(route.type==='timeline'){page='timeline';await showWorkTimeline(route.id);}
     else if(route.type==='plans'||route.type==='rsi'){page=route.type;await refreshAssignments(true);}
@@ -158,12 +167,28 @@ function updateNavigationUI(){
   $('settings-nav').classList.toggle('active',page==='settings');
   $('resources-nav').classList.toggle('active',page==='resources');
   $('communication-nav').classList.toggle('active',page==='communication');
+  const inGoals=page==='goals'||page==='needs';
+  $('goals-nav').classList.toggle('active',inGoals);
+  if(inGoals){
+    for(const link of document.querySelectorAll('[data-goal-tab]')){
+      const type=link.dataset.goalTab;
+      link.href=routeHash({type,id:activeRoute.id});
+      link.classList.toggle('active',type===page);
+      if(type===page)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+    }
+  }
   const workPage=['overview','timelines','timeline','run-list','runs','monitors','schedules'].includes(page);
   const crumbs=workPage?[navLink({type:'overview'},'工作台')]:page==='settings'?['设置']:page==='communication'?['Agent 通信']:page==='resources'?(activeRoute.id?[navLink({type:'resources'},'共享资源'),esc($('shared-resource-title')?.textContent||activeRoute.id)]:['共享资源']):[navLink({type:'catalog'},'Loop 库')];
   if(page==='plans')crumbs.splice(0,crumbs.length,'规划托管');
   else if(page==='rsi')crumbs.splice(0,crumbs.length,navLink({type:'catalog'},'Loop'),'RSI for loop');
   else if(page==='settings')crumbs.push(settingsLabels[activeRoute.tab||'general']);
   else if(page==='communication'){crumbs.push({agents:'Agent',requests:'协作请求'}[activeRoute.tab||'agents']);}
+  else if(page==='needs'){
+    crumbs.splice(0,crumbs.length,navLink({type:'goals'},'协作目标'));
+    if(activeRoute.id)crumbs.push(navLink({type:'goals',id:activeRoute.id},$('board-goal').selectedOptions[0]?.text||activeRoute.id));
+    crumbs.push('需求看板');
+  }
+  else if(page==='goals'){crumbs.splice(0,crumbs.length,activeRoute.id?navLink({type:'goals'},'协作目标'):'协作目标');if(activeRoute.id)crumbs.push(esc($('goals-title').textContent));}
   else if(page==='timelines'){crumbs.push('Timeline');}
   else if(page==='overview'){crumbs.push('总览');}
   else if(page==='timeline'){crumbs.push(navLink({type:'timelines'},'Timeline'));crumbs.push(esc($('timeline-title').textContent));}

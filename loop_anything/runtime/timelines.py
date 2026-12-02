@@ -120,6 +120,24 @@ def progress_preview(db, source, ref, definition):
     return dict(kind='result',text=str(row[2]) if row[2] is not None else '节点已提交结果',run_id=row[3],task_id=row[4],refs=[dict(record=row[0],revision=row[1])])
 
 
+def latest_progress(db, ident, definition=None):
+    last=db.execute("WITH targets(id) AS (VALUES (?)) SELECT * FROM ("+_PROGRESS+") ORDER BY "+_PROGRESS_ORDER+" LIMIT 1",(ident,)).fetchone()
+    progress=progress_preview(db,last['source'],last['ref'],definition) if last else None
+    if progress:progress['at']=last['at']
+    return progress
+
+
+def mark_duplicate_titles(db, items):
+    titles = {item['title'] for item in items if item.get('title')}
+    if not titles:
+        return
+    duplicates = {row[0] for row in db.execute("""SELECT json_extract(document,'$.title') AS title
+        FROM work_timelines WHERE json_extract(document,'$.title') IN (SELECT value FROM json_each(?))
+        GROUP BY title HAVING count(*)>1""", (json.dumps(sorted(titles)),))}
+    for item in items:
+        item['duplicate_title'] = item.get('title') in duplicates
+
+
 def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
     """Classify by the current method, retaining its label after the Run is deleted."""
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
@@ -162,6 +180,7 @@ def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
                 preview.pop('evidence',None)
                 preview['text']=preview['text'][:300]
             items.append(dict(json.loads(row['document']),loop_id=row['loop_id'],loop_name=row['loop_name'],progress=preview))
+        mark_duplicate_titles(db,items)
         return dict(timelines=items,groups=groups,total=total,offset=offset,limit=limit,
                     next_offset=offset+len(items) if offset+len(items)<total else None)
 
@@ -190,14 +209,14 @@ def read(store, ident, after=0, limit=100, newest_first=False):
         from loop_anything.runtime import business_state
         current=db.execute("SELECT l.document FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key') WHERE r.id=?",(value.get('active_run_id'),)).fetchone()
         definition=(json.loads(current[0]).get('state') if current else None) or value.get('state_definition')
-        last=db.execute("WITH targets(id) AS (VALUES (?)) SELECT * FROM ("+_PROGRESS+") ORDER BY "+_PROGRESS_ORDER+" LIMIT 1",(ident,)).fetchone()
-        progress=progress_preview(db,last['source'],last['ref'],definition) if last else None
-        if progress:progress['at']=last['at']
+        progress=latest_progress(db,ident,definition)
         result_rows=db.execute("""SELECT id,revision,json_extract(document,'$.type') AS type,
                 json_extract(document,'$.summary') AS summary,json_extract(document,'$.source_run_id') AS source_run_id,json_extract(document,'$.tasks') AS task_id,json_extract(document,'$.at') AS at
                 FROM work_results WHERE timeline_id=? ORDER BY rowid DESC LIMIT 51""",(ident,)).fetchall()
         from loop_anything.runtime.observations import overview as view_overview
-        return dict(timeline=value,progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
+        from loop_anything.runtime.work_goals import for_timeline, need_summaries
+        goals = for_timeline(db, ident)
+        return dict(timeline=value,goals=goals,dependencies=need_summaries(db,consumer_timeline_id=ident),progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
                     results={'records':[dict(r) for r in result_rows[:50]],
                              'complete':len(result_rows)<=50},
                     cursor=entries[-1]['sequence'] if entries else after,has_more=len(rows)>limit)
