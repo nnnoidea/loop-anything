@@ -9,6 +9,7 @@ from loop_anything.interfaces.run_results import display_results
 from loop_anything.runtime import node_details
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.timeline_plan import task_dependencies
+from loop_anything.runtime.timeline_runtime import declared_readings
 from loop_anything.runtime.timelines import public_status
 
 
@@ -200,6 +201,9 @@ def attempt_summary(attempt, node, records, allow_approval=False, include_conten
     result['implementation'] = pick(implementation, 'kind', 'terminal', 'event', 'agent_model')
     readings, content = display_results(node, records, attempt.get('outputs'))
     result['output_readout'] = readings
+    inputs = list(declared_readings(node, 'inputs', attempt.get('inputs', {})))
+    if inputs:
+        result['input_readout'] = inputs
     if content:
         result['has_result_content'] = True
         if include_content:

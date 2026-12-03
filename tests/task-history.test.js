@@ -129,3 +129,8 @@ test('rows keep recorded parallel inputs and outputs beside each other',()=>{
     ['a','b'],['decision'],['c','d'],['review'],['unrelated'],
   ]);
 });
+
+test('declared input context leaves ordinary progress available',()=>{
+  const progress={phase:'采样',metrics:{samples:0}};
+  assert.deepEqual(history.readings([{label:'研究问题',path:'inputs.question'}],progress),history.readings([],progress));
+});

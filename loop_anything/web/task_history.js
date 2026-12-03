@@ -201,9 +201,11 @@
   }
   function readings(fields, progress={}, outputs={}) {
     const scalar=v=>Number.isFinite(v)||typeof v==='boolean'||(typeof v==='string'&&v.trim().length>0);
-    if(Array.isArray(fields) && fields.length){
+    // Input context has its own line on the task card; progress keeps its normal fallback.
+    const reportFields=Array.isArray(fields)?fields.filter(f=>!String(f?.path).startsWith('inputs.')):[];
+    if(reportFields.length){
       const sources={progress,outputs};
-      return fields.flatMap(field=>{
+      return reportFields.flatMap(field=>{
         if(typeof field?.path!=='string'||!field.label)return [];
         const {path,label,unit}=field;
         const value=path.split('.').reduce((obj,key)=>obj && typeof obj==='object' && Object.hasOwn(obj,key)?obj[key]:undefined,sources);

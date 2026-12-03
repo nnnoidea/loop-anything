@@ -107,27 +107,27 @@ def agent_exited(run, runtime, error=None, scope_task=None):
                   detail={'failures': counter['agent_failures'], 'error': str(error)})
 
 
-def result_readings(node, outputs):
-    """Select the scalar fields declared for these outputs, in display order."""
+def declared_readings(node, source, values):
+    """Select the declared scalar fields from one execution snapshot."""
     fields = node.get('readout')
     for field in fields if isinstance(fields,list) else []:
         if not isinstance(field,dict) or not isinstance(field.get('path'),str) or not field.get('label'):
             continue
-        source = field['path'].split('.')
-        if len(source)<2 or source[0]!='outputs':
+        parts = field['path'].split('.')
+        if len(parts)<2 or parts[0]!=source:
             continue
         try:
-            fact = path(outputs,source[1:])
+            fact = path(values,parts[1:])
         except (TypeError,ValueError,KeyError,IndexError):
             continue
         if isinstance(fact,(str,int,float,bool)) and str(fact).strip():
-            yield {'label': field['label'], 'value': fact, 'unit': field.get('unit'), 'source': 'outputs'}
+            yield {'label': field['label'], 'value': fact, 'unit': field.get('unit'), 'source': source}
 
 
 def result_summary(node, port, value):
     """Keep the author's selected result facts readable after the source Run is gone."""
     return ' · '.join(' '.join(str(v) for v in (r['label'],r['value'],r['unit']) if v is not None and v!='')
-                      for r in result_readings(node, {port:value}))
+                      for r in declared_readings(node, 'outputs', {port:value}))
 
 
 class TimelineRuntime:

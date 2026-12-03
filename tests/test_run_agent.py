@@ -593,6 +593,9 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         def selection(path):
             return {'path': path}
 
+        self.bp['nodes']['wait']['readout'] = [
+            {'label':'样本','path':'inputs.sample.count','unit':'条'},
+            {'label':'缺失','path':'inputs.absent'}, {'label':'对象','path':'inputs.sample'}]
         self.bp['nodes']['wait']['details'] = [{'title': '质检摘要', 'fields': [
             {'label': '样本', 'sources': [selection('inputs.missing'), selection('inputs.sample.count')], 'unit': '条'},
             {'label': '总容量', 'sources': [{'op': 'multiply', 'args': [selection('parameters.workers'), 2]}]},
@@ -615,6 +618,10 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
                 run['history'][-1]['at'] = stamp
 
         base = read_workspace(self.store, self.engine.timeline_runtime, self.id, {})
+        quality = next(e for e in base['executions'] if e['task_id']=='quality')
+        self.assertEqual(quality['input_readout'],[{'label':'样本','value':360000,'source':'inputs','unit':'条'}])
+        self.assertNotIn('inputs',quality)
+        self.assertNotIn('/private/data',json.dumps(base))
         self.assertTrue(base['tasks']['quality']['has_node_details'])
         self.assertNotIn('node_details', base['tasks']['quality'])
         detail = read_workspace(self.store, self.engine.timeline_runtime, self.id, {'task': 'quality'})

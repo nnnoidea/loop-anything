@@ -2,7 +2,7 @@
 
 import sys
 
-from loop_anything.runtime.timeline_runtime import result_readings
+from loop_anything.runtime.timeline_runtime import declared_readings
 
 
 TEXT_FIELDS = {'summary': '摘要', 'assessment': '评估', 'verdict': '结论', 'next_step': '下一步'}
@@ -66,7 +66,7 @@ def display_fields(value, schema, port, label, path=()):
 
 def display_results(node, output_schemas, outputs):
     outputs = outputs or {}
-    readings = {field['label']: field for field in result_readings(node, outputs)}
+    readings = {field['label']: field for field in declared_readings(node, 'outputs', outputs)}
     content = []
     declared_text = {field['value'].strip() for field in readings.values() if isinstance(field['value'], str)}
     for port, output in node.get('outputs', {}).items():
