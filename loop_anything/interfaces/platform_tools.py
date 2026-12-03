@@ -21,7 +21,7 @@ OBJ = {'type': 'object'}
 BOOL = {'type': 'boolean'}
 STRINGS = {'type': 'array', 'items': TEXT}
 READOUT = {'type': 'array', 'items': object_schema({'path': TEXT, 'label': TEXT, 'unit': TEXT}, ['path', 'label']),
-           'description': 'Ordered facts to show for this execution. Use progress.phase, progress.progress, progress.metrics.<key> or outputs.<port>[.<field>]. Label in user terms; unit optional.'}
+           'description': 'Ordered facts to show for this execution. Use inputs.<port>[.<field>] for task-card context, progress.phase, progress.progress, progress.metrics.<key> or outputs.<port>[.<field>]. Label in user terms; unit optional.'}
 PORTS = {'type': 'array', 'items': object_schema({'name': TEXT, 'type': TEXT, 'schema': OBJ}, ['name'])}
 REPORT = object_schema({'event': TEXT, 'report_id': TEXT, 'envelope': OBJ, 'detail': OBJ,
                         'external_id': TEXT, 'poll_after': {'type':'number'}}, ['event'])
