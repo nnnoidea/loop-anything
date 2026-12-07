@@ -32,8 +32,8 @@ def enqueue(db, store, goal, need, recipient, title, note=''):
 
 
 def recover(db):
-    db.execute("""UPDATE work_objects SET document=json_set(document,'$.status','unknown','$.error',
-        '发送时服务中断，请核实送达情况后重试') WHERE kind='goal_notice' AND json_extract(document,'$.status')='sending'""")
+    db.execute("""UPDATE work_objects SET document=json_set(document,'$.status','failed','$.error',
+        '发送时服务中断，可重试') WHERE kind='goal_notice' AND json_extract(document,'$.status')='sending'""")
 
 
 def retry(store, goal_id, notice_id):
@@ -41,9 +41,6 @@ def retry(store, goal_id, notice_id):
         row = work.get(db, 'goal_notice', notice_id)
         if row['goal_id'] != goal_id or row['status'] not in ('failed','unknown'):
             raise Conflict('这条提醒无法重试')
-        need = work.get(db, 'need', row['need_id'])
-        if need['revision'] != row['revision']:
-            raise Conflict('需求已有新进展')
         if not row['config']:
             row['config'] = store.notification_channels()['channels'].get(row['route'])
         row.update(status='pending', error='')
@@ -62,11 +59,9 @@ def dispatch(engine):
             row = work.get(db, 'goal_notice', ident)
             if row['status'] != 'pending':
                 continue
-            need = work.get(db, 'need', row['need_id'])
-            row['status'] = 'sending' if need['revision'] == row['revision'] else 'superseded'
+            row['status'] = 'sending'
             work.put(db, 'goal_notice', row)
-        if row['status'] == 'sending':
-            engine.futures.add(engine.pool.submit(deliver, engine, row))
+        engine.futures.add(engine.pool.submit(deliver, engine, row))
 
 
 def deliver(engine, row):
@@ -84,9 +79,7 @@ def deliver(engine, row):
                        outlet={k:sender[k] for k in ('channel','identity','destination') if k in sender})
         row['receipt'] = deliver_command(sender, payload, run_command)
         row.update(status='delivered', error='')
-    except (NotificationConfigurationError, NotificationNotSent) as exc:
-        row.update(status='failed', error=str(exc))
     except Exception as exc:
-        row.update(status='unknown', error=str(exc))
+        row.update(status='failed', error=str(exc))
     with work.transaction(engine.store) as db:
         work.put(db, 'goal_notice', row)

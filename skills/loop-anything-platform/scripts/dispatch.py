@@ -149,8 +149,9 @@ class Client:
         if 'agent_name' in args and (not isinstance(args['agent_name'],str) or not args['agent_name'].strip()):raise ValueError('Agent name must be nonempty text')
         ident=args.get('request_id') or 'request-'+uuid.uuid4().hex[:12];self.valid_id(ident)
         saved=self.directory/'requests'/(ident+'.json')
+        retrying=saved.exists()
         # Retrying the same ID reuses the exact envelope, even after an uncertain publish.
-        if saved.exists():
+        if retrying:
             team=self.request_team(ident,args.get('group_id'))
             packet=self.request_record(ident)
             original=packet['payload']
@@ -181,14 +182,13 @@ class Client:
             prepare_dispatch(row,target['instance_id'],target['id'])
             packet=envelope(row);atomic_json(saved,{'packet':packet,'team':team})
         media=connect(team)
-        cache=self.directory/'results'/(ident+'.json')
-        if cache.exists():return {'request':self.read(ident),'published':True}
-        try:
-            result=media.get('results/'+ident+'.json')
-            if result.get('origin')==packet['sender'] and result.get('assignment_id')==packet['assignment_id']:
-                return {'request':self.read(ident),'published':True}
-        except FileNotFoundError:pass
-        media.put('messages/'+packet['target']+'/'+packet['id']+'.json',packet,immutable=True)
+        if retrying:
+            try:
+                result=media.get('results/'+ident+'.json')
+                if result.get('origin')==packet['sender'] and result.get('assignment_id')==packet['assignment_id']:
+                    return {'request':self.read(ident),'published':True}
+            except FileNotFoundError:pass
+        media.put('messages/'+packet['target']+'/'+packet['id']+'.json',packet,immutable=True,fresh=not retrying)
         return {'request':self.read(ident),'published':True}
     def control(self, args):
         ident=args['request_id'];self.valid_id(ident)
@@ -235,7 +235,7 @@ def main():
                 from platform_transport import fetch
                 result=fetch(url,data)
             else:
-                req=Request(url,data,{'Content-Type':'application/json','X-Loop-Anything':'workspace'})
+                req=Request(url,data,{'Content-Type':'application/json'})
                 with urlopen(req,timeout=30) as response:result=json.load(response)
             if result.get('ok') is False or result.get('pending'):raise ValueError(json.dumps(result,ensure_ascii=False))
             return result

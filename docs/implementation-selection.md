@@ -18,11 +18,11 @@
 }
 ```
 
-`default` 可省略或为 null，不擅自挑第一个候选。原先单个 `{kind, command, ...}` 是一个名为 `default` 的默认候选的简写，现有 Loop 和历史运行继续可用。
+`default` 可省略或为 null，不擅自挑第一个候选；单候选同样使用 `options` / `default` 结构，不接受裸 `{kind, command, ...}` 简写。
 
-作者调用 `set_implementation`，提供 draft_id、revision、node_id、implementation_id 和具体配置。`default:true` 设为 Loop 默认；`default:false` 清除该候选的默认地位；省略不改变默认。已存在的候选可只传 ID 和 default 来调整选择，不必重写命令。`unbind:true` 删除指定候选，并在必要时清除默认。未传 implementation_id 时使用简写候选 `default`，维持原调用方式。删除候选是编辑草稿，不修改已安装版本或在途 Run。
+作者调用 `set_implementation`，提供 draft_id、revision、node_id、implementation_id 和具体配置。`default:true` 设为 Loop 默认；`default:false` 清除该候选的默认地位；省略不改变默认。已存在的候选可只传 ID 和 default 来调整选择，不必重写命令。`unbind:true` 删除指定候选，并在必要时清除默认。删除候选是编辑草稿，不修改已安装版本或在途 Run。
 
-所有候选沿用节点的输入输出契约。`$notifications` 保留现有独立发送命令配置，本次不扩展通知插件。
+所有候选沿用节点的输入输出契约。通知出口在平台的命名出口（`read_notification_channels` / `set_notification_channels`）中统一配置，不在 Loop 的 `implementations` 内声明 `$notifications`。
 
 ## 使用时选择
 
@@ -34,7 +34,7 @@
 - 修改未派发任务或重试失败任务时，`change_task` 可提供 `implementation`。空字符串恢复继承 Run 默认。重试前仍需确认上一次执行的副作用。
 - `read_task` 返回候选配置和当前实际选择。已分派执行保留实际输入和实现；修改默认候选影响后续任务。
 
-Loop 库展示候选和默认值，启动表单可直接选择；Timeline 设置可调整 Run 默认。任务级选择通过上述结构化工具操作。
+Loop 详情页只读展示全部候选和默认值；启动与运行中的候选切换通过上述结构化工具或接收方运行配置文件（`read_loop_config` / `set_loop_config`）完成。
 
 ## 执行与检查
 
@@ -48,6 +48,6 @@ smoke 仍逐项报告所有候选的路径、命令及资源问题，不自动�
 
 ## 群组 Agent 执行
 
-Agent 候选可声明 `dispatch: {"location":"group","agent_id":"实际成员标识"}`；也可用 capability 允许符合能力的成员申请承接。命令、cwd 和 CLI 登录配置由执行机器的具名 Agent 提供。Run 使用本机配置的群组绑定；未声明 dispatch 的节点保持原本机执行。
+Agent 候选可声明 `dispatch: {"location":"group","agent_id":"实际成员标识"}`（或指定唯一匹配的 `instance_id` / `capability` 由成员目录定向解析，不使用广播或抢单协议）。命令、cwd 和 CLI 登录配置由执行机器的具名 Agent 提供。Run 使用本机配置的群组绑定；未声明 dispatch 的节点保持原本机执行。
 
 远端仍承担同一个业务 Task，结果通过来源平台原有校验写回；它不会复制、调度整个 Run。临时外援另用 request_assistance，不要求添加节点。详见[通信说明](../skills/loop-anything-platform/references/communication.md)。

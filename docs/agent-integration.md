@@ -1,10 +1,10 @@
 # 用户 Agent 启动与命令接入
 
-安装平台、安装 Skill 和连接检查见 [README 安装说明](../README.md#安装平台)。通过 `set_implementation` 直接绑定用户提供的 Agent 命令。团队共享部署、NAS/HTTP 客户端（含本机接单执行）见[团队运行说明](../skills/loop-anything-platform/references/team-runtime.md)，无需每个终端再建服务数据库。
+安装平台、安装 Skill 和连接检查见[安装与升级说明](installation.md)。通过 `set_implementation` 直接绑定用户提供的 Agent 命令。团队共享部署、NAS/HTTP 客户端（含本机接单执行）见[团队运行说明](../skills/loop-anything-platform/references/team-runtime.md)，无需每个终端再建服务数据库。
 
 ## 用当前 Agent 启动 Run
 
-在平台所在机器上，由实际执行启动的 Agent 使用平台工具。先用 `list_loops` 和 `read_loop` 确认安装的 Loop key、作者说明和所需输入。网页的「复制启动要求」可把所选 Loop 交给这个 Agent。
+由用户的交互 Agent 使用平台工具启动或接续 Run。先用 `list_loops` 和 `read_loop` 确认已安装的 Loop key、作者说明和所需输入；也可为常用业务 Loop 导出极薄启动器 Skill（`loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`），使日常业务提问直接命中对应 Loop。
 
 1. 调用 `start_run`，提供 `request_id`、Loop 的 `key`、`title` 以及目标或已有 `timeline_id`。返回 Run 和 Timeline 的标识。当前对话需要条件唤醒时，用 `register_work_session` 和 `wait_for` 登记。
 2. 用 `read_run(view="snapshot")` 查询执行，用 `read_timeline` 了解业务进度。通过 `submit_run_request` 执行明确的运行控制。需要编排时可调用 `acquire_run` 取得临时操作身份，完成后调用 `finish`。
@@ -22,7 +22,7 @@
 
 ## 网页与 Agent 的分工
 
-网页只读展示 Loop、规则、包文件和运行事实，可复制启动要求，并提交暂停、恢复、重试或询问回复等运行请求。Loop 构建与修改使用外部 Agent 或源文件。独立网页聊天、网页命令配置和提示词编辑已移除。
+网页只读展示 Loop、规则、包文件和运行进展，可在 Loop 详情配置默认及节点 Agent 模型，并在 Run 页面执行暂停、恢复、重试或询问回复等运行操作。Loop 构建与修改使用外部 Agent 或源文件；Run 启动由 Agent 或命令行完成。独立网页聊天、网页直接启动按钮和提示词编辑已移除。
 
 节点终端及原 session 属于对应 Run 任务，可查看、交互并恢复任务上下文，不作为修改 Loop 定义的入口。接收方运行配置文件由 `read_loop_config` 提供路径，手动或工具修改都只影响之后创建的 Run。
 
@@ -34,7 +34,7 @@
 
 节点候选的唤醒提示词在网页中只读展示，由 Agent 通过平台工具修改，随 Loop 分享；修改只影响新版本，既有 Run 及执行保留原配置。不再提供网页对话提示词。每个节点直接使用任务下发的共同约束与本角色指令。
 
-实际唤醒记录保存发送内容，网页在执行尝试下只读查看，平台令牌已遮蔽；以后修改提示词不改写历史。
+实际唤醒记录保存脱敏后的发送内容，供 Agent 通过运行事实与执行尝试工具按需核查；以后修改提示词不改写历史。
 
 默认提示词不强制读取平台手册。作者可用随包脚本封装 Timeline 工具，由节点 Skill 说明业务入口；Agent 只需理解作者接口。封装沿用执行身份、作用范围、正式输出与 finish 约定，没有另一份状态或独立工具注册。
 
@@ -48,21 +48,21 @@
 }
 ```
 
-平台不追加模型、工具、权限或其他启动参数，不配置用户的 Agent，也不需要专用 Codex 启动器。用户需要的参数直接写在 command 中。其他 Agent 使用相同方式。
+对平台启动的托管 Codex 节点，模型按“显式节点模型设置 → 显式 Loop 默认模型 → 命令中的模型 → 默认 `gpt-6.1-sol`”依次生效。平台不自动注入工具、MCP 或权限参数，也不需要专用 Codex 启动器；用户需要的其他参数直接写在 command 中。
 
-结果通过平台工具提交；最终文字不作为业务结果。平台记录执行与失败，现有 Engine 负责命令超时、退出处理、Agent 范围权限、提交版本冲突校验及同 Task 唯一执行保护以及已配置的失败恢复。
+结果通过平台工具提交；最终文字不作为业务结果。平台记录执行与失败，Engine 负责命令超时、退出处理、执行身份与 Task 子树范围校验、报告去重、同 Task 与原生会话唯一执行保护，以及已配置的失败恢复。
 
 候选实现与运行时选择见 [Implementation 与 Binding](implementation-selection.md)。
 
 ## 实时输出与交互终端
 
-后台 Agent 每次执行自动保存实时输出。在 Run 任务详情中选择执行尝试，打开输出或终端；关闭页面继续执行，重开读取历史。
+后台 Agent 正在执行时提供实时输出与可选交互终端；关闭页面继续执行，重开可继续连接。已登记可恢复原生会话的成功执行不再保留重复终端全文。
 
 候选设置 `terminal: true` 可在 macOS/Linux 启动交互 PTY，例如 `command: ["codex", "{{prompt}}"]`。`{{prompt}}` 作为一个参数传入完整任务上下文；`{{prompt_file}}` 则提供权限为 0600 的提示词文件路径，供支持文件输入的程序读取。普通命令继续一次性 stdin 提示词，交互命令保留 stdin 给用户输入；所有其他 argv 保持不变。
 
 交互面板连接同一 Agent 进程和操作权；结果仍通过平台工具写入。Agent 调用 `finish` 后，平台关闭交互进程组，防止 CLI 完成任务后持续停留。历史输出保留，重试独立记录。平台重启后标记会话中断并沿用旧操作权恢复规则，不承诺恢复厂商 CLI 会话。Windows 当前只支持普通命令实时输出。
 
-任务卡片现提供「查看结果」与 Agent「打开会话 / 恢复会话」。平台单独保存 CLI 原生 ID，支持输出识别、Agent 主动登记以及用户明确关联旧会话；恢复签发新操作权，保持原任务结果。候选可设置 agent_cli/resume_command，CLI 记录缺失时明确失败，不使用最近会话代替。
+Agent 任务卡片提供「打开会话 / 恢复会话」。平台单独保存 CLI 原生 ID，支持输出识别、Agent 主动登记以及用户明确关联旧会话；恢复签发新操作权，保持原任务结果。候选可设置 agent_cli/resume_command，CLI 记录缺失时明确失败，不使用最近会话代替。
 
 完整配置、限制和验收见 [终端接入说明](../skills/loop-anything-platform/references/terminal.md)。组件本地打包，运行时不访问 CDN。
 
@@ -86,7 +86,7 @@
 
 ### Agent 的轻量入口与通信读取
 
-平台 Skill 指导构建和验证 Loop，按需链接通信和本机调度参考。升级后用原连接地址更新 Agent 实际加载的 Skill。
+平台 Skill 指导构建、验证和日常平台操作，按需链接通信和本机调度参考；常用业务 Loop 可按需导出薄启动器 Skill。升级后更新 Agent 实际加载的 Skill。
 
 通信查询默认返回精简状态和结果；仅排错时设置 read_assistance 的 include_logs（4000 字符默认、16000 上限），沿 log_cursor/log_offset 继续；include_details 单独请求原始上下文和历史。追问保留原始业务上下文及最近结果，外援续跑不携带完整通信档案；原 session 身份与结果契约保持不变。
 
@@ -96,7 +96,7 @@
 
 ## 编辑与运行范围
 
-Loop 编辑可直接使用平台工具，无需口令或解锁。旧包的编辑保护元数据被忽略，新导出不再携带；版本冲突、包完整性和已有 Run 快照继续保留。Timeline 写入仍按实际执行身份检查 Task 子树范围、提交时的版本、冲突和过期结果。
+Loop 编辑可直接使用平台工具，无需口令或解锁。废弃的 `edit_protection` / `loop_edit_protection` 字段与能力要求不再支持，导入时明确拒绝；草稿 revision 冲突检查、包完整性和已有 Run 快照继续保留。Timeline 写入在同一短事务内按实际执行身份检查 Task 子树范围、当前执行状态、必需输入输出结构与报告去重。
 
 ## 通知接入职责
 

@@ -22,10 +22,7 @@ def configure(comm, args):
     media=transport(comm,group)
     if group.get('transport')!='feishu_base' and media.get('group.json').get('id')!=gid:raise Invalid('Group identity changed')
     refresh(comm,gid,group)
-    previous=group.get('notification_bindings',{}).get(config['instance_id'])
     path='notification-bindings/'+config['instance_id']+'.json'
-    if (previous or {}).get('id','')!=args.get('binding_id',''):
-        raise Conflict('This machine notification binding changed; reload before replacing it')
     enabled=args.get('enabled',True);level=args.get('notification_level','key')
     if type(enabled) is not bool or level not in ('attention','key','detailed'):raise Invalid('Invalid notification setting')
     binding={'id':uid('binding'),'group_id':gid,'enabled':enabled,'sender_instance':config['instance_id'],
@@ -108,25 +105,15 @@ def accept(comm,db,message):
     if type(attempt) is not int or attempt<1 or not isinstance(p.get('payload'),dict):raise Invalid('Invalid notification delivery')
     key=ident+':'+p['binding_id']
     old=db.execute('SELECT document FROM communication_deliveries WHERE id=?',(key,)).fetchone()
-    if not old:old=db.execute('SELECT document FROM communication_deliveries WHERE id=?',(ident,)).fetchone()
-    if not old:
-        previous=db.execute("SELECT document FROM communication_deliveries WHERE json_extract(document,'$.id')=?",(ident,)).fetchall()
-        for record in previous:
-            prior=json.loads(record[0])
-            if not p['payload'].get('conversation') or prior['status']!='not_sent' or (prior['source_instance'],prior['request_id'],prior['payload'])!=(message['sender'],message['request_id'],p['payload']):
-                raise Conflict('Notification ID already attempted through another binding')
     if old:
         row=json.loads(old[0])
-        if (row['source_instance'],row['request_id'],row['group_id'],row['binding_id'],row['payload'])!=(message['sender'],message['request_id'],message['group_id'],p['binding_id'],p['payload']):
-            raise Conflict('Notification ID reused with different delivery')
         if attempt<=row['attempt']:
             if row['status'] not in ('queued','sending'):reply(comm,db,row)
             return
-        if attempt!=row['attempt']+1 or row['status'] not in ('fault','waiting_configuration','not_sent'):
+        if row['status'] not in ('fault','waiting_configuration','not_sent'):
             raise Conflict('Only explicitly retry a failed delivery')
         row.setdefault('history',[]).append({k:row.get(k) for k in ('attempt','status','receipt','error')})
     else:
-        if attempt!=1:raise Invalid('First delivery attempt must be 1')
         row={'id':ident,'delivery_key':key,'source_instance':message['sender'],'request_id':message['request_id'],
              'group_id':message['group_id'],'binding_id':p['binding_id'],'payload':p['payload'],'history':[]}
     row.update(attempt=attempt,status='queued',error=None,receipt=None)
@@ -173,9 +160,6 @@ def receive_receipt(comm,db,message):
         return
     if p['status']=='not_sent':p=dict(p,status='fault')
     notice.update({k:p.get(k) for k in ('status','receipt','error')})
-    if p['status']=='delivered' and request.get('notification_conversation'):
-        from loop_anything.runtime.communication_conversations import remember_context
-        remember_context(comm,db,request['notification_conversation'],p.get('receipt'))
     comm.save(db,request)
 
 

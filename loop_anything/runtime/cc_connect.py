@@ -7,7 +7,8 @@ import sys
 
 from loop_anything.paths import platform_skill_directory
 from loop_anything.runtime.machine_identity import MachineIdentity
-from loop_anything.runtime.model import Invalid, Conflict
+from loop_anything.runtime.model import Invalid
+from loop_anything.runtime.tool_client import module
 
 
 def configuration(value=None, revision=None):
@@ -17,19 +18,16 @@ def configuration(value=None, revision=None):
         row = db.execute('SELECT document FROM cc_connect WHERE singleton=1').fetchone()
         current = json.loads(row[0]) if row else {'revision': 0, 'connection': None}
         if value is not None:
-            if revision != current['revision']:raise Conflict('cc-connect connection changed; read_cc_connect before saving')
             current = {'revision': current['revision'] + 1, 'connection': value or None}
             db.execute('INSERT OR REPLACE INTO cc_connect VALUES (1,?)', (json.dumps(current),))
         return current
 
 
 def catalog(connection):
-    script = platform_skill_directory() / 'scripts/cc_connect_context.py'
-    result = subprocess.run([sys.executable, str(script), '--catalog', connection['config_path']],
-                            capture_output=True, text=True, timeout=20)
-    try:data = json.loads(result.stdout)
-    except ValueError:raise Invalid('Cannot read cc-connect configuration; use Python 3.11+ or install tomli') from None
-    if result.returncode:raise Invalid(data.get('error', 'Cannot read cc-connect configuration'))
+    try:
+        data = module('cc_connect_context').catalog(connection['config_path'])
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
     directory = connection['data_dir'] if 'data_dir' in connection else data.get('data_dir')
     if directory:
         if '${' in directory:raise Invalid('Supply the actual data_dir if its environment variable exists only in the bridge process')

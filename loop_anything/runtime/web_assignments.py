@@ -53,14 +53,9 @@ def save_report_html(db, entry, html):
     content = html.encode('utf-8')
     if len(content)>1024*1024:
         raise Invalid('回顾 HTML 须在 1 MiB 以内')
-    if not html.lstrip().lower().startswith('<!doctype html>'):
-        raise Invalid('请提交 ReadableDocs 导出的完整 HTML 文档')
     identity = (entry['source_timeline_id'],entry['key'])
-    inserted=db.execute('INSERT OR IGNORE INTO work_review_html(timeline_id,key,html) VALUES (?,?,?)',(*identity,content))
-    if not inserted.rowcount:
-        previous=db.execute('SELECT html FROM work_review_html WHERE timeline_id=? AND key=?',identity).fetchone()
-        if previous[0]!=content:
-            raise Conflict('这条回顾记录已有关联的 HTML 报告')
+    db.execute("""INSERT INTO work_review_html(timeline_id,key,html) VALUES (?,?,?)
+        ON CONFLICT(timeline_id,key) DO UPDATE SET html=excluded.html""", (*identity,content))
     return report_url(*identity)
 
 
@@ -178,7 +173,7 @@ def plan_agent_state(state, pid, process_state, alive):
     return 'idle'
 
 
-def overview(store,kind, *, allow_stop=True):
+def overview(store,kind):
     if kind not in ('plan','review'):raise Invalid('未知页面')
     with store.connection() as db:
         db.execute('BEGIN')
@@ -211,7 +206,7 @@ def overview(store,kind, *, allow_stop=True):
                               wait_errors=wait_errors.get(row['id'],[]),
                               can_follow_up=is_plan and row['state'] in PLAN_CONTINUABLE and
                               bool(row['native_id']) and not row['wake'] and not alive,
-                              can_stop=allow_stop and is_plan and row['state'] in PLAN_STOPPABLE and
+                              can_stop=is_plan and row['state'] in PLAN_STOPPABLE and
                               not row['wake'] and not alive,
                               can_recover=row['state']=='unknown' and not alive)
             if is_plan:
@@ -359,7 +354,7 @@ def finished(db,session):
     _,steps,_=plan_progress(db,session['assignment']['timeline_id'])
     statuses=[s.get('status') for s in steps if isinstance(s,dict) and s.get('title')]
     if session.get('reply_sequence') is not None and not db.execute("""SELECT 1 FROM work_entries
-            WHERE timeline_id=? AND sequence>? AND json_type(document,'$.refs[0].steps')='array' LIMIT 1""",
+            WHERE timeline_id=? AND sequence>? AND COALESCE(json_extract(document,'$.actor'),'')!='user' LIMIT 1""",
             (session['assignment']['timeline_id'],session['reply_sequence'])).fetchone():
         return 'failed','Agent 已退出，尚未记录这次补充指令的处理结果。'
     if statuses and all(s in ('done','skipped') for s in statuses):return 'completed',None

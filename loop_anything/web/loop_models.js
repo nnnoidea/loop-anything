@@ -74,7 +74,7 @@ async function openLoopModelSettings(focusNode){
     submit.disabled=true;
     error.hidden=true;
     try{
-      const nodes=Object.create(null);
+      const nodes={};
       for(const row of settingsRows){
         const select=row.querySelector('select');
         const id=row.dataset.modelNode;

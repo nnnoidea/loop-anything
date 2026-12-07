@@ -61,35 +61,16 @@ def validate_routes(bp):
                     validate_expression(route['when'])
                 except Invalid as exc:
                     raise Invalid(str(exc), path=here + ['when']) from None
-            # Only explicit report context is available, never credentials or arbitrary Run state.
-            def references(value, expression=False):
-                if isinstance(value, dict):
-                    if set(value) == {'$'} or expression and set(value) == {'path'}:
-                        key = next(iter(value.values()))
-                        if not isinstance(key, (str, list)) or not key:
-                            raise Invalid('Route reference needs a context path', path=here)
-                        first = key.split('.')[0] if isinstance(key, str) else key[0]
-                        if first not in CONTEXT_FIELDS:
-                            raise Invalid('Unknown route context: ' + str(first), path=here)
-                    for child in value.values():references(child, expression)
-                elif isinstance(value, list):
-                    for child in value:references(child, expression)
-            for field in ('values', 'steps', 'round'):
-                references(route.get(field, {}))
-            references(route.get('when', {}), True)
-            if 'each' in route and route['each'].split('.')[0] not in CONTEXT_FIELDS - {'item', 'index'}:
-                raise Invalid('Route each must read a report context array', path=here + ['each'])
 
 
 def original_method(store, run, retained):
-    origin = retained.get('method_ref', retained['source_run_id'])
-    descriptor = run.get('retained_methods', {}).get(origin)
-    if descriptor is None:
-        return store.get(origin)
-    source = dict(descriptor)
-    with store.connection() as db:
-        store.load_method(db, source)
-    return source
+    source_id = retained['source_run_id']
+    if source_id == run['id']:
+        return run
+    try:
+        return store.get(source_id)
+    except Invalid:
+        return run
 
 
 def reported_tasks(store, run, execution, envelope):
@@ -100,6 +81,8 @@ def reported_tasks(store, run, execution, envelope):
     if not specs or not retained:
         return specs
     source = original_method(store, run, retained)
+    if source is run:
+        return specs
     specs = copy.deepcopy(specs)
     for spec in specs:
         if spec.get('node') in source['loop_definition']['nodes']:
@@ -149,7 +132,7 @@ def prepare_routes(store, run, execution, report, context):
                 if route.get('flow_agent'):
                     from loop_anything.runtime.flow_agent import prepare
                     spec, origin = prepare(run, execution, report, route, current)
-                    if retained:
+                    if retained and source is not run:
                         from loop_anything.runtime.timelines import retain_node
                         spec['node']=retain_node(shadow,source,spec)
                     prepared.append((spec, origin))
@@ -163,7 +146,7 @@ def prepare_routes(store, run, execution, report, context):
                 key = ['route', execution['id'], report['report_id'], route['id'], index]
                 specs = build_plan(source['loop_definition'], route['plan'], digest(key), values, steps,
                                    expand(route['round'], current) if 'round' in route else None, summary, defer_references=True, resolved_overrides=True)
-                if retained:
+                if retained and source is not run:
                     from loop_anything.runtime.timelines import retain_node
                     for spec in specs:
                         spec['node']=retain_node(shadow,source,spec)

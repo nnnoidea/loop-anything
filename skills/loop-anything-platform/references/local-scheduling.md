@@ -40,7 +40,7 @@ Check an external condition and execute once when it holds:
 - `register task.json --id ID` changes the definition for the next explicit start. Normal check/action failures stop that job and preserve the error rather than repeating unknown side effects.
 - Retain only the latest result and bounded diagnostics. When a recoverable native session is identified, store its ID rather than copying the conversation. Commands write business artifacts to the user-agreed location.
 
-When supporting 规划托管, prefer a Run/Task/monitor wake or a deterministic `check`. A schedule that repeatedly launches an Agent merely to look for change requires the user's agreed cadence and stopping condition. Explain why no reliable trigger works and wait for the user's decision before registering or starting it; reuse explicit instructions already given. Ordinary scheduled work that the user actually requested can proceed.
+When supporting managed planning, prefer a Run/Task/monitor wake or a deterministic `check`. A schedule that repeatedly launches an Agent merely to look for change requires the user's agreed cadence and stopping condition. Explain why no reliable trigger works and wait for the user's decision before registering or starting it; reuse explicit instructions already given. Ordinary scheduled work that the user actually requested can proceed.
 
 Wake an agent only for actions requiring judgment; scripts perform recurring checks. Use `client tool <TOOL> --url <NAS_OR_HTTP_URL>` or the bundled `scripts/call.py` with its saved connection to submit team-platform operations. Do not access the service database directly.
 
@@ -56,6 +56,6 @@ The receiver executes processes; the team service advances the Loop state machin
 
 The NAS address is only a mailbox; server data may be private to that server. Declared package scripts and Skills arrive with requests and are materialized in the receiver's resource cache (`resource_root` in context). Use those local instruction paths, or join a declared relative Skill `path` to `resource_root` when a later tool reply contains a server path. External business data, Agent CLIs, credentials, and explicitly configured working directories still need to be available locally.
 
-Remote queues and receipt waits are advanced by the service scheduler without occupying a service execution thread continuously. The executor persists and transfers large results in chunks; `delivering` means delivery is pending. Network retries resend results, not commands. Use `read_executor_call` for status and complete results.
+Remote queues and receipt waits are advanced by the service scheduler without occupying a service execution thread continuously. The receiver persists completed results before acknowledgement so network retries resend results, not commands. Use `read_executor_call` for status and complete results.
 
 Use the local mount path for NAS. Working directories and platform-generated tool/Skill references are adapted through explicit fields; ordinary parameters, instructions, replies, and command arguments remain unchanged. An argument needing the team directory can use `{{team_root}}/relative/path`. Other business files and CLIs must be available on the executor.

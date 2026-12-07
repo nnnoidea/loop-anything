@@ -190,7 +190,6 @@ $('assignment-form').onchange=e=>{if(['key','days','version','begin','end'].incl
 $('assignment-form').onsubmit=async event=>{
   event.preventDefault();
   const form=event.currentTarget,kind=form.dataset.kind,submit=form.querySelector('[type=submit]');
-  if(submit.disabled)return;
   submit.disabled=true;formError('');
   try{
     let result;

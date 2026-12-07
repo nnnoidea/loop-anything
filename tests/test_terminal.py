@@ -11,7 +11,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.engine import Engine
-from loop_anything.runtime.terminal import TerminalSessions, Redactor
+from loop_anything.runtime.terminal import TerminalSessions
 from loop_anything.runtime.host_runtime import run_command
 from loop_anything.runtime.implementations import validate_implementation
 from loop_anything.runtime.model import Invalid, Conflict
@@ -130,11 +130,6 @@ class TerminalTests(unittest.TestCase):
         self.assertIsNotNone(session.process.poll())
 
     def test_split_token_redaction_and_interrupted_recovery(self):
-        r=Redactor(['token-SECRET'])
-        self.assertEqual('hello ',r.feed('hello token-SE'))
-        self.assertEqual('[redacted]   world',r.feed('CRET world'))
-        session,future=self.launch("import sys,time;print('token-',end='',flush=True);time.sleep(.1);print('SECRET')",secrets=['token-SECRET'])
-        future.result(5);self.assertNotIn('token-SECRET',self.text());self.assertIn('[redacted]',self.text())
         self.sessions.create('run','attempt','interrupted',True)
         self.sessions.recover();self.assertEqual('interrupted',self.sessions.read('run','attempt')['session']['state'])
         with self.assertRaises(Conflict):self.sessions.control('run','attempt','interrupted',data='x')

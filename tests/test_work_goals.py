@@ -265,7 +265,7 @@ with open(capture,'a') as f:
         with patch('loop_anything.runtime.goal_notices.run_command',return_value=subprocess.CompletedProcess([],1,'','unconfirmed')):
             self.settle()
         view=self.call('read_work_goal',{'goal_id':self.goal['id']})
-        notice=next(n for n in view['notices'] if n['status']=='unknown')
+        notice=next(n for n in view['notices'] if n['status']=='failed')
         self.assertEqual(notice['route'],'buyer')
         self.assertEqual(self.open(key='train',target=target)['status'],'reported')
         self.call('retry_goal_notice',{'goal_id':self.goal['id'],'notice_id':notice['id']})

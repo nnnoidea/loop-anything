@@ -66,7 +66,7 @@ def timeline_overview(db,timeline_id,definition,limit=50):
     return result
 
 
-def record_query(timeline_id, collection, *, type=None, id=None, revision=None, as_of=None, time_order=False):
+def record_query(timeline_id, collection, *, type=None, id=None, revision=None, time_order=False):
     state = collection == 'state'
     table = 'work_state' if state else 'work_results'
     filters, args = ['s.timeline_id=?'], [timeline_id]
@@ -75,15 +75,8 @@ def record_query(timeline_id, collection, *, type=None, id=None, revision=None, 
         if value is not None:
             filters.append(column+'=?')
             args.append(value)
-    if as_of is not None:
-        filters.append('s.rowid<=?')
-        args.append(as_of)
     if state and revision is None:
-        newer = ('n.timeline_id=s.timeline_id AND n.type=s.type AND n.id=s.id AND n.revision>s.revision')
-        if as_of is not None:
-            newer += ' AND n.rowid<=?'
-            args.append(as_of)
-        filters.append('NOT EXISTS (SELECT 1 FROM work_state n WHERE '+newer+')')
+        filters.append('NOT EXISTS (SELECT 1 FROM work_state n WHERE n.timeline_id=s.timeline_id AND n.type=s.type AND n.id=s.id AND n.revision>s.revision)')
     source = table+' s INDEXED BY work_state_time' if time_order else table+' s'
     return ' FROM '+source+' WHERE '+' AND '.join(filters), args
 
@@ -98,7 +91,7 @@ def record_page(db, timeline_id, collection, offset=0, limit=50, **filters):
     return {'timeline_id':timeline_id,'records':records,'total':total,'next_offset':end if end < total else None}
 
 
-def read(store,timeline_id,type=None,id=None,revision=None,offset=0,limit=50,as_of=None,*,collection='state'):
+def read(store,timeline_id,type=None,id=None,revision=None,offset=0,limit=50,*,collection='state'):
     from loop_anything.runtime import timelines
     if offset.__class__ is not int or offset<0 or limit.__class__ is not int or not 1<=limit<=200:
         raise Invalid('Invalid record page')
@@ -107,7 +100,7 @@ def read(store,timeline_id,type=None,id=None,revision=None,offset=0,limit=50,as_
     with store.connection() as db:
         db.execute('BEGIN')
         timelines.get(db,timeline_id)
-        page = record_page(db,timeline_id,collection,offset,limit,type=type,id=id,revision=revision,as_of=as_of)
+        page = record_page(db,timeline_id,collection,offset,limit,type=type,id=id,revision=revision)
         if revision is not None and not page['total']:
             raise Invalid('Unknown business record revision')
         return page
@@ -128,14 +121,11 @@ def apply(run,execution,updates):
             raise Invalid('State needs a nonempty type and id')
         key=(kind,ident);old=indexed.get(key)
         refs=update.get('refs',[])
-        if not isinstance(refs,list) or any(not isinstance(r,dict) for r in refs):raise Invalid('State refs must be objects')
-        for ref in refs:
-            if set(ref) not in ({'type','id','revision'},{'record','revision'}) or type(ref.get('revision')) is not int or ref['revision']<1 or any(not isinstance(v,str) or not v for k,v in ref.items() if k!='revision'):
-                raise Invalid('State refs require exact record identity and positive revision')
+        if not isinstance(refs,list) or any(not isinstance(r,(dict,str)) for r in refs):
+            raise Invalid('State refs must be a list of objects or strings')
         if old and digest(old['value'])==digest(update['value']) and old['refs']==refs:continue
         row=dict(type=kind,id=ident,revision=old['revision']+1 if old else 1,value=copy.deepcopy(update['value']),refs=copy.deepcopy(refs),
-                 run_id=run['id'],task_id=execution['task_id'],execution_id=execution['id'],at=time.time(),
-                 intent_revision=run['timeline']['revision'])
+                 run_id=run['id'],task_id=execution['task_id'],execution_id=execution['id'],at=time.time())
         indexed[key]=row;changed.append(row)
     state['records']=list(indexed.values())
     run.setdefault('_state_updates',[]).extend(changed)
@@ -144,18 +134,7 @@ def apply(run,execution,updates):
 def persist(db,run,timeline):
     updates=run.pop('_state_updates',[])
     if not updates:return
-    if any(not writer_allowed(db,timeline,run,row['task_id']) for row in updates):raise Conflict('Business state writer changed')
     for row in updates:
-        row['intent_revision']=timeline['revision']
-        for ref in row['refs']:
-            if set(ref)=={'type','id','revision'}:
-                found=any(r['type']==ref['type'] and r['id']==ref['id'] and r['revision']==ref['revision'] for r in updates)
-                found=found or db.execute('SELECT 1 FROM work_state WHERE timeline_id=? AND type=? AND id=? AND revision=?',
-                    (timeline['id'],ref['type'],ref['id'],ref['revision'])).fetchone()
-            elif set(ref)=={'record','revision'}:
-                found=any(r['revision']==ref['revision'] for r in run['records'].get(ref['record'],[]))
-            else:raise Invalid('State reference must identify a state record or an output record and its exact revision')
-            if not found:raise Invalid('Business evidence reference is missing')
         from loop_anything.runtime.events import emit
         emit(db,'state',timeline['id'],run['id'],row['id'],{'type':row['type'],'revision':row['revision']})
         db.execute('INSERT INTO work_state VALUES (?,?,?,?,?)',(timeline['id'],row['type'],row['id'],row['revision'],json.dumps(row,ensure_ascii=False,allow_nan=False)))
@@ -168,33 +147,27 @@ def results(db,timeline_id):
     return result
 
 
-def read_result(store,timeline_id,id,revision=None,as_of=None):
+def read_result(store,timeline_id,id,revision=None):
     from loop_anything.runtime import timelines
     with store.connection() as db:
         timelines.get(db,timeline_id)
-        query,args=record_query(timeline_id,'results',id=id,revision=revision,as_of=as_of)
+        query,args=record_query(timeline_id,'results',id=id,revision=revision)
         row=db.execute('SELECT s.document'+query+' ORDER BY s.revision DESC LIMIT 1',args).fetchone()
         if row is None:raise Invalid('Result not found')
         return {'timeline_id':timeline_id,'record':json.loads(row[0])}
 
 
 def save_results(db,run,store):
-    for versions in run['records'].values():
-        for record in versions:
-            row=db.execute('SELECT document FROM work_results WHERE timeline_id=? AND id=? AND revision=?',
-                           (run['timeline_id'],record['id'],record['revision'])).fetchone()
-            if row:
-                if json.loads(row[0])!=record:raise Conflict('Committed result revisions cannot be rewritten')
-            else:
-                from loop_anything.runtime.events import emit
-                task=run['tasks'].get(record.get('tasks'),{})
-                node=task.get('spec',{}).get('node')
-                emit(db,'result',run['timeline_id'],run['id'],record['id'],{
-                    'type':record['type'],'revision':record['revision'],'task_id':record.get('tasks'),
-                    'node':run.get('retained_nodes',{}).get(node,{}).get('node_id',node)})
-                db.execute('INSERT INTO work_results VALUES (?,?,?,?)',(run['timeline_id'],record['id'],record['revision'],json.dumps(record,ensure_ascii=False,allow_nan=False)))
-                from loop_anything.runtime.work_goals import result_committed
-                result_committed(db, store, run['timeline_id'], record)
+    for record in run.pop('_new_records',[]):
+        from loop_anything.runtime.events import emit
+        task=run['tasks'].get(record.get('tasks'),{})
+        node=task.get('spec',{}).get('node')
+        emit(db,'result',run['timeline_id'],run['id'],record['id'],{
+            'type':record['type'],'revision':record['revision'],'task_id':record.get('tasks'),
+            'node':run.get('retained_nodes',{}).get(node,{}).get('node_id',node)})
+        db.execute('INSERT INTO work_results VALUES (?,?,?,?)',(run['timeline_id'],record['id'],record['revision'],json.dumps(record,ensure_ascii=False,allow_nan=False)))
+        from loop_anything.runtime.work_goals import result_committed
+        result_committed(db, store, run['timeline_id'], record)
 
 
 def arrangements(db,timeline_id,tasks=None):
@@ -211,14 +184,3 @@ def save_arrangements(db,run):
             db.execute("""INSERT INTO work_arrangements VALUES (?,?,?) ON CONFLICT(timeline_id,key)
                        DO UPDATE SET document=excluded.document WHERE document!=excluded.document""",
                        (run['timeline_id'],key,json.dumps(value,ensure_ascii=False,allow_nan=False)))
-
-
-def writer_allowed(db,timeline,run,task_id):
-    if timeline.get('active_run_id')==run['id'] and not run.get('superseded_by'):return True
-    # A retained execution may finish its already-authorized state/result report;
-    # it cannot create new arrangements. The active Run must still await this task.
-    return bool(run.get('superseded_by') and db.execute("""SELECT 1 FROM timeline_parts WHERE run_id=? AND section='tasks'
-        AND json_extract(document,'$.status')='waiting'
-        AND json_extract(document,'$.continuation_source.run_id')=?
-        AND json_extract(document,'$.continuation_source.task_id')=? LIMIT 1""",
-        (timeline.get('active_run_id'),run['id'],task_id)).fetchone())

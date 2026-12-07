@@ -22,8 +22,7 @@ function nodePurposeHTML(node){
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 const labels = {planned:'已安排',waiting_user:'等待用户',stale:'待核实',continued:'已接续',waiting_configuration:'等待配置',skipped:'已跳过',running:'运行中',ready:'待执行',executing:'执行中',waiting:'等待中',completed:'已完成',paused:'已暂停',terminated:'已终止',cancelled:'已取消',fault:'执行失败',retrying:'等待重试',blocked:'输入未就绪',decision:'等待 Agent',approval:'等待确认',unresolved:'转移待决策'};
 const badge = status => `<span class="badge ${esc(status)}">${esc(labels[status] || status)}</span>`;
-let catalog = [], runs = [], run = null, selected = null, filterNode = null, activeTab = 'task-history', page = 'runs', settingsBase = null, pendingChange = null, loading = false;
-const drafts = {};
+let catalog = [], runs = [], run = null, selected = null, filterNode = null, activeTab = 'task-history', page = 'runs', loading = false;
 let powerPending=false,lastPower=null;
 function renderPower(power){
   lastPower=power;
@@ -44,8 +43,10 @@ let runViewRequest=null, runViewFailure=null;
 const runViewTimeout=25000;
 const time = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12:false});
 const nodeLabel = id => run?.loop_definition.nodes[id]?.label || id;
-async function api(url, data, {signal} = {}) {
-  const request = data === undefined ? {signal} : {signal,method:'POST',headers:{'Content-Type':'application/json','X-Loop-Anything':'workspace'},body:JSON.stringify(data)};
+async function api(url, data, {signal, timeout} = {}) {
+  const timer = timeout && typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeout) : null;
+  const effective = signal && timer && typeof AbortSignal?.any === 'function' ? AbortSignal.any([signal, timer]) : (signal || timer || undefined);
+  const request = data === undefined ? {signal: effective} : {signal: effective,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)};
   const response = await fetch('/api/' + url, request);
   if (!response.ok){
     const result=await response.json().catch(()=>null);
@@ -79,16 +80,7 @@ function visibleRunView(){
   return {tab:activeTab,task:activeTab==='task-history'&&taskNeedsDetail(selectedTask)?selectedTask:''};
 }
 async function fetchRunView(path,controller){
-  let timedOut=false;
-  const timeout=setTimeout(()=>{timedOut=true;controller.abort();},runViewTimeout);
-  try{
-    return await api(path,undefined,{signal:controller.signal});
-  }catch(error){
-    if(timedOut)throw new DOMException('读取运行详情超时。','TimeoutError');
-    throw error;
-  }finally{
-    clearTimeout(timeout);
-  }
+  return api(path,undefined,{signal:controller.signal,timeout:runViewTimeout});
 }
 function refreshRunWorkspace(){
   if(page!=='runs'||!selected||pendingRunNavigation)return;
@@ -141,8 +133,7 @@ function showPage() {
   document.querySelectorAll('[data-loop-tab]').forEach(el=>el.classList.toggle('active',el.dataset.loopTab===page));
   $('catalog-page').hidden = page !== 'catalog';
   if($('loop_definition-editor'))$('loop_definition-editor').hidden=page!=='editor';
-  if($('loop-detail'))$('loop-detail').hidden=page!=='loop';
-  $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','loop','rsi'].includes(page));
+  $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','rsi'].includes(page));
   if(typeof updateNavigationUI==='function')updateNavigationUI();
 
 }
@@ -253,7 +244,6 @@ document.addEventListener('click',event=>safely(async()=>{
     return;
   }
   if(d.retryRunView!==undefined){runViewFailure=null;renderInspect();await refreshRunWorkspace();return;}
-  if(d.validate){const c=catalog.find(x=>x.key===d.validate);const r=await api('validate',c);toast(r.valid?'验证通过 · '+r.warnings.join('；'):r.errors.join('；'));return;}
   const runId=run?.id;
   switch(button.id){
     case 'loop_definitions-nav':await navigateTo({type:'catalog'});break;
@@ -264,7 +254,6 @@ document.addEventListener('click',event=>safely(async()=>{
 
   }
 }));
-document.addEventListener('input',e=>{if(e.target.id.startsWith('result-'))drafts[e.target.id.slice(7)]=e.target.value;if(e.target.id.startsWith('event-'))drafts[e.target.id.slice(6)]=e.target.value;});
 
 async function loadCatalog(){
   [catalog,promptDefaults,lifecycleTemplates]=await Promise.all([api('catalog?include_archived='+String(!!$('show-archived-loops')?.checked)),api('agent-prompts'),api('lifecycles')]);
@@ -274,7 +263,9 @@ async function loadCatalog(){
 window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
   await loadCatalog();
   await navigateTo(parseRoute(location.hash),{replace:true});
-  await refresh();setInterval(refresh,1500);
+  await refresh();
+  setInterval(()=>{if(!document.hidden)refresh();},1500);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 }));
 
 document.addEventListener('change',event=>{

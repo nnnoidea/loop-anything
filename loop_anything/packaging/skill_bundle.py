@@ -1,12 +1,170 @@
-"""Export the platform Skill. Author Skills stay bound to nodes in Loop packages."""
+"""Export the platform Skill and thin business Loop launcher Skills. Author Skills stay bound to nodes in Loop packages."""
 import io
 import json
+import re
 import sys
-from uuid import uuid4
 from pathlib import Path
 import zipfile
 from loop_anything.runtime.model import Invalid
 from loop_anything.paths import platform_skill_directory
+
+RESERVED_SKILL_NAMES = {'loop-anything-platform'}
+
+
+def _version_rank(entry):
+    parts = [(0, int(token)) if token.isdigit() else (1, token)
+             for token in re.split(r'(\d+)', str(entry.get('version', '')))]
+    return parts, str(entry.get('key', ''))
+
+
+def launcher_skill_name(loop_id):
+    slug = re.sub(r'[^a-z0-9]+', '-', str(loop_id or '').lower()).strip('-')
+    if not slug:
+        raise Invalid('Loop ID cannot form a valid launcher Skill directory name: ' + str(loop_id))
+    name = slug if slug.startswith('loop-') else 'loop-' + slug
+    if name in RESERVED_SKILL_NAMES:
+        name = 'loop-launcher-' + slug
+    return name
+
+
+def select_installed_loops(catalog, selectors=(), sync_all=False):
+    if not selectors and not sync_all:
+        raise Invalid('Supply --loop <id_or_key> or --sync-loops')
+    active = [item for item in catalog if not item.get('archived_at')]
+    chosen = {}
+    if sync_all:
+        grouped = {}
+        for item in active:
+            grouped.setdefault(item['loop_id'], []).append(item)
+        for loop_id, versions in sorted(grouped.items()):
+            chosen[loop_id] = max(versions, key=_version_rank)
+    for target in selectors:
+        exact = next((item for item in catalog if item['key'] == target), None)
+        if exact is not None:
+            chosen[exact['loop_id']] = exact
+            continue
+        matches = [item for item in active if item['loop_id'] == target]
+        if not matches:
+            raise Invalid('Installed Loop not found on target platform: ' + str(target))
+        chosen[target] = max(matches, key=_version_rank)
+    if not chosen:
+        raise Invalid('No active installed Loops found on the target platform')
+    seen_folders = {}
+    for loop_id in sorted(chosen):
+        folder = launcher_skill_name(loop_id)
+        if folder in seen_folders:
+            raise Invalid('Loop IDs %s and %s map to the same launcher folder %s' % (seen_folders[folder], loop_id, folder))
+        seen_folders[folder] = loop_id
+    return [chosen[loop_id] for loop_id in sorted(chosen)]
+
+
+def _clean_line(text, limit=240):
+    collapsed = ' '.join(str(text or '').split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[:limit - 1].rstrip() + '…'
+
+
+def render_loop_launcher(loop, platform_url=None):
+    bp = loop['loop_definition']
+    loop_id = bp['id']
+    key = loop['key']
+    version = bp.get('version', '1')
+    display_name = (bp.get('name') or loop_id).strip()
+    guide = bp.get('guide') or {}
+    node_names = ', '.join((node.get('label') or nid) for nid, node in list((bp.get('nodes') or {}).items())[:6])
+    raw_summary = bp.get('description') or guide.get('purpose') or (f'Workflow steps: {node_names}.' if node_names else 'Installed Loop workflow.')
+    summary = _clean_line(raw_summary, 240)
+    folder = launcher_skill_name(loop_id)
+    description = (
+        f'{display_name}: {summary} '
+        'Use in user conversations to locate this Loop on Loop Anything and start or continue a Run instead of executing the multi-step workflow inline. '
+        'Skip this Skill if your prompt already contains an assigned Run task dispatch (run_id / task_id).'
+    )
+    target_flag = f' --url {json.dumps(platform_url)}' if platform_url else ''
+    results_note = _clean_line(guide.get('results', ''), 260)
+    lines = [
+        '---',
+        f'name: {folder}',
+        f'description: {json.dumps(description, ensure_ascii=False)}',
+        'metadata:',
+        '  provider: loop-anything-launcher',
+        f'  loop_id: {json.dumps(loop_id, ensure_ascii=False)}',
+        '---',
+        '',
+        f'# {display_name} (`{loop_id}`)',
+        '',
+        '> **Assigned Run tasks:** If your prompt already includes a dispatched `Run context` (`run_id`, `task_id`, or `tool_url`), close this launcher immediately and execute your assigned task directly from that dispatch.',
+        '',
+        f'- **Business summary:** {summary}',
+    ]
+    if results_note:
+        lines.append(f'- **Deliverables & progress:** {results_note}')
+    lines.extend([
+        f'- **Installed Loop:** `loop_id` `{loop_id}` · exported `key` `{key}` (version `{version}`)',
+        f'- **Client entry:** `python3 ../loop-anything-platform/scripts/call.py TOOL --arguments JSON{target_flag}` (or `loop-anything tool TOOL --arguments JSON{target_flag}`)',
+        '',
+        '## Locate and start or continue a Run',
+        '',
+        f'1. **Check existing progress and versions:** Query `list_timelines` with `{json.dumps({"loop_id": loop_id}, ensure_ascii=False)}` (and `list_loops` if checking for a newer published version or related variant). Ask whether to continue an existing Timeline or start fresh when prior work matches the user’s topic.',
+        f'2. **Confirm goal and constraints:** Call `read_loop` with `{json.dumps({"key": key}, ensure_ascii=False)}` if you need startup `input_schema` or the Loop handbook. Align `objective` and `constraints` (plus any Loop `inputs`) with the user.',
+        '3. **Launch on the platform:** Call `start_run` with a stable `request_id`, `key`, `title`, and either `timeline_id` or `objective` / `constraints`. If `start_run` returns `next` (no automatic entry task), read the Loop `handbook` (via `resolved_path` or `read_loop` `asset_path`), call `acquire_run`, schedule the initial business tasks per the handbook, and call `finish`. Report the `run_id` and `timeline_id` rather than running long stages inline.',
+        '',
+    ])
+    return '\n'.join(lines)
+
+
+def bundle_loop_launchers(loops, platform_url=None):
+    if not loops:
+        raise Invalid('At least one installed Loop is required to build launcher Skills')
+    files = {}
+    entries = []
+    for loop in loops:
+        bp = loop['loop_definition']
+        folder = launcher_skill_name(bp['id'])
+        rel = f'launchers/{folder}/SKILL.md'
+        files[rel] = render_loop_launcher(loop, platform_url=platform_url).encode('utf-8')
+        entries.append((bp.get('name') or bp['id'], bp['id'], loop['key'], rel))
+    listing = '\n'.join(f'- [{name} (`{lid}`)]({rel}) — `{key}`' for name, lid, key, rel in entries)
+    source_note = f' exported from `{platform_url}`' if platform_url else ''
+    files['README.md'] = (
+        f'# Loop Anything · Loop Launcher Skills\n\n'
+        f'Thin user-conversation launchers{source_note}. Install alongside `loop-anything-platform` so everyday domain prompts locate the Loop and start or continue a Run.\n\n'
+        f'{listing}\n'
+    ).encode('utf-8')
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, content in sorted(files.items()):
+            archive.writestr(name, content)
+    return raw.getvalue()
+
+
+def fetch_loops_for_launchers(selectors=(), sync_all=False, store=None, url=None, space=None, wait=30):
+    include_archived = bool(selectors and not sync_all)
+    if store is not None:
+        from loop_anything.interfaces.platform_tools import PlatformTools
+        tools = PlatformTools(store)
+        catalog = tools.call('list_loops', {'include_archived': include_archived})['loops']
+        selected = select_installed_loops(catalog, selectors=selectors, sync_all=sync_all)
+        return [tools.call('read_loop', {'key': item['key']})['loop'] for item in selected], None
+    from loop_anything.runtime.tool_client import module
+    target_url = module('spaces').resolve(url, space)
+    call_mod = module('call')
+
+    def invoke(tool_name, arguments):
+        payload = json.dumps({'tool': tool_name, 'arguments': arguments}, ensure_ascii=False).encode('utf-8')
+        reply = call_mod.fetch(target_url + '/api/tools', data=payload, wait=wait)
+        if not isinstance(reply, dict) or not reply.get('ok'):
+            detail = reply.get('error') if isinstance(reply, dict) else reply
+            if isinstance(detail, dict):
+                detail = detail.get('message') or json.dumps(detail, ensure_ascii=False)
+            raise Invalid(f'{tool_name} failed at {target_url}: {detail}')
+        return reply
+
+    catalog = invoke('list_loops', {'include_archived': include_archived})['loops']
+    selected = select_installed_loops(catalog, selectors=selectors, sync_all=sync_all)
+    loaded = [invoke('read_loop', {'key': item['key']})['loop'] for item in selected]
+    return loaded, target_url
 
 
 def install_skills(data, directory, replace=False):
@@ -14,35 +172,25 @@ def install_skills(data, directory, replace=False):
     root = Path(directory).expanduser().resolve()
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         files = {Path(*Path(name).parts[1:]): archive.read(name) for name in archive.namelist()
-                 if Path(name).parts[0] == 'platform'}
+                 if Path(name).parts[0] in ('platform', 'launchers') and len(Path(name).parts) > 1}
+    if not files:
+        raise Invalid('Archive contains no installable Loop Anything Skills')
     folders = sorted({path.parts[0] for path in files})
-    # Check the complete write set before creating anything; never follow links.
     for relative, content in files.items():
         target = root / relative
-        if any(p.is_symlink() for p in (target, *target.parents) if p != root):
-            raise Invalid('Skill destination contains a symbolic link: ' + str(target))
         if any(p.exists() and not p.is_dir() for p in target.parents):
             raise Invalid('Skill destination parent is not a directory: ' + str(target))
         if target.exists() and (not target.is_file() or (target.read_bytes() != content and not replace)):
             raise Invalid('Skill already differs at %s; choose another directory or use --replace to update generated files' % target)
-    retired = []
-    for old_name in ('loop-anything-local', 'loop-anything-dispatch'):
-        entry = root / old_name / 'SKILL.md'
-        if entry.parent.is_symlink() or entry.is_symlink():
-            raise Invalid('Skill destination contains a symbolic link: ' + str(entry))
-        if entry.exists():
-            if not replace or not entry.is_file():
-                raise Invalid('Previous Skill entry at %s; use --replace to retire it' % entry)
-            retired.append(entry)
     for relative, content in files.items():
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
-    for entry in retired:
-        # Keep the user's original text outside Skill discovery.
-        entry.rename(entry.with_name('SKILL.' + uuid4().hex + '.retired'))
+    client = root / 'loop-anything-platform/scripts/call.py'
+    if not client.is_file():
+        client = platform_skill_directory() / 'scripts/call.py'
     return {'directory': str(root), 'skills': folders,
-            'check': [sys.executable, str(root / 'loop-anything-platform/scripts/call.py'), 'check']}
+            'check': [sys.executable, str(client), 'check']}
 
 
 def bundle(url, installation_url=None):
@@ -59,15 +207,18 @@ def bundle(url, installation_url=None):
     files[prefix + 'platform-source.json'] = json.dumps({'platform_url':url},ensure_ascii=False,indent=2).encode('utf-8')
     entry = ('# Loop Anything · Platform Skill\n\n'
              '**English** | [简体中文](README.zh-CN.md)\n\n'
-             '[Build and validate a Loop](platform/loop-anything-platform/SKILL.md). '
+             '[Operate and build Loops](platform/loop-anything-platform/SKILL.md). '
              'The same package includes references for [named-agent dispatch](platform/loop-anything-platform/references/dispatch.md) '
              'and [local scheduling](platform/loop-anything-platform/references/local-scheduling.md). '
+             'Export thin business launcher Skills with `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-directory> --replace` '
+             'so everyday prompts locate installed Loops directly. '
              'During a Run each role receives its business instructions in its assignment.\n\n')
     entry_zh = ('# Loop Anything · 平台 Skill\n\n'
                 '[English](README.md) | **简体中文**\n\n'
-                '[构建与验证 Loop](platform/loop-anything-platform/SKILL.md)。'
+                '[运行与构建 Loop](platform/loop-anything-platform/SKILL.md)。'
                 '同一包内附[具名 Agent 派单](platform/loop-anything-platform/references/dispatch.md)与'
                 '[本机调度](platform/loop-anything-platform/references/local-scheduling.md)参考。'
+                '可通过 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace` 为已安装业务 Loop 导出极薄启动器 Skill。'
                 '运行时，平台随任务下发各节点的业务指令。\n\n')
     if installation_url:
         entry += '[Download the platform installer](' + installation_url + '). Follow the README.md in the extracted package.\n'

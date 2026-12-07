@@ -262,8 +262,7 @@ function goalDialog(title, body, submit, button='保存'){
   form.querySelector('.close-dialog').onclick=()=>dialog.close();
   form.onsubmit=async event=>{
     event.preventDefault();
-    if(!submit||form.dataset.saving)return;
-    form.dataset.saving='yes';
+    if(!submit)return;
     const save=form.querySelector('button.primary');
     save.disabled=true;
     const error=form.querySelector('[role=alert]');
@@ -275,7 +274,7 @@ function goalDialog(title, body, submit, button='保存'){
       else if(page==='goals')await showGoals(activeRoute,true);
       else if(page==='needs')await showNeedsBoard(activeRoute);
       else if(page==='timeline')await refreshObservations(true);
-    }catch(e){error.textContent=e.message;}finally{save.disabled=false;delete form.dataset.saving;}
+    }catch(e){error.textContent=e.message;}finally{save.disabled=false;}
   };
   dialog.showModal();
   return form;

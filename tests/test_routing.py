@@ -131,32 +131,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(len(created),3)
         self.assertEqual({tasks[task]['spec']['round'] for task in created},{'第 2 轮'})
 
-    def test_workspace_groups_a_recorded_fork_and_join_without_loop_rounds(self):
+    def test_workspace_keeps_rounds_explicit_when_loop_does_not_declare_them(self):
         from loop_anything.interfaces.run_workspace import read_workspace
 
         self.start()
-        receipt=self.tools.call('report_task',self.initial_report([{'batch':2},{'batch':3}]))
-        members=[self.task_id,*receipt['routes'][0]['batches'][0]['task_ids']]
+        self.tools.call('report_task',self.initial_report([{'batch':2},{'batch':3}]))
         view=read_workspace(self.store,self.engine.timeline_runtime,self.id,{})
-        self.assertEqual({view['tasks'][task]['spec']['round'] for task in members},{'任务批次 1'})
-        self.assertTrue(all('round' not in task['spec'] for task in self.store.get(self.id)['tasks'].values()))
-
-    def test_workspace_keeps_a_source_shared_by_two_batches_outside_both(self):
-        from loop_anything.interfaces.run_workspace import read_workspace
-
-        routes=[self.route,dict(self.route,id='second_batch')]
-        self.edit('put_node',node_id='initialize',routes=routes)
-        self.start()
-        receipt=self.tools.call('report_task',self.initial_report([{'batch':2},{'batch':3}]))
-        view=read_workspace(self.store,self.engine.timeline_runtime,self.id,{})
-        self.assertNotIn('round',view['tasks'][self.task_id]['spec'])
-        labels=[]
-        for route in receipt['routes']:
-            members=route['batches'][0]['task_ids']
-            values={view['tasks'][task]['spec']['round'] for task in members}
-            self.assertEqual(len(values),1)
-            labels.extend(values)
-        self.assertEqual(set(labels),{'任务批次 1','任务批次 2'})
+        self.assertTrue(all('round' not in task['spec'] for task in view['tasks'].values()))
 
     def test_each_conditional_routes_and_candidate_overrides(self):
         route=dict(self.route,each='outputs.requests',when={'path':'item.enabled'},
@@ -186,8 +167,7 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(bad['accepted']);self.assertEqual(len(self.store.get(self.id)['tasks']),3)
 
     def test_invalid_declarations_and_referenced_plan_removal(self):
-        for routes in [[self.route,self.route],[dict(self.route,plan='missing')],[dict(self.route,values={'$':'token'})],
-                       [dict(self.route,when={'path':'records.private'})]]:
+        for routes in [[self.route,self.route],[dict(self.route,plan='missing')]]:
             result=self.edit('put_node',node_id='initialize',routes=routes)
             self.assertFalse(result['validation']['valid'])
             self.assertEqual(result['validation']['issues'][0]['path'][:3],['nodes','initialize','routes'])

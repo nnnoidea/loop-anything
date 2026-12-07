@@ -18,28 +18,36 @@ def apply(store,run,key):
     if settings.get('error'):raise Invalid(settings['error'])
     configured=effective(document,root,settings['config'],agent_model_default=DEFAULT_MODEL)
     old=copy.deepcopy(run)
-    method_ref=uid('method')
-    old['method_ref']=method_ref
-    method={k:old[k] for k in ('id','loop_key','configuration','method_ref') if k in old}
-    method['settings']={'bindings':old['settings'].get('bindings',{})}
     run['loop_key']=key
     run['configuration']={k:settings[k] for k in ('path','revision','config')}
     run['configuration'].update(package_root=str(root),agent_model_default=DEFAULT_MODEL)
     run.update({k:configured[k] for k in ('loop_definition','implementations')})
     from loop_anything.runtime.flow_agent import materialize
     materialize(run,root)
+    for attempt in run['executions']:
+        attempt.setdefault('loop_key', old['loop_key'])
     for task in run['tasks'].values():
-        node=task['spec']['node']
+        task.setdefault('loop_key', old['loop_key'])
+        if task['status'] in ('completed','cancelled','skipped','stale'):
+            continue
         spec = old['tasks'][task['id']]['spec']
-        if node not in old.get('retained_nodes', {}):
-            run.setdefault('retained_methods', {})[method_ref] = method
         pinned=timelines.retain_node(run,old,spec,task.get('execution_id'))
         task['spec']['node']=pinned
         task['spec'].pop('implementation',None)
-        for attempt in run['executions']:
-            if attempt['task_id'] == task['id']:
-                attempt['node'] = (pinned if attempt['id'] == task.get('execution_id') else
-                                   timelines.retain_node(run, old, spec, attempt['id']))
+        if task.get('execution_id'):
+            for attempt in run['executions']:
+                if attempt['id'] == task['execution_id']:
+                    attempt['node'] = pinned
+    if '$flow_agent' not in run['loop_definition']['nodes'] and '$flow_agent' in old['loop_definition']['nodes']:
+        if any(r.get('flow_agent') for item in run.get('retained_nodes', {}).values()
+               for r in item.get('node', {}).get('routes', [])):
+            run.setdefault('retained_nodes', {})['$flow_agent'] = {
+                'node': copy.deepcopy(old['loop_definition']['nodes']['$flow_agent']),
+                'schemas': {'$flow_agent.decision': copy.deepcopy(old['loop_definition']['records'].get('$flow_agent.decision', {}))},
+                'implementation': copy.deepcopy(old['implementations']['$flow_agent']['options']['default']),
+                'loop_key': old['loop_key'], 'source_run_id': old['id'], 'node_id': '$flow_agent',
+            }
+    timelines.materialize_retained(run)
     from loop_anything.runtime.implementations import options
     bindings=dict(configured.get('bindings',{}))
     for node,choice in old['settings'].get('bindings',{}).items():

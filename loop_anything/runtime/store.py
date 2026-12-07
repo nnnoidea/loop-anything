@@ -18,9 +18,6 @@ class Store:
         self.filename = str(filename)
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
-            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'run_requests' in tables and 'receipt' not in {r[1] for r in db.execute('PRAGMA table_info(run_requests)')}:
-                raise Invalid('run_requests is missing the receipt column required to store request results')
             existing=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_settings'").fetchone()
             saved=db.execute("SELECT value FROM platform_settings WHERE key='journal_mode'").fetchone() if existing else None
             mode=journal_mode or (json.loads(saved[0]) if saved else 'WAL')
@@ -79,8 +76,7 @@ class Store:
             row = db.execute("SELECT value FROM platform_settings WHERE key='notification_channels'").fetchone()
             value = json.loads(row[0]) if row else {'revision':0,'channels':{}}
             if channels is not None:
-                if type(revision) is not int or revision != value['revision']:raise Conflict('Notification outlets changed; reload before saving')
-                value = {'revision':revision+1,'channels':copy.deepcopy(channels)}
+                value = {'revision': value['revision'] + 1, 'channels': copy.deepcopy(channels)}
                 db.execute("INSERT INTO platform_settings VALUES ('notification_channels', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
                 db.commit()
             return value
@@ -313,7 +309,6 @@ class Store:
         run.pop('_storage', None)
         if not isinstance(run.get('agent_sessions'),list) or not isinstance(run.get('timeline_id'),str) or not run['timeline_id']:
             raise Invalid('Run needs a Timeline reference and agent sessions')
-        run['settings'].pop('max_parallel', None)
         self.load_method(db,run)
         from loop_anything.runtime.timelines import materialize_retained
         materialize_retained(run)

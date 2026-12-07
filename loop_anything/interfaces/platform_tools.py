@@ -60,9 +60,9 @@ class PlatformTools:
             ('test_loop', 'Run saved or supplied author scenarios in a throwaway database with real Engine dispatch, input resolution and report routing. Commands/models/notification transports are intercepted. Each scenario requires name, steps and assertions; reports select task_id/ref/node. Assertions use the existing deterministic expression over status/task_count/counts/by_ref/by_id/records/route_count. Returns passed, step errors, assertions and resolved tasks. Does not install, start or modify a real Run. Read references/testing.md via read_capabilities for complete examples.', {'draft_id':TEXT,'key':TEXT,'scenarios':SCENARIOS}, [], True),
             ('read_capabilities', 'Read platform capabilities, supported contract keywords and service version. An optional capability ID selects its guide, examples and tool names.', {'capability': TEXT}, [], True),
             ('read_cc_connect', 'Discover this machine cc-connect connection and configured Bots without sending or starting Agents. Bots have project, platform, selectable and optional ambiguity errors; configuration presence is not proof the daemon loaded it or a Bot joined a chat. Credentials are never returned. Use this before mapping an Agent or creating a cc-connect outlet; do not write wrapper scripts or inspect secrets.', {}, [], True),
-            ('configure_cc_connect', 'Save this machine’s shared cc-connect configuration at the revision returned by read_cc_connect. An empty connection disconnects it.', {'revision':{'type':'integer'},'connection':{**OBJ,'description':'config_path is the actual running config. executable and data_dir are optional local overrides.'}}, ['revision','connection'], False),
+            ('configure_cc_connect', 'Save this machine’s shared cc-connect configuration. An empty connection disconnects it.', {'revision':{'type':'integer'},'connection':{**OBJ,'description':'config_path is the actual running config. executable and data_dir are optional local overrides.'}}, ['connection'], False),
             ('read_notification_channels', 'Read named notification outlets and this machine cc_connect Bot catalog. A cc-connect outlet uses cc_connect={project,platform}, destination and optional label; no per-Bot adapter command or directory. Not part of Loop packages.', {}, [], True),
-            ('set_notification_channels', 'Replace local notification outlets using the current revision. Commands use the existing notification adapter stdin/receipt contract. Does not send messages.', {'revision':{'type':'integer'},'channels':OBJ}, ['revision','channels'], False),
+            ('set_notification_channels', 'Replace local notification outlets. Commands use the existing notification adapter stdin/receipt contract. Does not send messages.', {'revision':{'type':'integer'},'channels':OBJ}, ['channels'], False),
             ('list_resources', 'List shared resource entries on this platform, without previews. Entries identify a directory or URL and its usage Skill.', {}, [], True),
             ('read_resource', 'Read a shared resource registration and its optional preview by resource_id. Does not read its files or fetch URLs.', {'resource_id': shared_resources.RESOURCE_ID}, ['resource_id'], True),
             ('list_loops', 'List installed Loops and drafts; archived items are hidden unless include_archived=true.', {'include_archived': BOOL}, [], True),
@@ -95,11 +95,11 @@ class PlatformTools:
             ('publish_loop', 'Publish a validated draft through the existing Loop package installer. auto_version=true selects a new version if already installed, preserving the Loop ID and old Runs. Returns the current draft revision. Does not start a Run.', dict(draft, auto_version=BOOL), ['draft_id', 'revision'], False),
             ('export_loop', 'Export draft definition and attached resources as a Loop ZIP. The CLI client can save the returned base64 via --output.', {'draft_id': TEXT}, ['draft_id'], True),
             ('read_loop_models', 'Read the effective Loop default, per-node overrides, and which Agent candidates use these settings.', {'key':TEXT}, ['key'], True),
-            ('set_loop_models', 'Update only model preferences with the revision from read_loop_models. models accepts default and a nodes map of explicit overrides. Omit a node to inherit its Loop default. Applies to newly created Runs and explicit method upgrades.', {'key':TEXT,'revision':TEXT,'models':OBJ}, ['key','revision','models'], False),
+            ('set_loop_models', 'Update only model preferences. models accepts default and a nodes map of explicit overrides. Omit a node to inherit its Loop default. Applies to newly created Runs and explicit method upgrades.', {'key':TEXT,'revision':TEXT,'models':OBJ}, ['key','models'], False),
             ('read_loop_config', 'Read recipient config.json with key, or the shareable config.example.json template with draft_id (exactly one). Returns path/revision and author execution targets. Missing files use the package template or generated empty overrides. No online probes.', {'key': TEXT, 'draft_id': TEXT}, [], True),
-            ('set_loop_config', 'Replace recipient run configuration using the revision from read_loop_config. inputs holds this Loop startup parameters (e.g. data paths/service URLs); bindings selects candidates; implementations maps declared node IDs to candidate IDs to execution-field overrides. A new local candidate requires kind=agent/command/external and explicit bindings to select it. clear explicitly removes optional execution fields. Workflow nodes/routes/lifecycle/Skill stay in the Loop. Changes affect new Runs, never existing Runs; local values are not exported with the package.', {'key': TEXT, 'revision': TEXT, 'config': OBJ}, ['key', 'revision', 'config'], False),
+            ('set_loop_config', 'Replace recipient run configuration. inputs holds this Loop startup parameters (e.g. data paths/service URLs); bindings selects candidates; implementations maps declared node IDs to candidate IDs to execution-field overrides. A new local candidate requires kind=agent/command/external and explicit bindings to select it. clear explicitly removes optional execution fields. Workflow nodes/routes/lifecycle/Skill stay in the Loop. Changes affect new Runs, never existing Runs; local values are not exported with the package.', {'key': TEXT, 'revision': TEXT, 'config': OBJ}, ['key', 'config'], False),
             ('acquire_run','Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.',{'run_id':TEXT,'task_id':TEXT},['run_id'],False),
-            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Registered session details are optional. Supply timeline_id to use saved work; continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work. A new Timeline uses objective/constraints. Keep request_id stable on retries.', {'request_id':TEXT, 'session_id':TEXT,'session_token':TEXT,'timeline_id':TEXT,'continue_run_id':TEXT,'objective':TEXT,'constraints':TEXT,'message':TEXT,'chat_context':CHAT_CONTEXT,'key':TEXT,'title':TEXT,'created_by':TEXT,'inputs':OBJ,'bindings':OBJ,'notification_command':STRINGS,'notification_route':TEXT}, ['request_id','key','title'], False),
+            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Registered session details are optional. Supply timeline_id to use saved work; continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work. A new Timeline uses objective/constraints. Keep request_id stable on retries.', {'request_id':TEXT, 'session_id':TEXT,'session_token':TEXT,'timeline_id':TEXT,'continue_run_id':TEXT,'objective':TEXT,'constraints':TEXT,'chat_context':CHAT_CONTEXT,'key':TEXT,'title':TEXT,'created_by':TEXT,'inputs':OBJ,'bindings':OBJ,'notification_command':STRINGS,'notification_route':TEXT}, ['request_id','key','title'], False),
             ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name (empty means unsigned), query searches titles/IDs/people/Loop names/objectives. Unix date bounds are inclusive from, exclusive to. Default last_activity_at desc excludes archived Runs. Reads and unchanged polling do not count as activity. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps. Pass the last complete inventory as known_revisions to page only changed/new Runs and see removed_run_ids. Follow next_offset. Continuing work never requires a new Run.', {'view':{'enum':['summary','revisions']},'known_revisions':{'type':'array','items':object_schema({'id':TEXT,'revision':{'type':'integer'},'observation_stamp':{'type':['string','null']}})},'run_ids':{'type':'array','items':TEXT},'query':TEXT,'status':TEXT,'created_by':TEXT,'loop_key':TEXT,'loop_id':TEXT,'created_from':{'type':'number'},'created_to':{'type':'number'},'active_from':{'type':'number'},'active_to':{'type':'number'},'sort':{'enum':['created_at','last_activity_at']},'order':{'enum':['asc','desc']},'archived':{'enum':['exclude','include','only']},'root_only':BOOL,'parent_run_id':TEXT,'kind':{'enum':['workflow','collaboration']},'limit':{'type':'integer','minimum':1,'maximum':200},'offset':{'type':'integer','minimum':0}}, [], True),
         ]
         result = [{'name': n, 'description': d, 'inputSchema': object_schema(p, required), 'annotations': {'readOnlyHint': ro}}
@@ -362,15 +362,15 @@ class PlatformTools:
         if name == 'read_notification_channels':
             from loop_anything.runtime.cc_connect import read
             return dict(self.store.notification_channels(),cc_connect=read())
-        if name == 'set_notification_channels':return self.store.notification_channels(a['channels'],a['revision'])
+        if name == 'set_notification_channels':return self.store.notification_channels(a['channels'],a.get('revision'))
         if name in ('read_loop_models', 'set_loop_models'):
             from loop_anything.packaging.configuration import read_models, write_models
             if name == 'set_loop_models':
-                return write_models(self.store, a['key'], a['models'], a['revision'])
+                return write_models(self.store, a['key'], a['models'], a.get('revision'))
             return read_models(self.store, a['key'])
         if name in ('read_loop_config', 'set_loop_config'):
             from loop_anything.packaging.configuration import read, write
-            if name == 'set_loop_config':return write(self.store, a['key'], a['config'], a['revision'])
+            if name == 'set_loop_config':return write(self.store, a['key'], a['config'], a.get('revision'))
             if bool(a.get('key')) == bool(a.get('draft_id')):raise Invalid('Supply exactly one key or draft_id')
             if a.get('key'):return read(self.store, a['key'])
             from loop_anything.packaging.configuration import template, decode, TEMPLATE
@@ -525,10 +525,8 @@ class PlatformTools:
             from loop_anything.runtime.implementations import catalog_copy, validate_candidates
             fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
             clear = set(a.get('clear', []))
-            if clear - (fields - {'kind'}) or clear & set(a):
-                raise Invalid('clear names optional implementation fields, supplied once and not also updated')
-            if a.get('unbind') and (clear or fields & set(a)):
-                raise Invalid('Unbind separately from updating configuration')
+            if clear - (fields - {'kind'}):
+                raise Invalid('clear names optional implementation fields')
             candidates = catalog_copy(implementations.get(node))
             created = ident not in candidates['options']
             config = copy.deepcopy(candidates['options'].get(ident, {}))
@@ -537,8 +535,8 @@ class PlatformTools:
                 if candidates['default'] == ident:
                     candidates['default'] = None
             else:
-                if config.get('kind') and 'kind' in a and a['kind'] != config['kind'] and 'lifecycle' in config and 'lifecycle' not in a and 'lifecycle' not in clear:
-                    raise Invalid('Changing kind requires lifecycle or clear=["lifecycle"] to select a new template')
+                if config.get('kind') and 'kind' in a and a['kind'] != config['kind'] and 'lifecycle' not in a:
+                    config.pop('lifecycle', None)
                 for key in clear:
                     config.pop(key, None)
                 config.update({key: a[key] for key in fields if key in a})
@@ -557,8 +555,6 @@ class PlatformTools:
             path = member_path(a['path'])
             old = next((x for x in draft.get('assets', []) if x['path'] == path), None)
             if a.get('remove'):
-                if 'content' in a or 'executable' in a:
-                    raise Invalid('Removal cannot also write content or permissions')
                 if old is None:
                     raise Invalid('Unknown package file: ' + path)
                 draft['assets'] = [x for x in draft.get('assets', []) if x['path'] != path]

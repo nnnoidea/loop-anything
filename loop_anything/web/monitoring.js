@@ -22,11 +22,11 @@ function monitorMetrics(m){
   if(grouped.length)return grouped;
   return Object.entries(data).filter(([k,v])=>k!=='done'&&typeof v==='number').slice(0,3).map(([key])=>({key,label:key,unit:''}));
 }
+const readLocal=(k,d=null)=>{try{return localStorage.getItem(k)??d;}catch{return d;}};
+const writeLocal=(k,v)=>{try{localStorage.setItem(k,v);}catch{}};
 function monitorSectionOpen(key,defaultOpen=true){
-  try {
-    const value=localStorage.getItem('monitor-section:'+key);
-    return value===null?defaultOpen:value==='true';
-  } catch {return defaultOpen;}
+  const value=readLocal('monitor-section:'+key);
+  return value===null?defaultOpen:value==='true';
 }
 document.addEventListener('DOMContentLoaded',()=>{
   for(const el of document.querySelectorAll('#monitoring-page details[data-monitor-section]'))
@@ -36,7 +36,7 @@ document.addEventListener('toggle',({target})=>{
   if(!target.matches?.('#monitoring-page details[data-monitor-section]')||!target.isConnected)return;
   const key=target.dataset.monitorSection;
   if(target.open!==monitorSectionOpen(key,!target.hasAttribute('data-default-closed'))){
-    try {localStorage.setItem('monitor-section:'+key,String(target.open));} catch {}
+    writeLocal('monitor-section:'+key,String(target.open));
   }
   if(target.open)refreshMonitorTrends();
 },true);
@@ -64,7 +64,7 @@ const monitorPreferences = new Map();
 function monitorPreference(id) {
   if (!monitorPreferences.has(id)) {
     let saved;
-    try { saved = JSON.parse(localStorage.getItem('monitor-view:' + id)); } catch {}
+    try { saved = JSON.parse(readLocal('monitor-view:' + id)); } catch {}
     monitorPreferences.set(id, saved || {});
   }
   return monitorPreferences.get(id);
@@ -178,7 +178,7 @@ document.addEventListener('change',event=>{
   const card=select.closest('[data-monitor-id]'), id=card.dataset.monitorId;
   const pref=monitorPreference(id);
   pref[select.dataset.monitorChoice]=select.value;
-  try {localStorage.setItem('monitor-view:'+id,JSON.stringify(pref));} catch {}
+  writeLocal('monitor-view:'+id,JSON.stringify(pref));
   const m=monitoringData.monitors.find(item=>item.id===id);
   card.querySelector('.monitor-readings').innerHTML=monitorReadings(m,pref);
   card.querySelector(`[data-monitor-choice="${select.dataset.monitorChoice}"]`)?.focus();
@@ -210,10 +210,8 @@ async function refreshRunMetrics(id){
   if((runMetricsRequest&&!runMetricsRequest.signal.aborted)||Date.now()-runMetricsLast<5000)return;
   const controller=new AbortController();
   runMetricsRequest=controller;runMetricsLast=Date.now();
-  let timedOut=false;
-  const timeout=setTimeout(()=>{timedOut=true;controller.abort();},runViewTimeout);
   try{
-    const {charts}=await api('runs/'+encodeURIComponent(id)+'/metrics',undefined,{signal:controller.signal});
+    const {charts}=await api('runs/'+encodeURIComponent(id)+'/metrics',undefined,{signal:controller.signal,timeout:runViewTimeout});
     if(page!=='runs'||selected!==id||controller.signal.aborted)return;
     const content=charts.length?`<h2>运行指标</h2><div class="run-metrics-grid">${charts.map(chart=>resultMonitorCard(chart,false)).join('')}</div>`:'';
     if(root.dataset.signature!==content||(!content&&root.innerHTML)){
@@ -222,12 +220,11 @@ async function refreshRunMetrics(id){
     }
     root.hidden=!content;
   }catch(error){
-    if((!controller.signal.aborted||timedOut)&&page==='runs'&&selected===id&&runMetricsRequest===controller&&!root.innerHTML){
+    if((!controller.signal.aborted||error.name==='TimeoutError')&&page==='runs'&&selected===id&&runMetricsRequest===controller&&!root.innerHTML){
       root.innerHTML='<h2>运行指标</h2><p class="small muted">暂时无法读取指标，正在重试。</p>';
       root.hidden=false;
     }
   }finally{
-    clearTimeout(timeout);
     if(runMetricsRequest===controller)runMetricsRequest=null;
   }
 }
@@ -271,25 +268,22 @@ async function refreshMetricPage(force){
   const group=metricGroup,offset=metricOffset;
   const controller=new AbortController();
   metricRequest=controller;metricLast=Date.now();
-  let timedOut=false;
-  const timeout=setTimeout(()=>{timedOut=true;controller.abort();},runViewTimeout);
   try{
     const data=await platformCall('read_monitor_dashboard',
-      {offset,limit:metricPageSize,run_group:group,charts_only:true,dashboard_only:true},{signal:controller.signal});
+      {offset,limit:metricPageSize,run_group:group,charts_only:true,dashboard_only:true},{signal:controller.signal,timeout:runViewTimeout});
     if(page!=='monitors'||controller.signal.aborted)return;
     metricPages.set(group,data);
     metricOffset=data.offset;
     $('metric-status').hidden=true;
     renderMetricGroup();
   }catch(error){
-    if(page==='monitors'&&metricRequest===controller&&(!controller.signal.aborted||timedOut)){
+    if(page==='monitors'&&metricRequest===controller&&(!controller.signal.aborted||error.name==='TimeoutError')){
       const status=$('metric-status');
-      status.textContent=timedOut?'读取指标超时，将自动重试。':'读取指标失败 · '+error.message;
+      status.textContent=error.name==='TimeoutError'?'读取指标超时，将自动重试。':'读取指标失败 · '+error.message;
       status.hidden=false;
       renderMetricGroup();
     }
   }finally{
-    clearTimeout(timeout);
     if(metricRequest===controller)metricRequest=null;
   }
 }

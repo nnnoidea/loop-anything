@@ -199,11 +199,6 @@ def new_key(db, kind, args, scope=''):
     return ident, previous
 
 
-def require_revision(row, revision):
-    if row['revision'] != revision:
-        raise Conflict('记录已更新，请刷新后重试')
-
-
 def set_fields(db, store, goal, fields):
     for key in ('title', 'objective', 'constraints', 'group_route', 'timeline_ids', 'members'):
         if key in fields:
@@ -213,15 +208,6 @@ def set_fields(db, store, goal, fields):
     names = [m['name'] for m in goal['members']]
     if len(set(names)) != len(names):
         raise Invalid('成员署名需要唯一')
-    channels = store.notification_channels()['channels']
-    routes = [m['route'] for m in fields.get('members', []) if m.get('route')]
-    if fields.get('group_route') not in (None, '', 'workspace'):
-        routes.append(fields['group_route'])
-    for route in routes:
-        if route not in channels:
-            raise Invalid('请选用已配置的通知出口：' + route)
-        if 'cc_connect' in channels[route] and not channels[route].get('destination','').strip():
-            raise Invalid('协作通知需要在出口中指定接收会话')
 
 
 def save_goal(store, args, create):
@@ -237,7 +223,6 @@ def save_goal(store, args, create):
             fields = args
         else:
             goal = work.get(db, 'goal', args['goal_id'])
-            require_revision(goal, args['revision'])
             fields = args['change']
         set_fields(db, store, goal, fields)
         goal['revision'] += 1

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from loop_anything.runtime.model import Invalid, Conflict
 from loop_anything.runtime.host_runtime import CommandNotStopped
 from loop_anything.runtime.team_transport import core
-from loop_anything.runtime import process_results
 
 FINAL={'completed','failed','unknown'}
 
@@ -29,7 +28,7 @@ class Executors:
                 "CREATE INDEX IF NOT EXISTS executor_pending ON executor_calls(id) WHERE json_extract(document,'$.applied') IS NOT 1;"
                 "CREATE INDEX IF NOT EXISTS executor_dispatch ON executor_calls(json_extract(document,'$.executor')) WHERE json_extract(document,'$.state') NOT IN ('completed','failed','unknown');")
         self.root=None
-        self.waiting={};self.completing=set();self.lock=threading.RLock()
+        self.waiting={};self.completing=set();self.lock=threading.RLock();self._synced_controls={}
 
     def list(self):
         with self.store.connection() as db:rows=[json.loads(r[0]) for r in db.execute('SELECT document FROM executors')]
@@ -45,10 +44,7 @@ class Executors:
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT document FROM executors WHERE id=?',(ident,)).fetchone()
-            if old:
-                old=json.loads(old[0])
-                if old['owner']!=value['owner'] and time.time()-old['heartbeat']<30:raise Conflict('This executor is still owned by another running receiver')
-                if old==value:return {'registered':True,'executor_id':ident}
+            if old and json.loads(old[0])==value:return {'registered':True,'executor_id':ident}
             db.execute('INSERT OR REPLACE INTO executors VALUES (?,?)',(ident,json.dumps(value)));db.commit()
         return {'registered':True,'executor_id':ident}
 
@@ -64,17 +60,8 @@ class Executors:
 
     def save(self, db, job):db.execute('INSERT OR REPLACE INTO executor_calls VALUES (?,?)',(job['id'],json.dumps(job,ensure_ascii=False)))
 
-    def result_path(self, ident):
-        return Path(self.store.filename).parent/'executor-results'/(core.address(ident)+'.json')
-
     def result(self, job):
-        return process_results.read(self.result_path(job['id'])) if job.get('result_file') else job.get('result')
-
-    def result_offset(self, ident):
-        path=self.result_path(ident)
-        if path.exists():return path.stat().st_size
-        path=path.with_suffix('.part')
-        return path.stat().st_size if path.exists() else 0
+        return job.get('result')
 
     def poll(self, worker):
         self.register(worker)
@@ -89,20 +76,13 @@ class Executors:
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE');job=self.get(ident,db)
             if not secrets.compare_digest(token,job['token']):raise Conflict('Wrong execution receipt identity')
-            if update.get('state') not in {'starting','running','delivering',*FINAL}:raise Invalid('Invalid execution state')
+            if update.get('state') not in {'starting','running',*FINAL}:raise Invalid('Invalid execution state')
             if job['state'] in ('completed','failed'):return {'accepted':True,'terminal':True}
             if int(update.get('sequence',0))>job.get('sequence',-1):
                 job.update({k:copy.deepcopy(update[k]) for k in ('state','sequence','result','error','session','events','control_cursor','execution_state','delivery_error') if k in update})
-            if update.get('result_manifest'):
-                if job.get('result_manifest') and job['result_manifest']!=update['result_manifest']:raise Conflict('Execution result identity changed')
-                job['result_manifest']=copy.deepcopy(update['result_manifest'])
-                offset=process_results.receive(self.result_path(ident),job['result_manifest'],update.get('result_chunk'))
-                if offset==job['result_manifest']['bytes']:
-                    job.update(state='completed',execution_state='completed',result_file=True)
-                    job.pop('delivery_error',None)
             job['seen_at']=time.time();self.save(db,job);db.commit()
         self.advance()
-        return {'accepted':True,'terminal':job['state'] in FINAL,'result_offset':self.result_offset(ident)}
+        return {'accepted':True,'terminal':job['state'] in FINAL}
 
     def control(self, ident, *, data=None, cols=None, rows=None, reason=None):
         with self.store.connection() as db:
@@ -111,7 +91,6 @@ class Executors:
             if reason and any(c.get('reason')==reason for c in controls):return
             number=job.get('control_sequence',0)+1;job['control_sequence']=number
             controls[:]=[c for c in controls if c['id']>job.get('control_cursor',0)]
-            if len(controls)>=32:raise Conflict('Executor input is busy')
             controls.append({'id':number,'data':data,'cols':cols,'rows':rows,'reason':reason})
             self.save(db,job);db.commit()
 
@@ -132,11 +111,7 @@ class Executors:
             if native:
                 job.pop('events',None)
                 if job.get('result'):job['result'].update(stdout='',stderr='')
-                if job.get('result_file'):
-                    result=self.result(job);job['result']={'returncode':result['returncode'],'stdout':'','stderr':''}
-                    job.pop('result_file',None)
             self.save(db,job);db.commit()
-        if native:self.result_path(ident).unlink(missing_ok=True)
 
     def confirm_stopped(self, ident):
         """Explicit operator confirmation releases an unknown process claim, without retrying work."""
@@ -230,19 +205,17 @@ class Executors:
             value=core.read_message(report)
             self.report(job['id'],value['token'],value['update'])
             job=self.get(job['id'])
-            if job['state']=='delivering' and job.get('result_manifest'):
-                for _ in range(4):
-                    offset=self.result_offset(job['id']);part=folder/'results'/job['id']/(str(offset)+'.json')
-                    if not part.exists():break
-                    self.report(job['id'],value['token'],dict(value['update'],result_chunk=core.read_message(part)))
-                    job=self.get(job['id'])
-                    if job['state'] in FINAL:break
         if job['state'] not in FINAL:
-            files.put('inbox/'+job['id']+'.json',self.packet(job),immutable=True)
-            files.put('controls/'+job['id']+'.json',job.get('controls',[]))
+            if not (folder/'inbox'/(job['id']+'.json')).exists():
+                files.put('inbox/'+job['id']+'.json',self.packet(job),immutable=True)
+            seq=job.get('control_sequence',0)
+            if seq and self._synced_controls.get(job['id'])!=seq:
+                files.put('controls/'+job['id']+'.json',job.get('controls',[]))
+                self._synced_controls[job['id']]=seq
         else:
             files.put('acks/'+job['id']+'.json',{'accepted':True},immutable=True)
             files.delete('inbox/'+job['id']+'.json')
+            self._synced_controls.pop(job['id'],None)
 
     def run(self, config, command, prompt, timeout, cwd, stop, session, ident, metadata):
         executor=core.address(config['executor'])

@@ -16,26 +16,6 @@ from loop_anything.runtime.model import Invalid, Conflict
 from loop_anything.runtime.host_runtime import CommandStartError, CommandNotStopped, stop_command
 
 
-class Redactor:
-    """Keep only a possible secret prefix between chunks, without delaying normal output."""
-    def __init__(self, secrets):
-        self.secrets = [s for s in secrets if s]
-        self.pending = ''
-
-    def feed(self, text, final=False):
-        text = self.pending + text
-        for secret in self.secrets:
-            text = text.replace(secret, '[redacted]'.ljust(len(secret)))
-        keep = 0
-        if not final:
-            for secret in self.secrets:
-                for size in range(1, min(len(secret), len(text) + 1)):
-                    if text.endswith(secret[:size]):
-                        keep = max(keep, size)
-        self.pending = text[-keep:] if keep else ''
-        return text[:-keep] if keep else text
-
-
 class TerminalSessions:
     def __init__(self, store):
         self.store, self.live, self.lock = store, {}, threading.RLock()
@@ -130,7 +110,6 @@ class Session:
     def __init__(self, manager, doc, secrets):
         self.manager, self.doc = manager, doc
         self.sequence, self.master, self.process = 0, None, None
-        self.redactors = {s: Redactor(secrets) for s in ('stdout', 'stderr')}
         self.check = self.capture = self.on_started = None
         self.native_id = None
         self.output_tail = ''
@@ -159,7 +138,7 @@ class Session:
         if self.stream and text:
             with self.manager.lock:
                 self.stream.feed(text)
-        return self.redactors[stream].feed(text, final)
+        return text
 
     def append(self, stream, text, final=False):
         text = self.decode_output(stream, text, final)
@@ -357,8 +336,6 @@ class Session:
                     self.append(stream, value or '', final=value is None)
                 except queue.Empty:
                     pass
-            for stream in self.redactors:
-                self.append(stream, '', final=True)
             if self.process is not None:
                 for stream in (self.process.stdout, self.process.stderr):
                     if stream:

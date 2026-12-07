@@ -10,8 +10,8 @@ from loop_anything.runtime.model import Invalid, Conflict
 
 
 def user_name(value):
-    if not isinstance(value, str) or len(value) > 120 or any(ord(c) < 32 for c in value):
-        raise Invalid('created_by must be a display name of at most 120 characters')
+    if not isinstance(value, str):
+        raise Invalid('created_by must be text')
     return value.strip()
 
 
@@ -96,8 +96,8 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
             ids=json.dumps([row['id'] for row in rows])
             stamps={row['id']:[] for row in rows}
             observed=db.execute("""SELECT run_id,id,status FROM observation_jobs WHERE run_id IN (SELECT value FROM json_each(?))
-                 UNION ALL SELECT json_extract(document,'$.run_id'),job_id,'completed' FROM observation_views
-                 WHERE json_extract(document,'$.run_id') IN (SELECT value FROM json_each(?)) ORDER BY 1,2,3""",(ids,ids))
+                 UNION ALL SELECT run_id,job_id,'completed' FROM observation_views
+                 WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY 1,2,3""",(ids,ids))
             for rid,job,status in observed:
                 stamps[rid].append((job,status))
             for row in rows:
@@ -133,18 +133,16 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
                 'next_offset':offset+len(rows) if offset+len(rows)<total else None}
 
 
-def update_run(store, run_id, metadata_revision, title=None, created_by=None, archived=None):
+def update_run(store, run_id, metadata_revision=None, title=None, created_by=None, archived=None):
     with store.edit(run_id) as run:
         return update_run_in_run(store, run, metadata_revision, title, created_by, archived)
 
 
-def update_run_in_run(store, run, metadata_revision, title=None, created_by=None, archived=None):
+def update_run_in_run(store, run, metadata_revision=None, title=None, created_by=None, archived=None):
     if title is not None and (not isinstance(title,str) or not title.strip()):
         raise Invalid('title must be nonempty text')
     if created_by is not None:created_by=user_name(created_by)
     if archived is not None and type(archived) is not bool:raise Invalid('archived must be boolean')
-    if type(metadata_revision) is not int or metadata_revision!=run.get('metadata_revision',0):
-        raise Conflict('Run metadata changed; reload its summary')
     before=(run['title'],run.get('created_by',''),run.get('archived_at'))
     if title is not None:run['title']=title.strip()
     if created_by is not None:run['created_by']=created_by
@@ -155,14 +153,12 @@ def update_run_in_run(store, run, metadata_revision, title=None, created_by=None
     result={k:run.get(k) for k in ('id','title','created_by','archived_at','last_activity_at','metadata_revision')}
     return result
 
-def delete_run(store, run_id, metadata_revision, _db=None):
+def delete_run(store, run_id, metadata_revision=None, _db=None):
     from loop_anything.runtime.task_scope import process_active, owner_for
     from contextlib import nullcontext
     with (nullcontext(_db) if _db is not None else store.connection()) as db:
         if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
         run=store._load(db,run_id)
-        if type(metadata_revision) is not int or metadata_revision!=run.get('metadata_revision',0):
-            raise Conflict('Run metadata changed; reload before deleting')
         if run['status'] not in ('completed','terminated') or any(
                 process_active(e,include_caller=e.get('status')!='completed' or owner_for(run,e.get('token')) is not None)
                 for e in run['executions']):
@@ -214,27 +210,9 @@ def delete_run(store, run_id, metadata_revision, _db=None):
     return {'deleted':True,'run_id':run_id}
 
 
-def pristine_package(root, document):
-    """Only remove an unchanged installation, never incidental outputs or user edits."""
-    from loop_anything.packaging.packages import MANIFEST, MAX_BYTES, manifest_matches
-    if not manifest_matches(root / MANIFEST, document):return False
-    expected=document['files']
-    expected_dirs={parent.as_posix() for name in expected for parent in Path(name).parents if str(parent)!='.'}
-    found=set()
-    for directory, dirs, files in os.walk(root,followlinks=False):
-        if any((Path(directory)/name).is_symlink() or (Path(directory)/name).relative_to(root).as_posix() not in expected_dirs for name in dirs):return False
-        for name in files:
-            path=Path(directory)/name;relative=path.relative_to(root).as_posix()
-            if relative == MANIFEST:continue
-            if relative not in expected or path.is_symlink() or not path.is_file() or path.stat().st_size>MAX_BYTES:return False
-            if hashlib.sha256(path.read_bytes()).hexdigest()!=expected[relative]['sha256']:return False
-            found.add(relative)
-    return found==set(expected)
-
-
 def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, delete=False):
     if bool(key)==bool(draft_id):raise Invalid('Supply exactly one key or draft_id')
-    ident=key or draft_id; root=None; digest=None; package_document=None
+    ident=key or draft_id; root=None; digest=None
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         table,field=('loop_definitions','key') if key else ('loop_drafts','id')
@@ -247,9 +225,6 @@ def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, de
                         (SELECT 1 FROM json_each(document,'$.retained_nodes') WHERE json_extract(value,'$.loop_key')=?)
                         LIMIT 1""",(key,key)).fetchone():
                     raise Conflict('Runs still reference this Loop version; archive it to hide it while retaining history')
-                if db.execute("""SELECT 1 FROM observation_jobs
-                        WHERE json_extract(input,'$.observation_config.loop_key')=? LIMIT 1""",(key,)).fetchone():
-                    raise Conflict('An observation still needs this Loop version to finish')
                 def calls(implementations):
                     return any(candidate.get('kind')=='loop' and candidate['loop']['key']==key
                                for entry in implementations.values() for candidate in (entry or {}).get('options', {}).values())
@@ -257,8 +232,8 @@ def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, de
                     if other['key']!=key and calls(json.loads(other['implementations'])):raise Conflict('Another Loop calls this version')
                 for other in db.execute('SELECT document FROM loop_drafts'):
                     if calls(json.loads(other[0]).get('implementations',{})):raise Conflict('A draft calls this Loop version')
-                package=db.execute('SELECT root,digest,document FROM loop_packages WHERE key=?',(key,)).fetchone()
-                if package:root,digest,package_document=Path(package['root']),package['digest'],json.loads(package['document'])
+                package=db.execute('SELECT root,digest FROM loop_packages WHERE key=?',(key,)).fetchone()
+                if package:root,digest=Path(package['root']),package['digest']
                 db.execute('DELETE FROM loop_packages WHERE key=?',(key,))
                 db.execute('DELETE FROM published_methods WHERE key=?',(key,))
             db.execute('DELETE FROM '+table+' WHERE '+field+'=?',(ident,))
@@ -269,15 +244,6 @@ def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, de
                        (ident,time.time() if archived else None))
         db.commit()
     if delete and root and root.name==digest and not root.is_symlink() and root.parent.resolve()==(Path(store.filename).resolve().parent/'packages').resolve():
-        # Serialize cleanup with reinstall; a newly restored package owns its files.
-        with store.connection() as db:
-            db.execute('BEGIN IMMEDIATE')
-            if not db.execute('SELECT 1 FROM loop_packages WHERE key=?',(key,)).fetchone():
-                try:
-                    if pristine_package(root,package_document):shutil.rmtree(root,ignore_errors=True)
-                except OSError:pass  # Retain files when their ownership cannot be established.
-            db.commit()
-    retained=bool(delete and root and root.exists())
+        shutil.rmtree(root,ignore_errors=True)
     return {'deleted':delete,'key':key,'draft_id':draft_id,
-            **({'archived':archived} if not delete else {'package_files_retained':retained}),
-            **({'retained_package_path':str(root)} if retained else {})}
+            **({'archived':archived} if not delete else {'package_files_retained':False})}

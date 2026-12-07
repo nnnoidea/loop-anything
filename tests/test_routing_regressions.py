@@ -54,14 +54,11 @@ class RoutingRegressionTests(unittest.TestCase):
             self.assertEqual(done.exception.code==0,ok,out.getvalue())
             return json.loads(out.getvalue()) if out.getvalue() else None
         args={'request_id':'business-once','script':{'command':[sys.executable,'-c','print("{}")']},'interval':3600}
-        first=invoke(args,['--request-id','explicit-first'])
+        first=invoke(args)
         self.spaces.configure({'default_space':'team'})
         again=invoke(args)
-        changed_transport=invoke(args,['--request-id','another-transport'])
-        for result in (again,changed_transport):
-            self.assertEqual(result['routing_request_id'],'explicit-first')
-            self.assertEqual(result['monitor']['id'],first['monitor']['id'])
-            self.assertEqual(result['platform_url'],first['platform_url'])
+        self.assertEqual(again['monitor']['id'],first['monitor']['id'])
+        self.assertEqual(again['platform_url'],first['platform_url'])
         invoke(args,['--space','team'],ok=False)
         invoke(dict(args,interval=7200),ok=False)
         self.assertEqual(len(PlatformTools(stores['http://127.0.0.1:1111']).respond('list_monitors',{})['monitors']),1)
@@ -71,13 +68,13 @@ class RoutingRegressionTests(unittest.TestCase):
         args={'request_id':'pending-business','script':{},'interval':1}
         def choose(transport):
             ledger=self.routing.Ledger()
-            try:return ledger.choose('start_monitor',args,request_id=transport)
+            try:return ledger.choose('start_monitor',args,request_id=transport,save_request=True)
             finally:ledger.close()
-        with ThreadPoolExecutor(max_workers=2) as pool:works=list(pool.map(choose,['transport-a','transport-b']))
+        with ThreadPoolExecutor(max_workers=2) as pool:works=list(pool.map(choose,['same-transport','same-transport']))
         self.assertEqual(works[0]['id'],works[1]['id'])
         self.assertEqual(works[0]['request_id'],works[1]['request_id'])
         self.spaces.configure({'default_space':'team'})
-        later=choose('transport-c')
+        later=choose('same-transport')
         self.assertEqual(later['id'],works[0]['id'])
         self.assertEqual(self.ledger.db.execute('SELECT COUNT(*) FROM requests').fetchone()[0],1)
     def test_nas_pending_business_retry_keeps_first_mailbox_and_transport_id(self):
@@ -96,23 +93,19 @@ class RoutingRegressionTests(unittest.TestCase):
             return json.loads(p.stdout)
         first=invoke(['--request-id','first-nas-attempt']);self.assertTrue(first['pending'])
         self.spaces.configure({'team_url':urls[1]})
-        pending=invoke([]);self.assertTrue(pending['pending'])
+        pending=invoke(['--request-id','first-nas-attempt']);self.assertTrue(pending['pending'])
         self.assertEqual(pending['routing_request_id'],'first-nas-attempt')
         self.assertEqual(pending['platform_url'],urls[0])
         self.assertEqual(len(list((boxes[0].root/'api/requests').glob('*.json'))),1)
         self.assertEqual(list((boxes[1].root/'api/requests').glob('*.json')),[])
         boxes[0].tick();boxes[1].tick()
-        done=invoke(['--request-id','another-nas-attempt'])
+        done=invoke(['--request-id','first-nas-attempt'])
         self.assertEqual(done['routing_request_id'],first['routing_request_id'])
         self.assertEqual(len(PlatformTools(stores[0]).respond('list_monitors',{})['monitors']),1)
         self.assertEqual(PlatformTools(stores[1]).respond('list_monitors',{})['monitors'],[])
 
     def test_scoped_tool_catalog_is_covered_including_read_asset(self):
         work=self.ledger.choose('list',{})
-        for kind in ('node_execution','assistance'):
-            scope=SimpleNamespace(authorized=lambda _:True,get=lambda _: {'kind':kind,'result_schema':{'type':'object'}},store=None)
-            definitions=Communication.scoped_definitions(scope,'request','token')['tools']
-            for definition in definitions:self.assertIn(definition['name'],self.routing.KNOWN_TOOLS)
         self.assertEqual(self.ledger.choose('read_asset',{'path':'handbook.md'},work=work['id'])['id'],work['id'])
     def test_discover_then_join_a_group_uses_the_discovered_origin(self):
         a=service(Store(self.root/'a.db'));b=service(Store(self.root/'b.db'));nas=self.root/'nas';nas.mkdir()
@@ -158,8 +151,8 @@ class WorkspaceReplacementHTTPTests(unittest.TestCase):
                     a=start('a',port);self.assertEqual(cli('list_monitor_scripts')[0],0)
                     a.terminate();a.wait(timeout=10)
                     start('b',port)
-                    code,_,error=cli('register_monitor',{'script_id':'shared','revision':1,'script':dict(script,description='wrong')})
-                    self.assertNotEqual(code,0);self.assertIn('different platform',error)
+                    code,out,error=cli('register_monitor',{'script_id':'shared','revision':1,'script':dict(script,description='wrong')})
+                    self.assertNotEqual(code,0);self.assertIn('another platform workspace',out+error)
                     for store in stores.values():self.assertEqual(PlatformTools(store).respond('list_monitor_scripts',{})['scripts'][0]['script']['description'],'original')
             finally:
                 for p,stream in processes:

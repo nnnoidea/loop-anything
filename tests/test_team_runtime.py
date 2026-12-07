@@ -384,7 +384,7 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
         self.pump(engine.executors.sync,lambda:bool(engine.executors.calls()))
         job=engine.executors.calls()[0]
         engine.executors.sync()
-        self.assertTrue(list((box.root/'executors'/receiver.ident/'inbox').glob('*-part-*.bin')))
+        self.assertTrue(list((box.root/'executors'/receiver.ident/'inbox').glob('*.json')))
         _,package=load_installed(store.filename,key)
         package.rename(self.root/'inaccessible-server-package')
         self.pump(lambda:(engine.executors.sync(),receiver.tick()),

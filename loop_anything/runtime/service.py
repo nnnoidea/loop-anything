@@ -122,12 +122,12 @@ def manage(action, database=None, port=None, host=None, open_browser=False, spac
         return status()
     if action == 'install':
         if loaded:
-            raise Invalid('Stop the background service before changing its configuration')
+            manage('stop')
+            loaded = False
         config = definition(sys.executable, database, port, host, config,space=space)
         available(config)
         service_file().parent.mkdir(parents=True, exist_ok=True)
         Path(config['StandardOutPath']).parent.mkdir(parents=True, exist_ok=True)
-        # Native plist is the only persisted service configuration; it can contain an edit password.
         with service_file().open('wb') as stream:
             os.chmod(service_file(), 0o600)
             plistlib.dump(config, stream)

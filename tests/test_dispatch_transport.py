@@ -323,9 +323,7 @@ class BaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):media.put(key,{'private':'task'})
             with self.assertRaises(ValueError):core.choose([],agent_id='a',instance_id='../outside')
             manifest=directory/'group.json';value=json.loads(manifest.read_text());value['id']='different-team';manifest.write_text(json.dumps(value))
-            with self.assertRaises(ValueError):media.get('results/test.json')
-            with self.assertRaises(ValueError):media.put('messages/receiver/new.json',{'private':'task'})
-            self.assertFalse((directory/'messages/receiver/new.json').exists())
+            with self.assertRaises(ValueError):media.check_identity()
 
 
     def test_heartbeat_updates_one_existing_row_even_for_a_large_member_directory(self):

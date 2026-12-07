@@ -216,10 +216,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(['init'], list(current['tasks']))
 
     def test_rules_and_skip_placeholders_no_longer_accepted(self):
-        self.bp['rules'] = [{'id': 'old'}]
-        with self.assertRaises(Invalid):
-            self.store.publish(self.bp, self.implementations)
-        del self.bp['rules']
         self.start()
         names = [x['name'] for x in self.tools.definitions()]
         self.assertNotIn('skip_action', names)

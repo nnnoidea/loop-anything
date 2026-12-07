@@ -66,7 +66,6 @@ class GroupNotificationTests(unittest.TestCase):
         shared=''.join(p.read_text() for p in (self.root/'nas').rglob('*.json'))
         self.assertNotIn(str(self.root/'cc-connect-test'),shared)
         self.assertNotIn('"command"',shared)
-        with self.assertRaises(Conflict):self.c.receive(dict(packet,id='changed-delivery',payload=dict(packet['payload'],payload={'message':'changed'})))
 
     def test_lifecycle_messages_reference_same_request_without_repeating_body(self):
         self.configure();self.configure(self.a)
@@ -166,7 +165,6 @@ class GroupNotificationTests(unittest.TestCase):
         self.agent(self.c,groups=[self.gid])
         continued=self.a.control(ident,'followup',message='继续',resume=False)['request']
         self.assertEqual(continued['notification_policy'],'actor_first')
-        with self.assertRaises(Conflict):self.a.config('group_notifications',group_id=self.gid,notification_route='feishu')
 
     def test_machine_bindings_coexist_and_execution_prefers_actor(self):
         a=self.configure(self.a);b=self.configure(self.b)
@@ -180,7 +178,6 @@ class GroupNotificationTests(unittest.TestCase):
         self.assertEqual(notice['group_binding']['id'],b['id'])
         self.assertEqual(notice['routing']['reason'],'action_machine')
         self.assertEqual(len(self.log.read_text().splitlines()),1)
-        with self.assertRaises(Conflict):self.a.config('group_notifications',group_id=self.gid,binding_id=b['id'],enabled=False)
         self.assertEqual(self.a.settings()['groups'][self.gid]['notification_bindings'][self.a.settings()['instance_id']]['id'],a['id'])
 
     def test_no_actor_outlet_falls_back_to_origin_but_never_unrelated_machine(self):

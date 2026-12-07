@@ -7,11 +7,13 @@ from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.tool_client import task_assistance_args
 
 ROUTING_INTRO = ("Use the triggered route’s instructions, source_records and candidate purposes to choose the next step. "
+                 "Do not open installed platform or Loop launcher Skills; required instructions and tools are in this dispatch. "
                  "For a selected node's input contract use read_loop with node_id (and key=loop_key if the tool takes key). "
                  "Plan definitions are available through read_run(view=plans). settings.hooks and hook_firings "
                  "describe dispatch rules at this wake-up. Record the decision in report_task.")
 TASK_INTRO = ("Perform the assigned work using the enclosed handbook, role instructions, inputs, evidence and "
-              "output_contract. Use the author's submission wrapper when supplied.")
+              "output_contract. Do not open installed platform or Loop launcher Skills; required instructions and tools are in this dispatch. "
+              "Use the author's submission wrapper when supplied.")
 TOOL_GUIDANCE = """source_records identifies committed output versions. Earlier business evidence is available through read_timeline. Call python3 PLATFORM_CLIENT TOOL --arguments JSON; the client supplies the fields marked bound in tools. For direct completion use the task’s completion event, a stable report_id and envelope.outputs. Finish after the report is accepted.
 Run context:
 {{context}}"""

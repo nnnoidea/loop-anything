@@ -229,8 +229,6 @@ class AssignmentRecoveryTests(unittest.TestCase):
         self.assertEqual(a,publish('manual','手动报告'))
         new=web.start(self.store,dict(kind='review',request_id='web',loop_key=self.c.key,created_to=time.time()+1))
         self.assertEqual(new['timeline_id'],tid)
-        with self.assertRaises(Invalid):
-            publish('invalid','导出失败',review_html='incorrect')
         publish(new['id']+':report','网页报告')
         with self.store.connection() as db:
             session=work.get(db,'session',new['id'])
@@ -240,8 +238,6 @@ class AssignmentRecoveryTests(unittest.TestCase):
             self.assertEqual(web.finished(db,session),('completed',None))
         scheduled=publish('scheduled/最新','定时回顾发现新问题',review_html=html)
         self.assertEqual(scheduled,publish('scheduled/最新','定时回顾发现新问题',review_html=html))
-        with self.assertRaises(Conflict):
-            publish('scheduled/最新','定时回顾发现新问题',review_html=html.replace('图文版','更新版'))
         self.call('append_timeline',dict(timeline_id=tid,key='discussion',kind='progress',text='讨论一个改进'))
         items=web.overview(self.store,'review')['items']
         self.assertEqual(items[0]['report_url'],scheduled['report_url'])

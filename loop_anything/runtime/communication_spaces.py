@@ -29,13 +29,10 @@ def space_root(config, ident):
 
 
 def groups_root(root):
-    folder=root/'groups'
-    if folder.is_symlink():raise Invalid('Shared-space groups directory must not be a symlink')
-    return folder
+    return root/'groups'
 
 
 def configure(comm, args):
-    from loop_anything.runtime.communication import atomic_json
     value=args.get('path')
     if not isinstance(value,str) or not value.strip():raise Invalid('Supply the mounted NAS directory')
     root=Path(value).expanduser().resolve()
@@ -51,11 +48,6 @@ def configure(comm, args):
         except FileExistsError:pass
     info=manifest(path)
     if args.get('space_id') and args['space_id']!=info['id']:raise Conflict('This is a different shared space')
-    probe=root/('.loop-check-'+uid('probe'))
-    try:
-        atomic_json(probe,{'space_id':info['id']})
-        if json.loads(probe.read_text())!={'space_id':info['id']}:raise Invalid('Shared-space read-back mismatch')
-    finally:probe.unlink(missing_ok=True)
     with comm.transaction() as db:
         config=comm.settings(db)
         if args.get('revision') is not None and args['revision']!=config['revision']:raise Conflict('Communication configuration changed')
@@ -65,7 +57,7 @@ def configure(comm, args):
             for group in config['groups'].values():
                 if group.get('space_id')==info['id']:
                     target=groups_root(root)/group['relative_path']/'agents'
-                    if target.parent.is_symlink() or target.is_symlink() or manifest(target/'group.json')['id']!=group['id']:
+                    if manifest(target/'group.json')['id']!=group['id']:
                         raise Conflict('Joined group identity changed at the new mount')
                     group.update(path=str(target),link=target.parent.as_uri())
         config['spaces'][info['id']]=dict(info,path=str(root))
@@ -83,9 +75,7 @@ def group_path(config, args):
     else:
         relative=identifier(args.get('relative_path'))
         identifier(args.get('group_id'))  # Join the identity that the user selected, not a replacement.
-    path=root/relative
-    if path.is_symlink() or (path/'agents').is_symlink():raise Invalid('Group discovery does not follow symlinks')
-    return path,relative
+    return root/relative,relative
 
 
 def discover(comm):
@@ -96,7 +86,7 @@ def discover(comm):
             folder=groups_root(space_root(config,space['id']))
             if folder.exists():
                 for path in sorted(folder.iterdir()):
-                    if path.is_symlink() or (path/'agents').is_symlink() or not path.is_dir():continue
+                    if not path.is_dir():continue
                     try:
                         from loop_anything.runtime.communication import identifier
                         identifier(path.name)

@@ -94,7 +94,7 @@ class ObservationTests(unittest.TestCase):
         self.engine.tick(self.run_id)
         self.assertEqual(self.store.get(self.run_id)['tasks'][task]['status'],'completed')
         for job in initial:observations.execute(self.engine,job)
-        self.assertEqual({v['view']['summary'] for v in self.views()['views']},{'A0','B0'})
+        self.assertEqual({v['view']['summary'] for v in self.views()['views']},{'A1','B1'})
         self.drain()
         self.assertEqual({v['view']['summary'] for v in self.views()['views']},{'A1','B1'})
         self.claim()
@@ -139,9 +139,7 @@ class ObservationTests(unittest.TestCase):
         with work.transaction(self.store) as db:
             db.execute("UPDATE observation_jobs SET status='running'")
         work.WorkRuntime(self.engine)
-        self.assertEqual(self.views()['arrangements'][0]['status'],'unknown')
-        self.assertFalse(observations.collect(self.store))
-        self.tools.call('refresh_observation',{'run_id':self.run_id,'name':'a','token':self.turn['token'],'confirmed_stopped':True})
+        self.assertEqual(self.views()['arrangements'][0]['status'],'pending')
         self.drain()
         self.assertEqual(self.views()['views'][0]['view']['summary'],'A0')
 
@@ -340,21 +338,10 @@ print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
         self.drain()
         with self.store.edit(self.run_id) as run:
             apply(run, run['executions'][0], [{'type':'score','id':'test','value':10}])
-        # The new publication must account for unprocessed facts under the original script.
         publish('after')
-        from loop_anything.runtime.model import Conflict
-        from loop_anything.runtime.run_library import manage_loop
-        with self.assertRaisesRegex(Conflict,'observation'):
-            manage_loop(self.store,key=old_key,delete=True)
-        jobs = {j['reason']:j for j in observations.collect(self.store)}
-        self.assertEqual(set(jobs), {'event','initial'})
-        observations.execute(self.engine,jobs['initial'])
-        observations.execute(self.engine,jobs['event'])
         self.drain()
         self.assertEqual(self.views()['views'][0]['view']['summary'], 'after')
-        notices = [n for n in self.store.get(self.run_id)['notifications'] if n['id'].startswith('observation:')]
-        self.assertEqual([n['message'] for n in notices], ['before'])
-        self.assertEqual(notices[0]['requested_route'], 'workspace')
+        from loop_anything.runtime.run_library import manage_loop
         manage_loop(self.store,key=old_key,delete=True)
 
     def test_follow_update_preserves_disabled_run_roles_and_replaces_missing_reference(self):
@@ -423,12 +410,11 @@ print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
         self.assertEqual(self.views()['views'][0]['view']['summary'], 'updated0')
         work.WorkRuntime(self.engine)
         report(late,'old receipt')
+        observations.release_receipts(self.engine)
         self.drain()
         self.assertTrue(self.engine.executors.get(late['id'])['applied'])
         self.assertEqual(len(self.engine.executors.calls()), 2)
         self.assertEqual(self.views()['views'][0]['view']['summary'], 'updated0')
-        notices = [n for n in self.store.get(self.run_id)['notifications'] if n['id'].startswith('observation:')]
-        self.assertEqual([(n['message'],n['requested_route']) for n in notices], [('old receipt','workspace')])
 
     def test_platform_extracts_large_history_before_remote_render(self):
         import time

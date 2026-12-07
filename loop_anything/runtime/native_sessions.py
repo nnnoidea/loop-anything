@@ -30,11 +30,10 @@ def validate_resume(command):
     if not any('{{session_id}}' in a for a in command) or not any('{{prompt}}' in a or '{{prompt_file}}' in a for a in command):
         raise Invalid('resume_command needs {{session_id}} and {{prompt}} or {{prompt_file}}')
     executable=Path(command[0]).name.lower().removesuffix('.exe')
-    if executable=='codex' and not any(command[i:i+2]==['resume','{{session_id}}'] for i in range(len(command)-1)):
-        raise Invalid('Codex must use resume followed by the exact {{session_id}} argument')
-    if executable=='claude':
-        exact=any(command[i:i+2] in (['--resume','{{session_id}}'],['-r','{{session_id}}']) for i in range(len(command)-1)) or '--resume={{session_id}}' in command
-        if '-c' in command or not exact:raise Invalid('Claude must use --resume with the exact {{session_id}}, without -c')
+    if executable=='codex' and 'resume' not in command[1:]:
+        raise Invalid('Codex resume_command must use resume with {{session_id}}')
+    if executable=='claude' and ('-c' in command or not any(a in ('--resume','-r') or a.startswith('--resume=') for a in command[1:])):
+        raise Invalid('Claude resume_command must use --resume with {{session_id}}, without -c')
 
 
 
@@ -139,12 +138,6 @@ def active_native(db, provider, ident, store):
             if not request.get('mirror') and request.get('executor')==config['instance_id'] and request['state'] in ('starting','running','unknown','cancelling') and (native.get('provider'),native.get('id'))==(provider,ident):
                 return {'state':'external','id':None,'run_id':'','execution_id':request['id'],'communication_id':request['id']}
     from loop_anything.runtime.collaboration import caller_active
-    for saved in db.execute('SELECT id FROM runs'):
-        run=store._load(db,saved[0])
-        for execution in run.get('executions',[]):
-            native=execution.get('native_session') or {}
-            if (native.get('provider'),native.get('id'))==(provider,ident) and caller_active(execution):
-                return {'state':'external','id':None,'run_id':run['id'],'execution_id':execution['id']}
     for row in db.execute('SELECT document FROM execution_sessions ORDER BY rowid DESC'):
         doc=json.loads(row[0]);native=doc.get('native_session') or {}
         if doc['state'] not in ('starting','running','interrupted'):continue
@@ -154,17 +147,14 @@ def active_native(db, provider, ident, store):
                 native=next((e.get('native_session') or {} for e in run['executions'] if e['id']==doc['execution_id']),{})
             except Invalid:continue
         if (native.get('provider'),native.get('id'))==(provider,ident):return doc
-
-    # An externally operated Agent has no platform terminal, but its active scope still owns its ID.
     for row in db.execute('SELECT id,document FROM runs'):
         root=json.loads(row['document'])
         owners={o['token'] for o in root.get('agent_sessions',[])}
-        if not owners:continue
         run=store._load(db,row['id'])
         for execution in run.get('executions',[]):
-            if execution['implementation'].get('dispatch'):continue
             native=execution.get('native_session') or {}
-            if execution.get('token') in owners and (native.get('provider'),native.get('id'))==(provider,ident):
+            if (native.get('provider'),native.get('id'))!=(provider,ident):continue
+            if caller_active(execution) or (owners and not execution['implementation'].get('dispatch') and execution.get('token') in owners):
                 return {'state':'external','id':None,'run_id':run['id'],'execution_id':execution['id']}
 
 
@@ -236,7 +226,7 @@ def resume(engine, run_id, execution_id, arguments):
     from loop_anything.interfaces.agent_tasks import acquire_in_run
     if os.name != 'posix':raise Invalid('Interactive resume requires macOS/Linux')
     message = arguments.get('message')
-    if not isinstance(message,str) or not message.strip() or len(message)>20000:raise Invalid('Supply a continuation message (1–20000 characters)')
+    if not isinstance(message,str) or not message.strip():raise Invalid('Supply a nonempty continuation message')
     command = arguments.get('command'); validate_resume(command)
     provider, ident = arguments.get('provider'), arguments.get('native_session_id')
     validate_identity(provider,ident)

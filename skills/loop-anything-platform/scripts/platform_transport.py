@@ -62,7 +62,9 @@ def invoke(url, tool, arguments=None, request_id=None, wait=30, expected_workspa
     until=time.monotonic()+max(0,min(float(wait),86400))
     while True:
         answer=result(url,ident)
-        if not answer.get('pending') or time.monotonic()>=until:return answer
+        if not answer.get('pending') or time.monotonic()>=until:
+            if isinstance(answer,dict) and manifest.get('workspace_id'):answer.setdefault('workspace_id',manifest['workspace_id'])
+            return answer
         time.sleep(min(.5,max(0,until-time.monotonic())))
 
 

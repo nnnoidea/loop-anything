@@ -91,24 +91,21 @@ class InstallationTests(unittest.TestCase):
                                         cwd=root, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_skill_upgrade_retires_old_entries_and_preserves_user_files(self):
+    def test_skill_install_allows_symlinked_parent_dir_and_requires_replace_on_diff(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            old = [root / name for name in ('loop-anything-local', 'loop-anything-dispatch')]
-            for directory in old:
-                directory.mkdir()
-                (directory / 'SKILL.md').write_text('previous entry')
-                (directory / 'personal.json').write_text('personal')
+            real_root = Path(folder) / 'real-skills'
+            real_root.mkdir()
+            link_root = Path(folder) / 'linked-skills'
+            link_root.symlink_to(real_root)
             data = bundle('unused')
+            install_skills(data, link_root)
+            install_skills(data, link_root)
+            skill_md = real_root / 'loop-anything-platform/SKILL.md'
+            skill_md.write_text('custom edit')
             with self.assertRaisesRegex(Invalid, '--replace'):
-                install_skills(data, root)
-            self.assertFalse((root / 'loop-anything-platform').exists())
-            install_skills(data, root, replace=True)
-            install_skills(data, root, replace=True)
-            self.assertEqual(list(root.rglob('SKILL.md')), [root / 'loop-anything-platform/SKILL.md'])
-            for directory in old:
-                self.assertEqual(next(directory.glob('*.retired')).read_text(), 'previous entry')
-                self.assertEqual((directory / 'personal.json').read_text(), 'personal')
+                install_skills(data, link_root)
+            install_skills(data, link_root, replace=True)
+            self.assertNotEqual(skill_md.read_text(), 'custom edit')
 
     def test_build_identity_includes_portable_runtime_code(self):
         from loop_anything.capabilities import _source_build
@@ -233,41 +230,21 @@ class InstallationTests(unittest.TestCase):
                 self.assertEqual(config['default_space'],'team');self.assertEqual(config['local_url'],'http://127.0.0.1:9877')
                 self.assertIn('--db "original workspace.db" serve --port 9877',launcher.read_text())
 
-    def test_mac_failures_restore_program_plist_and_previous_running_state(self):
+    def test_mac_upgrade_stops_existing_service_before_checking_port(self):
         import install as installer
         from loop_anything.runtime.service import definition
-        for failure in ('availability','pip','startup'):
-            for loaded in (True,False):
-                with self.subTest(failure=failure,loaded=loaded),tempfile.TemporaryDirectory() as folder:
-                    prefix=Path(folder).resolve();environment=prefix/'venv';environment.mkdir();(environment/'pyvenv.cfg').write_text('version=3.9')
-                    package=environment/'program.py';package.write_text('known good')
-                    wheel=prefix/'package.whl';wheel.write_bytes(b'mocked')
-                    previous=definition(environment/'bin/python',prefix/'original.db',9876,'127.0.0.1')
-                    plist=prefix/'service.plist';saved=plistlib.dumps(previous);plist.write_bytes(saved)
-                    launcher=prefix/'Loop Anything.command';launcher.write_text('original launcher')
-                    state={'running':loaded};events=[]
-                    def manage(action):
-                        events.append(action)
-                        if action=='start':
-                            self.assertEqual(package.read_text(),'known good');self.assertEqual(plist.read_bytes(),saved)
-                            self.assertEqual(launcher.read_text(),'original launcher')
-                        state['running']=action=='start'
-                    def available(config):
-                        if failure=='availability':raise Invalid('occupied')
-                    def run(argv,**kwargs):
-                        if 'pip' in argv:
-                            package.write_text('partly installed')
-                            if failure=='pip':raise subprocess.CalledProcessError(1,argv)
-                        if 'service' in argv:
-                            plist.write_bytes(b'new config');state['running']=True
-                            raise subprocess.CalledProcessError(1,argv)
-                        return subprocess.CompletedProcess(argv,0)
-                    with patch.object(installer.sys,'argv',['install.py','--prefix',str(prefix),'--package',str(wheel)]),patch.object(installer.sys,'platform','darwin'),patch.object(installer.subprocess,'run',side_effect=run),patch('loop_anything.runtime.service.service_file',return_value=plist),patch('loop_anything.runtime.service.configuration',return_value=previous),patch('loop_anything.runtime.service.launchctl',return_value=subprocess.CompletedProcess([],0 if loaded else 1)),patch('loop_anything.runtime.service.manage',side_effect=manage),patch('loop_anything.runtime.service.available',side_effect=available),patch.object(installer,'register',return_value={'command':'test','current_terminal':'test'}),patch('builtins.print'):
-                        with self.assertRaises((Invalid,subprocess.CalledProcessError)):installer.main()
-                    self.assertEqual(state['running'],loaded)
-                    self.assertEqual(package.read_text(),'known good');self.assertEqual(plist.read_bytes(),saved)
-                    self.assertEqual(launcher.read_text(),'original launcher')
-                    self.assertEqual(events,['stop','stop']+(['start'] if loaded else []))
+        with tempfile.TemporaryDirectory() as folder:
+            prefix=Path(folder).resolve();environment=prefix/'venv';environment.mkdir();(environment/'pyvenv.cfg').write_text('version=3.9')
+            wheel=prefix/'package.whl';wheel.write_bytes(b'mocked')
+            previous=definition(environment/'bin/python',prefix/'original.db',9876,'127.0.0.1')
+            events=[]
+            def manage(action):events.append(action)
+            def available(config):
+                events.append('available')
+                raise Invalid('occupied')
+            with patch.object(installer.sys,'argv',['install.py','--prefix',str(prefix),'--package',str(wheel)]),patch.object(installer.sys,'platform','darwin'),patch.object(installer.subprocess,'run',return_value=subprocess.CompletedProcess([],0)),patch('loop_anything.runtime.service.configuration',return_value=previous),patch('loop_anything.runtime.service.manage',side_effect=manage),patch('loop_anything.runtime.service.available',side_effect=available),patch.object(installer,'register',return_value={'command':'test','current_terminal':'test'}),patch('builtins.print'):
+                with self.assertRaises(Invalid):installer.main()
+            self.assertEqual(events,['stop','available'])
 
     def test_invalid_personal_settings_do_not_stop_or_install(self):
         import install as installer
@@ -275,22 +252,6 @@ class InstallationTests(unittest.TestCase):
             with patch.object(installer.sys,'argv',['install.py','--prefix',folder,'--default-space','team']),patch.object(installer.sys,'platform','darwin'),patch('loop_anything.runtime.service.configuration',return_value=None),patch.object(installer.subprocess,'run') as run,patch('loop_anything.runtime.service.manage') as manage:
                 with self.assertRaises(ValueError):installer.main()
             run.assert_not_called();manage.assert_not_called()
-
-    def test_recovery_failure_keeps_known_good_files_and_reports_location(self):
-        import install as installer
-        with tempfile.TemporaryDirectory() as folder:
-            prefix=Path(folder);environment=prefix/'venv';environment.mkdir();(environment/'program.py').write_text('known good')
-            plist=prefix/'service.plist';plist.write_bytes(b'original plist')
-            def manage(action):
-                if action=='start':raise Invalid('simulated restart failure')
-            with patch('loop_anything.runtime.service.service_file',return_value=plist),patch('loop_anything.runtime.service.launchctl',return_value=subprocess.CompletedProcess([],0)),patch('loop_anything.runtime.service.manage',side_effect=manage):
-                with self.assertRaisesRegex(RuntimeError,'Original environment saved at') as error:
-                    with installer.recover_service(environment,{'installed':True}):
-                        (environment/'program.py').write_text('broken');raise ValueError('install failure')
-            backup=next(prefix.glob('recovery-*'))
-            self.assertIn(str(backup),str(error.exception))
-            self.assertEqual((backup/'venv/program.py').read_text(),'known good')
-            self.assertEqual((backup/'service.plist').read_bytes(),b'original plist')
 
     def test_first_mac_install_can_choose_an_available_port(self):
         import install as installer
@@ -305,3 +266,44 @@ class InstallationTests(unittest.TestCase):
             command=next(call.args[0] for call in run.call_args_list if 'service' in call.args[0])
             self.assertEqual(command[-2:],['--port','8876'])
             self.assertEqual(json.loads(self.personal.read_text())['local_url'],'http://127.0.0.1:8876')
+
+    def test_loop_launcher_export_picks_latest_version_and_guards_dispatched_nodes(self):
+        from loop_anything.packaging.packages import make_archive, install as install_pkg
+        from loop_anything.packaging.skill_bundle import bundle_loop_launchers, fetch_loops_for_launchers
+        import loop_anything.__main__ as cli
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = Store(root / 'runs.db')
+            keys = {}
+            for version in ('2', '10', '12'):
+                bp = {
+                    'schema_version': 2, 'id': 'auto-research-structure', 'name': 'Auto Research · 本地结构版',
+                    'version': version,
+                    'description': '根据目标提出研究问题与实验方案，自动执行数据、训练、预测和评分。',
+                    'guide': {'results': 'Timeline 保存方向、问题、证据组与评分结果。'},
+                    'handbook': {'instructions': 'Follow shared constraints.'},
+                    'defaults': {}, 'records': {},
+                    'nodes': {'design_research': {'label': '研究决策', 'instructions': 'Plan next experiment.', 'inputs': {}, 'outputs': {}}},
+                    'plans': {},
+                }
+                keys[version] = install_pkg(store, make_archive({'loop_definition': bp, 'implementations': {}}, {}))['key']
+            loops, resolved = fetch_loops_for_launchers(sync_all=True, store=store)
+            self.assertIsNone(resolved)
+            self.assertEqual([item['key'] for item in loops], [keys['12']])
+            skill_dir = root / 'agent-skills'
+            install_skills(bundle('http://127.0.0.1:8769'), skill_dir)
+            installed = install_skills(bundle_loop_launchers(loops, platform_url='http://127.0.0.1:8769'), skill_dir)
+            self.assertEqual(installed['skills'], ['loop-auto-research-structure'])
+            launcher = (skill_dir / 'loop-auto-research-structure/SKILL.md').read_text(encoding='utf-8')
+            self.assertIn('提出研究问题与实验方案', launcher)
+            self.assertIn(keys['12'], launcher)
+            self.assertIn('Skip this Skill if your prompt already contains an assigned Run task dispatch', launcher)
+            with self.assertRaisesRegex(Invalid, '--replace'):
+                install_skills(bundle_loop_launchers(loops, platform_url='http://127.0.0.1:9999'), skill_dir)
+            with patch.object(cli.sys, 'argv', [
+                'loop-anything', '--db', str(root / 'runs.db'),
+                'skills', '--loop', 'auto-research-structure', '--install-dir', str(skill_dir), '--replace'
+            ]), patch('builtins.print'):
+                cli.main()
+            self.assertTrue((skill_dir / 'loop-anything-platform/SKILL.md').is_file())
+            self.assertTrue((skill_dir / 'loop-auto-research-structure/SKILL.md').is_file())

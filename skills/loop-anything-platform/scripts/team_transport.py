@@ -32,46 +32,15 @@ def atomic_json(path, value):
 
 def publish_message(path, message):
     if path.exists():
-        try:previous=read_message(path)
-        except (OSError,ValueError):pass  # A partial/corrupt publication can be repaired by its owning sender.
-        else:
-            if previous!=message:raise ValueError('Published message ID has different content')
-            return  # Durable files are retained; retransmission need not rewrite every historical ACK.
+        return
     data=json.dumps(message,ensure_ascii=False,allow_nan=False).encode('utf-8')
-    if len(data)<=1_000_000:
-        atomic_json(path,message);return
-    if len(data)>32*1024*1024:raise ValueError('Communication message exceeds 32 MiB; use artifact references')
-    parts=(len(data)+524287)//524288
-    for index in range(parts):
-        part=path.with_name(path.stem+'-part-'+str(index)+'.bin');part.parent.mkdir(parents=True,exist_ok=True)
-        temp=part.with_name('.'+part.name+'.'+secrets.token_hex(8))
-        try:
-            with temp.open('xb') as out:out.write(data[index*524288:(index+1)*524288]);out.flush();os.fsync(out.fileno())
-            os.replace(temp,part)
-        finally:temp.unlink(missing_ok=True)
-    atomic_json(path,{'transport':'parts-v1','parts':parts,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()})
+    if len(data)>MAX_BYTES:raise ValueError('Communication message exceeds 32 MiB; use artifact references')
+    atomic_json(path,message)
 
 
 def read_message(path):
-    if path.stat().st_size>2_000_000:raise ValueError('Invalid transport envelope size')
-    message=json.loads(path.read_text())
-    if isinstance(message,dict) and message.get('transport')=='snapshot-v1':
-        name=message.get('file','')
-        if Path(name).name!=name or not name.endswith('.blob'):raise ValueError('Invalid snapshot reference')
-        target=path.with_name(name)
-        if target.resolve().parent!=path.parent.resolve():raise ValueError('Snapshot reference escaped its directory')
-        return read_message(target)
-    if isinstance(message,dict) and message.get('transport')=='parts-v1':
-        if type(message.get('parts')) is not int or not 1<=message['parts']<=64 or type(message.get('bytes')) is not int or not 0<message['bytes']<=32*1024*1024:raise ValueError('Invalid multipart envelope')
-        chunks=[]
-        for index in range(message['parts']):
-            part=path.with_name(path.stem+'-part-'+str(index)+'.bin')
-            if part.stat().st_size>524288:raise ValueError('Invalid message part size')
-            chunks.append(part.read_bytes())
-        data=b''.join(chunks)
-        if len(data)!=message['bytes'] or hashlib.sha256(data).hexdigest()!=message.get('sha256'):raise ValueError('Incomplete or corrupted message')
-        message=json.loads(data)
-    return message
+    if path.stat().st_size>MAX_BYTES:raise ValueError('Invalid transport envelope size')
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 class Nas:
@@ -92,34 +61,21 @@ class Nas:
         if self.team_id and read_message(self.path('group.json')).get('id')!=self.team_id:
             raise ValueError('Team mount identity changed; reconnect the intended team')
     def get(self, key):
-        self.check_identity()
         return read_message(self.path(key))
-    def put(self, key, value, immutable=False):
-        self.check_identity()
+    def put(self, key, value, immutable=False, fresh=False):
         path = self.path(key)
         if immutable:
             publish_message(path, value)
         else:
-            # Mutable directory/status documents are small; result snapshots may be large.
-            if path.exists() and self.get(key) == value:return
-            if len(json.dumps(value,ensure_ascii=False,allow_nan=False).encode())<=1_000_000:
-                atomic_json(path,value)
-            else:
-                # Parts are staged under a revision-specific basename, then the pointer switches atomically.
-                rev=hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-                key_path=path.with_name(path.stem+'-'+rev+'.blob')
-                publish_message(key_path,value)
-                atomic_json(path,{'transport':'snapshot-v1','file':key_path.name})
+            if len(json.dumps(value,ensure_ascii=False,allow_nan=False).encode('utf-8'))>MAX_BYTES:
+                raise ValueError('Communication message exceeds 32 MiB; use artifact references')
+            atomic_json(path, value)
     def list(self, bucket):
-        self.check_identity()
         for path in sorted(self.path(bucket).glob('*.json')):
             try:yield path.name, read_message(self.path(bucket+'/'+path.name))
             except (OSError, ValueError):continue
     def delete(self, key):
-        self.check_identity()
-        path = self.path(key)
-        path.unlink(missing_ok=True)
-        for part in path.parent.glob(path.stem + '-part-*.bin'):part.unlink()
+        self.path(key).unlink(missing_ok=True)
 
 
 class Base:
@@ -300,7 +256,7 @@ class Base:
         for key,rows in sorted(groups.items()):
             try:yield key.rsplit('/',1)[-1], self.decode(rows,heartbeat=key.startswith('members/'))
             except FileNotFoundError:continue
-    def put(self, key, value, immutable=False):
+    def put(self, key, value, immutable=False, fresh=False):
         if key.startswith('members/') and value.get('instance_id'):
             readable_directory(self,value)
         display=readable_columns(key,value)
@@ -309,7 +265,7 @@ class Base:
         data=json.dumps(value,ensure_ascii=False,allow_nan=False,sort_keys=True)
         raw=data.encode();rev=hashlib.sha256(raw).hexdigest()
         if len(raw)>MAX_BYTES:raise ValueError('Message exceeds 32 MiB; use artifact references')
-        previous=self.rows('key',key)
+        previous=[] if (immutable and fresh) else self.rows('key',key)
         current=[r for r in previous if self.text(r['fields']['revision'])==rev]
         complete=next((r for r in current if int(r['fields']['count'])==1 and int(r['fields']['part'])==0),None)
         if complete:

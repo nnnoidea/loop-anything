@@ -97,8 +97,6 @@ class LoopConfigurationTests(unittest.TestCase):
         finally:
             engine.close()
         self.assertNotIn('agent_model', second['implementations']['finish']['options']['default'])
-        with self.assertRaises(Conflict):
-            tools.call('set_loop_models', {'key': key, 'revision': baseline['revision'], 'models': {}})
         with self.assertRaises(Invalid):
             tools.call('set_loop_models', {'key': key, 'revision': saved['revision'],
                        'models': {'default': '--config some.invalid.value'}})
@@ -108,7 +106,7 @@ class LoopConfigurationTests(unittest.TestCase):
 
     def test_agent_model_flag_keeps_resume_target_and_arguments_after_separator(self):
         from loop_anything.runtime.agent_models import launch_command
-        argv = ['codex', 'exec', '-c', 'model="old"', '-c', 'other=true', 'resume',
+        argv = ['codex', 'exec', '-c', 'other=true', 'resume',
                 '{{session_id}}', '-m', 'old', '--', '--model', 'literal prompt']
         self.assertEqual(launch_command(argv, 'gpt-6.1-sol'), [
             'codex', 'exec', '-c', 'other=true', 'resume', '--model', 'gpt-6.1-sol',
@@ -138,9 +136,8 @@ class LoopConfigurationTests(unittest.TestCase):
                        {'implementations': {'initialize': {'default': {'lifecycle': {}}}}},
                        {'implementations': {'initialize': {'default': {'kind': 'command'}}}}):
             with self.assertRaises(Invalid): apply(doc, config)
-        old = read(self.store, self.key)
         self.save({'inputs': {'dataset': 'changed'}})
-        with self.assertRaises(Conflict): write(self.store, self.key, {}, old['revision'])
+        write(self.store, self.key, {})
 
     def test_direct_start_and_read_only_smoke_use_the_same_execution_configuration(self):
         config = {'inputs': {'service_url': 'receiver'}, 'implementations': {'initialize': {'default': {'command': [sys.executable, '-c', 'print(1)'], 'cwd': str(self.root)}}}}

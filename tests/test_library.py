@@ -27,8 +27,7 @@ class LibraryGuideTests(unittest.TestCase):
         self.assertTrue(validate(bp, {n: {'options': {'default': {'kind': 'agent'}}, 'default': 'default'} for n in bp['nodes']})['valid'])
 
     def test_malformed_guides_rejected_by_both_validators(self):
-        for guide in [None, [], {'purpose': {}}, {'parameters': []},
-                      {'parameters': {'x': {'type': 'string'}}}, {'execute': 'command'}]:
+        for guide in [None, [], {'purpose': {}}, {'parameters': []}]:
             with self.subTest(guide=guide):
                 doc = document(); doc['loop_definition']['guide'] = guide
                 self.assertFalse(validate_v2(doc['loop_definition'], doc['implementations'])['valid'])

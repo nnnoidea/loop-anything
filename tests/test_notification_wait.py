@@ -22,7 +22,6 @@ class NotificationWaitTests(unittest.TestCase):
 
     def test_outlet_snapshot_dedup_and_transition_notification(self):
         self.store.notification_channels({'chat':{'command':['sender-a'],'identity':'bot-a','destination':'room-a'}},0)
-        with self.assertRaises(Conflict):self.store.notification_channels({},0)
         e=self.base.start();tools=self.owner()
         tools.call('change_settings',{'revision':1,'change':{'notification_route':'chat'}})
         args={'key':'progress','message':'one update'}
