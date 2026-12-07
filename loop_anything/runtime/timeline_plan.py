@@ -13,7 +13,6 @@ def add_task(run, spec, origin):
     if spec.get('node') == FLOW_AGENT and not origin.get('flow_agent'):
         raise Invalid('Built-in flow decisions are created by explicit flow_agent routes')
     spec = copy.deepcopy(spec)
-    spec.pop('policy', None)
     parent_id = spec.pop('parent_id', None)
     check_task(run['loop_definition'], spec)
     from loop_anything.runtime.implementations import check_selection

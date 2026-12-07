@@ -228,7 +228,7 @@ document.addEventListener('click',event=>safely(async()=>{
     case 'reader-refresh':{const id=editor.routeId,tab=editor.detailTab;editor=await loadReader(id);editor.detailTab=tab;editorSessions.set(id,{editor,selection:editSelection});if(editSelection?.node&&!editor.loop_definition.nodes[editSelection.node])editSelection=null;populateMeta();renderEditor();renderProperties();break;}
     case 'reader-check':{const report=await api('packages/smoke',{key:editor.installedKey});preflightCache.set(editor.installedKey,report);readerCheckDialog.innerHTML='<div class="dialog-heading"><h2>环境检查 · 只读</h2><button class="close-dialog">×</button></div>'+checkHTML(report);readerCheckDialog.showModal();break;}
     case 'editor-json':$('editor-json-value').value=pretty({loop_definition:editor.loop_definition,implementations:editor.implementations});jsonDialog.showModal();break;
-    case 'editor-export':{const content=$('editor-json-value').value;JSON.parse(content);const url=URL.createObjectURL(new Blob([content],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=(editor.loop_definition.id || 'loop_definition')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);break;}
+    case 'editor-export':{const content=$('editor-json-value').value;const url=URL.createObjectURL(new Blob([content],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=(editor.loop_definition.id || 'loop_definition')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);break;}
   }
 }));
 function renderEditorNodeStates(){

@@ -26,7 +26,7 @@ pyproject.toml       包元数据与 CLI 入口
 
 本机平台身份按需保存在用户数据目录的 `identity.sqlite3`，独立于工作区数据库。它保存完整机器 UUID、显示名称及本机工作区路径登记；SQLite 事务保证并发首次读取取得同一身份，并区分正常移动与仍存在的副本。默认目录复用 paths.data_directory；测试或独立平台用户环境可显式设置绝对本地目录 `LOOP_ANYTHING_IDENTITY_DIR`。它应保留在本机，不放在共享 NAS 或随业务数据库复制；不同系统账户/身份目录视为独立平台环境，整份身份目录被克隆后的重复身份不靠硬件检测自动修正。
 
-macOS 安装器默认使用 launchd 用户服务；测试或临时环境安装加 `--no-service`，避免注册真实登录项。`service` 命令只调用系统服务管理器；配置使用原生 plist。收到 SIGTERM 与 Ctrl+C 一样走平台退出清理。Windows/Linux 当前仍为前台启动。
+macOS 安装器默认安装并注册 launchd 用户服务；隔离测试或临时预览环境可直接运行 `python3 -m loop_anything --db <临时数据库> serve`，无需修改本机登录项。`service` 命令只调用系统服务管理器；配置使用原生 plist。收到 SIGTERM 与 Ctrl+C 一样走平台退出清理。Windows/Linux 当前仍为前台启动。
 
 平台安装将同一 Skill 资源放在环境的 `share/loop-anything/skills/` 下，供导出及唤醒引用；源码直接使用根目录 `skills/`。
 

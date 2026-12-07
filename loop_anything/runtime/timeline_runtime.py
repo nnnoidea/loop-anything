@@ -279,8 +279,6 @@ class TimelineRuntime:
         with self.store.edit(run_id) as run:
             from loop_anything.runtime.timelines import advance_continuations
             advance_continuations(self.store, run, self)
-            if run['loop_definition'].get('rules'):
-                raise Invalid('This Run uses retired Engine rules. Publish a plans-based Loop; existing data is not migrated automatically.')
             if run['status'] == 'running' or (run['status'] == 'paused' and run['settings'].get('termination_signal')):
                 reason, _ = end_condition(run) if not run.get('superseded_by') else (None, None)
                 if reason:
@@ -314,7 +312,7 @@ class TimelineRuntime:
                             except Invalid as exc:self.report_in_run(run,e,{'event':'process_error','report_id':'timer-error:'+e['id'],'detail':{'message':str(exc)}},'engine')
                     elif e['wake_at'] <= time.time():
                         e['status'] = tasks['status'] = 'executing'
-                        jobs.append((copy.deepcopy(e), copy.deepcopy(run), True))
+                        jobs.append((copy.deepcopy(e), True))
                 candidates = sorted(run['tasks'].values(), key=lambda task: scope_for(run, task) is not None)
                 for tasks in candidates:
                     if run.get('superseded_by'):break
@@ -369,7 +367,7 @@ class TimelineRuntime:
                     elif implementation['kind'] == 'agent' and not implementation.get('command') and not implementation.get('dispatch'):
                         e['status'] = 'decision'
                     else:
-                        jobs.append((copy.deepcopy(e), copy.deepcopy(run), False))
+                        jobs.append((copy.deepcopy(e), False))
                     if e['status'] in ('decision', 'approval', 'waiting'):
                         e['started_at'] = time.time()
                     tasks['status'] = e['status']
@@ -418,8 +416,11 @@ class TimelineRuntime:
                     except NotificationConfigurationError as exc:
                         notification.update(status='waiting_configuration',error=str(exc));continue
                 notification.update(status='sending', token=uid('delivery'), attempt=notification['attempt'] + 1)
-                deliveries.append((copy.deepcopy(notification), copy.deepcopy(run)))
-            jobs = [(e, copy.deepcopy(run), observe) for e, _, observe in jobs]
+                deliveries.append(copy.deepcopy(notification))
+            if jobs or deliveries:
+                snapshot = copy.deepcopy(run)
+                deliveries = [(notification, snapshot) for notification in deliveries]
+                jobs = [(e, snapshot, observe) for e, observe in jobs]
         for e, snapshot, observe in jobs:
             self.engine.futures.add(self.engine.pool.submit(self.execute, run_id, e, snapshot, observe))
         for notification, snapshot in deliveries:
@@ -478,14 +479,6 @@ class TimelineRuntime:
         # Reports retain the inputs and source versions captured at dispatch.
 
     def commit_in_run(self, run, e, envelope):
-        # Engine-generated reports can be caught inside a Store transaction. Validate
-        # the entire business/task batch on a copy before touching live state.
-        candidate=copy.deepcopy(run)
-        attempt=next(x for x in candidate['executions'] if x['id']==e['id'])
-        self._commit_in_run(candidate,attempt,envelope)
-        self._commit_in_run(run,e,envelope)
-
-    def _commit_in_run(self, run, e, envelope):
         if not isinstance(envelope, dict) or not isinstance(envelope.get('outputs', {}), dict) or not isinstance(envelope.get('tasks', []), list):
             raise Invalid('Completion envelope requires object outputs and array tasks')
         node = node_for(run, e['node'])
@@ -568,6 +561,7 @@ class TimelineRuntime:
                 context_label = ' · '.join(str(tasks['spec'][k]) for k in ('round','ref') if tasks['spec'].get(k))
                 rec['summary'] = ' · '.join(filter(None,(context_label,summary)))
             run['records'].setdefault(rec['id'], []).append(rec)
+            run.setdefault('_new_records', []).append(rec)
             refs[name] = {'record': rec['id'], 'revision': rec['revision']}
         e.update(status='completed', completed_at=time.time(), record_refs=refs, outputs=copy.deepcopy(outputs))
         tasks['status'] = 'completed'
@@ -956,13 +950,6 @@ class TimelineRuntime:
                 return
             row.update(status='waiting_configuration' if configuration_error else 'fault' if error else 'delivered', receipt=receipt, error=error)
             Store.log(run, 'notification_' + row['status'], row['message'], detail={'id': row['id'], 'route': row['route'], 'receipt': receipt, 'error': error})
-        if not error and notification.get('conversation') and notification.get('conversation_id'):
-            from loop_anything.runtime.communication import service
-            from loop_anything.runtime.communication_conversations import resolve, remember_context
-            comm=service(self.store)
-            entry=resolve(comm,notification['conversation_id'])
-            with comm.transaction() as db:
-                remember_context(comm,db,entry,receipt)
 
     def change_settings(self, run_id, revision, change, operator_token=None):
         with self.store.edit(run_id) as run:
@@ -970,8 +957,6 @@ class TimelineRuntime:
         return self.store.get(run_id)
 
     def change_settings_in_run(self, run, revision, change, operator_token=None):
-        if not run.get('operator_protocol'):
-            raise Invalid('Historical Run is inspect-only under the new operator protocol')
         guard_write(run, operator_token)
         if set(change) & SEMANTIC_FIELDS:
             raise Invalid('Use update_timeline for objective/constraints and follow its check notice')
@@ -1010,9 +995,6 @@ class TimelineRuntime:
                 raise Invalid('Hook target IDs must be nonempty strings')
             if hook['target'].get('node') and hook['target']['node'] not in run['loop_definition']['nodes']:
                 raise Invalid('Unknown hook node')
-            old = next((h for h in before['hooks'] if h['id'] == hook['id']), None)
-            if old and {k: v for k, v in old.items() if k != 'enabled'} != {k: v for k, v in hook.items() if k != 'enabled'}:
-                raise Invalid('Use a new hook id to change a hook definition')
         candidate['revision'] += 1
         if 'notification_route' in change or 'notification_command' in change:run.pop('notification_conversation_id',None)
         run['settings'] = candidate
@@ -1092,10 +1074,6 @@ class TimelineRuntime:
                     owner['recovery_required'] = True
         for e in run['executions']:
             if e['id'] in remote:continue
-            if e['status'] in IN_FLIGHT and 'lifecycle' not in e['implementation']:
-                # Adopt the explicit contract for active pre-lifecycle attempts, without rewriting history.
-                e['implementation']['lifecycle'] = lifecycle_definition(e['implementation'])
-                e.setdefault('lifecycle_state', 'waiting' if e['implementation']['kind'] == 'external' and e.get('external_id') else e['implementation']['lifecycle']['initial'])
             if e['status'] == 'executing':
                 if e['implementation'].get('dispatch'):
                     continue  # Remote process state belongs to the communication assignment.

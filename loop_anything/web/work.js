@@ -467,7 +467,7 @@ async function importSelectedTimeline(){
   button.disabled=true;file.disabled=true;button.textContent='正在导入…';$('timeline-import-error').hidden=true;
   try{
     const response=await fetch('/api/timelines/import',{method:'POST',
-      headers:{'Content-Type':'application/json','X-Loop-Anything':'workspace','X-Request-Id':selection.request_id},
+      headers:{'Content-Type':'application/json','X-Request-Id':selection.request_id},
       body:selection.file});
     if(!response.ok)throw new Error((await response.json()).error||'导入失败');
     const result=await response.json();

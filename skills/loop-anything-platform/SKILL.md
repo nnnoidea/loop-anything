@@ -1,24 +1,27 @@
 ---
 name: loop-anything-platform
-description: For Loop authors only. An Agent executing an assigned Run task, including a routing decision, should skip this Skill and work directly from its dispatch. Use this guide when the user asks to create, edit, or validate a Loop definition on Loop Anything.
+description: Skip this Skill when executing an assigned Run task or routing decision—work directly from your dispatch. Use in user conversations to build, edit, or validate a Loop on Loop Anything, export thin Loop launcher Skills, start or continue Runs and Timelines, manage collaborative goals and needs, dispatch requests to named Agents, or configure local scheduled and conditional tasks.
 metadata:
   provider: loop-anything-platform
 ---
 
-# Build a Loop on Loop Anything
+# Loop Anything
 
-Use this guide in the conversation where the user is designing a workflow. The deliverable is a Loop definition and its business materials. During a Run, the platform sends each Agent the handbook, its role instructions, inputs, evidence, output contract and tool signatures. Write the Loop so that this dispatch is sufficient to begin the assigned work.
+> **Dispatched Run tasks:** If your prompt already contains an assigned `Run context` (`run_id`, `task_id`, or `tool_url`), close this Skill and work directly from your dispatch.
 
-## Design the Loop
+Call platform tools from this Skill directory (or via absolute path) with `python3 scripts/call.py TOOL --arguments JSON`. See [connection and spaces](references/connection.md) when no platform address is configured yet.
 
-1. Establish the user’s goal, the evidence needed at each decision, and the conditions for continuing, waiting or finishing. Inspect existing Loops, Skills and scripts for work you can reuse. Use the [build guide](references/build.md) and [platform capabilities](references/platform-capabilities.md) to choose the mechanisms.
-2. Put the shared goal, constraints and business success criteria in the Loop handbook. Bind each node’s method to that node. Put the procedure for closing the Run, including any reference to it, only in the instructions for the role responsible for closure. Put evidence-based choices about what to do next in the routing policy. Declare fixed transitions as routes. Link conditional material at the point where it becomes relevant. See [instruction ownership and bindings](references/build.md#three-instruction-layers-and-on-demand-reading).
-3. Define the inputs, versioned results and output ports that connect the roles. Bind existing commands or submission wrappers where applicable. Keep references portable across execution machines. See [contracts](references/contracts.md) and [authoring fields and assets](references/build-reference.md).
+## Operate Runs, Timelines, Collaboration, and Schedules
 
-## Build and verify
+- **Start, continue, or inspect Runs and Timelines:** Discover installed Loops (`list_loops`), inspect existing progress (`list_timelines`, `list_runs`), start or resume work (`start_run`), manage one-off conditional plans (`wait_for`), or track shared team goals and needs (`create_goal`, `open_goal_need`). Read [Timeline, startup, goals, and waits](references/work.md) and [Run operations](references/run.md).
+- **Observations and Loop reviews:** Attach live metric/summary observers or hot-update a running method with [observations](references/observations.md); review execution trajectories across Runs with [Loop review](references/loop-review.md).
+- **Named-agent dispatch and local timers:** Send requests or follow-ups to local/remote named Agents via [dispatch](references/dispatch.md) and [named-agent setup](references/communication.md); manage personal timers, conditional polls, and lightweight receivers via [local scheduling](references/local-scheduling.md).
 
-Use the configured platform client to discover existing definitions, create or edit a draft, and validate it. The authoring CLI accepts `python3 scripts/call.py TOOL --arguments JSON`. Use `read_capabilities` with `{"capability":"authoring"}` for the connected service’s capabilities. See [connection](references/connection.md) for setup.
+## Build, Verify, and Expose a Loop
 
-Verify a representative path, including what the next role actually receives and which tasks or state changes a submission creates. Use [testing](references/testing.md) to choose between definition validation, simulated scenarios and an authorized real execution. Update the [workflow diagram](references/flow-diagram.md) when its nodes or branches change. Use [Loop configuration](references/loop-config.md) to keep recipient-specific settings separate from the portable package.
+Use this flow when designing or updating a reusable Loop definition. During a Run, the platform delivers the handbook, role instructions, inputs, evidence, output contract, and tool signatures with each task—author the Loop so that dispatch is self-sufficient.
 
-When the design calls for a specialized mechanism, consult its reference while building the Loop: [decision routes](references/flow-agent.md), [external waits](references/work.md), [child Loops](references/loop-calls.md), [named-agent configuration](references/communication.md), [dispatch and results](references/dispatch.md), [local timers and conditions](references/local-scheduling.md), [notifications](references/notifications.md), or [observations](references/observations.md). Use the [Run reference](references/run.md) to diagnose an authoring test.
+1. Establish the user’s goal, decision evidence, and conditions for continuing, waiting, or finishing. Reuse existing Loops, Skills, and scripts where appropriate. Consult the [build guide](references/build.md) and [platform capabilities](references/platform-capabilities.md).
+2. Keep shared goals, constraints, and business completion criteria in the Loop handbook. Bind step methods to their business nodes, evidence-based progression criteria to [decision routes](references/flow-agent.md), fixed transitions to declarative routes, and Run closure procedures solely to the role responsible for closure. See [instruction ownership and bindings](references/build.md#three-instruction-layers-and-on-demand-reading).
+3. Define portable inputs, versioned records, and output ports ([contracts](references/contracts.md), [authoring fields and assets](references/build-reference.md)). Validate and test a representative path ([testing](references/testing.md)), maintain the [workflow diagram](references/flow-diagram.md) when structure changes, and separate machine-specific settings in [Loop configuration](references/loop-config.md).
+4. When the user wants everyday business prompts to trigger an installed Loop directly without naming Loop Anything, export its thin launcher Skill with `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-directory> --replace` (or `--sync-loops`). Consult [child Loops](references/loop-calls.md), [shared resources](references/shared-resources.md), or [notifications](references/notifications.md) as needed.

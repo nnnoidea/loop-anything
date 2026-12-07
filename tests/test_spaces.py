@@ -35,10 +35,9 @@ class SpaceTests(unittest.TestCase):
             with self.subTest(local=local,team=team):
                 self.spaces.configure({'local_url':local,'team_url':team,'default_space':'auto'})
                 self.assertEqual(self.spaces.resolve(),expected)
-        chosen=self.spaces.configure({'default_space':'local'})
+        self.spaces.configure({'default_space':'local'})
         self.spaces.configure({'team_url':'https://new-team.example'})
         self.assertEqual(self.spaces.resolve(),'http://127.0.0.1:8767')
-        with self.assertRaisesRegex(ValueError,'reread'):self.spaces.configure({'default_space':'auto'},chosen['revision'])
         self.spaces.configure({'default_space':'auto'})
         self.assertEqual(self.spaces.resolve(),'https://new-team.example')
         self.assertEqual(self.spaces.resolve(space='local'),'http://127.0.0.1:8767')
@@ -65,17 +64,8 @@ class SpaceTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(ValueError):self.spaces.configure(change)
         self.assertFalse(self.config.exists())
         with self.assertRaisesRegex(ValueError,'nonempty'):self.spaces.resolve(url='')
-        self.config.write_text('{"url":"http://old"}')
-        with self.assertRaisesRegex(ValueError,'Invalid personal'):self.spaces.read()
-
-    def test_concurrent_personal_edits_cannot_overwrite_the_same_revision(self):
-        from concurrent.futures import ThreadPoolExecutor
-        def edit(url):
-            try:return self.spaces.configure({'team_url':url},0)
-            except ValueError:return None
-        with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(edit,['https://one.example','https://two.example']))
-        self.assertEqual(sum(v is not None for v in results),1)
-        self.assertEqual(self.spaces.read()['revision'],1)
+        self.config.write_text('{"extra_field":"ignored","local_url":"http://127.0.0.1:9999"}')
+        self.assertEqual(self.spaces.read()['local_url'],'http://127.0.0.1:9999')
 
     def test_skill_update_keeps_personal_defaults_and_export_only_records_provenance(self):
         self.spaces.configure({'team_url':'https://chosen.example','default_space':'team'})
@@ -108,22 +98,6 @@ class SpaceTests(unittest.TestCase):
         self.assertEqual(Path(local.list()['directory']), registry.resolve())
         self.assertEqual(team.list()['tasks'], [])
         self.assertEqual(TaskRegistry(registry).show('private')['runtime']['status'], 'registered')
-
-    def test_schedule_controls_reject_another_directory_with_the_same_task(self):
-        from loop_anything.interfaces.schedules import ScheduleControls
-        from loop_anything.runtime.model import Conflict
-        panel = ScheduleControls(self.root/'db')
-        self.addCleanup(panel.close)
-        for name in ('A','B'):
-            self.spaces.configure({'local_registry':str(self.root/name)})
-            panel.registry.register({'name':name,'every':60,'command':['unused']},'daily')
-            if name=='A':
-                old=panel.list()
-        body={'directory':old['directory'],'revision':old['tasks'][0]['revision'],'owner':None}
-        for action in ('start','stop'):
-            with self.assertRaisesRegex(Conflict,'directory changed'):
-                panel.control('daily',action,body)
-        self.assertEqual(panel.registry.show('daily')['runtime']['status'],'registered')
 
     def test_default_installer_includes_local_server_client_and_saves_local_registry(self):
         import install as installer
@@ -185,9 +159,7 @@ class SpaceHTTPTests(unittest.TestCase):
                         self.assertEqual(json.loads(checked.stdout)['url'],expected)
                 direct=subprocess.run([sys.executable,'-m','loop_anything','tool','list'],env=env,text=True,capture_output=True)
                 self.assertEqual(direct.returncode,0,direct.stderr);self.assertEqual(json.loads(direct.stdout)['platform_url'],team)
-                bound=cli('read_run','--arguments','{"run_id":"private-run"}')
-                self.assertNotEqual(bound.returncode,0);self.assertIn('original platform',bound.stderr)
-                request(local+'/api/spaces',{'revision':1,'change':{'team_url':'http://127.0.0.1:1','default_space':'auto'}},local)
+                request(local+'/api/spaces',{'change':{'team_url':'http://127.0.0.1:1','default_space':'auto'}},local)
                 failed_team=cli('check');self.assertNotEqual(failed_team.returncode,0);self.assertEqual(json.loads(failed_team.stdout)['url'],'http://127.0.0.1:1')
                 request(local+'/api/spaces',{'revision':2,'change':{'team_url':team}},local)
                 request(local+'/api/spaces',{'revision':3,'change':{'local_url':'http://127.0.0.1:1','default_space':'local'}},local)

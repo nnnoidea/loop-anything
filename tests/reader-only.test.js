@@ -51,11 +51,12 @@ test('node introduction is authored for users while full execution guidance stay
 test('a Loop with no authored flow lists its real nodes and opens their details',()=>{
   const ctx=vm.createContext({esc:value=>String(value).replaceAll('<','&lt;').replaceAll('>','&gt;')});
   const code=fs.readFileSync('loop_anything/web/loop_graph.js','utf8');
-  vm.runInContext(code.slice(code.indexOf('function readerNodeListHTML('),code.indexOf('function mapImplementationLabel(')),ctx);
+  vm.runInContext(code.slice(code.indexOf('function readerNodeListHTML('),code.indexOf('function effectiveFallback(')),ctx);
   const html=vm.runInContext(`overviewFlowHTML({loop_definition:{entry:'first',nodes:{
     other:{label:'Other'},first:{label:'<Entry>',description:'准备数据'}
   }}})`,ctx);
   assert.ok(html.indexOf('data-editor-node="first"') < html.indexOf('data-editor-node="other"'));
+  assert.match(html,/尚未绘制整体流程图/);
   assert.match(html,/&lt;Entry&gt;/);
   assert.match(html,/准备数据/);
   assert.doesNotMatch(html,/docs\/flow|render_flow/);

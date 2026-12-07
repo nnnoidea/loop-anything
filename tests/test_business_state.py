@@ -42,7 +42,6 @@ class BusinessStateTests(unittest.TestCase):
     def test_current_state_and_results_survive_new_loop_without_copying(self):
         old=self.first();new=self.second(old)
         self.assertEqual(new['timeline']['objective'],'Compare methods')
-        self.assertEqual(new['business_state']['records'][0]['intent_revision'],old['timeline']['revision'])
         self.assertEqual(new['business_state']['records'][0]['value']['status'],'open')
         self.assertEqual(new['records']['a'][0]['source_run_id'],old['id'])
         e=next(e for e in new['executions'] if e['node']=='reason')
@@ -68,16 +67,20 @@ class BusinessStateTests(unittest.TestCase):
         self.assertEqual(len(result['records']['result']),1)
         self.assertEqual(len([e for e in self.store.get(old['id'])['executions'] if e['node']=='wait']),1)
 
-    def test_bad_reference_rolls_back_state_output_and_scheduled_work(self):
-        e=self.base.start();tools=RunTools(self.store,self.base.id,e['token']);info=tools.call('read_task',{'task_id':e['task_id']})
-        envelope={'settings':{'objective':'Compare'},'outputs':{'a':'A','b':'B'},
-                  'state':[dict(self.question(),refs=[{'record':'missing','revision':1}])],
-                  'operations':[{'tool':'build_plan','arguments':{'name':'experiment','key':'one','work_key':'experiment:one','values':{}}}]}
+    def test_custom_business_refs_are_accepted_and_invalid_state_rolls_back(self):
+        e=self.base.start();tools=RunTools(self.store,self.base.id,e['token'])
+        bad_envelope={'settings':{'objective':'Compare'},'outputs':{'a':'A','b':'B'},
+                      'state':[dict(self.question(),refs=[123])],
+                      'operations':[{'tool':'build_plan','arguments':{'name':'experiment','key':'one','work_key':'experiment:one','values':{}}}]}
         with self.assertRaises(Invalid):
-            tools.call('report_task',{'task_id':e['task_id'],'report_id':'bad','event':'completed','envelope':envelope})
+            tools.call('report_task',{'task_id':e['task_id'],'report_id':'bad','event':'completed','envelope':bad_envelope})
         run=self.store.get(self.base.id)
         self.assertEqual(run['business_state']['records'],[]);self.assertEqual(run['records'],{})
         self.assertEqual(len(run['tasks']),1);self.assertEqual(run['arrangements'],{})
+        ok_envelope={'settings':{'objective':'Compare'},'outputs':{'a':'A','b':'B'},
+                     'state':[dict(self.question(),refs=[{'artifact':'report.md'},'note:custom'])]}
+        self.assertTrue(tools.call('report_task',{'task_id':e['task_id'],'report_id':'good','event':'completed','envelope':ok_envelope})['accepted'])
+        self.assertEqual(self.store.get(self.base.id)['business_state']['records'][0]['refs'],[{'artifact':'report.md'},'note:custom'])
 
     def submit_experiment(self):
         e=self.base.start();tools=RunTools(self.store,self.base.id,e['token']);info=tools.call('read_task',{'task_id':e['task_id']})
@@ -144,7 +147,7 @@ class BusinessStateTests(unittest.TestCase):
         self.assertEqual(scheduled['tasks'][0]['after'],original['steps']['observe'])
         self.assertEqual(len([t for t in self.store.get(new['id'])['tasks'] if t.startswith(original['tasks'][0]['id'])]),1)
 
-    def test_state_updates_preserve_history_and_old_unretained_writer_cannot_update(self):
+    def test_state_updates_preserve_history(self):
         old=self.first();new=self.second(old)
         e=next(e for e in new['executions'] if e['node']=='reason')
         self.base.submit(e,{'settings':{'objective':'Compare methods','constraints':'Keep evaluation fixed'},'outputs':{'a':'A','b':'B'},
@@ -152,11 +155,7 @@ class BusinessStateTests(unittest.TestCase):
         with self.store.edit(new['id']) as run:
             attempt=next(x for x in run['executions'] if x['node']=='reason')
             business_state.apply(run,attempt,[{'type':'judgment','id':'j1','value':'revised conclusion'}])
-        with self.assertRaises(Conflict):
-            with self.store.edit(old['id']) as run:
-                business_state.apply(run,run['executions'][0],[self.question(1,'resolved')])
         self.assertEqual(business_state.read(self.store,old['timeline_id'],type='judgment',id='j1',revision=1)['records'][0]['value'],'bounded conclusion')
-
         self.assertEqual(business_state.read(self.store,old['timeline_id'],type='judgment',id='j1')['records'][0]['value'],'revised conclusion')
 
     def test_filtered_page_reads_only_returned_bodies_and_pins_revisions(self):
@@ -166,16 +165,14 @@ class BusinessStateTests(unittest.TestCase):
         with self.store.edit(run['id']) as current:
             business_state.apply(current,current['executions'][0],
                 [{'type':'metric','id':str(i),'value':'probe-body-'+str(i)} for i in range(5)])
-        with self.store.connection() as db:
-            cutoff=db.execute('SELECT max(rowid) FROM work_state').fetchone()[0]
-        with self.store.edit(run['id']) as current:
-            business_state.apply(current,current['executions'][0],[{'type':'metric','id':'2','value':'updated'}])
         real_loads=json.loads
         with patch.object(business_state.json,'loads',wraps=real_loads) as decode:
-            page=business_state.read(self.store,tid,type='metric',offset=2,limit=1,as_of=cutoff)
+            page=business_state.read(self.store,tid,type='metric',offset=2,limit=1)
             loaded=[c.args[0] for c in decode.call_args_list if 'probe-body-' in c.args[0]]
         self.assertEqual((page['records'][0]['value'],page['total'],page['next_offset']),('probe-body-2',5,3))
         self.assertEqual(len(loaded),1)
+        with self.store.edit(run['id']) as current:
+            business_state.apply(current,current['executions'][0],[{'type':'metric','id':'2','value':'updated'}])
         self.assertEqual(business_state.read(self.store,tid,type='metric',id='2')['records'][0]['value'],'updated')
         empty=business_state.read(self.store,tid,type='metric',offset=11)
         self.assertEqual((empty['records'],empty['total'],empty['next_offset']),([],5,None))

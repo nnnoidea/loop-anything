@@ -64,7 +64,6 @@ function checkHTML(report){
   const failed=report.checks.filter(c=>c.status==='fail').length;
   return `<div class="loop-notice ${failed?'check-failed':''}"><strong>${failed?`${failed} 项需要处理`:'Loop 包可创建运行'}</strong><p>${report.mode==='runtime'?'已检查 Agent 启动及模拟状态转移；外部业务仍需验收。':'只检查，不执行、不修复。未知项仍需自行确认，不保证运行成功。'}</p></div><div class="check-list">${report.checks.map(c=>`<div class="check-row"><span class="badge ${c.status==='fail'?'fault':c.status==='pass'?'completed':'waiting'}">${({pass:'已检查',fail:'需处理',unknown:'未验证'})[c.status] || '未验证'}</span><div><strong>${esc(checkNames[c.kind] || c.kind)}</strong> <span class="check-target">${esc(c.target || '')}</span><p>${esc(checkAdvice(c))}</p>${c.status==='fail' && c.node?`<button data-editor-node="${esc(c.node)}">查看实现配置</button>`:''}<details><summary>检查依据</summary><p>${esc(c.detail || '')}</p></details></div></div>`).join('')}</div>`;
 }
-const loopPage=document.createElement('section');loopPage.id='loop-detail';loopPage.hidden=true;document.querySelector('main').append(loopPage);
 async function openLoop(key){return navigateTo({type:'editor',id:key});}
 document.addEventListener('click',event=>{const key=event.target.closest('[data-loop]')?.dataset.loop;if(key)safely(()=>openLoop(key));});
 

@@ -34,31 +34,6 @@ def from_source(comm,source):
     return resolve(comm,binding['id'])
 
 
-def remember_context(comm,db,entry,receipt):
-    """Learn channel facts only from the selected adapter's delivery receipt."""
-    checked=receipt.get('conversation') if isinstance(receipt,dict) else None
-    if not isinstance(checked,dict) or checked.get('chat_type') not in ('p2p','group','unknown'):return
-    checked={k:checked.get(k) for k in ('platform','chat_id','chat_type','session_key','thread_root','entry_project','thread_id') if k in checked}
-    expected=entry['conversation']
-    if any(checked.get(k)!=expected.get(k) for k in ('platform','chat_id','session_key','entry_project')):return
-    if expected.get('chat_type') not in ('unknown',checked['chat_type']):return
-    row=db.execute('SELECT document FROM communication_notification_bindings WHERE id=?',(entry['id'],)).fetchone()
-    binding=json.loads(row[0]) if row else entry
-    current=binding['conversation']
-    if any(current.get(k)!=expected.get(k) for k in ('platform','chat_id','session_key','entry_project')):return
-    if current.get('chat_type') in ('p2p','group'):
-        if checked['chat_type'] not in ('unknown',current['chat_type']):return
-        checked['chat_type']=current['chat_type']
-    for key in ('thread_root','thread_id'):
-        saved=current.get(key)
-        if saved and checked.get(key) and saved!=checked[key]:return
-        if saved and not checked.get(key):checked[key]=saved
-    if row:
-        binding['conversation']=copy.deepcopy(checked)
-        db.execute('UPDATE communication_notification_bindings SET document=? WHERE id=?',(json.dumps(binding),entry['id']))
-    entry['conversation']=copy.deepcopy(checked)
-
-
 def resolve(comm, ident, include_sender=False, refresh_sender=False):
     with comm.store.connection() as db:
         row=db.execute('SELECT document FROM communication_notification_bindings WHERE id=?',(ident,)).fetchone()

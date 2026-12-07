@@ -443,16 +443,16 @@ class Communication:
         if location=='group' and not (a.get('agent_id') or a.get('agent_name') or a.get('capability')):raise Invalid('Choose a named Agent or capability for the selected group')
         if location == 'group' and group_id not in config['groups']:
             raise Invalid('Choose one joined group; requests are never broadcast across groups')
-        if location=='group' and not continuing_node and a.get('agent_id') and not a.get('instance_id'):
-            instances={x['instance_id'] for x in self.directory(group_id)['agents'] if x['location']=='group' and x['id']==a['agent_id']}
-            if len(instances)>1:raise Invalid('Agent ID appears on multiple instances; specify instance_id')
         if location=='group' and not continuing_node:
-            from loop_anything.runtime.team_transport import transport
             from loop_anything.runtime.dispatch import choose
-            # A retained directory entry can be addressed offline; unknown IDs are never invented.
-            candidates=[agent for _,peer in transport(self,config['groups'][group_id]).list('members') for agent in peer.get('agents',[])]
-            candidates += [self.public_agent(agent,config,'group',group_id) for agent in config['agents'].values() if group_id in agent.get('groups',[])]
-            target=choose(candidates,a.get('agent_id'),a.get('instance_id'),a.get('capability'),a.get('agent_name'))
+            candidates=[x for x in self.directory(group_id)['agents'] if x['location']=='group']
+            try:
+                target=choose(candidates,a.get('agent_id'),a.get('instance_id'),a.get('capability'),a.get('agent_name'))
+            except Invalid:
+                from loop_anything.runtime.team_transport import transport
+                candidates=[agent for _,peer in transport(self,config['groups'][group_id]).list('members') for agent in peer.get('agents',[])]
+                candidates += [self.public_agent(agent,config,'group',group_id) for agent in config['agents'].values() if group_id in agent.get('groups',[])]
+                target=choose(candidates,a.get('agent_id'),a.get('instance_id'),a.get('capability'),a.get('agent_name'))
             a=dict(a,agent_id=target['id'],instance_id=target['instance_id'])
         schema = a.get('result_schema', {'type': 'object'})
         check_schema(schema)
@@ -461,12 +461,6 @@ class Communication:
         context = a.get('context', {})
         if not isinstance(context, dict):
             raise Invalid('Context must be an object')
-        encoded=json.dumps(context,ensure_ascii=False,allow_nan=False)
-        credentials=[a.get('token')]
-        if a.get('_parent_request'):credentials.append(self.get(a['_parent_request']).get('worker_token'))
-        for credential in credentials:
-            if credential:encoded=encoded.replace(credential,'[redacted]')
-        context=json.loads(encoded)
         session = a.get('session', {'mode': 'new'})
         if session.get('mode') not in ('new', 'resume'):
             raise Invalid('Session mode must be new or resume')
@@ -1024,8 +1018,8 @@ class Communication:
                         peer.update(group_id=gid, seen_at=old.get('seen_at', now) if old.get('revision') == peer['revision'] else now)
                         db.execute('INSERT INTO communication_peers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document', (peerkey, json.dumps(peer)))
                 with self.store.connection() as db:
-                    outgoing = [(r[0], json.loads(r[1])) for r in db.execute("SELECT id,document FROM communication_outbox WHERE (sent=0 OR json_extract(document,'$.kind')!='ack') AND sent<?", (now - 3,))]
-                for mid, message in outgoing:
+                    outgoing = [(r[0], r[1], json.loads(r[2])) for r in db.execute("SELECT id,sent,document FROM communication_outbox WHERE (sent=0 OR json_extract(document,'$.kind')!='ack') AND sent<?", (now - 3,))]
+                for mid, sent_at, message in outgoing:
                     if message['group_id'] != gid or message['sender'] != config['instance_id']:
                         continue
                     with self.lock:
@@ -1033,7 +1027,7 @@ class Communication:
                         # while this scan was publishing an earlier one.
                         with self.store.connection() as db:
                             if not db.execute('SELECT 1 FROM communication_outbox WHERE id=?', (mid,)).fetchone():continue
-                        media.put('messages/'+identifier(message['target'])+'/'+mid+'.json', message, immutable=True)
+                        media.put('messages/'+identifier(message['target'])+'/'+mid+'.json', message, immutable=True, fresh=(sent_at == 0))
                         with self.transaction() as db:
                             db.execute('UPDATE communication_outbox SET sent=? WHERE id=?', (now, mid))
                 for target in ('broadcast', config['instance_id']):
@@ -1046,13 +1040,7 @@ class Communication:
                         try:
                             self.receive(message)
                         except (Invalid, Conflict, KeyError, TypeError, ValueError) as exc:
-                            with self.transaction() as db:
-                                inserted=db.execute('INSERT OR IGNORE INTO communication_inbox VALUES (?,?)', (message.get('id', filename.removesuffix('.json')), json.dumps(received(message,rejected=str(exc)))))
-                                if inserted.rowcount and message.get('kind') not in ('ack','rejected'):
-                                    try:row=self.get(message['request_id'],db)
-                                    except (Invalid,KeyError):row=None
-                                    if row and message.get('sender') in (row['origin'],row.get('executor')) and message.get('assignment_id')==row.get('assignment_id'):
-                                        self.emit(db,row,message['sender'],'rejected',{'message_id':message['id'],'error':str(exc)})
+                            self.transport_error = 'Ignored invalid message ' + str(message.get('id', filename)) + ': ' + str(exc)
                 from loop_anything.runtime.dispatch import publish_results
                 publish_results(self,media,gid)
                 if root is not None:drain(self, root, gid)
@@ -1103,10 +1091,7 @@ class Communication:
                     raise Invalid('Wrong request group')
                 if msg['assignment_id'] != row.get('assignment_id'):
                     raise Conflict('Stale or different assignment')
-                if kind=='rejected' and msg['sender'] in (row['origin'],row.get('executor')):
-                    self.event(row,'communication_rejected',payload)
-                    acknowledge(db, msg)
-                elif kind in ('logs_request','logs_response'):
+                if kind in ('logs_request','logs_response'):
                     from loop_anything.runtime.dispatch import receive_read
                     receive_read(self,db,row,msg)
                 elif kind in ('progress', 'rpc'):
@@ -1315,7 +1300,6 @@ class Communication:
                 with self.transaction() as db:
                     config=self.settings(db)
                     if row['agent_id'] in config['agents']:
-                        config['agents'][row['agent_id']]['enabled']=False
                         config.setdefault('agent_errors',{})[row['agent_id']]=error
                         config['revision']+=1
                         db.execute('UPDATE communication_settings SET document=? WHERE id=1',(json.dumps(config),))

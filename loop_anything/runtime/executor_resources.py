@@ -69,18 +69,12 @@ def materialize(bundle, cache):
     fingerprint = file_hash(json_bytes(content))
     if fingerprint != bundle['digest']:
         raise Invalid('Execution resource checksum mismatch')
-    assets = decode_assets(bundle['files'])
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
     root = cache / fingerprint
-    if root.exists() or root.is_symlink():
-        if root.is_symlink() or not root.is_dir():
-            raise Invalid('Invalid execution resource cache')
-        for name, (data, _) in assets.items():
-            path = root / name
-            if path.is_symlink() or root.resolve() not in path.resolve().parents or not path.is_file() or path.read_bytes() != data:
-                raise Invalid('Cached execution resource changed: ' + name)
+    if root.is_dir():
         return root
+    assets = decode_assets(bundle['files'])
     # The receiver serializes this short materialization; incomplete directories never become caches.
     with tempfile.TemporaryDirectory(dir=cache) as temporary:
         staging = Path(temporary) / 'resources'

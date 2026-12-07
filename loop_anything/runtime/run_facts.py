@@ -74,9 +74,9 @@ def projection(source):
         joins = """JOIN (
             SELECT run_id,id,name,status,error,NULL AS at,NULL AS summary FROM observation_jobs
               WHERE run_id IN (SELECT value FROM json_each(:ids))
-            UNION ALL SELECT json_extract(document,'$.run_id'),job_id,name,'completed',NULL,
+            UNION ALL SELECT run_id,job_id,name,'completed',NULL,
               json_extract(document,'$.at'),json_extract(document,'$.view.summary') FROM observation_views
-              WHERE json_extract(document,'$.run_id') IN (SELECT value FROM json_each(:ids))
+              WHERE run_id IN (SELECT value FROM json_each(:ids))
         ) j ON j.run_id=r.id"""
         columns.update(fact_id='CAST(j.id AS TEXT)', subject='j.name', status='j.status',
                        reason='j.error', at='j.at', summary='j.summary')
@@ -91,7 +91,9 @@ def projection(source):
                     'history':"json_extract(a.document,'$.node')"}[source]
             retained = "json_extract(r.document,'$.retained_nodes.'||json_quote("+node+")"
             columns['node'] = "coalesce("+retained+"||'.node_id'),"+node+")"
-            joins += " LEFT JOIN loop_definitions prior ON prior.key="+retained+"||'.loop_key')"
+            stamped = {'attempts':"json_extract(p.document,'$.loop_key')",'tasks':"json_extract(p.document,'$.loop_key')",
+                       'history':"json_extract(a.document,'$.loop_key')"}[source]
+            joins += " LEFT JOIN loop_definitions prior ON prior.key=coalesce("+stamped+","+retained+"||'.loop_key'))"
             columns['label'] = ("coalesce("+retained+"||'.node.label'),"
                                 "json_extract(l.document,'$.nodes.'||json_quote("+node+")||'.label'),"+node+")")
             columns['version'] = "coalesce(json_extract(prior.document,'$.version'),json_extract(l.document,'$.version'))"

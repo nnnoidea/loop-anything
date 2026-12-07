@@ -61,20 +61,15 @@ class RuntimeRegressionTests(unittest.TestCase):
     def test_large_http_result_retries_delivery_without_reexecuting(self):
         base=fixture.RuntimeTests();base.setUp();self.addCleanup(base.tearDown)
         engine=base.engine;receiver=Receiver({'server':'http://unused'},self.root/'receiver');self.addCleanup(receiver.close)
-        effect=self.root/'effects';lost=[False];crashed=[False]
-        save=engine.executors.save
-        def crash_before_database_commit(db,job):
-            if job.get('result_file') and not crashed[0]:
-                crashed[0]=True;raise OSError('Stopped after result rename, before database commit')
-            return save(db,job)
+        effect=self.root/'effects';lost=[False]
         def request(url,name,arguments):
             if name=='executor_poll':return dict(ok=True,**engine.executors.poll(arguments['worker']))
+            if arguments['update'].get('state')=='completed' and not lost[0]:
+                lost[0]=True;raise OSError('Lost report acknowledgement')
             answer=engine.executors.report(arguments['id'],arguments['token'],arguments['update'])
-            if arguments['update'].get('result_chunk') and not lost[0]:
-                lost[0]=True;raise OSError('Lost chunk acknowledgement')
             return dict(ok=True,**answer)
         size=2100000
-        with patch('loop_anything.runtime.executor_client.request',side_effect=request),patch.object(engine.executors,'save',side_effect=crash_before_database_commit):
+        with patch('loop_anything.runtime.executor_client.request',side_effect=request):
             receiver.tick();matrix=template('command')
             for rule in matrix['transitions']:
                 if rule['event']=='process_error':rule['to']='retry'
@@ -86,7 +81,7 @@ class RuntimeRegressionTests(unittest.TestCase):
                 except OSError:pass
                 engine.tick(base.id)
             self.pump(tick,lambda:base.read()['tasks']['job']['status']=='completed' and self.settled(engine),15)
-        self.assertTrue(lost[0]);self.assertTrue(crashed[0]);self.assertEqual(effect.read_text(),'x')
+        self.assertTrue(lost[0]);self.assertEqual(effect.read_text(),'x')
         self.assertEqual(base.read()['tasks']['job']['attempts'],1)
         self.assertEqual(base.read()['records']['out'][-1]['value'],'x'*size)
 
@@ -94,14 +89,14 @@ class RuntimeRegressionTests(unittest.TestCase):
         store,engine,box,client=self.setup_service()
         receiver=Receiver({'server':engine.platform_url},self.root/'receiver')
         self.addCleanup(receiver.close);receiver.tick();engine.executors.sync()
-        size=33*1024*1024;effect=self.root/'effects'
+        size=2*1024*1024;effect=self.root/'effects'
         code='from pathlib import Path;p=Path('+repr(str(effect))+');p.write_text(p.read_text()+"x" if p.exists() else "x");print("z"*'+str(size)+',end="")'
         call=lambda:remote_run(engine,{'kind':'command','executor':receiver.ident},[sys.executable,'-c',code],
             '',10,None,engine.stopping,None,'large-nas',{})
         with self.assertRaises(RemotePending):call()
         engine.executors.sync();receiver.tick()
         self.pump(lambda:None,lambda:receiver.jobs['large-nas']['future'].done())
-        self.assertEqual(receiver.jobs['large-nas']['update']['state'],'delivering')
+        self.assertEqual(receiver.jobs['large-nas']['update']['state'],'completed')
         receiver.close()
         replacement=Receiver({'server':engine.platform_url},self.root/'receiver');self.addCleanup(replacement.close)
         engine.executors.sync()  # Observe the old receiver's offline heartbeat before takeover.

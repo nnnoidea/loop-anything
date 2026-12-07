@@ -1,6 +1,5 @@
 """Headless receiver driven by the same local scheduler as personal tasks."""
 import copy
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -13,7 +12,6 @@ from loop_anything.runtime.host_runtime import run_command, CommandNotStopped
 from loop_anything.runtime.process_session import ProcessSession
 from loop_anything.runtime.team_transport import core
 from loop_anything.runtime.tool_client import request, module
-from loop_anything.runtime import process_results
 
 
 class Receiver:
@@ -44,42 +42,22 @@ class Receiver:
         if not isinstance(value,dict) or 'transport' in value:raise ValueError('Unsupported local execution receipt')
         return value
 
-    def result_file(self, ident):return self.root/'results'/(core.address(ident)+'.json')
-
     def deliver(self, job):
         ident=job['packet']['id']
-        # A failed disk/network write is delivery failure, never command failure.
-        if 'unsaved_result' in job:self.save_result(job,job['unsaved_result'])
         with self.lock:
             content=copy.deepcopy({k:v for k,v in job['update'].items() if k!='sequence'})
             folder=self.nas/'executors'/self.ident if self.nas else None
-            if not job['update'].get('result_manifest') and content==job.get('delivered') and (not folder or (folder/'reports'/(ident+'.json')).exists()):
+            if content==job.get('delivered') and (not folder or (folder/'reports'/(ident+'.json')).exists()):
                 return (folder/'acks'/(ident+'.json')).exists() if folder else job.get('accepted',False)
             job['update']['sequence']+=1
             self.save(job)
             payload={'token':job['packet']['token'],'update':copy.deepcopy(job['update'])}
         if self.nas:
             core.Nas({'path':str(folder)}).put('reports/'+ident+'.json',payload)
-            if job['update'].get('result_manifest'):
-                offset=job.get('result_offset',0);description=job['update']['result_manifest']
-                for _ in range(4):
-                    if offset>=description['bytes']:break
-                    part=process_results.chunk(self.result_file(ident),offset)
-                    core.publish_message(folder/'results'/ident/(str(offset)+'.json'),part)
-                    offset+=len(base64.b64decode(part['data']))
-                job['result_offset']=offset
             job['delivered']=content
             return (folder/'acks'/(ident+'.json')).exists()
         answer=request(self.url,'executor_report',{'id':ident,**payload})
         if not answer.get('ok'):raise ValueError(str(answer))
-        if job['update'].get('result_manifest') and not answer.get('terminal'):
-            for _ in range(4):
-                offset=answer.get('result_offset',0)
-                part=process_results.chunk(self.result_file(ident),offset)
-                answer=request(self.url,'executor_report',{'id':ident,'token':payload['token'],
-                    'update':dict(payload['update'],result_chunk=part)})
-                if not answer.get('ok'):raise ValueError(str(answer))
-                if answer.get('terminal'):break
         job['delivered']=content;job['accepted']=answer.get('terminal',False)
         return job['accepted']
 
@@ -121,11 +99,8 @@ class Receiver:
                 if previous.get('acknowledged'):continue
                 if previous['packet']!=packet:raise ValueError('Execution ID content changed')
                 update=previous['update']
-                if update['state'] not in ('completed','failed','unknown','delivering'):
-                    if self.result_file(ident).exists():
-                        update.update(state='delivering',execution_state='completed',result_manifest=process_results.manifest(self.result_file(ident)))
-                    else:
-                        update.update(state='unknown',error='Previous receiver ended; verify its process. Recorded executions are never automatically restarted.')
+                if update['state'] not in ('completed','failed','unknown'):
+                    update.update(state='unknown',error='Previous receiver ended; verify its process. Recorded executions are never automatically restarted.')
                 self.jobs[ident]={'packet':packet,'update':update,'stop':threading.Event(),'future':None,'reason':None}
             elif sum(bool(j.get('future') and not j['future'].done()) for j in self.jobs.values())<self.capacity:
                 job={'packet':packet,'update':{'state':'starting','sequence':0,'events':[],'control_cursor':0},
@@ -137,25 +112,13 @@ class Receiver:
         for ident,job in list(self.jobs.items()):
             self.controls(job,controls.get(ident,[]))
             accepted=self.deliver(job)
-            if accepted and job['update']['state'] in ('completed','failed','unknown','delivering') and (not job.get('future') or job['future'].done()):
-                core.atomic_json(self.file(ident),{'acknowledged':True,'id':ident,'state':'completed' if job['update']['state']=='delivering' else job['update']['state'],
+            if accepted and job['update']['state'] in ('completed','failed','unknown') and (not job.get('future') or job['future'].done()):
+                core.atomic_json(self.file(ident),{'acknowledged':True,'id':ident,'state':job['update']['state'],
                     'native_session':job['update'].get('session',{}).get('native_session')})
                 if self.nas:
                     files=core.Nas({'path':str(self.nas/'executors'/self.ident)})
                     files.delete('reports/'+ident+'.json');files.delete('controls/'+ident+'.json')
-                    for path in (self.nas/'executors'/self.ident/'results'/ident).glob('*.json'):path.unlink()
-                self.result_file(ident).unlink(missing_ok=True)
                 self.jobs.pop(ident,None)
-
-    def save_result(self, job, result):
-        ident=job['packet']['id']
-        job['update'].pop('delivery_error',None)
-        if len(json.dumps(result,ensure_ascii=False).encode())<=process_results.INLINE_BYTES:
-            job['update'].update(state='completed',execution_state='completed',result=result)
-        else:
-            description=process_results.save(self.result_file(ident),result)
-            job['update'].update(state='delivering',execution_state='completed',result_manifest=description)
-        self.save(job);job.pop('unsaved_result',None)
 
     def execute(self, job):
         try:
@@ -211,12 +174,12 @@ class Receiver:
             with self.lock:job['update']['state']='running'
             result=run_command(spec['command'],spec['prompt'],spec.get('timeout'),spec.get('cwd'),job['stop'],session,context=context)
             with self.lock:
-                job['unsaved_result']={'returncode':result.returncode,'stdout':result.stdout,'stderr':result.stderr}
-                self.save_result(job,job['unsaved_result'])
+                job['update'].update(state='completed',execution_state='completed',
+                    result={'returncode':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
+                self.save(job)
         except Exception as exc:
             with self.lock:
-                if 'unsaved_result' in job:job['update'].update(state='delivering',execution_state='completed',delivery_error=str(exc))
-                else:job['update'].update(state='unknown' if isinstance(exc,CommandNotStopped) else 'failed',error=str(exc))
+                job['update'].update(state='unknown' if isinstance(exc,CommandNotStopped) else 'failed',error=str(exc))
         finally:
             with self.lock:self.save(job)
 

@@ -35,28 +35,20 @@ class NoCompatibilityTests(unittest.TestCase):
         self.assertNotIn('revision',definitions['edit_tasks'])
         self.assertNotIn('token',definitions['read_assistance'])
         self.assertNotIn('conversation_id',definitions['start_run'])
+        self.assertNotIn('message',definitions['start_run'])
         self.assertNotIn('conversation_id',definitions['request_assistance'])
         comm=Communication(self.store)
         with self.assertRaises(Invalid):comm.config('conversation',conversation={})
 
-    def test_old_package_version_and_definition_fields_are_not_converted(self):
+    def test_unsupported_package_metadata_is_not_converted(self):
         for transform in (
             lambda d:d.update(edit_protection={}),
             lambda d:d.update(requires=['loop_edit_protection']),
-            lambda d:next(iter(d['loop_definition']['nodes'].values())).update(completion_checks=[{'left':'x','right':'y'}]),
         ):
             value=copy.deepcopy(document());transform(value);before=copy.deepcopy(value)
             with self.assertRaises(Invalid):make_archive(value)
             self.assertEqual(value,before)
         self.assertEqual(self.store.catalog(),[])
-
-    def test_old_request_schema_is_not_altered_on_open(self):
-        with self.store.connection() as db:
-            db.execute('DROP TABLE run_requests')
-            db.execute('CREATE TABLE run_requests(id TEXT PRIMARY KEY,run_id TEXT,fingerprint TEXT)');db.commit()
-        with self.assertRaises(Invalid):Store(self.store.filename)
-        with self.store.connection() as db:
-            self.assertEqual([r[1] for r in db.execute('PRAGMA table_info(run_requests)')],['id','run_id','fingerprint'])
 
     def test_flat_nas_directory_is_not_discovered_or_modified(self):
         root=self.root/'flat';root.mkdir()

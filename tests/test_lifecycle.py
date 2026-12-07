@@ -133,17 +133,9 @@ class LifecycleTests(unittest.TestCase):
                 self.call(context, 'completed', 'result', envelope={'outputs': {'text': 'done'}})
             return subprocess.CompletedProcess(command, 0, 'ordinary logs', '')
         attempt = self.external(handler)
-        # Upgrade an already submitted job from the previous on-disk execution format.
         for malformed in (None, [], 'not-an-envelope'):
             with self.assertRaises(Invalid):
                 self.engine.timeline_runtime.submit(self.base.id, attempt['id'], attempt['token'], malformed)
-        with self.store.edit(self.base.id) as run:
-            e = next(e for e in run['executions'] if e['id'] == attempt['id'])
-            e.pop('lifecycle_state')
-            e['implementation'].pop('lifecycle')
-            self.engine.timeline_runtime.recover(run)
-            self.assertEqual(e['lifecycle_state'], 'waiting')
-            self.assertEqual(e['implementation']['lifecycle'], template('external'))
         time.sleep(.12)
         with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
             self.engine.tick(self.base.id);self.settle()

@@ -17,7 +17,7 @@ def fetch(url, data=None, request_id=None, wait=30):
             from platform_transport import fetch as nas_fetch
             return nas_fetch(url,data,request_id,wait)
         except (OSError,ValueError) as exc:return {'ok':False,'transport_error':True,'error':str(exc)}
-    headers = {'Content-Type': 'application/json', 'X-Loop-Anything': 'workspace'}
+    headers = {'Content-Type': 'application/json'}
     request = Request(url, data=data, headers=headers)
     try:
         # Scoped remote tools return a durable pending handle after at most 20 seconds.
@@ -83,7 +83,7 @@ def main():
         try:
             saved=json.loads(profile_path.read_text(encoding='utf-8')) if profile_path.exists() else {}
             name=saved.get('user_name','') if isinstance(saved,dict) else None
-            if not isinstance(name,str) or len(name)>120 or any(ord(c)<32 for c in name):raise ValueError('invalid user_name')
+            if not isinstance(name,str):raise ValueError('invalid user_name')
             profile=saved
         except (OSError,ValueError) as exc:
             if args.tool=='profile' and args.name is None:parser.error('Cannot read name profile '+str(profile_path)+': '+str(exc))
@@ -91,7 +91,6 @@ def main():
     if args.tool == 'profile':
         if args.name is not None:
             name=args.name.strip()
-            if len(name)>120 or any(ord(c)<32 for c in name):parser.error('Name must be at most 120 characters without control characters')
             profile['user_name']=name
             profile_path.parent.mkdir(parents=True,exist_ok=True)
             with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=profile_path.parent,prefix=profile_path.name+'.',delete=False) as stream:
@@ -121,12 +120,6 @@ def main():
             values = {**defaults, **values}
     if args.if_changed and (args.tool!='list_runs' or 'known_revisions' not in values):
         parser.error('--if-changed needs list_runs with known_revisions')
-    snapshot=os.environ.get('LOOP_ANYTHING_OBSERVATION_READ')
-    collection={'read_business_state':'state','read_work_result':'results','read_work_results':'results'}.get(args.tool)
-    if snapshot and collection and 'as_of' not in values and not (args.url or args.space or args.work):
-        bound=json.loads(snapshot)
-        if bound['timeline_id']==values.get('timeline_id'):
-            values['as_of']=bound['as_of'][collection]
     if args.created_by is not None:values['created_by']=args.created_by
     if (args.tool in ('start_run','start_collaboration','request_assistance','submit_run_request')) and 'created_by' not in values:
         author=args.created_by if args.created_by is not None else os.environ.get('LOOP_ANYTHING_USER_NAME',profile.get('user_name',''))
@@ -142,53 +135,48 @@ def main():
             values['chat_context']={'platform':os.environ['CC_SESSION_KEY'].split(':')[0],
                                     'entry_project':os.environ['CC_PROJECT'],
                                     'session_key':os.environ['CC_SESSION_KEY']}
-    routing=space_config_module('routing');ledger=routing.Ledger()
-    # Reserve before any network I/O, including failures or a lost response.
-    request_id=args.request_id or ('api-'+routing.hashlib.sha256((args.tool+':'+str(values['request_id'])).encode()).hexdigest() if args.tool in routing.NEW_REQUESTS and values.get('request_id') else 'api-'+uuid.uuid4().hex)
+    routing = space_config_module('routing')
+    ledger = routing.Ledger()
+    explicit_request = args.request_id is not None
+    request_id = args.request_id or ('api-' + uuid.uuid4().hex)
+    saved_tool, saved_args = args.tool, json.dumps(values)
     try:
-        if args.tool=='retry':
-            prior=ledger.db.execute('SELECT tool,args FROM requests WHERE id=?',(args.request_id,)).fetchone()
-            if not prior:raise ValueError('Unknown retry reference; no default platform was contacted.')
-            if values:raise ValueError('retry uses the saved arguments; do not supply new arguments')
-            args.tool,encoded=prior;values=json.loads(encoded)
-        work=ledger.choose(args.tool,values,args.url,args.space,args.work,request_id)
-        request_id=work['request_id']
-        url=work['url']
-        print(json.dumps({'work_id':work['id'],'routing_request_id':request_id}),file=sys.stderr,flush=True)
-        saved_tool,saved_args,cached=ledger.db.execute(
-            'SELECT tool,args,response FROM requests WHERE id=?',(request_id,)).fetchone()
-        if cached is not None and args.tool!='check':
-            result=json.loads(cached)
-        elif args.tool=='check':
-            result=check_connection(url)
-            if result.get('ok'):ledger.verify(work['id'],result['platform'].get('workspace_id'))
-            ledger.finish(work['id'],args.tool,values,result,request_id)
+        if args.tool == 'retry':
+            prior = ledger.db.execute('SELECT tool, args FROM requests WHERE id=?', (args.request_id,)).fetchone()
+            if not prior:
+                raise ValueError('Unknown retry reference; no default platform was contacted.')
+            if values:
+                raise ValueError('retry uses the saved arguments; do not supply new arguments')
+            args.tool, encoded = prior
+            values = json.loads(encoded)
+            saved_tool, saved_args = args.tool, encoded
+        work = ledger.choose(args.tool, values, args.url, args.space, args.work, request_id, save_request=explicit_request)
+        url = work['url']
+        if args.tool == 'result':
+            row = ledger.db.execute('SELECT tool, args FROM requests WHERE id=?', (request_id,)).fetchone()
+            saved_tool, saved_args = row[0], row[1]
+            if not url.startswith('nas:'):
+                raise ValueError('result is only for pending NAS requests')
+            transport = space_config_module('platform_transport')
+            result = transport.result(url, request_id)
+            ledger.finish(work['id'], saved_tool, json.loads(saved_args), result)
+        elif args.tool == 'check':
+            result = check_connection(url)
+            ledger.finish(work['id'], args.tool, values, result)
         else:
-            if url.startswith('nas:'):
-                transport=space_config_module('platform_transport');root,_=transport.endpoint(url)
-                identity=json.loads((root/'team.json').read_text(encoding='utf-8'))['workspace_id']
-            else:
-                status=fetch(url+'/api/platform')
-                if status.get('transport_error'):raise ValueError('Original platform is unavailable; no other platform was contacted.')
-                identity=status.get('workspace_id')
-            ledger.verify(work['id'],identity)
-            if args.tool=='result':
-                if url.startswith('nas:'):
-                    result=transport.result(url,request_id)
-                    ledger.finish(work['id'],saved_tool,json.loads(saved_args),result,request_id)
-                else:
-                    action='Use retry with the original request ID.' if saved_tool in routing.RETRYABLE_HTTP else 'Inspect original work before another operation.'
-                    result={'ok':False,'outcome_unknown':True,'error':'No confirmed HTTP receipt. '+action}
-            else:
-                result=ledger.begin(request_id,nas=url.startswith('nas:'))
-                if result is None:
-                    data=None if args.tool=='list' else json.dumps({'tool':args.tool,'arguments':values,'expected_workspace':identity},ensure_ascii=False).encode('utf-8')
-                    result=fetch(url+'/api/tools',data=data,request_id=request_id,wait=args.wait)
-                    ledger.finish(work['id'],args.tool,values,result,request_id)
-        result.update(platform_url=url,work_id=work['id'],routing_request_id=request_id)
-    except (ValueError,OSError,KeyError) as exc:
+            payload = {'tool': args.tool, 'arguments': values}
+            if work['workspace']:
+                payload['expected_workspace'] = work['workspace']
+            data = None if args.tool == 'list' else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            result = fetch(url + '/api/tools', data=data, request_id=request_id, wait=args.wait)
+            ledger.finish(work['id'], args.tool, values, result)
+        result.update(platform_url=url, work_id=work['id'])
+        if explicit_request or url.startswith('nas:'):
+            result['routing_request_id'] = request_id
+    except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
-    finally:ledger.close()
+    finally:
+        ledger.close()
     name = json.loads(saved_args).get('name') if saved_tool == 'list' else None
     if name is not None and 'tools' in result:
         tool = next((t for t in result['tools'] if t['name'] == name), None)

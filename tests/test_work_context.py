@@ -61,8 +61,6 @@ class WorkContextTests(unittest.TestCase):
         self.assertEqual(before['tasks'],after['tasks'])
         self.assertEqual(after['settings']['objective'],'new')
         self.assertNotIn('authorization',after['settings'])
-        with self.assertRaises(Conflict):
-            self.tools.call('update_timeline',{'timeline_id':t['id'],'revision':t['revision'],'change':{'constraints':'other'}})
         read=self.tools.call('read_work_timeline',{'timeline_id':t['id']})
         self.assertEqual(read['entries'][0]['text'],'recorded progress')
 

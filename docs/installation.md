@@ -152,7 +152,7 @@ NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目�
 
 安装一次即可用 `loop-anything tool` 操作平台、`loop-anything client local` 管理本机任务和接单，以及 `loop-anything client dispatch` 通过团队链接派单和查结果。
 
-导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
+导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录。如果希望日常按业务任务提问时就能让 Agent 直接定位并启动某个已安装的 Loop，可运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`（或 `--sync-loops`）导出极薄业务启动器 Skill。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
 
 
-当前工作区的工具 API revision 为 12。旧调用 `read_plans` 和 `read_monitor_history` 分别迁移到 `read_run(view=plans)` 和 `read_monitor(view=history)`。平台不为旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
+当前工作区的工具 API revision 为 15。旧调用 `read_plans` 和 `read_monitor_history` 分别迁移到 `read_run(view=plans)` 和 `read_monitor(view=history)`。平台不为旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。

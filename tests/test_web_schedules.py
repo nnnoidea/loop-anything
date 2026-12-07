@@ -91,7 +91,8 @@ class WebSchedulesTests(unittest.TestCase):
 
                     def api(path='', body=None):
                         data = None if body is None else json.dumps(body).encode()
-                        request = Request(base + path, data, headers={'X-Loop-Anything': 'workspace'})
+                        headers = {'Content-Type': 'application/json'} if data is not None else {}
+                        request = Request(base + path, data, headers=headers)
                         with urlopen(request, timeout=5) as response:
                             return json.load(response)
 
@@ -110,8 +111,8 @@ class WebSchedulesTests(unittest.TestCase):
                         'status': 'waiting', 'next_at': now + 600, 'last_result': {'at': now, 'returncode': 0},
                     })
                     with self.assertRaises(HTTPError) as external_control:
-                        api('/backup/stop', {'directory': str(external.root), 'owner': 'host-only'})
-                    self.assertEqual(external_control.exception.code, 409)
+                        api('/backup/stop', {'owner': 'host-only'})
+                    self.assertEqual(external_control.exception.code, 400)
                     self.assertFalse((external.path('backup') / 'stop.json').exists())
                     self.assertNotIn('command', task('once')['definition'])
                     self.assertEqual(task('once')['runtime']['status'], 'registered')

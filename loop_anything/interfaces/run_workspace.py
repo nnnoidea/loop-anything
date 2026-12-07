@@ -108,21 +108,8 @@ def failure_summary(attempt):
     error = attempt.get('error')
     if not error:
         return ''
-    # Error messages can embed complete command output. Only copy a filename
-    # from a recognized error, and give unknown failures a readable summary.
-    error = str(error)
-    if 'Agent exited without sealing' in error or 'Agent exited without calling finish' in error:
-        return 'Agent 在提交收尾结果前退出。'
-    missing = re.search(r"""FileNotFoundError:.*No such file or directory:\s*['"]([^'"\n]+)['"]""", error)
-    if missing:
-        filename = missing[1].replace('\\', '/').rsplit('/', 1)[-1][:100]
-        if filename:
-            return f'找不到文件或目录 {filename}。'
-    if 'TimeoutExpired' in error or 'timed out' in error:
-        return '执行超时。'
-    if 'PermissionError:' in error:
-        return '执行所需的文件或资源不可访问。'
-    return '本次执行失败。'
+    line = str(error).strip().splitlines()[0].strip()
+    return line if len(line) <= 200 else line[:199] + '…'
 
 
 def task_summary(task):
@@ -144,53 +131,12 @@ def task_summary(task):
 
 
 def workspace_rounds(run, dependencies):
-    """Read business rounds and recover display groups from recorded route batches."""
-    tasks = run['tasks']
+    """Read explicit business rounds and user-set task round labels."""
     annotations = run.get('task_rounds', {})
-    rounds = {
-        ident: label for ident, task in tasks.items()
+    return {
+        ident: label for ident, task in run['tasks'].items()
         if (label := task['spec'].get('round') or annotations.get(ident))
     }
-    by_execution = {e['id']: e['task_id'] for e in run['executions']}
-    batches, children = defaultdict(set), defaultdict(set)
-    for ident, task in tasks.items():
-        origin = task.get('origin') or {}
-        source = by_execution.get(origin.get('execution') or origin.get('agent'))
-        if source in tasks:
-            children[source].add(ident)
-        if origin.get('batch_id') and source == task.get('parent_id') and source in tasks:
-            batches[source, origin['batch_id']].add(ident)
-
-    used = set(rounds.values())
-    number = 0
-    for (source, _), batch in sorted(batches.items(), key=lambda group: (
-            tasks[group[0][0]]['created_at'], group[0])):
-        if len(batch) < 3:
-            continue
-        incoming = {ident: batch.intersection(dependencies.get(ident, ())) for ident in batch}
-        sinks = batch.difference(*incoming.values())
-        # With one sink, all of the branches converge inside this recorded batch.
-        if len(sinks) != 1 or sum(not upstream for upstream in incoming.values()) < 2:
-            continue
-        members = batch
-        source_origin = tasks[source].get('origin') or {}
-        if children[source] == batch and not (source_origin.get('batch_id') or source_origin.get('flow_agent')):
-            members = batch | {source}
-        labels = {rounds[ident] for ident in members if ident in rounds}
-        if len(labels) > 1:
-            continue
-        if labels:
-            label = next(iter(labels))
-        else:
-            while True:
-                number += 1
-                label = f'任务批次 {number}'
-                if label not in used:
-                    break
-            used.add(label)
-        for ident in members:
-            rounds.setdefault(ident, label)
-    return rounds
 
 
 def attempt_summary(attempt, node, records, allow_approval=False, include_content=False):
@@ -297,7 +243,7 @@ def read_workspace(store, runtime, run_id, query):
         offset = int(query.get('offset', '0')) if tab == 'activity' else 0
     except ValueError as exc:
         raise Invalid('Invalid history offset') from exc
-    if not 0 <= offset <= 2**31 - 1:
+    if offset < 0:
         raise Invalid('Invalid history offset')
     with store.connection() as db:
         db.execute('BEGIN')
@@ -330,7 +276,7 @@ def read_workspace(store, runtime, run_id, query):
                 agent_tasks=attention_summary(attention), has_diagnostics=bool(run['diagnostics']),
                 controls_available=bool(run['notifications'] or any(f['status']=='held' for f in run['hook_firings'])),
                 agent_sessions=[pick(o, 'recovery_required', 'resume_execution') for o in run['agent_sessions']],
-                simulation=any(b.get('kind') == 'mock' or b.get('simulation') for entry in run['implementations'].values()
+                simulation=any(b.get('simulation') for entry in run['implementations'].values()
                                for b in (entry or {}).get('options', {}).values()))
     view['task_dispositions'] = user_waits(run, attention)
     loop = run['loop_definition']

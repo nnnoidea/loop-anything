@@ -72,8 +72,6 @@ def validate_v2(bp, implementations):
         if '$flow_agent.decision' in bp.get('records', {}):
             raise Invalid('$flow_agent.decision is reserved for built-in decision results')
         location = ['implementations']
-        if '$notifications' in implementations:
-            raise Invalid('Loop notification senders are retired; configure local notification outlets and remove implementations.$notifications before sharing')
         if set(implementations) - set(nodes):
             raise Invalid('Implementation references an unknown node')
         location = ['limits']
@@ -114,12 +112,6 @@ def validate_v2(bp, implementations):
                 location = ['nodes', name, 'resources']
                 contract(node['resources'], REFERENCES, 'Node resource IDs')
                 location = ['nodes', name]
-            if 'completion_checks' in node:
-                raise Invalid('Use assertions with eq for node completion checks')
-            if 'terminal' in node:
-                raise Invalid('Node terminal flags are retired; write a completion_rule or termination_signal in Programmable Timeline')
-            if 'allow_skip' in node:
-                raise Invalid('allow_skip is obsolete; omit steps through build_plan')
             if 'agent_settings_schema' in node:
                 location = ['nodes', name, 'agent_settings_schema']
                 check_schema(node['agent_settings_schema'])
@@ -166,9 +158,6 @@ def validate_v2(bp, implementations):
             location = ['nodes', name]
             if any(target not in nodes for target in node.get('plan_nodes', [])):
                 raise Invalid('plan_nodes must name declared capabilities')
-        location = ['rules']
-        if bp.get('rules'):
-            raise Invalid('LoopDefinition rules are retired; use plans for tasks construction and Timeline completion_rule for terminal transitions')
         from loop_anything.runtime.timeline_plan import validate_plans
         location = ['plans']
         validate_plans(bp)
@@ -228,8 +217,6 @@ def check_task(bp, tasks):
         raise Invalid('Do not create skipped Tasks; omit the step in build_plan')
     if set(tasks.get('inputs', {})) != set(node.get('inputs', {})):
         raise Invalid('Task inputs must match node declarations: ' + tasks['id'])
-    if set(tasks.get('inputs', {})) - set(node.get('inputs', {})):
-        raise Invalid('Unknown Task input')
     if set(tasks.get('outputs', {})) != set(node.get('outputs', {})):
         raise Invalid('Task outputs must match node declarations: ' + tasks['id'])
     if 'parameter_schema' in node:

@@ -35,7 +35,9 @@ def run_charts(db, run):
             SELECT v.name,json_extract(v.document,'$.at') AS at,
                    json_extract(v.document,'$.view.summary') AS summary,
                    json_extract(v.document,'$.view.series') AS series
-            FROM run_chart_views v WHERE v.run_id=?
+            FROM observation_views v JOIN observations o ON o.run_id=v.run_id AND o.name=v.name WHERE v.run_id=?
+            AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
+                        WHERE json_array_length(l.value,'$.points')>0)
             ORDER BY v.name
             """,(run['id'],)):
         series=[line for line in json.loads(chart['series']) if line['points']]
@@ -83,7 +85,9 @@ def overview(store, offset=0, limit=20, run_group='', charts_only=False, include
         if run_group:
             base+=" AND ("+RUN_STATUS+") IN "+RUN_GROUPS[run_group]
         if charts_only:
-            base+=" AND EXISTS (SELECT 1 FROM run_chart_views v WHERE v.run_id=runs.id)"
+            base+=""" AND EXISTS (SELECT 1 FROM observation_views v JOIN observations o ON o.run_id=v.run_id AND o.name=v.name WHERE v.run_id=runs.id
+                AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
+                            WHERE json_array_length(l.value,'$.points')>0))"""
         counts={} if charts_only else {r[0]:r[1] for r in db.execute(
             "SELECT "+RUN_STATUS+",count(*)"+VISIBLE_RUNS+" GROUP BY 1")}
         total=db.execute('SELECT count(*)'+base).fetchone()[0] if run_group or charts_only else sum(counts.values())

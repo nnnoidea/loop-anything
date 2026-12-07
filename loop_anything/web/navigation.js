@@ -43,7 +43,7 @@ function parseRoute(hash){
   if(parts[0]==='plans')return {type:'plans',id:decodeURIComponent(parts[1]||'')};
   if(parts[0]==='rsi')return {type:'rsi'};
   if(parts[0]==='resources')return {type:'resources',...(parts[1]?{id:decodeURIComponent(parts[1])}:{})};
-  if(parts[0]==='loop_definitions'||parts[0]==='prepare')return {type:'catalog'};
+  if(parts[0]==='loop_definitions')return {type:'catalog'};
   if(parts[0]==='loop')return {type:'loop',key:decodeURIComponent(parts[1] || ''),tab:['overview','flow','prepare'].includes(parts[2])?parts[2]:'overview'};
   if(parts[0]==='edit')return {type:'editor',id:decodeURIComponent(parts[1] || ''),...(parts[2]==='node'&&parts[3]?{node:decodeURIComponent(parts[3]),...(parts[4]==='implementation'&&parts[5]?{implementation:decodeURIComponent(parts[5])}:{})}:{})};
   if(parts[0]==='run'&&parts[1])return {type:'run',id:decodeURIComponent(parts[1]),...(parts[2]==='task'&&parts[3]?{task:decodeURIComponent(parts[3])}:{})};
@@ -103,8 +103,6 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
       session=editorSessions.get(route.id);
       if(!session){session={editor:await loadReader(route.id),selection:null};editorSessions.set(route.id,session);}
     }
-    if(route.type==='loop' && !catalog.some(c=>c.key===route.key))await loadCatalog();
-    if(route.type==='loop' && !catalog.some(c=>c.key===route.key))throw new Error('找不到这个 Loop 版本，请返回 Loop 库。');
     const nextRun=route.type==='run'?await openRun(route):null;
     if(serial!==navigationSerial)return false;
     if(fullscreenEditor&&(route.type!=='editor'||previous.id!==route.id))setReaderFlowFullscreen(false,false);
@@ -131,7 +129,6 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
     else if(route.type==='schedules'){page='schedules';refreshSchedules();}
     else if(route.type==='resources'){page='resources';await openSharedResources(route,serial);}
     else if(route.type==='catalog'){page='catalog';await loadCatalog();}
-    else if(route.type==='loop'){await openLoop(route.key);}
     else if(route.type==='editor'){
       editor=session.editor;if(route.node&&!Object.hasOwn(editor.loop_definition.nodes,route.node))throw new Error('节点已不存在，请返回草稿总览。');editSelection=route.node?{node:route.node}:null;page='editor';
       populateMeta();renderEditor();renderProperties();
@@ -142,7 +139,7 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
         if(route.task){taskOrder=nextRun.tasks[route.task]?.origin?.flow_agent?'time':'graph';taskRound='';}
         selectedTask=route.task || null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';
       }
-      selected=route.id;run=nextRun;settingsBase=null;filterNode=null;page='runs';renderRun();
+      selected=route.id;run=nextRun;filterNode=null;page='runs';renderRun();
     }else{page='overview';refreshWorkOverview(true);}
     if(serial!==navigationSerial)return false;
     showPage();

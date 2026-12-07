@@ -3,12 +3,12 @@
 当前支持 v2 Loop 定义，扩展名 `.loop.zip`。仅使用 `loop-anything-package/2`，保存所需 capability IDs；接收服务检查实际能力，不读取或转换旧包格式。
 没有“Loop 定义包 / 半成品包 / 完整包”三种类型：同一格式允许零、部分、全部节点配置实现。
 结构有效即可分享、安装；缺失绑定只在实际需要执行相应任务时报告，不会自动补成 Agent 或模拟实现。
-历史 Run 保留；旧 v1 定义只读。原 CLI publish 复用相同包安装路径。
+历史 Run 保留；仅接受当前 v2 定义与包结构，不转换旧格式。原 CLI publish 复用相同包安装路径。
 
 ## 包内内容
 
 根文件 `loop.json` 保存 loop_definition、可选 implementations、可选 checks、能力要求 requires 以及格式与资源清单。
-旧包中的 edit_protection 和 loop_edit_protection 要求已废弃，导入时忽略；新导出不携带编辑口令元数据。
+平台不提供编辑口令；携带废弃 `edit_protection` 或 `loop_edit_protection` 要求的包会被明确拒绝。
 手册和节点 Skill 如果已内嵌 loop_definition，会原样保留。其它脚本/文档/资源必须明确选择附带。
 文件清单包含内容校验值和可执行标记；同一内容可重复安装，不覆盖已有文件。
 内容不同的部分/完整实现可以并存，即使其 loop_definition.id/version 相同。
@@ -26,19 +26,14 @@
 
 配置支持启动参数、候选选择、命令／cwd／executor／具名 Agent 等执行字段，以及既有内置流程 Agent。网页“运行配置”可查看和下载；草稿“更多 → 运行配置模板”查看分享模板。字段、覆盖顺序和例子见 [平台 Skill 运行配置](../skills/loop-anything-platform/references/loop-config.md)。没有配置仍沿用现有 Loop；安装不探测外部服务或启动业务任务。
 
-## 工作台
+## 工作台与构建分工
 
-1. 在 Studio 中设计Loop 定义。通过候选实现表单选择执行方式；新节点不自动绑定 Agent。
-2. 编辑自动保留草稿；点击“保存”统一校验并更新本机可用版本，保存后留在编辑页。版本号自动管理，相同内容重复保存不增加版本；已有 Run 保留原定义。
-3. 需要管理随包文件或分享时，打开“更多 → 文件与打包”，选择资源并下载 `.loop.zip`。打包独立于日常保存，资源和 smoke 声明随草稿保存。
-   选择 `scripts` 文件夹会保留 `scripts/task.py`；单选普通文件时文件放在包根目录。
-   浏览器附带的新文件默认不设置可执行位，可用 `python3 scripts/task.py` / `bash scripts/task.sh` 启动；
-   CLI 打包会保留所选文件的可执行位。
-4. 接收方用目录页“导入 Loop 包”，先查看包内容；可载入草稿继续完善，或“安装（不启动）”。
-5. 安装后查看 smoke。缺绑定也可以创建 Run；已有多个候选时直接在启动表单选择，无需复制 Loop。
+1. Loop 定义、候选实现、状态规则与随包脚本／Skill 由构建 Agent 通过平台工具（或直接编辑源文件后重新打包）完成；新节点不自动绑定 Agent。
+2. 草稿支持 `revision` 冲突检查，`validate_loop` / `test_loop` 校验通过后用 `publish_loop` 发布为可用版本；已有 Run 保留启动时的定义快照。
+3. 网页工作台只读呈现整体流程图、节点职责、输入输出契约、候选实现、执行状态转移矩阵、随包文件与环境检查，并提供 Loop 默认模型与节点 Agent 模型设置；网页不提供定义编辑或直接启动 Run 的表单。
+4. 接收方可在 Loop 库导入 `.loop.zip`（只安装不自动启动），或通过 `export_loop` / CLI `pack` 导出包含资源的 `.loop.zip`。
 
 复制已安装包时读取的是作者原始绑定和附带资源，不把接收机生成的工作目录带回新包。
-原来的“下载 JSON”仍只是定义导出；需要携带资源时使用“Loop 包”。
 
 ## CLI
 
@@ -48,8 +43,13 @@
 ```json
 {
   "initialize": {
-    "kind": "command",
-    "command": ["python3", "scripts/initialize.py"]
+    "default": "local",
+    "options": {
+      "local": {
+        "kind": "command",
+        "command": ["python3", "scripts/initialize.py"]
+      }
+    }
   }
 }
 ```
@@ -107,7 +107,7 @@ CLI 有明确失败时退出码为 2；无已知失败时为 0。unknown 不能�
 
 ## Skill 交付
 
-包中的作者说明和节点 Skill 保持原文。作者 Skill 直接保存在对应节点的 skills 中，可用 put_node 编辑；Agent 用 read_task 按需读取。Loop 详情导出同一种 .loop.zip，包含节点 Skill 与附件。平台 Skill 单独下载，只教通用工具操作，不再生成作者 Skill 封装或要求额外安装。
+包中的作者说明和节点 Skill 保持原文。作者 Skill 直接保存在对应节点的 skills 中，可用 put_node 编辑；运行节点在派发时直接收到共同手册与本角色绑定的说明。平台操作 Skill 单独安装；需要日常业务对话直接命中某个已安装 Loop 时，可按需运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace` 导出极薄业务启动器 Skill。
 
 候选结构和选择工具见 [候选实现与 Binding](implementation-selection.md)。
 
@@ -137,7 +137,7 @@ python3 -m loop_anything --db ./state/runs.sqlite3 smoke-runtime <key> --node ru
 
 `read_capabilities` 返回服务版本、启动时 build、磁盘 source_build、restart_required 和全部公开工具的能力分组。CLI list 与 HTTP 工具目录同样包含 service 信息；网页显示运行服务版本，后台 Agent 上下文携带实际服务能力。源码更新不会自动升级已启动进程。
 
-`preview_plan` 只展开和校验草稿，`test_loop` 在隔离数据库中运行作者提供的模拟报告和断言。场景保存在 loop_definition.scenarios 并随包交付，编辑器「更多 → 流程验收」可保存和运行。入口与详细示例见 [平台测试手册](../skills/loop-anything-platform/references/testing.md)。
+`preview_plan` 只展开和校验草稿，`test_loop` 在隔离数据库中运行作者提供的模拟报告和断言。场景保存在 loop_definition.scenarios 并随包交付。入口与详细示例见 [平台测试手册](../skills/loop-anything-platform/references/testing.md)。
 
 能力发现还包括无需独立工具调用的调度、持久化、重启恢复、实现选择、原生查看和主机服务。create_loop/copy_loop/完整 read_loop 返回 authoring_context；read_capabilities 按机制说明 activation、平台职责、作者职责、配置、边界和组合示例。导出的 platform-capabilities.md 从同一份机制定义生成。
 

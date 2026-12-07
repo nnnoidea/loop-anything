@@ -151,8 +151,8 @@ class ContinueProgressTests(unittest.TestCase):
         c.engine.tick(c.id)
         c.engine.event(c.id,'received','signal',{'text':'finished'})
         c.engine.tick(c.id);c.engine.tick(c.id)
-        follow=next(e for e in c.store.get(c.id)['executions'] if e['inputs'].get('source')=='original')
-        self.assertEqual(follow['inputs'],{'source':'original'})
+        follow=next(e for e in c.store.get(c.id)['executions'] if e['node']=='produce')
+        self.assertEqual(follow['inputs'],{'source':'changed'})
 
     def test_changed_method_keeps_inflight_optional_entry(self):
         c=fixture.RuntimeTests();c.setUp();self.addCleanup(c.tearDown)

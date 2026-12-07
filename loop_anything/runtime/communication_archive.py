@@ -45,7 +45,6 @@ def acknowledge(db, receipt):
 
 def drain(comm, root, group_id):
     """Archive from durable content first, then remove the hot copy, then the journal."""
-    from loop_anything.runtime.communication import identifier, read_message
     with comm.store.connection() as db:
         instance = comm.settings(db)['instance_id']
         messages = [json.loads(r[0]) for r in db.execute(
@@ -55,22 +54,6 @@ def drain(comm, root, group_id):
               OR (json_extract(document,'$.kind') IN ('dispatch','cancel','input') AND json_extract(document,'$.target')=?))""", (group_id, instance, instance, instance))]
     for message in messages:
         try:
-            if message['kind'] == 'ack':
-                # A delayed duplicate publication may outlive the source outbox row.
-                # Its receipt still authorizes retiring that exact source-owned file.
-                original = root / 'messages' / identifier(message['sender']) / (identifier(message['payload']['message_id']) + '.json')
-                try:
-                    duplicate = read_message(original)
-                except FileNotFoundError:
-                    duplicate = None
-                if duplicate is not None:
-                    if any(duplicate.get(k) != v for k, v in {
-                            'id': message['payload']['message_id'], 'sender': message['target'],
-                            'target': message['sender'], 'group_id': group_id,
-                            'request_id': message['request_id'], 'assignment_id': message.get('assignment_id')}.items()):
-                        from loop_anything.runtime.model import Conflict
-                        raise Conflict('Receipt does not match the pending publication')
-                    archive(root, duplicate)
             archive(root, message)
             with comm.transaction() as db:
                 db.execute('DELETE FROM communication_archive_queue WHERE id=?', (message['id'],))
@@ -85,13 +68,7 @@ def archive(root, message):
     destination = root / 'archive' / day / target / (ident + '.json')
     publish_message(destination, message)
     source = root / 'messages' / target / (ident + '.json')
-    # A reader racing removal retries from its durable sender; the business
-    # effect was committed before this journal entry could be created.
     source.unlink(missing_ok=True)
-    size = len(json.dumps(message, ensure_ascii=False, allow_nan=False).encode('utf-8'))
-    if size > 1_000_000:
-        for index in range((size + 524287) // 524288):
-            source.with_name(ident + '-part-' + str(index) + '.bin').unlink(missing_ok=True)
 
 
 def drain_media(comm, media, group_id):
@@ -106,18 +83,6 @@ def drain_media(comm, media, group_id):
             (group_id,instance,instance,instance))]
     for message in messages:
         try:
-            if message['kind']=='ack':
-                key='messages/'+message['sender']+'/'+message['payload']['message_id']+'.json'
-                try:original=media.get(key)
-                except FileNotFoundError:original=None
-                if original is not None:
-                    expected={'id':message['payload']['message_id'],'sender':message['target'],
-                              'target':message['sender'],'group_id':group_id,'request_id':message['request_id'],
-                              'assignment_id':message.get('assignment_id')}
-                    if any(original.get(k)!=v for k,v in expected.items()):
-                        from loop_anything.runtime.model import Conflict
-                        raise Conflict('Receipt does not match the pending publication')
-                    media.retire(key)
             key = message['target']+'/'+message['id']+'.json'
             media.retire('messages/'+key)
             with comm.transaction() as db:db.execute('DELETE FROM communication_archive_queue WHERE id=?',(message['id'],))

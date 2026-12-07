@@ -73,8 +73,6 @@ class ScheduleControls:
             if self.closed:
                 raise Conflict('Platform is stopping')
             registry = self.registry
-            if body.get('directory') != str(registry.root):
-                raise Conflict('Schedule directory changed; refresh the page')
             item = registry.show(ident)
             state = item['runtime']
             definition = (state.get('schedule') or item['definition']) if action == 'stop' and state['status'] in ACTIVE_STATES else item['definition']

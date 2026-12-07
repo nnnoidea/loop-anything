@@ -59,7 +59,6 @@ class CCConnectTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         sent=json.loads(self.capture.read_text())
         self.assertEqual(sent['args'],['send','--project','papers','--session',context['session_key'],'--data-dir',str(self.root/'actual-data'),'--stdin'])
-        with self.assertRaises(Conflict):self.connect()
         self.tools.call('communication_config',{'operation':'agent','agent_id':'papers','agent':{'notification_bot':{'project':'explicit-name','platform':'feishu'}}})
         self.assertEqual(comm.settings()['agents']['papers']['notification_bot']['project'],'explicit-name')
         self.write_config(extra='\n[[projects.platforms]]\ntype="feishu"\n')

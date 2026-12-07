@@ -55,8 +55,8 @@ class MonitoringTests(unittest.TestCase):
                 if name!='Disabled':
                     db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?)',
                                (run_id,name,timeline_id,f'gen-{number}','{}',0,None))
-                db.execute('INSERT INTO observation_views VALUES(?,?,?,?)',
-                           (timeline_id,name,number,json.dumps({'run_id':owner,'at':100,'view':view})))
+                db.execute('INSERT INTO observation_views(run_id,name,timeline_id,job_id,document) VALUES(?,?,?,?,?)',
+                           (owner,name,timeline_id,number,json.dumps({'run_id':owner,'at':100,'view':view})))
         charts=self.tools.call('read_monitor_dashboard',{})['result_charts']
         self.assertEqual(charts,[{'run_id':run_id,'run_title':'Scored work','timeline_id':timeline_id,
                                   'name':'Results','summary':'Two scores','at':100,'series':series}])
@@ -71,9 +71,9 @@ class MonitoringTests(unittest.TestCase):
             with work.transaction(self.store) as db:
                 db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?)',
                            (run_id,'Results',timeline_id,f'gen-{number}','{}',0,None))
-                db.execute("""INSERT INTO observation_views VALUES(?,?,?,?)
-                    ON CONFLICT(timeline_id,name) DO UPDATE SET job_id=excluded.job_id,document=excluded.document""",
-                    (timeline_id,'Results',number,json.dumps(view)))
+                db.execute("""INSERT INTO observation_views(run_id,name,timeline_id,job_id,document) VALUES(?,?,?,?,?)
+                    ON CONFLICT(run_id,name) DO UPDATE SET timeline_id=excluded.timeline_id,job_id=excluded.job_id,document=excluded.document""",
+                    (run_id,'Results',timeline_id,number,json.dumps(view)))
 
         def charts(group):
             return self.tools.call('read_monitor_dashboard',{'run_group':group,'charts_only':True,'limit':1})

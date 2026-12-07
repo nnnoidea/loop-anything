@@ -36,8 +36,8 @@ def call(store, name, a):
         op = a['operation']
         if op == 'delete_run':
             from loop_anything.runtime.run_library import delete_run
-            contract(args,object_schema({'metadata_revision':{'type':'integer'}}),'arguments')
-            result = delete_run(store,run_id,args['metadata_revision'],_db=db)
+            contract(args,object_schema({'metadata_revision':{'type':'integer'}},[]),'arguments')
+            result = delete_run(store,run_id,args.get('metadata_revision'),_db=db)
         else:
             with store.edit(run_id,_db=db) as run:
                 if op == 'edit_tasks':
@@ -55,7 +55,7 @@ def call(store, name, a):
                     from loop_anything.runtime.run_library import update_run_in_run
                     fields = {'metadata_revision':{'type':'integer'},'title':{'type':'string'},
                               'created_by':{'type':'string'},'archived':{'type':'boolean'}}
-                    contract(args,object_schema(fields,['metadata_revision']),'arguments')
+                    contract(args,object_schema(fields,[]),'arguments')
                     result = update_run_in_run(store,run,**args)
                 elif op == 'set_task_rounds':
                     labels = {'type':'object','additionalProperties':{'type':'string','minLength':1}}

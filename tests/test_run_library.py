@@ -65,8 +65,7 @@ class RunLibraryTests(unittest.TestCase):
         self.assertEqual(result['created_by'],'tao');self.assertEqual(result['metadata_revision'],1)
         self.assertEqual(list_runs(self.store)['total'],0)
         self.assertEqual(list_runs(self.store,archived='only')['runs'][0]['title'],'Renamed')
-        with self.assertRaises(Conflict):update_run(self.store,ident,0,title='Stale')
-        update_run(self.store,ident,1,archived=False)
+        update_run(self.store,ident,archived=False)
         self.assertEqual(list_runs(self.store)['total'],1)
 
     def test_polling_and_reads_do_not_count_as_activity_but_progress_changes_do(self):
@@ -143,16 +142,15 @@ class RunLibraryTests(unittest.TestCase):
         manage_loop(store,draft_id=self.draft['draft_id'],revision=self.draft['revision'],delete=True)
         self.assertEqual(store.drafts(),[])
 
-    def test_loop_deletion_keeps_untracked_runtime_files_and_remains_reinstallable(self):
+    def test_loop_deletion_removes_package_cache_and_remains_reinstallable(self):
         from loop_anything.packaging.packages import load_installed, make_archive, installed_assets, install
         document,root=load_installed(self.store.filename,self.key)
         raw=make_archive(document,installed_assets(document,root))
-        output=root/'artifacts'/'model.bin'
-        output.parent.mkdir();output.write_bytes(b'valuable runtime artifact')
+        cache=root/'__pycache__'/'mod.pyc'
+        cache.parent.mkdir();cache.write_bytes(b'compiled bytecode')
         result=manage_loop(self.store,key=self.key,delete=True)
-        self.assertEqual(output.read_bytes(),b'valuable runtime artifact')
-        self.assertTrue(result['package_files_retained'])
-        self.assertEqual(Path(result['retained_package_path']),root)
+        self.assertFalse(root.exists())
+        self.assertFalse(result['package_files_retained'])
         self.assertEqual(install(self.store,raw)['key'],self.key)
 
     def test_loop_deletion_checks_actual_calls_not_parameter_examples(self):

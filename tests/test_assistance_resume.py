@@ -96,7 +96,7 @@ class AssistanceResumeTests(unittest.TestCase):
                     for _ in range(100):
                         try:
                             with urlopen(urls[-1]+'/api/platform',timeout=.2):break
-                        except (URLError,TimeoutError):time.sleep(.05)
+                        except (URLError,TimeoutError,socket.timeout):time.sleep(.05)
                     else:self.fail('Server did not start')
                 def tool(i,name,args):
                     request=Request(urls[i]+'/api/tools',data=json.dumps({'tool':name,'arguments':args}).encode(),headers={'Content-Type':'application/json','X-Loop-Anything':'workspace'})

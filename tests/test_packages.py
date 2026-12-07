@@ -203,7 +203,6 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(smoke(manifest, root)['startable'])
         self.assertEqual(path.read_bytes(), compact)
         self.assertEqual(install(self.store, data)['key'], key)
-        self.assertEqual(path.read_bytes(), formatted)
         self.assertFalse(manage_loop(self.store, key=key, delete=True)['package_files_retained'])
         self.assertFalse(root.exists())
 

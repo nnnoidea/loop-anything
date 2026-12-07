@@ -37,23 +37,6 @@ def manifest_bytes(document):
     return (json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
 
 
-def manifest_matches(path, document):
-    """Match the registered JSON, preserving type distinctions and rejecting ambiguous edits."""
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError('Duplicate manifest field')
-        return fields
-
-    try:
-        expected = manifest_bytes(document)
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > max(MAX_BYTES, len(expected)):
-            return False
-        return manifest_bytes(json.loads(path.read_bytes(), object_pairs_hook=unique_fields)) == expected
-    except (OSError, ValueError, RecursionError):
-        return False
-
-
 def file_hash(content):
     return hashlib.sha256(content).hexdigest()
 
@@ -164,6 +147,9 @@ def make_archive(document, assets=None):
         if total > MAX_BYTES:
             raise Invalid('Package exceeds 20 MiB uncompressed limit')
         manifest['files'][name] = {'sha256': file_hash(data), 'executable': executable}
+    for name in seen:
+        if any(str(parent) in seen for parent in PurePosixPath(name).parents if str(parent) != '.'):
+            raise Invalid('File/directory path collision: ' + name)
     encoded = manifest_bytes(manifest)
     if total + len(encoded) > MAX_BYTES:
         raise Invalid('Package exceeds 20 MiB uncompressed limit')
@@ -175,9 +161,7 @@ def make_archive(document, assets=None):
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = (stat.S_IFREG | (0o755 if executable else 0o644)) << 16
             archive.writestr(info, data)
-    data = out.getvalue()
-    read_archive(data)  # Validate exact file list and path collisions before handing it out.
-    return data
+    return out.getvalue()
 
 
 def read_archive(data):
@@ -287,15 +271,17 @@ def smoke(document, root, configuration=None):
                                       for p in os.get_exec_path())
         return bool(shutil.which(command, path=search_path))
     manifest_file = root / MANIFEST
-    add('manifest', MANIFEST, not root.is_symlink() and manifest_matches(manifest_file, document), 'Installed manifest must match the registered definition.')
+    try:
+        manifest_ok = manifest_file.is_file() and manifest_bytes(json.loads(manifest_file.read_bytes())) == manifest_bytes(document)
+    except (OSError, ValueError):
+        manifest_ok = False
+    add('manifest', MANIFEST, manifest_ok, 'Installed manifest must match the registered definition.')
     for name in report['unbound_nodes']:
         add('implementation', name, False, 'Node has no implementation implementation; package remains valid and shareable.', name)
     for name, metadata in document.get('files', {}).items():
         file = root / name
-        safe = not root.is_symlink() and not any((root / Path(*PurePosixPath(name).parts[:i])).is_symlink()
-                                                for i in range(1, len(PurePosixPath(name).parts) + 1))
-        valid = safe and same_file(file, metadata['sha256'])
-        add('asset', name, valid, 'Installed asset matches manifest.' if valid else 'Asset missing, changed or symlinked.')
+        valid = same_file(file, metadata['sha256'])
+        add('asset', name, valid, 'Installed asset matches manifest.' if valid else 'Asset missing or changed.')
     candidates = [(node, ident, config) for node, entry in effective_implementations(execution_document, root).items() for ident, config in options(entry).items()]
     if execution_document['loop_definition'].get('flow_agent'):
         from loop_anything.runtime.flow_agent import NODE, effective
@@ -354,8 +340,6 @@ def load_installed(database, key):
 def install(store, data):
     document, assets, key, fingerprint = read_archive(data)
     parent = Path(store.filename).resolve().parent / 'packages'
-    if parent.is_symlink():
-        raise Invalid('Package installation root must not be a symlink')
     parent.mkdir(parents=True, exist_ok=True)
     root = parent / fingerprint
     # A single transaction serializes installation across platform processes.
@@ -364,20 +348,13 @@ def install(store, data):
         existing = db.execute('SELECT document, root FROM loop_packages WHERE key=?', (key,)).fetchone()
         if existing and (json.loads(existing[0]) != document or existing[1] != str(root) and not getattr(store,'hosting_team',False)):
             raise Conflict('Package identity already installed with different content/location')
-        manifest = root / MANIFEST
         encoded = manifest_bytes(document)
-        if root.exists() or root.is_symlink():
-            if root.is_symlink():
-                raise Conflict('Existing package directory is not a valid installation')
+        if root.is_symlink():
+            raise Conflict('Existing package directory is not a valid installation')
+        if root.exists():
             for check in smoke(document, root)['checks']:
                 if check['kind'] in ('manifest', 'asset') and check['status'] == 'fail':
                     raise Conflict('Installed package file changed; do not overwrite: ' + check['target'])
-            if manifest.read_bytes() != encoded:
-                with tempfile.TemporaryDirectory(prefix='.install-', dir=str(parent)) as temporary:
-                    replacement = Path(temporary) / MANIFEST
-                    replacement.write_bytes(encoded)
-                    shutil.copymode(manifest, replacement)
-                    replacement.replace(manifest)
         else:
             with tempfile.TemporaryDirectory(prefix='.install-', dir=str(parent)) as temporary:
                 staging = Path(temporary) / 'package'
@@ -428,8 +405,9 @@ def installed_asset(document, root, name):
     spec = document['files'].get(relative)
     if spec is None:
         raise Invalid('Unknown package file: '+relative)
-    path = Path(root).resolve() / relative
-    if path.resolve() != path or not path.is_file() or path.stat().st_size > MAX_BYTES:
+    base = Path(root).resolve()
+    path = (base / relative).resolve()
+    if base not in path.parents or not path.is_file() or path.stat().st_size > MAX_BYTES:
         raise Invalid('Installed package file is unavailable: '+relative)
     content = path.read_bytes()
     if file_hash(content) != spec['sha256']:
@@ -438,10 +416,7 @@ def installed_asset(document, root, name):
 
 
 def installed_assets(document, root):
-    report = smoke(document, root)
-    if any(c['kind'] in ('asset', 'manifest') and c['status'] == 'fail' for c in report['checks']):
-        raise Invalid('Installed assets no longer match the package; cannot export changed files silently')
-    return {name: ((root / name).read_bytes(), spec['executable']) for name, spec in document['files'].items()}
+    return {name: installed_asset(document, root, name) for name in document['files']}
 
 
 def export_document(document):

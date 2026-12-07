@@ -94,11 +94,14 @@ def main():
     tool.add_argument('--output', help='Save an export result instead of printing base64')
     resource = commands.add_parser('set-resource', help='Register or update a shared resource on the database host')
     resource.add_argument('registration', help='JSON resource registration with its expected revision')
-    skills = commands.add_parser('skills', help='Export the platform Skill')
-    skills.add_argument('--url', default=DEFAULT_URL)
+    skills = commands.add_parser('skills', help='Export the platform Skill or thin business Loop launcher Skills')
+    skills.add_argument('--url', help='Explicit platform URL (defaults to configured space for Loop launchers, or local default URL for offline platform export)')
+    skills.add_argument('--space', choices=['local', 'team'], help='Configured local or team platform when exporting Loop launchers')
+    skills.add_argument('--loop', action='append', default=[], help='Export a thin launcher Skill for an installed Loop ID or key (repeatable)')
+    skills.add_argument('--sync-loops', action='store_true', help='Export thin launcher Skills for all active installed Loops on the target platform')
     destination = skills.add_mutually_exclusive_group(required=True)
     destination.add_argument('--output', help='Export a ZIP')
-    destination.add_argument('--install-dir', help='Install the Loop authoring Skill into your Agent skill directory')
+    destination.add_argument('--install-dir', help='Install generated Skill(s) into your Agent skill directory')
     skills.add_argument('--replace', action='store_true', help='Update generated Skill files at --install-dir, preserving other files')
     check = commands.add_parser('check', help='Read-only connection check; never calls a model or starts a Run')
     check.add_argument('--url')
@@ -180,10 +183,21 @@ def main():
         print(json.dumps(result, indent=2, ensure_ascii=False))
         raise SystemExit(0 if result['valid'] else 1)
     if args.command == 'skills':
-        from loop_anything.packaging.skill_bundle import bundle, install_skills
+        from loop_anything.packaging.skill_bundle import bundle, bundle_loop_launchers, fetch_loops_for_launchers, install_skills
         if args.replace and not args.install_dir:
             parser.error('--replace requires --install-dir')
-        data = bundle(args.url)
+        if args.loop or args.sync_loops:
+            if explicit_db and (args.url or args.space):
+                parser.error('--db explicitly selects a local platform; do not combine it with --url or --space')
+            from loop_anything.runtime.store import Store
+            store = Store(args.db) if explicit_db else None
+            loops, resolved_url = fetch_loops_for_launchers(
+                selectors=args.loop, sync_all=args.sync_loops, store=store, url=args.url, space=args.space)
+            data = bundle_loop_launchers(loops, platform_url=resolved_url)
+        else:
+            if args.space:
+                parser.error('--space is only used with --loop or --sync-loops')
+            data = bundle(args.url or DEFAULT_URL)
         if args.install_dir:
             print(json.dumps(install_skills(data, args.install_dir, replace=args.replace), ensure_ascii=False, indent=2))
             return

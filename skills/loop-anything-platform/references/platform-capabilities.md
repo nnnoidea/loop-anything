@@ -65,7 +65,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: operator
 - Platform handles: Checks Run, Task, collaboration need, monitor and scheduled task conditions and resumes the exact native server session with evidence.
-- Author provides: For 规划托管, register the current branch trigger with wait_for, explain the next action in message, finish scopes and exit. Use a script check for external signals. When no reliable trigger exists, agree any repeated Agent inspections with the user before scheduling. Acknowledge handled events.
+- Author provides: For managed planning, register the current branch trigger with wait_for, explain the next action in message, finish scopes and exit. Use a script check for external signals. When no reliable trigger exists, agree any repeated Agent inspections with the user before scheduling. Acknowledge handled events.
 - Configuration: `wait_for`, `cancel_wait`, `acknowledge_wait`
 - Limits: Active or unknown processes are never resumed concurrently. Failed or unavailable sessions need explicit recovery.
 - Tools: wait_for, read_wait, cancel_wait, acknowledge_wait, read_work_session, resume_work_session
@@ -115,7 +115,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: operator
 - Platform handles: Server-side paginated summaries by person, Loop, status, and dates; meaningful progress updates activity, and child Runs inherit attribution. Archival preserves history; deletion protects references and live executions.
-- Author provides: Set the caller's name once and pass created_by on creation. Query with filters/next_offset; use metadata_revision to change title, attribution, and archival.
+- Author provides: Set the caller's name once and pass created_by on creation. Query with filters/next_offset; use update_run/delete_run to change title, attribution, archival or delete ended Runs.
 - Configuration: `call.py profile --name`, `start_run.created_by`, `list_runs`, `submit_run_request(operation=update_run/delete_run)`, `archive_loop`, `delete_loop`
 - Limits: Attribution is not an account or permission boundary. Reads/unchanged polling do not refresh activity. Deletion leaves native sessions and external artifacts. Archive referenced Loop versions instead of deleting them.
 - Tools: list_runs, start_run, submit_run_request, list_loops, archive_loop, delete_loop
@@ -671,7 +671,7 @@ Without chat origin, A requests B; notifications prefer the action machine, fall
   ],
   "configuration": [
     "Configure the bridge on A/B with read_cc_connect/configure_cc_connect. Fixed outlets use cc_connect={project,platform} and explicit destination, without command assembly.",
-    "Each machine calls communication_config(operation=group_notifications); changes include its current binding_id without overwriting others.",
+    "Each machine calls communication_config(operation=group_notifications) without overwriting other machines.",
     "communication_status exposes per-machine notification_bindings. Omit request.notification_route: execution/result events prefer B, then A if B has no outlet, otherwise platform records only."
   ],
   "loop_configuration": {

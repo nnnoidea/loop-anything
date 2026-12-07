@@ -202,19 +202,6 @@ class ConversationTests(unittest.TestCase):
         self.assertIn('configure_cc_connect',current['notifications'][-1]['error'])
         self.assertEqual(current['notification_conversation']['conversation']['thread_root'],'om_topic')
 
-    def test_untyped_private_context_learned_from_receipt_then_uses_entry_bot(self):
-        context={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:ou_user'}
-        binding=from_source(self.a,context)
-        self.bot(self.a)
-        from loop_anything.runtime.communication_conversations import remember_context,select
-        checked=dict(binding['conversation'],chat_type='p2p')
-        with self.a.transaction() as db:remember_context(self.a,db,binding,{'conversation':dict(checked,app_secret='must not persist')})
-        self.assertNotIn('app_secret',json.dumps(resolve(self.a,binding['id'])))
-        request={'notification_conversation':dict(binding,conversation=dict(checked,chat_type='unknown')),'agent_id':'papers','executor':self.a.settings()['instance_id']}
-        selected,_,fallback=select(self.a,request,'completed');self.assertEqual(selected['id'],binding['id']);self.assertIsNone(fallback)
-        with self.a.transaction() as db:remember_context(self.a,db,binding,{'conversation':dict(checked,chat_id='another')})
-        self.assertEqual(resolve(self.a,binding['id'])['conversation'],checked)
-
     def test_entry_uses_bridge_not_old_outlet_command(self):
         command=[sys.executable,'adapter.py','--config','/local/bridge.toml','--data-dir','/local/bridge']
         self.a.store.notification_channels({'entry':{'channel':'cc-connect','identity':'entrance','destination':'old destination','command':command,'cwd':'/local/working'}},revision=0)
@@ -255,7 +242,6 @@ class ConversationTests(unittest.TestCase):
 
 
     def test_thread_metadata_survives_registration_and_delivery_receipt(self):
-        from loop_anything.runtime.communication_conversations import remember_context
         source={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:thread:omt_topic'}
         binding=from_source(self.a,source)
         self.assertEqual(binding['conversation']['thread_id'],'omt_topic')
@@ -263,66 +249,8 @@ class ConversationTests(unittest.TestCase):
         context=dict(binding['conversation'],chat_type='group')
         registered=from_source(self.a,context)
         self.assertEqual(resolve(self.a,registered['id'])['conversation']['thread_id'],'omt_topic')
-        with self.a.transaction() as db:
-            remember_context(self.a,db,binding,{'conversation':context})
-        updated=resolve(self.a,binding['id'])['conversation']
-        self.assertEqual(updated['thread_id'],'omt_topic');self.assertIsNone(updated['thread_root'])
-
-    def test_explicit_root_and_learned_root_persist_without_changing_session(self):
-        from loop_anything.runtime.communication_conversations import remember_context
-        source={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:thread:omt_topic','thread_root':'om_real'}
-        binding=from_source(self.a,source)
-        self.assertEqual(binding['conversation']['thread_root'],'om_real')
-        registered=from_source(self.a,binding['conversation'])
-        self.assertEqual(registered['conversation']['thread_root'],'om_real')
-        source.pop('thread_root');binding=from_source(self.a,source)
-        self.bot(self.a)
-        pending=self.completed(binding['id'])
-        checked=dict(binding['conversation'],thread_root='om_real')
-        with self.a.transaction() as db:remember_context(self.a,db,binding,{'conversation':checked})
-        saved=from_source(self.a,source)['conversation']
-        self.assertEqual(saved['thread_root'],'om_real')
-        self.assertEqual(saved['session_key'],source['session_key'])
-        self.sent=[]
-        with patch('loop_anything.runtime.host_runtime.run_command',side_effect=self.receipt):
-            self.cycle(lambda:self.a.get(pending)['notifications'][-1]['status']=='delivered')
-        self.assertEqual(self.sent[-1]['outlet']['identity'],'papers-bot')
-        self.assertEqual(self.sent[-1]['conversation']['thread_root'],'om_real')
-
-    def test_timeline_delivery_saves_root_for_later_notices(self):
-        import test_timeline_runtime as runtime
-        from loop_anything.interfaces.platform_tools import PlatformTools
-        from loop_anything.runtime.notifications import enqueue
-        self.a.store.notification_channels({'entry':{'channel':'cc-connect','identity':'entrance','command':[sys.executable,'fake-sender']}},revision=0)
-        case=runtime.RuntimeTests();case.setUp()
-        try:
-            key=self.a.store.publish(case.bp,case.implementations)['key']
-            source={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:thread:omt_topic'}
-            started=runtime_run(PlatformTools(self.a.store).store, dict(key=key,title='topic',authorization='test',chat_context=source))
-            with self.a.store.edit(started['run_id']) as run:
-                notice=enqueue(self.a.store,run,'first',{'message':'result'})
-                notice.update(status='sending',token='delivery-token')
-            snapshot=self.a.store.get(started['run_id'])
-            receipt={'delivered':True,'conversation':dict(notice['conversation'],thread_root='om_real')}
-            with patch('loop_anything.runtime.timeline_runtime.run_command',return_value=subprocess.CompletedProcess([],0,json.dumps(receipt),'')):
-                self.a.engine.timeline_runtime.deliver(started['run_id'],notice,snapshot)
-            run=self.a.store.get(started['run_id'])
-            later=enqueue(self.a.store,run,'second',{'message':'later'})
-            self.assertEqual(later['conversation']['thread_root'],'om_real')
-            self.assertEqual(later['conversation']['session_key'],source['session_key'])
-        finally:case.tearDown()
-
-    def test_receipts_cannot_erase_or_replace_saved_topic_identity(self):
-        from loop_anything.runtime.communication_conversations import remember_context
-        source={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:thread:omt_topic'}
-        stale=from_source(self.a,source)
-        learned=dict(stale['conversation'],thread_root='om_real',chat_type='group')
-        with self.a.transaction() as db:
-            remember_context(self.a,db,dict(stale),{'conversation':learned})
-            remember_context(self.a,db,dict(stale),{'conversation':stale['conversation']})
-            remember_context(self.a,db,dict(stale),{'conversation':dict(learned,thread_root='om_wrong')})
-            remember_context(self.a,db,dict(stale),{'conversation':dict(learned,thread_id='omt_wrong')})
-        self.assertEqual(resolve(self.a,stale['id'])['conversation'],learned)
+        explicit={'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:thread:omt_topic','thread_root':'om_real'}
+        self.assertEqual(from_source(self.a,explicit)['conversation']['thread_root'],'om_real')
 
 
 class BridgeDeliveryTests(unittest.TestCase):

@@ -59,7 +59,7 @@ Verify a representative complete path before expanding other requested branches/
 | Reusable work group | plan, input sources, after | Responsibilities, real data handoffs, ordering |
 | Batch a list then collect results | plan each, input collect | List path, item parameters, required outputs; reuse generated Task/record IDs |
 | Include a step or omit it | plan when, build_plan.steps.skip | Explicit choice and valid downstream inputs after omission |
-| Preview/commit several task edits | edit_tasks | Ordered add_task/build_plan/change_task operations and current Timeline revision |
+| Preview/commit several task edits | edit_tasks | Ordered add_task/build_plan/change_task operations within the caller's execution scope |
 | Generate another round from results/events | node routes → plan | Event, condition, parameter sources; upstream reports, platform creates Tasks |
 | Append unplanned work | add_task / build_plan | Explicit node, parameters, inputs, dependencies |
 | External progress and recovery | external reports, lifecycle, optional fallback | Finite events, mechanical conditions, permitted retries/handoffs |

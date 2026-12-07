@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, quote
-from loop_anything.runtime.model import Conflict, Invalid, validate
+from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.paths import platform_skill_directory
 
 
@@ -54,12 +54,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         def log_message(self, *_):
             pass
 
-        def may_post(self,parts,body):
-            # These handles bind execution reports to a specific live request/turn.
-            if len(parts)==5 and parts[0]=='communication' and parts[3:]==['api','tools']:
-                return not self.headers.get('Origin') and engine.communication.authorized({'request_id':parts[1],'token':parts[2]})
-            return True
-
         def send(self, data, status=200, compressible=False):
             content = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
             encoded = compressible and len(content) >= 16_384 and accepts_gzip(self.headers.get('Accept-Encoding', ''))
@@ -81,11 +75,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
 
         def personal_settings_allowed(self):
             return space=='local' and host in ('127.0.0.1','localhost','::1') and self.client_address[0] in ('127.0.0.1','::1') and self.headers.get('Host') in tuple(name+':'+str(server.server_port) for name in ('127.0.0.1','localhost','[::1]'))
-
-        def plan_stop_allowed(self):
-            # A reverse proxy can preserve the public host in X-Forwarded-Host.
-            return (self.client_address[0] in ('127.0.0.1','::1')
-                    and not self.headers.get('X-Forwarded-Host'))
 
         def do_GET(self):
             try:
@@ -128,11 +117,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if len(parts)==5 and parts[0]=='communication' and parts[3:]==['api','platform']:
                 if not engine.communication.authorized({'request_id':parts[1],'token':parts[2]}):raise Conflict('Invalid execution credential')
                 parts=['api','platform']
-            if parts[0]=='web' or parts[:2]==['api','conversations']:
-                raise Invalid('独立网页 Agent 对话已移除；节点 session 仅用于 Run 任务。')
             if len(parts) == 6 and parts[:2] == ['api', 'runs'] and parts[3] == 'executions' and parts[5] in ('terminal','session'):
-                if host in ('127.0.0.1', 'localhost') and self.headers.get('Host') not in ('127.0.0.1:%s' % server.server_port, 'localhost:%s' % server.server_port):
-                    raise Invalid('Workspace host required')
                 engine.execution(store.get(parts[2]), parts[4])
                 if parts[5]=='session':
                     from loop_anything.runtime.native_sessions import preparation
@@ -154,7 +139,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if parts == ['api', 'tools']:
                 from loop_anything.capabilities import service_info
-                self.send({'service': service_info(), 'instructions': PlatformTools.instructions, 'tools': platform_tools.definitions()})
+                self.send({'workspace_id': engine.communication.settings()['instance_id'], 'service': service_info(), 'instructions': PlatformTools.instructions, 'tools': platform_tools.definitions()})
                 return
             if parts == ['api', 'skills']:
                 from loop_anything.packaging.skill_bundle import bundle
@@ -178,7 +163,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('Referrer-Policy', 'no-referrer')
-                self.send_header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+                self.send_header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
                 self.end_headers()
                 try:
                     self.wfile.write(html)
@@ -187,7 +172,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if len(parts)==3 and parts[:2]==['api','assignments']:
                 from loop_anything.runtime.web_assignments import overview
-                self.send(overview(store,parts[2],allow_stop=self.plan_stop_allowed()))
+                self.send(overview(store,parts[2]))
                 return
             if parts == ['api', 'platform']:
                 import platform
@@ -268,7 +253,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.send_header('Content-Length', str(target.stat().st_size))
                     self.send_header('Content-Disposition', ('inline' if inline else 'attachment') + "; filename*=UTF-8''" + quote(target.name))
                     self.send_header('X-Content-Type-Options', 'nosniff')
-                    self.send_header('Content-Security-Policy', "sandbox; default-src 'none'")
                     self.end_headers()
                     with target.open('rb') as source:
                         while chunk := source.read(65536):
@@ -285,13 +269,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'snapshot': run, 'execution_id': execution['id'], 'token': execution.get('token'),
                            'settings_revision': execution['settings_revision'], 'output_contract': node_for(run, execution['node'])['outputs']})
             else:
-                filename = {name: name for name in ('assignments.js','assignments.css','loop_models.js', 'shared_resources.js', 'shared_resources.css', 'spaces.js', 'workbench.css', 'monitoring.js', 'monitoring.css', 'work.js', 'goals.js', 'schedules.js', 'communication.js', 'communication.css', 'terminal.js', 'terminal.css', 'xterm.js', 'xterm-fit.js', 'xterm.css', 'app.js', 'notifications.js', 'lifecycle.js', 'loop_graph.js', 'flow_bridge.js', 'settings.js', 'forms.js', 'workspace.js', 'authoring.js', 'workspace.css', 'task_history.js', 'style.css', 'graph.css', 'editor.js', 'editor.css', 'packages.js', 'library.js', 'library.css', 'navigation.js', 'run_library.js')}.get('/'.join(parts))
-                if parts == ['']:
-                    filename = 'index.html'
-                if not filename:
+                rel = '/'.join(parts) if parts != [''] else 'index.html'
+                target = (root / rel).resolve()
+                if target.parent != root or target.suffix not in ('.html', '.js', '.css') or not target.is_file():
                     self.send({'error': 'Not found'}, 404)
                     return
-                content = (root / filename).read_bytes()
+                filename = target.name
+                content = target.read_bytes()
                 if filename == 'index.html':
                     from loop_anything.capabilities import LOADED_BUILD
                     version = LOADED_BUILD.encode('ascii')
@@ -300,22 +284,20 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send_response(200)
                 self.send_header('Content-Type', mimetypes.guess_type(filename)[0] + '; charset=utf-8')
                 self.send_header('Cache-Control', 'no-cache')
-                self.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'")
                 self.send_header('Content-Length', str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
 
         def do_POST(self):
             try:
-                # No remote page may mutate a local run through a browser form or fetch.
+                # Block cross-origin browser mutations while supporting HTTP/HTTPS proxies, tunnels, and IPv6.
                 origin = self.headers.get('Origin')
                 request_host = self.headers.get('Host', '')
-                if not request_host or host in ('127.0.0.1', 'localhost') and request_host not in ('127.0.0.1:%s' % server.server_port, 'localhost:%s' % server.server_port):
-                    raise Invalid('Workspace host required')
-                if origin and origin != 'http://' + request_host:
+                if origin and urlsplit(origin).netloc != request_host:
                     raise Invalid('Cross-origin mutation rejected')
-                if self.headers.get('X-Loop-Anything') != 'workspace':
-                    raise Invalid('X-Loop-Anything header required')
+                content_type = self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+                if content_type in ('application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'):
+                    raise Invalid('JSON content type required')
                 length = int(self.headers.get('Content-Length', '0'))
                 if urlsplit(self.path).path == '/api/timelines/import':
                     from loop_anything.runtime.timeline_transfer import MAX_BYTES
@@ -326,19 +308,12 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         'document': json.loads(self.rfile.read(length)), 'request_id': request_id})
                     self.send({'timeline_id': result['timeline']['id']})
                     return
-                package_route = urlsplit(self.path).path.startswith('/api/packages/') or urlsplit(self.path).path == '/api/drafts'
-                limit = 30_000_000 if package_route or urlsplit(self.path).path=='/api/tools' else 2_000_000
-                if not 0 < length <= limit:
+                if not 0 < length <= 35_000_000:
                     raise Invalid('JSON body exceeds request limit')
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict):
                     raise Invalid('JSON object required')
-                if not package_route and length>2_000_000 and body.get('tool')!='import_timeline':
-                    raise Invalid('JSON body exceeds request limit')
                 parts = urlsplit(self.path).path.strip('/').split('/')
-                if not self.may_post(parts, body):
-                    self.send({'error': 'Invalid execution identity', 'code': 'invalid_execution'}, 403)
-                    return
                 self.post(parts, body)
             except Conflict as exc:
                 self.send({'error': str(exc)}, 409)
@@ -355,9 +330,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if len(parts)==4 and parts[:2]==['api','assignments'] and parts[3] in ('reply','instruct','stop'):
                 from loop_anything.runtime import web_assignments
-                if parts[3]=='stop' and not self.plan_stop_allowed():
-                    self.send({'error':'请在本机入口管理这条规划'},403)
-                    return
                 result=(web_assignments.stop_plan(store,parts[2]) if parts[3]=='stop'
                         else web_assignments.follow_up(store,parts[2],body,instruction=parts[3]=='instruct'))
                 self.send(result)
@@ -367,8 +339,8 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if parts==['api','spaces']:
                 if not self.personal_settings_allowed():
                     self.send({'error':'Personal spaces can only be configured on the local service'},403);return
-                if set(body)!={'revision','change'} or type(body['revision']) is not int:raise Invalid('Supply configuration revision and change')
-                self.send({'space':space,'configuration':personal_spaces.configure(body['change'],body['revision']),'current_url':engine.web_url});return
+                if not isinstance(body.get('change'),dict):raise Invalid('Supply configuration change')
+                self.send({'space':space,'configuration':personal_spaces.configure(body['change']),'current_url':engine.web_url});return
             if len(parts) == 4 and parts[:2] == ['api', 'schedules']:
                 self.send(schedules.control(parts[2], parts[3], body))
                 return
@@ -391,10 +363,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 store.keep_awake(body['enabled'])
                 self.send(power_status())
                 return
-            if parts[0]=='web' or parts[:2]==['api','conversations']:
-                raise Invalid('独立网页 Agent 对话已移除；节点 session 仅用于 Run 任务。')
             if parts == ['api', 'tools']:
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
+                result['workspace_id'] = engine.communication.settings()['instance_id']
                 self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400,
                           compressible=body['tool']=='read_monitor_dashboard')
                 return
@@ -426,12 +397,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.packaging.configuration import installed
                 document, directory, configuration = installed(store.filename, body['key'])
                 self.send(smoke(document, directory, configuration=configuration['config']))
-            elif parts == ['api', 'validate']:
-                self.send(validate(body['loop_definition'], body.get('implementations', {})))
-            elif parts == ['api', 'drafts']:
-                self.send(store.save_draft(body['loop_definition'], body['implementations'], body.get('id'), body.get('revision'), body.get('assets'), body.get('checks')))
-            elif parts == ['api', 'publish']:
-                self.send(store.publish(body['loop_definition'],body['implementations']))
             elif parts == ['api', 'runs']:
                 self.send(platform_tools.call('start_run', body), 201)
             elif len(parts) == 4 and parts[:2] == ['api', 'runs']:

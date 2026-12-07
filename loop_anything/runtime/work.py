@@ -86,8 +86,8 @@ def register_session(store, a):
         raise Invalid('Register the actual server Agent session')
     native=a['native_session']
     resume_config(config,native)
-    if type(a['process_id']) is not int or a['process_id']<=1 or not alive(a['process_id']):
-        raise Invalid('Supply the current Agent process PID, not a tool subprocess')
+    if type(a['process_id']) is not int or a['process_id']<=0:
+        raise Invalid('Supply a valid Agent process PID')
     ident='session-'+digest([native['provider'],native['id']])[:24]
     with transaction(store) as db:
         prior=next((r for r in rows(db,'session') if r['id']==ident),None)
@@ -123,12 +123,12 @@ def start_run(store, a):
                 current=store._load(db,timeline['active_run_id'])
                 if current['status'] not in ('completed','terminated') and source!=current['id']:
                     raise Conflict('This Timeline already has a Run; explicitly continue that Run after interruption')
-        fields={k:a[k] for k in ('inputs','bindings','created_by','notification_route','notification_command','chat_context','conversation_id') if k in a}
+        fields={k:a[k] for k in ('inputs','bindings','created_by','notification_route','notification_command','chat_context') if k in a}
         run=store.create(a['key'],a['title'],authorization=a.get('constraints',''),timeline_id=timeline_id,
                          continue_run_id=source,_db=db,**fields)
-        if not timeline_id and (a.get('objective') or a.get('message')):
+        if not timeline_id and a.get('objective'):
             value=timelines.get(db,run['timeline_id'])
-            timelines.update(db,value['id'],value['revision'],{'objective':a.get('objective') or a['message']})
+            timelines.update(db,value['id'],value['revision'],{'objective':a['objective']})
             timelines.project(run,timelines.get(db,value['id']))
         current_timeline=timelines.get(db,run['timeline_id'])
         current_timeline['active_run_id']=run['id'];timelines.save(db,current_timeline)
@@ -173,7 +173,6 @@ def register_monitor(store,a):
     with transaction(store) as db:
         old=next((r for r in rows(db,'monitor_script') if r['id']==a['script_id']),None)
         revision=old['revision'] if old else 0
-        if a['revision']!=revision:raise Conflict('Monitor script changed')
         value=dict(id=a['script_id'],revision=revision+1,script=a['script'])
         put(db,'monitor_script',value)
         return value
@@ -183,9 +182,9 @@ def start_monitor(store,a):
     interval=a['interval']
     if type(interval) not in (int,float) or not math.isfinite(interval) or interval<=0:raise Invalid('Positive finite interval required')
     if bool(a.get('script_id'))==bool(a.get('script')):raise Invalid('Use registered script_id or inline script')
+    if a.get('script'):validate_script(a['script'])
     with transaction(store) as db:
         script=get(db,'monitor_script',a['script_id']) if a.get('script_id') else {'script':a['script']}
-        validate_script(script['script'])
         if a.get('run_id'):store._load(db,a['run_id'])
         if script['script'].get('parameter_schema'):contract(a.get('parameters',{}),script['script']['parameter_schema'],'parameters')
         ident='monitor-'+digest(a['request_id'])[:24]
@@ -343,23 +342,14 @@ def register_wait(store,a):
         return value
 
 
-def poll_wait(store, ident, *, changes_only=False):
+def poll_wait(store, ident):
     from loop_anything.runtime.checks import evaluate
     with transaction(store) as db:
         current=get(db,'wait',ident)
         if current['state']!='waiting':return current
-        high=events.position(db)
-        due=current.get('next_at')
-        if changes_only and 'cursor' in current and (due is None or due>time.time()):
-            if high==current['cursor']:return current
-            if not events.wait_changed(db,current,current['cursor']):
-                current['cursor']=high
-                put(db,'wait',current)
-                return current
         deadlines=[]
         for source in current['sources'].values():
             if source['kind']=='schedule':
-                # The standalone scheduler persists to its registry independently of DB events.
                 deadlines.append(time.time()+2)
             if source['kind']!='monitor':continue
             try:monitor=get(db,'monitor',source['id'])
@@ -375,7 +365,7 @@ def poll_wait(store, ident, *, changes_only=False):
             error=None
         except (Invalid,KeyError,IndexError,TypeError,ValueError) as exc:
             result=False;error=str(exc);evidence={}
-        current.update(error=error,next_at=min(deadlines,default=None),cursor=high)
+        current.update(error=error,next_at=min(deadlines,default=None))
         if result:
             current.pop('retained_sources',None)
             current.update(state='ready',evidence=evidence,triggered_at=time.time())
@@ -393,19 +383,21 @@ class WorkRuntime:
             from loop_anything.runtime import goal_notices
             goal_notices.recover(db)
             observations.recover(db,self.store)
-            for kind in ('monitor','session'):
-                for value in rows(db,kind):
-                    if value.get('call_id') or value.get('wake'):
-                        value['status' if kind=='monitor' else 'state']='unknown'
-                        value['error']='Service interrupted; inspect the recorded process before confirming stopped'
-                        put(db,kind,value)
+            for value in rows(db,'monitor'):
+                if value.get('call_id'):
+                    value.update(call_id=None,error=None)
+                    put(db,'monitor',value)
+            for value in rows(db,'session'):
+                if value.get('wake'):
+                    value['state']='unknown'
+                    value['error']='Service interrupted; inspect the recorded process before confirming stopped'
+                    put(db,'session',value)
 
     def tick(self):
         with self.store.connection() as db:
             monitors=rows(db,'monitor');waits=rows(db,'wait')
             sessions=db.execute("""SELECT id,json_extract(document,'$.state') AS state FROM work_objects
                 WHERE kind='session' AND json_extract(document,'$.state') IN ('active','idle','queued')""").fetchall()
-            high=events.position(db)
         for item in monitors:
             if item['status']=='running' and not item.get('call_id') and item['next_at']<=time.time():
                 with transaction(self.store) as db:
@@ -414,9 +406,8 @@ class WorkRuntime:
                     current['call_id']=uid('monitor-call');put(db,'monitor',current)
                 self.engine.futures.add(self.engine.pool.submit(self.monitor,current))
         for item in waits:
-            if item['state']=='waiting' and (item.get('cursor')!=high or
-                    (item.get('next_at') is not None and item['next_at']<=time.time())):
-                poll_wait(self.store,item['id'],changes_only=True)
+            if item['state']=='waiting':
+                poll_wait(self.store,item['id'])
         from loop_anything.runtime import goal_notices
         goal_notices.dispatch(self.engine)
         observations.release_receipts(self.engine)
@@ -440,16 +431,15 @@ class WorkRuntime:
             if result.returncode:raise Invalid('Monitor failed: '+result.stderr[-2000:])
             data=json.loads(result.stdout)
             if not isinstance(data,dict):raise Invalid('Monitor must return a JSON object')
-            error=None;unknown=False
+            error=None
         except Exception as exc:
-            data=None;error=str(exc);unknown=isinstance(exc,CommandNotStopped)
+            data=None;error=str(exc)
         with transaction(self.store) as db:
             current=get(db,'monitor',ident)
             if current.get('call_id')!=call_id:return
             from loop_anything.runtime.monitoring import record_sample
             record_sample(db,ident,call_id,data,error)
-            current.update(call_id=None if not unknown else call_id,error=error,next_at=time.time()+current['interval'])
-            if unknown:current['status']='unknown'
+            current.update(call_id=None,error=error,next_at=time.time()+current['interval'])
             if data is not None:
                 current['sample']={'at':time.time(),'data':data,'call_id':call_id}
                 if data.get('done') is True:current['status']='completed'

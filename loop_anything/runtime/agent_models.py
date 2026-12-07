@@ -7,7 +7,7 @@ from loop_anything.runtime.model import Invalid
 
 
 DEFAULT_MODEL = 'gpt-6.1-sol'
-MODEL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}')
+MODEL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}')
 
 
 def codex_command(command):
@@ -49,15 +49,15 @@ def validate(document, settings):
         raise Invalid('只能为有 Agent 实现的节点配置模型')
     for model in ([settings['default']] if 'default' in settings else []) + list(overrides.values()):
         if not isinstance(model, str) or not MODEL_NAME.fullmatch(model):
-            raise Invalid('模型名须以字母或数字开头，最长 100 个字符')
+            raise Invalid('模型名须以字母或数字开头，不含空白字符')
 
 
 def model_arguments(command):
-    """Separate model options from the rest of the Codex argv, up to --."""
+    """Separate --model / -m options from the rest of the Codex argv, up to --."""
     args = [command[0]]
     boundary = command.index('--') if '--' in command else len(command)
     source = iter(command[1:boundary])
-    model = config_model = None
+    model = None
     for operand in source:
         if operand in ('--model', '-m'):
             model = next(source, None)
@@ -65,19 +65,9 @@ def model_arguments(command):
             model = operand[len('--model='):]
         elif operand.startswith('-m'):
             model = operand[2:].lstrip('=')
-        elif operand in ('--config', '-c') or operand.startswith(('--config=', '-c')):
-            separate = operand in ('--config', '-c')
-            value = next(source, None) if separate else operand.removeprefix('--config=').removeprefix('-c').lstrip('=')
-            key, sep, setting = (value or '').partition('=')
-            if sep and key.strip() == 'model':
-                config_model = setting.strip().strip("'\"")
-            else:
-                args.append(operand)
-                if separate and value is not None:
-                    args.append(value)
         else:
             args.append(operand)
-    return model or config_model, args, command[boundary:]
+    return model, args, command[boundary:]
 
 
 def effective_model(config, ident, settings, fallback):

@@ -124,7 +124,7 @@ Loop 的可选 `fallback_node` 指向一个真实、可见的非入口节点。�
 
 Hook 包含 `id`、`target:{node或tasks}`、`action:pause或notify`、`phase:before或after`、`frequency:once或always`，以及可选消息、发送 route 和 enabled。暂停仅支持执行前拦截；通知可独立于业务推进。放行针对具体 Hook 触发记录。
 
-通知默认调用用户提供的 `$notifications` 命令；只有返回 `{"delivered":true}` 才记为送达。显式 `route:workspace` 仅代表本地收录。失败或结果未知如实记录，不假称已经通知用户。
+通知通过平台配置的命名通知出口（或 `start_run` / `change_settings` 指定的 `notification_route` / `notification_command`）投递；只有适配器确认送达才记为 `delivered`。显式 `route:workspace` 仅代表本地收录，出口未配置时标记为可见的 `waiting_configuration` 而不触发异常兜底。失败或结果未知如实记录，不假称已经通知用户。
 
 结束统一由 Engine 判定：
 
@@ -145,22 +145,22 @@ Hook 包含 `id`、`target:{node或tasks}`、`action:pause或notify`、`phase:be
 
 ## 可视化操作
 
-运行页默认显示实际任务依赖图，可切换实际执行开始时间顺序与作者提供的轮次分组。新执行保留派发 created_at 和开始 started_at，排队时 started_at 为 null；旧执行没有开始时间，明确显示历史派发时间，不补造事实。平台记录自己观察到的执行开始或人工结果提交；用户 Agent 在平台外的准备对话不计时。任务详情展示正式输入输出、所用来源版本、执行尝试及变更记录；定义图在单独的折叠区，不与实际运行任务混淆。
+运行页默认显示内嵌的任务依赖节点图（支持同轮已完成／已取消节点折叠与取消原因展示），也可切换时间顺序视图。任务卡直接显示流程声明的输入字段与已提交业务结果；定义流程图与状态转移矩阵统一在 Loop 定义页阅读。
 
-网页通过 `POST /api/runs/{id}/tasks` 提交 `{revision, changes:[{tool, arguments}]}`，tool 限于 `add_task`、`change_task`、`build_plan`。设置 `preview:true` 可在内存副本中展开并校验修改，返回实际任务差异，数据库不变。正式提交复用 Agent 工具参数与同一事务校验；相关版本变化或与同 Task 的执行状态冲突时拒绝提交，修改资格范围重叠本身不阻塞。未开始任务可调整 inputs、parameters、implementation、after；已派发的脚本及已完成任务受保护。修改展示仅表示明确变更及依赖关联，不自动推断业务失效。
+任务的增补与调整由运行中的 Agent（在授权的 Task 范围内调用 `add_task`、`build_plan`、`change_task`、`edit_tasks`）完成，网页仅提供暂停／继续、终止、重试、取消等待、询问回复和打开当前任务会话等运行控制，不提供网页直接编排表单。未开始任务可调整 inputs、parameters、implementation、after；已派发的脚本及已完成任务受保护。修改展示仅表示明确变更及依赖关联，不自动推断业务失效。
 
 文件输出的声明与路径约定见平台 [构建说明](../skills/loop-anything-platform/references/build-reference.md#generic-result-display)。结果值及来源保留历史；文件本体不会自动归档，作者应提供不同的产物路径。
 
 
 ## Task 归属与多 Agent
 
-Task 的 `parent_id` 指向所属的父 Task，顶层为 null；归属固定，独立于数据依赖。`agent_sessions` 列表保存当前操作者的 token、scope_task、task_id 及执行身份。scope_task 为 null 时是全局范围。既有单操作者格式读取时保留其原全局资格，不撤销仍有效的操作权。
+Task 的 `parent_id` 指向所属的父 Task，顶层为 null；归属固定，独立于数据依赖。`agent_sessions` 列表保存当前操作者的 token、scope_task、task_id 及执行身份。scope_task 为 null 时是全局范围。
 
 支线令牌只能新增或修改该子树内的任务。公共汇总应由共同上层创建，并通过 inputs/after 等待各支线结果。支线可读其他结果但不能修改别人的任务或借新任务输出覆盖其他支线记录。批次幂等 key 在支线范围内区分，兄弟支线使用相同 key 不互相覆盖。
 
 入口任务、运行异常兜底任务、由显式路由触发的决策任务和明确配置的 global_agent_node 具有全局操作资格。全局资格不意味着常驻；范围取得与释放使用同一套机制。Agent finish 可将就绪后续任务交给 Engine；它只释放自己的操作权。失败及进程恢复也按对应操作者处理。
 
-通知发送可由本 Run 的 settings.notification_command 覆盖 Loop 的 `$notifications`。它是通用 argv 数组，由 start_run 或全局 change_settings 设置；空数组沿用 Loop 默认。首次发送时固定发送实现，重试保留原目标；没有配置过发送实现的失败可补配后重试。通知载荷不包含内部执行 token/发送命令。已配置发送实现时，Engine 进入完成终态生成一次完成通知；用户主动 terminate 不生成成功通知。
+通知发送使用本 Run 的 `settings.notification_route` 或 `settings.notification_command`，复用平台命名出口（包括 `cc-connect` Bot 出口与自定义发送命令）；Loop 内不再配置 `$notifications`。首次发送时固定目标出口，重试保留原出口；未配置的出口可在补配后显式重试。通知载荷不包含内部执行 token 或发送命令。已配置外部出口时，Engine 进入完成终态生成一次完成通知；用户主动 terminate 不生成成功通知。
 
 
 ## 明确的执行生命周期

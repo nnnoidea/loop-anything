@@ -22,8 +22,11 @@ test('authored overview displays saved UTF-8 HTML in an opaque sandbox without d
 test('a missing diagram has an empty state and a corrupt diagram falls back to the declared nodes',()=>{
   ctx.item={assets:[]};assert.match(run('overviewFlowHTML(item)'),/这个 Loop 还没有节点/);
   ctx.item.loop_definition={nodes:{work:{label:'分析结果'}}};
+  assert.match(run('overviewFlowHTML(item)'),/尚未绘制整体流程图/);
   ctx.item.assets=[{path:'docs/flow.html',base64:'!!!'}];
-  assert.match(run('overviewFlowHTML(item)'),/data-editor-node="work"/);
+  const corrupt=run('overviewFlowHTML(item)');
+  assert.match(corrupt,/整体流程图无法读取/);
+  assert.match(corrupt,/data-editor-node="work"/);
 });
 test('full transition matrix preserves each condition, parameter update and notification rule',()=>{
   ctx.config={kind:'external',lifecycle:{initial:'waiting',transitions:[{from:'waiting',event:'failed',when:{path:'attempt',op:'lt',value:3},to:'retry',parameters:{batch:4},notify:[{message:'<check>',route:'chat',reply:{event:'answer',key:'q',schema:{type:'object'}}}]},{from:'waiting',event:'failed',when:{path:'attempt',op:'gte',value:3},to:'agent'}]}};
@@ -126,9 +129,6 @@ test('flow decisions and node relationships use the same roles without guessing 
   assert.match(html,/入口由状态机匹配事件与条件/);
   assert.match(html,/脚本显式安排/);
   assert.match(html,/目标执行（默认）[\s\S]*?data-role-kind="agent"/);
-  const info=run('nodeFlowHTML(roleItem,"source",loopRelationships(roleItem.loop_definition))');
-  assert.match(info,/来源执行[\s\S]*?data-role-kind="script"/);
-  assert.equal((info.match(/class="flow-route-role"/g)||[]).length,1);
   assert.equal(JSON.stringify(ctx.roleItem),before);
 });
 

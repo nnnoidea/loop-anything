@@ -56,24 +56,3 @@ def emit(db,kind,timeline_id,run_id,subject,detail):
 def position(db):
     row=db.execute("SELECT seq FROM sqlite_sequence WHERE name='platform_events'").fetchone()
     return row[0] if row else 0
-
-
-def wait_changed(db,wait,since):
-    for alias,source in wait['sources'].items():
-        kind,ident=source['kind'],source['id']
-        if kind=='schedule':continue  # Registry reads are driven by the wait's next_at.
-        if kind in ('monitor','need'):
-            where="kind=? AND subject=?"
-            args=[kind,ident]
-        elif kind=='task':
-            where="run_id=? AND ((kind='task' AND subject=?) OR kind='run_deleted')"
-            args=[ident,source.get('task_id')]
-        else:
-            retained=wait.get('retained_sources',{}).get(alias,{})
-            where="""(run_id=? OR timeline_id=coalesce(?,
-                (SELECT json_extract(document,'$.timeline_id') FROM runs WHERE id=?)))
-                AND kind IN ('run','run_revision','current_run','result','run_deleted')"""
-            args=[ident,retained.get('timeline_id'),ident]
-        if db.execute('SELECT 1 FROM platform_events WHERE sequence>? AND '+where+' LIMIT 1',[since,*args]).fetchone():
-            return True
-    return False

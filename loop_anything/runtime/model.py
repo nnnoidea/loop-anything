@@ -198,18 +198,14 @@ def validate_guide(loop_definition):
     if 'guide' not in loop_definition:
         return
     guide = loop_definition['guide']
-    fields = {'purpose', 'suitable_for', 'not_for', 'preparation', 'results', 'lifecycle', 'participation', 'effects', 'parameters'}
-    if not isinstance(guide, dict) or set(guide) - fields:
-        raise Invalid('guide contains unsupported fields')
+    if not isinstance(guide, dict):
+        raise Invalid('guide must be an object')
     for key, value in guide.items():
-        if key != 'parameters' and not isinstance(value, str):
+        if key == 'parameters':
+            if not isinstance(value, dict):
+                raise Invalid('guide.parameters must be an object')
+        elif not isinstance(value, str):
             raise Invalid('guide.' + key + ' must be text')
-    params = guide.get('parameters', {})
-    if not isinstance(params, dict):
-        raise Invalid('guide.parameters must be an object')
-    for name, spec in params.items():
-        if not name or not isinstance(spec, dict) or set(spec) - {'label', 'description'} or not all(isinstance(v, str) for v in spec.values()):
-            raise Invalid('guide.parameters entries accept label and description text only')
 
 
 def validate(loop_definition, implementations):

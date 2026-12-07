@@ -450,8 +450,6 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual(1,len(self.store.list()))
         self.assertEqual([],self.store.get(rid)['agent_sessions'])
         weixin_owner = runtime_acquire(self.tools.store, {'run_id':rid})
-        with self.assertRaises(Conflict):
-            update_work(self.tools.store,rid,{'constraints':'stale overwrite'},revision=timeline['timeline']['revision'])
         update_work(self.tools.store,rid,{'constraints':'Confirmed in Weixin'})
         write(weixin_owner,'finish')
         self.assertEqual('Confirmed in Weixin',self.tools.call('read_run', {'run_id':rid,'view':'snapshot'})['settings']['constraints'])

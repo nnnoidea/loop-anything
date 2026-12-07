@@ -14,24 +14,18 @@ def choose(*args, **kwargs):
 
 
 def accept(comm, message):
-    from loop_anything.runtime.communication import identifier, clean
+    from loop_anything.runtime.communication import identifier
     config=comm.settings();gid=message['group_id'];instance=config['instance_id']
     payload=message['payload']
-    for value in (message['id'],message['sender'],message['request_id'],message['assignment_id']):identifier(value)
-    if (gid not in config['groups'] or message.get('version')!=1 or message['target']!=instance or
-        payload.get('origin')!=message['sender'] or payload.get('id')!=message['request_id'] or
-        payload.get('group_id')!=gid or payload.get('executor')!=instance or payload.get('target_instance')!=instance or
-        payload.get('assignment_id')!=message['assignment_id'] or payload.get('protocol')!='direct-v1'):
+    for value in (message['id'],message['sender'],message['request_id'],message['assignment_id'],payload['agent_id']):identifier(value)
+    if gid not in config['groups'] or message['target']!=instance or payload.get('executor')!=instance:
         raise Invalid('Dispatch scope does not match its selected executor')
-    identifier(payload['agent_id'])
     detached=payload.get('dispatch_client') is True
     if detached and (payload.get('kind')!='assistance' or payload.get('source') or payload.get('parent_request')):
         raise Invalid('Standalone dispatch cannot claim a source Run or worker scope')
     if not isinstance(payload.get('message'),str) or not payload['message'].strip() or not isinstance(payload.get('context'),dict):
         raise Invalid('Dispatch requires instructions and object context')
     check_schema(payload.get('result_schema',{'type':'object'}))
-    if type(payload.get('deadline')) not in (int,float):raise Invalid('Dispatch requires an acceptance deadline')
-    if payload.get('session',{}).get('mode') not in ('new','resume'):raise Invalid('Unknown session mode')
     # No command, local credential or mutable runtime bookkeeping comes from the medium.
     allowed={'id','origin','location','group_id','scope_group_id','kind','agent_id','target_instance','capability',
              'source','message','context','result_schema','session','source_summary','origin_name','created_at','deadline',

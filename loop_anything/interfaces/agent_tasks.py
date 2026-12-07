@@ -47,8 +47,6 @@ def guard_write(run, token=None, task_id=None):
 
 
 def acquire_in_run(run, kind, token=None, execution_id=None, task_id=None):
-    if not run.get('operator_protocol'):
-        raise Invalid('Run has no execution identity protocol')
     if execution_id:
         task_id = execution(run, execution_id)['task_id']
     if run['status'] in ('completed', 'terminated'):
@@ -283,7 +281,6 @@ def change_task_in_run(run, arguments, actor=None):
             raise Conflict('Only unstarted Tasks can be updated')
         from loop_anything.runtime.timeline_model import check_task
         spec = dict(tasks['spec'])
-        spec.pop('policy', None)
         for field in ('inputs', 'parameters', 'implementation', 'after'):
             if field in arguments:
                 spec[field] = (None if field == 'implementation' and arguments[field] == '' else copy.deepcopy(arguments[field]))
@@ -300,7 +297,6 @@ def change_task_in_run(run, arguments, actor=None):
         for field in ('inputs', 'parameters', 'implementation', 'after'):
             if field in arguments:
                 spec[field] = (None if field == 'implementation' and arguments[field] == '' else copy.deepcopy(arguments[field]))
-        spec.pop('policy', None)
         check_task(run['loop_definition'], spec)
         check_selection(run, spec)
         if current:
@@ -322,8 +318,6 @@ def change_task_in_run(run, arguments, actor=None):
 
 def apply_task_edit(run, tool, arguments, origin, owner=None):
     from loop_anything.runtime.timeline_plan import add_task, build_plan
-    if not run.get('operator_protocol'):
-        raise Conflict('Historical Run is inspect-only')
     if run['status'] in ('completed', 'terminated'):
         raise Conflict('Run ended')
     if tool == 'change_task':
@@ -373,9 +367,10 @@ def apply_task_edit(run, tool, arguments, origin, owner=None):
         raise Invalid('Task parent must name another task')
     if tool == 'build_plan':
         fingerprint = digest([arguments['values'], arguments.get('steps') or {}, arguments.get('round'), parent])
-        previous = next((h['detail'] for h in reversed(run['history']) if h['kind'] == 'plan_built' and h.get('detail', {}).get('batch_id') == summary['batch_id']), None)
+        batches = run.setdefault('plan_batches', {})
+        previous = batches.get(summary['batch_id'])
         existing = {k for k in run['tasks'] if k.startswith(summary['batch_id'] + '.')}
-        if previous and previous['fingerprint'] != fingerprint or existing - {spec['id'] for spec in specs}:
+        if previous and previous != fingerprint or existing - {spec['id'] for spec in specs}:
             raise Conflict('Batch key already used with another arrangement; inspect existing Tasks or use a new key')
     specs = attach_tasks(run, specs, parent, owner)
     for spec in specs:
@@ -384,7 +379,8 @@ def apply_task_edit(run, tool, arguments, origin, owner=None):
     if tool == 'build_plan':
         guard_write(run, owner['token'] if owner else None, parent)
         if previous is None:
-            Store.log(run, 'plan_built', '按模板安排：' + arguments['name'] + ' · 未安排 ' + str(len(summary['omitted'])) + ' 个步骤', detail=dict(summary, name=arguments['name'], fingerprint=fingerprint, tasks=[s['id'] for s in specs]))
+            batches[summary['batch_id']] = fingerprint
+            Store.log(run, 'plan_built', '按模板安排：' + arguments['name'] + ' · 未安排 ' + str(len(summary['omitted'])) + ' 个步骤', detail=dict(summary, name=arguments['name'], tasks=[s['id'] for s in specs]))
         result={'tasks': specs, 'omitted': summary['omitted'], 'references': summary['references'], 'steps':summary['steps']}
         if work_key:
             run.setdefault('arrangements',{})[work_key]={'fingerprint':work_fingerprint,'run_id':run['id'],'result':copy.deepcopy(result)}
@@ -633,10 +629,11 @@ class RunTools:
                 primary = run['tasks'].get(owner.get('task_id'), {})
                 attempt = execution(run, primary['execution_id']) if primary.get('execution_id') else {}
                 handed_off = attempt.get('lifecycle_state') == 'agent'
-                unresolved = [i for i in tasks['items'] if (i['kind'] != 'task' or i.get('task_id') == owner.get('task_id'))
-                              and not (handed_off and i.get('task_id') == owner.get('task_id'))]
+                unresolved = [i for i in tasks['items']
+                              if i.get('task_id') == owner.get('task_id') and owner.get('task_id') is not None
+                              and not handed_off]
                 if unresolved and not run['settings'].get('termination_signal', '').strip():
-                    raise Conflict('Run still has actionable tasks: ' + ', '.join(t['id'] for t in tasks['items']))
+                    raise Conflict('Run still has actionable tasks: ' + ', '.join(t['id'] for t in unresolved))
                 release_in_run(run, self.token)
                 return {'finished': True}
             return {'updated': True, 'next': 'next_tasks'}

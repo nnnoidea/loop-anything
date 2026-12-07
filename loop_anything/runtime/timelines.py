@@ -60,11 +60,10 @@ def append(db, ident, key, text, kind='note', refs=None, actor='agent', review=N
     return entry
 
 
-def update(db, ident, revision, change, message=''):
+def update(db, ident, revision=None, change=None, message=''):
     if not change or set(change)-{'objective','constraints'} or any(not isinstance(v,str) for v in change.values()):
         raise Invalid('Only objective and constraints may be edited; both are text')
     value=get(db,ident)
-    if revision != value['revision']: raise Conflict('Timeline changed; reread before editing')
     before={k:value[k] for k in change}
     if before == change:return dict(timeline=value,changed=False)
     value.update(change);value['revision']+=1
@@ -280,8 +279,6 @@ def continue_from(store, db, run, source_id):
     seed=copy.deepcopy(run['tasks'])
     run['tasks']=seed if refreshed else {}
     run['retained_nodes']={}
-    if source.get('retained_methods'):
-        run['retained_methods']=copy.deepcopy(source['retained_methods'])
     seed_id=run['loop_definition'].get('seed',{}).get('id')
     if refreshed and seed_id in source['tasks']:
         entry=run['tasks'].pop(seed_id)
@@ -355,14 +352,6 @@ def detach_source(db,source):
         db.execute("""UPDATE timeline_parts SET document=json_remove(document,'$.continuation_source')
                       WHERE run_id=? AND section='tasks' AND json_extract(document,'$.continuation_source.run_id')=?""",
                    (row['id'],source['id']))
-        nodes=header.get('retained_nodes',{}).values()
-        if any(n['source_run_id']==source['id'] and any(r.get('plan') for r in n['node'].get('routes',[])) for n in nodes):
-            method={k:source[k] for k in ('id','loop_key','configuration') if k in source}
-            coordinator=source.get('collaboration',{}).get('coordinator_implementation')
-            if coordinator:method['collaboration']={'coordinator_implementation':coordinator}
-            method['settings']={'bindings':source['settings'].get('bindings',{})}
-            header.setdefault('retained_methods',{})[source['id']]=method
-            db.execute('UPDATE runs SET document=? WHERE id=?',(json.dumps(header,ensure_ascii=False),row['id']))
 
 
 def advance_continuations(store, run, runtime):

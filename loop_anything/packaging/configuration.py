@@ -146,38 +146,29 @@ def read_models(store, key):
                 revision=saved['revision'])
 
 
-def write_models(store, key, models, revision):
+def write_models(store, key, models, revision=None):
     _, _, saved = installed(store.filename, key)
-    if saved['revision'] != revision:
-        raise Conflict('模型配置已变化，请重新打开模型设置')
     if saved.get('error'):
         raise Invalid(saved['error'])
-    write(store, key, dict(saved['config'], agent_models=models), revision)
+    write(store, key, dict(saved['config'], agent_models=models))
     return read_models(store, key)
 
 
-def write(store, key, config, revision):
+def write(store, key, config, revision=None):
     document, root, _ = installed(store.filename, key)
     apply(document, config)  # Shape/target checks only; no filesystem or service readiness checks.
     encoded = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
     filename = path_for(store.filename, key)
-    # Reuse the workspace transaction to serialize tool writes; atomic replace keeps readers whole.
-    with store.connection() as db:
-        db.execute('BEGIN IMMEDIATE')
-        saved = read_file(document, root, filename)
-        if saved['revision'] != revision:
-            raise Conflict('运行配置已变化，请重新 read_loop_config 后再修改')
-        filename.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=filename.parent, prefix='.config-', delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(encoded)
-            os.replace(temporary, filename)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-        db.commit()
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=filename.parent, prefix='.config-', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(encoded)
+        os.replace(temporary, filename)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return read_file(document, root, filename)
 
 

@@ -46,17 +46,16 @@ def advance(runtime, run_id):
                             'parameters':attempt['parameters'],'settings':run['settings']})
                         if not isinstance(values,dict):raise Invalid('Called Loop inputs must resolve to an object')
                     binding=task.get('child_call')
-                    if binding:
-                        if not attempt.get('child_run_id') and (binding['key']!=config['key'] or binding['inputs']!=digest(values)):
-                            raise Invalid('This Task already called a Loop with different inputs/key; create a new Task to start different work')
+                    reuse=bool(binding and (attempt.get('child_run_id') or (binding['key']==config['key'] and binding['inputs']==digest(values))))
+                    if reuse:
                         from loop_anything.runtime.timelines import current_run_id
-                        child=header(db,current_run_id(db,header(db,binding['run_id'])))
-                        if child['status']=='running' and not db.execute(
-                                "SELECT 1 FROM timeline_parts WHERE run_id=? AND section='tasks' LIMIT 1",
-                                (child['id'],)).fetchone():
-                            attempt['child_run_id']=child['id']
-                            with store.edit(child['id'],_db=db) as existing:
-                                seed_child(existing,config)
+                        child_id=current_run_id(db,header(db,binding['run_id']))
+                        if not db.execute("SELECT 1 FROM timeline_parts WHERE run_id=? AND section='tasks' LIMIT 1",(child_id,)).fetchone():
+                            child=store._load(db,child_id)
+                            seed_child(child,config)
+                            store._save(db,child)
+                        else:
+                            child=header(db,child_id)
                     else:
                         if run.get('superseded_by'):continue
                         ancestor=run
@@ -77,9 +76,11 @@ def advance(runtime, run_id):
                             if run.get('notification_conversation_id'):child['notification_conversation_id']=run['notification_conversation_id']
                             Store.log(child,'called_by','Run created by a Loop node',detail=child['parent_call'])
                             store._save(db,child)
-                        except BaseException:
-                            db.execute('ROLLBACK TO create_child');raise
-                        finally:db.execute('RELEASE create_child')
+                            db.execute('RELEASE create_child')
+                        except Exception:
+                            db.execute('ROLLBACK TO create_child')
+                            db.execute('RELEASE create_child')
+                            raise
                         task['child_call']={'run_id':child['id'],'key':config['key'],'inputs':digest(values)}
                         Store.log(run,'loop_called','Created called Run',attempt['id'],{'run_id':child['id'],'key':config['key']})
                     attempt['child_run_id']=child['id'];attempt['child_status']=child['status']

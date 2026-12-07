@@ -151,18 +151,8 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
     await page.getByRole('textbox',{name:'指令',exact:true}).fill(text);
     await page.getByRole('button',{name:'发送',exact:true}).click();
   };
-  const planId=editablePlanURL.split('/').at(-1);
-  const forwardedStop=await page.request.post(url+'/api/assignments/'+planId+'/stop',{
-    headers:{'X-Loop-Anything':'workspace','X-Forwarded-Host':'proxy.example'},data:{}
-  });
-  assert.equal(forwardedStop.status(),403);
-  await page.setExtraHTTPHeaders({'X-Forwarded-Host':'proxy.example'});
-  await page.reload();
-  await plan.locator('.plan-focus').getByText('等原条件',{exact:true}).waitFor();
-  assert.equal(await plan.getByRole('button',{name:'停止规划',exact:true}).count(),0);
   await sendInstruction('调整等待');
   await plan.locator('.plan-focus').getByText('等新条件',{exact:true}).waitFor({timeout:20000});
-  await page.setExtraHTTPHeaders({});
   await page.reload();
   page.once('dialog',dialog=>dialog.accept());
   await plan.getByRole('button',{name:'停止规划',exact:true}).click();

@@ -120,7 +120,7 @@ if __name__ == '__main__':
         def api(route, body=None):
             req = Request(request['platform_url'] + '/api/' + route,
                           data=json.dumps(body).encode() if body is not None else None,
-                          headers={'Content-Type': 'application/json', 'X-Loop-Anything': 'workspace'})
+                          headers={'Content-Type': 'application/json'})
             with urlopen(req, timeout=10) as response:
                 return json.load(response)
         def call(tool, arguments):

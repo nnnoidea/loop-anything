@@ -3,9 +3,6 @@ import argparse
 from pathlib import Path
 import shlex
 import re
-import shutil
-import tempfile
-from contextlib import contextmanager, nullcontext
 from urllib.parse import urlsplit
 import subprocess
 import sys
@@ -13,49 +10,6 @@ import venv
 
 from loop_anything.paths import data_directory, default_database, DEFAULT_PORT
 from loop_anything.packaging.launcher import register
-
-
-@contextmanager
-def recover_service(environment, previous):
-    """Keep a known-good environment before stopping an existing macOS service."""
-    from loop_anything.runtime.service import launchctl, target, manage, service_file
-    if not previous:
-        yield
-        return
-    loaded = launchctl('print', target(), check=False).returncode == 0
-    plist = service_file()
-    saved = plist.read_bytes()
-    with tempfile.TemporaryDirectory(prefix='loop-install-backup-', dir=environment.parent) as folder:
-        backup = Path(folder) / 'venv'
-        shutil.copytree(environment, backup, symlinks=True)
-        (Path(folder) / 'service.plist').write_bytes(saved)
-        launchers = {path: (path.read_bytes(), path.stat().st_mode) if path.exists() else None
-                     for path in (environment.parent / 'Loop Anything.command', environment.parent / 'Stop Loop Anything.command')}
-        try:
-            manage('stop')
-            yield
-        except (Exception, KeyboardInterrupt) as original:
-            try:
-                # A failed startup may have left the new process loaded.
-                manage('stop')
-                shutil.rmtree(environment)
-                shutil.copytree(backup, environment, symlinks=True)
-                plist.write_bytes(saved)
-                plist.chmod(0o600)
-                for path, content in launchers.items():
-                    if content is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        path.write_bytes(content[0])
-                        path.chmod(content[1])
-                if loaded:
-                    manage('start')
-            except Exception as recovery:
-                # Do not discard the only known-good copy when recovery fails.
-                retained = environment.parent / ('recovery-' + Path(folder).name)
-                Path(folder).rename(retained)
-                raise RuntimeError('Installation failed: %s; recovery failed: %s. Original environment saved at %s; inspect service status before retrying.' % (original, recovery, retained)) from original
-            raise
 
 
 def main():
@@ -131,25 +85,26 @@ def main():
         command = shlex.quote(str(python)) + ' -I -m loop_anything'
         default = 'service start --open' if background else shlex.join(serve_args)
         script = '#!/bin/sh\nif [ "$#" -eq 0 ]; then\n  exec ' + command + ' ' + default + '\nfi\nexec ' + command + ' "$@"\n'
-    with recover_service(environment, previous) if background else nullcontext():
-        if background:
-            available(proposed)
-        if not existing_environment:
-            venv.EnvBuilder(with_pip=True).create(environment)
-        subprocess.run([str(python), '-m', 'pip', '--disable-pip-version-check', 'install', '--upgrade', '--force-reinstall', '--no-deps', str(source)], check=True)
-        launcher.write_text(script, encoding='utf-8')
-        if not windows:
-            launcher.chmod(0o755)
-        registration = register(launcher)
-        if background:
-            stopper = prefix / 'Stop Loop Anything.command'
-            stopper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(python)) + ' -I -m loop_anything service stop\n', encoding='utf-8')
-            stopper.chmod(0o755)
-            command = [str(python), '-I', '-m', 'loop_anything', '--db', database, 'service', 'install', '--port', str(port)]
-            subprocess.run(command, check=True)
-        # Only write missing or explicitly supplied personal values, with a revision check.
-        if changes:
-            spaces.configure(changes, revision=personal['revision'])
+    if background:
+        if previous:
+            from loop_anything.runtime.service import manage
+            manage('stop')
+        available(proposed)
+    if not existing_environment:
+        venv.EnvBuilder(with_pip=True).create(environment)
+    subprocess.run([str(python), '-m', 'pip', '--disable-pip-version-check', 'install', '--upgrade', '--force-reinstall', '--no-deps', str(source)], check=True)
+    launcher.write_text(script, encoding='utf-8')
+    if not windows:
+        launcher.chmod(0o755)
+    registration = register(launcher)
+    if background:
+        stopper = prefix / 'Stop Loop Anything.command'
+        stopper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(python)) + ' -I -m loop_anything service stop\n', encoding='utf-8')
+        stopper.chmod(0o755)
+        command = [str(python), '-I', '-m', 'loop_anything', '--db', database, 'service', 'install', '--port', str(port)]
+        subprocess.run(command, check=True)
+    if changes:
+        spaces.configure(changes)
     print('\nLoop Anything installed. Open or run: ' + str(launcher))
     print('Registered CLI: ' + registration['command'])
     print('New terminals: loop-anything --help')

@@ -26,7 +26,7 @@ def _call(context, tool, fields):
         return result
     request = Request(url.rstrip('/') + '/api/tools',
                       data=json.dumps({'tool': tool, 'arguments': arguments, 'expected_workspace':workspace}).encode(),
-                      headers={'Content-Type': 'application/json', 'X-Loop-Anything': 'workspace'})
+                      headers={'Content-Type': 'application/json'})
     try:
         with urlopen(request, timeout=30) as response:
             result = json.load(response)

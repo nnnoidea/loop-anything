@@ -1,6 +1,6 @@
 """Project committed outputs into measurements, readable text and declared files."""
 
-import sys
+import math
 
 from loop_anything.runtime.timeline_runtime import declared_readings
 
@@ -14,7 +14,7 @@ def mapping(value):
 
 
 def numeric(value):
-    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def numeric_values(values, prefix=''):

@@ -78,6 +78,7 @@
 .reader-technical-body{padding:0 20px 18px}
 .reader-technical-actions{flex-wrap:wrap;gap:8px;margin:0 0 12px}
 #reader-runs{display:inline-block;margin:12px 20px}
+.reader-flow-notice{margin:0;padding:0 20px 10px;font-size:13px}
 .reader-node-list{list-style:none;margin:0;padding:0 20px 14px;display:grid;gap:8px}
 .reader-node-list button{display:block;width:100%;padding:10px 12px;text-align:left;overflow-wrap:anywhere}
 .reader-node-list button span{margin-left:8px;color:var(--muted);font-size:11px}
@@ -88,7 +89,7 @@
   .reader-heading h1{font-size:20px}
   .reader-model-action{display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:3px;padding:6px 9px;max-width:45%}
   #loop_definition-editor .editor-view-controls{padding:5px 12px}
-  #reader-technical>summary,.reader-technical-body,.reader-node-list{padding-inline:15px}
+  #reader-technical>summary,.reader-technical-body,.reader-flow-notice,.reader-node-list{padding-inline:15px}
 }
 .reader-light{border-block:1px solid var(--line);background:#f8fafc}.reader-light>summary{cursor:pointer;font-weight:600}.reader-light label{margin-top:14px}.reader-detail{margin:12px 0;border:1px solid var(--line);border-radius:8px;padding:12px}.reader-detail>summary{cursor:pointer;font-weight:600}.reader-detail pre,.reader-candidate pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:none}.reader-ports{display:grid;gap:5px;padding:8px 14px;font-size:11px;color:var(--muted);overflow-wrap:anywhere}.reader-files{display:flex;flex-wrap:wrap;gap:6px}.reader-candidate-summary{margin:12px 0;padding:14px;border:1px solid var(--line);border-radius:8px}.reader-candidate-summary button{display:block;margin-top:12px}.reader-candidate small{font-size:12px;color:var(--muted)}.reader-agent-dialog textarea{width:100%;min-height:150px}.reader-node .lifecycle-matrix pre{max-width:none}.reader-node .lifecycle-matrix{overflow:auto}.reader-node .lifecycle-matrix table{min-width:700px}
 .reader-node{grid-column:1/-1;min-width:0}.reader-node .reader-candidate-summary small{display:block;color:var(--muted)}

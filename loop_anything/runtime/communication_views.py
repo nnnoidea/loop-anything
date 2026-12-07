@@ -35,15 +35,13 @@ def continuation_context(request):
 
 def log_page(db, table, key, ident, after, offset, max_chars):
     # Table and key are selected by platform code; only values come from tool arguments.
-    rows=db.execute(f'SELECT sequence FROM {table} WHERE {key}=? AND sequence>? ORDER BY sequence LIMIT 65',
+    rows=db.execute(f'SELECT sequence, text FROM {table} WHERE {key}=? AND sequence>? ORDER BY sequence LIMIT 65',
                     (ident,after)).fetchall()
     logs=[];cursor=after;remaining=max_chars
     for index,row in enumerate(rows):
         if index==64:break
         start=offset if index==0 else 0
-        # SQLite length/substr stop at NUL; terminal output must retain the full chunk.
-        chunk=db.execute(f'SELECT text FROM {table} WHERE {key}=? AND sequence=?',
-                         (ident,row['sequence'])).fetchone()[0]
+        chunk=row['text']
         if start>len(chunk):raise Invalid('Log offset exceeds the next chunk')
         take=min(remaining,len(chunk)-start)
         text=chunk[start:start+take]
