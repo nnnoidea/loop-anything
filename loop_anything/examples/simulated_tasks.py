@@ -131,7 +131,7 @@ if __name__ == '__main__':
             return result
         request['timeline'] = api('runs/' + request['run_id'])
         while True:
-            pending = call('next_tasks', {})['items']
+            pending = call('read_run', {'view': 'next'})['items']
             if not pending:
                 break
             for task in pending:

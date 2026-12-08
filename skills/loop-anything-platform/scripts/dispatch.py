@@ -222,15 +222,23 @@ def main():
     parser.add_argument('--platform-url',help='Receiver platform for explicitly local Agents or managed Loop registration')
     args=parser.parse_args()
     values=json.loads(Path(args.arguments[1:]).read_text() if args.arguments.startswith('@') else args.arguments)
-    if args.operation=='submit' and not any(k in values for k in ('notification_route','conversation_id','chat_context')) and not values.get('source',{}).get('run_id') and os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'):
+    if args.operation=='submit' and not any(k in values for k in ('notification_route','chat_context')) and not values.get('source',{}).get('run_id') and os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'):
         values['chat_context']={'platform':os.environ['CC_SESSION_KEY'].split(':')[0],
             'entry_project':os.environ['CC_PROJECT'],'session_key':os.environ['CC_SESSION_KEY']}
     if args.tool_url or args.platform_url:
-        tool={'submit':'request_assistance','read':'read_assistance','control':'control_assistance','agents':'communication_status','wait':'read_assistance','leave':'communication_config'}.get(args.operation)
-        if not tool:raise ValueError('Join a team using its link or communication_config(operation=team)')
+        mapping={
+            'submit':('collaborate',{'action':'request'}),
+            'read':('collaborate',{'action':'read'}),
+            'control':('collaborate',{'action':'control'}),
+            'agents':('communication',{'action':'status'}),
+            'wait':('collaborate',{'action':'read'}),
+            'leave':('communication',{'action':'config','operation':'leave'}),
+        }.get(args.operation)
+        if not mapping:raise ValueError('Join a team using its link or communication(action=config, operation=team)')
+        tool, extra = mapping
         url=(args.tool_url or args.platform_url).rstrip('/')+'/api/tools'
         def invoke(arguments):
-            data=json.dumps({'tool':tool,'arguments':arguments}).encode()
+            data=json.dumps({'tool':tool,'arguments':{**extra,**arguments}}).encode()
             if url.startswith('nas:'):
                 from platform_transport import fetch
                 result=fetch(url,data)
@@ -247,7 +255,10 @@ def main():
         elif args.operation=='agents':
             filters={k:values[k] for k in ('name','agent_id','instance_id') if k in values}
             result=directory_result(invoke({k:v for k,v in values.items() if k not in filters}),**filters)
-        elif args.operation=='leave':result=invoke(dict(values,operation='leave'))
+        elif args.operation=='control':
+            mapped=dict(values)
+            if 'action' in mapped and 'operation' not in mapped:mapped['operation']=mapped.pop('action')
+            result=invoke(mapped)
         else:result=invoke(values)
     else:
         client=Client(args.config_dir)

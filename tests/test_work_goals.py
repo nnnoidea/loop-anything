@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from loop_anything.interfaces.platform_tools import PlatformTools
+from loop_anything.runtime import goal_notices, work_goals
 from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.monitoring import workbench_runs
 from loop_anything.runtime.store import Store
@@ -30,15 +31,22 @@ class WorkGoalTests(unittest.TestCase):
         self.call = PlatformTools(self.store).call
         self.goal = self.new_goal('Decision')
 
+    def test_work_goals_tools_are_not_exposed_in_platform_tools(self):
+        names = {d['name'] for d in PlatformTools(self.store).definitions()}
+        for retired in ('list_work_goals','read_work_goal','create_work_goal','update_work_goal',
+                        'publish_goal_result','list_goal_needs','open_goal_need','retry_goal_notice',
+                        'list_timeline_outputs'):
+            self.assertNotIn(retired, names)
+
     def new_goal(self, title, **fields):
-        return self.call('create_work_goal', dict(key=title,title=title,objective=title,**fields))['goal']
+        return work_goals.save_goal(self.store, dict(key=title,title=title,objective=title,**fields), True)['goal']
 
     def open(self, **fields):
-        return self.call('open_goal_need', dict({'key':'ask','requester':'A','text':'Need evidence','goal_id':self.goal['id']},**fields))['need']
+        return work_goals.open_need(self.store, dict({'key':'ask','requester':'A','text':'Need evidence','goal_id':self.goal['id']},**fields))['need']
 
     def result(self, key, **fields):
         args = dict(goal_id=self.goal['id'],author='B',key=key,title=key,summary='Result')
-        return self.call('publish_goal_result',dict(args,**fields))['result']
+        return work_goals.publish(self.store, dict(args,**fields))['result']
 
     def settle(self):
         self.engine.work.tick()
@@ -52,10 +60,10 @@ class WorkGoalTests(unittest.TestCase):
         self.assertNotIn('assignee',need)
         with self.assertRaises(Conflict):
             self.open(text='Different post')
-        board = self.call('list_goal_needs',{})
+        board = work_goals.needs_board(self.store)
         self.assertEqual([n['id'] for n in board['needs']],[need['id']])
         self.assertEqual(board['needs'],workbench_runs(self.store)['goal_needs'])
-        self.assertEqual(PlatformTools(Store(self.store.filename)).call('read_work_goal',{'goal_id':self.goal['id']})['needs'],board['needs'])
+        self.assertEqual(work_goals.read_goal(Store(self.store.filename), self.goal['id'])['needs'],board['needs'])
         self.assertFalse(self.store.list())
         with self.assertRaises(Invalid):
             self.open(key='typo',target={'timeline_id':'missing','id':'a','revision':1})
@@ -64,10 +72,10 @@ class WorkGoalTests(unittest.TestCase):
         execution = self.run.start()
         tl = self.run.read()['timeline_id']
         target = dict(timeline_id=tl,id='a',revision=1)
-        planned = self.call('list_timeline_outputs',{'timeline_id':tl})['outputs']
+        planned = work_goals.timeline_outputs(self.store, tl)['outputs']
         self.assertIn(dict(id='a',revision=1,ready=False,node='init',port='a'),planned)
         expected = self.open(target=target)
-        other_tl=self.call('create_timeline',dict(objective='Different experiment'))['timeline']['id']
+        other_tl=self.call('manage_timeline',dict(action='create',objective='Different experiment'))['timeline']['id']
         self.open(key='other',target=dict(target,timeline_id=other_tl))
         self.open(key='next',target=dict(target,revision=2))
         self.open(key='public')
@@ -82,8 +90,8 @@ class WorkGoalTests(unittest.TestCase):
         self.assertEqual(self.open(key='other',target=dict(target,timeline_id=other_tl))['status'],'waiting')
         self.assertEqual(self.open(key='next',target=dict(target,revision=2))['status'],'waiting')
         self.assertEqual(self.open(key='public')['status'],'posted')
-        self.assertEqual(self.call('read_work_result',ready['target'])['record']['value'],'checkpoint.bin')
-        self.assertIn(dict(id='a',revision=1,ready=True),self.call('list_timeline_outputs',{'timeline_id':tl})['outputs'])
+        self.assertEqual(self.call('read_timeline_data',dict(collection='results',**ready['target']))['record']['value'],'checkpoint.bin')
+        self.assertIn(dict(id='a',revision=1,ready=True),work_goals.timeline_outputs(self.store, tl)['outputs'])
 
     def test_consumer_sees_upstream_progress_and_actual_report(self):
         from loop_anything.runtime import work
@@ -93,7 +101,7 @@ class WorkGoalTests(unittest.TestCase):
             output['record_type'] = 'training_report'
         execution = self.run.start()
         training = self.run.read()['timeline_id']
-        consumer = self.call('create_timeline',{'objective':'评测最终权重'})['timeline']['id']
+        consumer = self.call('manage_timeline',{'action':'create','objective':'评测最终权重'})['timeline']['id']
         self.call('append_timeline',dict(timeline_id=training,key='epoch',kind='progress',text='第 4 轮训练'))
         with self.assertRaises(Invalid):
             self.open(consumer_timeline_id=consumer)
@@ -103,7 +111,7 @@ class WorkGoalTests(unittest.TestCase):
         self.assertEqual(ask,self.open(**args))
         self.open(key='alternate',target=dict(ref,id='b'),consumer_timeline_id=consumer)
         def deps():
-            return {d['target']['id']:d for d in self.call('read_work_timeline',dict(timeline_id=consumer))['dependencies']}
+            return {d['target']['id']:d for d in self.call('read_timeline',dict(timeline_id=consumer))['dependencies']}
         pending = deps()['a']
         self.assertEqual(pending['upstream']['progress']['scope'],'timeline')
         self.assertEqual(pending['upstream']['progress']['text'],'第 4 轮训练')
@@ -117,7 +125,7 @@ class WorkGoalTests(unittest.TestCase):
         progress = deps()['a']['upstream']['progress']
         self.assertEqual(progress['scope'],'task')
         self.assertIn('正在保存模型',progress['text'])
-        self.assertEqual(self.call('read_work_timeline',dict(timeline_id=training))['dependencies'],[])
+        self.assertEqual(self.call('read_timeline',dict(timeline_id=training))['dependencies'],[])
         skipped = dict(stage='train',status='skipped',result_ref='',artifacts=[])
         completed = dict(stage='train',status='completed',result_ref='/shared/final.bin',artifacts=['/shared/final.bin'])
         self.run.submit(execution,{'settings':{'objective':'train'},'outputs':{'a':skipped,'b':completed}})
@@ -129,8 +137,8 @@ class WorkGoalTests(unittest.TestCase):
         self.assertTrue(wake['ready'])
         self.assertEqual(wake['status'],'reported')
         self.assertEqual(wake['report'],results['a']['report'])
-        self.assertEqual(self.call('read_work_result',wake['target'])['record']['value'],skipped)
-        board = {n['id']:n for n in self.call('list_goal_needs',{})['needs']}
+        self.assertEqual(self.call('read_timeline_data',dict(collection='results',**wake['target']))['record']['value'],skipped)
+        board = {n['id']:n for n in work_goals.needs_board(self.store)['needs']}
         self.assertEqual(board[ask['id']]['report'],wake['report'])
 
     def test_sibling_result_and_termination_do_not_change_the_awaited_version(self):
@@ -141,7 +149,7 @@ class WorkGoalTests(unittest.TestCase):
                  for name in ('candidate','baseline')]
         self.run.initialize(tasks)
         upstream = self.run.read()['timeline_id']
-        downstream = self.call('create_timeline',dict(objective='评测候选权重'))['timeline']['id']
+        downstream = self.call('manage_timeline',dict(action='create',objective='评测候选权重'))['timeline']['id']
         for name in ('candidate','baseline'):
             self.open(key=name,text=name,target=dict(timeline_id=upstream,id=name,revision=1),
                       consumer_timeline_id=downstream)
@@ -149,19 +157,18 @@ class WorkGoalTests(unittest.TestCase):
         RunTools(self.store,self.run.id,candidate['token']).call('report_task',dict(task_id='candidate',
             report_id='training',event='progress',detail={'phase':'候选训练','progress':42}))
         self.run.submit(self.run.task('baseline'),{'outputs':{'text':'基线权重已导出'}})
-        def cards(tool, **args):
-            result = self.call(tool,args)
+        def cards(result):
             return {n['text']:n for n in result.get('dependencies',result.get('needs',[]))}
-        deps = cards('read_work_timeline',timeline_id=downstream)
+        deps = cards(self.call('read_timeline',dict(timeline_id=downstream)))
         progress = deps['candidate']['upstream']['progress']
         self.assertEqual(progress['scope'],'task')
         self.assertIn('42',progress['text'])
         self.assertNotIn('基线',progress['text'])
         self.engine.command(self.run.id,'pause')
-        self.assertFalse(cards('list_goal_needs')['candidate']['producer_stopped'])
+        self.assertFalse(cards(work_goals.needs_board(self.store))['candidate']['producer_stopped'])
         self.engine.command(self.run.id,'terminate')
-        for items in (cards('list_goal_needs'),cards('read_work_goal',goal_id=self.goal['id']),
-                      cards('read_work_timeline',timeline_id=downstream)):
+        for items in (cards(work_goals.needs_board(self.store)),cards(work_goals.read_goal(self.store, self.goal['id'])),
+                      cards(self.call('read_timeline',dict(timeline_id=downstream)))):
             self.assertTrue(items['candidate']['producer_stopped'])
             self.assertIsNone(items['candidate']['report'])
             self.assertEqual(items['baseline']['status'],'reported')
@@ -174,25 +181,25 @@ class WorkGoalTests(unittest.TestCase):
         base.initialize()
         call=PlatformTools(base.store).call
         tl=base.read()['timeline_id']
-        parent=call('create_work_goal',dict(key='p',title='Research',objective='Research',constraints='48 GPU hours'))['goal']
-        child=call('create_work_goal',dict(key='e',title='Experiments',objective='Score',parent_goal_id=parent['id'],timeline_ids=[tl]))['goal']
+        parent=work_goals.save_goal(base.store,dict(key='p',title='Research',objective='Research',constraints='48 GPU hours'),True)['goal']
+        child=work_goals.save_goal(base.store,dict(key='e',title='Experiments',objective='Score',parent_goal_id=parent['id'],timeline_ids=[tl]),True)['goal']
         ref=dict(timeline_id=tl,id='a',revision=1)
         args=dict(key='score',goal_id=child['id'],author='Worker',title='Score',summary='Ready',record=ref)
         with self.assertRaises(Invalid):
-            call('publish_goal_result', dict(args,record=dict(ref,revision=999)))
-        score=call('publish_goal_result',args)['result']
-        self.assertEqual(call('read_work_result',score['record'])['record']['value'],'A')
-        linked=call('read_work_timeline',{'timeline_id':tl})['goals']
+            work_goals.publish(base.store, dict(args,record=dict(ref,revision=999)))
+        score=work_goals.publish(base.store,args)['result']
+        self.assertEqual(call('read_timeline_data',dict(collection='results',**score['record']))['record']['value'],'A')
+        linked=call('read_timeline',{'timeline_id':tl})['goals']
         self.assertEqual(linked[0]['id'],child['id'])
         self.assertEqual(linked[0]['ancestors'][0]['constraints'],'48 GPU hours')
-        self.assertEqual(call('read_work_goal',{'goal_id':child['id']})['ancestors'],[parent])
-        call('publish_goal_result',dict(args,key='decision',goal_id=parent['id'],source_result_ids=[score['id']]))
-        unrelated=call('create_work_goal',dict(key='other',title='Trip',objective='Trip'))['goal']
+        self.assertEqual(work_goals.read_goal(base.store,child['id'])['ancestors'],[parent])
+        work_goals.publish(base.store,dict(args,key='decision',goal_id=parent['id'],source_result_ids=[score['id']]))
+        unrelated=work_goals.save_goal(base.store,dict(key='other',title='Trip',objective='Trip'),True)['goal']
         with self.assertRaises(Invalid):
-            call('publish_goal_result',dict(args,goal_id=unrelated['id'],source_result_ids=[score['id']]))
+            work_goals.publish(base.store,dict(args,goal_id=unrelated['id'],source_result_ids=[score['id']]))
 
     def test_need_wait_wakes_exact_session_with_delivered_version(self):
-        tl = self.call('create_timeline',dict(objective='Use a checkpoint'))['timeline']['id']
+        tl = self.call('manage_timeline',dict(action='create',objective='Use a checkpoint'))['timeline']['id']
         capture = self.root/'wake'
         script = self.root / 'continue.py'
         script.write_text("""import json, sys
@@ -205,15 +212,15 @@ context = json.loads(prompt.split('\\n', 1)[1])
 tool = PlatformTools(Store(database)).call
 wait = context['waits'][0]
 need = wait['evidence']['answer']
-value = tool('read_work_result', need['target'])['record']['value']
-tool('acknowledge_wait', dict(session_id=context['session_id'], session_token=context['session_token'], wait_id=wait['id']))
+value = tool('read_timeline_data', dict(collection='results', **need['target']))['record']['value']
+tool('manage_wait', dict(action='acknowledge', session_id=context['session_id'], session_token=context['session_token'], wait_id=wait['id']))
 with open(capture,'a') as f:
     print(json.dumps([native, value]), file=f)
 """)
         original=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         self.addCleanup(original.wait,5)
         self.addCleanup(lambda: original.poll() is None and original.terminate())
-        session = self.call('register_work_session',dict(native_session={'provider':'custom','id':'analysis-A','cwd':str(self.root)},
+        session = self.call('work_session',dict(action='register',native_session={'provider':'custom','id':'analysis-A','cwd':str(self.root)},
             implementation={'kind':'agent','command':[sys.executable,'-c','pass'],'resume_command':[
                 sys.executable,str(script),str(Path(__file__).resolve().parents[1]),self.store.filename,
                 str(capture),'{{session_id}}','{{prompt}}']},process_id=original.pid))
@@ -237,13 +244,13 @@ with open(capture,'a') as f:
         self.settle()
         self.assertEqual([json.loads(line) for line in capture.read_text().splitlines()],[['analysis-A','checkpoint.bin']])
         self.assertEqual(self.open(target=target)['status'],'reported')
-        self.assertEqual(self.call('read_work_session',session)['session']['state'],'idle')
-        self.assertEqual(self.call('read_wait',{'wait_id':waiter['id']})['wait']['state'],'handled')
+        self.assertEqual(self.call('work_session',dict(action='read',**session))['session']['state'],'idle')
+        self.assertEqual(self.call('manage_wait',{'action':'read','wait_id':waiter['id']})['wait']['state'],'handled')
 
     def test_reminder_routes_receipts_dedup_and_retry(self):
         self.store.notification_channels({k:{'command':['test-sender'],'destination':k} for k in ('group','buyer')},0)
-        self.call('update_work_goal',dict(goal_id=self.goal['id'],revision=1,change={
-            'group_route':'group','members':[{'name':'A','route':'buyer'}]}))
+        work_goals.save_goal(self.store,dict(goal_id=self.goal['id'],revision=1,change={
+            'group_route':'group','members':[{'name':'A','route':'buyer'}]}),False)
         self.engine.platform_url='https://team.example'
         seen=[]
         def send(cmd,text,*rest):
@@ -264,12 +271,12 @@ with open(capture,'a') as f:
         self.run.submit(execution,{'settings':{'objective':'train'},'outputs':{'a':'checkpoint.bin','b':'metrics'}})
         with patch('loop_anything.runtime.goal_notices.run_command',return_value=subprocess.CompletedProcess([],1,'','unconfirmed')):
             self.settle()
-        view=self.call('read_work_goal',{'goal_id':self.goal['id']})
+        view=work_goals.read_goal(self.store,self.goal['id'])
         notice=next(n for n in view['notices'] if n['status']=='failed')
         self.assertEqual(notice['route'],'buyer')
         self.assertEqual(self.open(key='train',target=target)['status'],'reported')
-        self.call('retry_goal_notice',{'goal_id':self.goal['id'],'notice_id':notice['id']})
+        goal_notices.retry(self.store,self.goal['id'],notice['id'])
         with patch('loop_anything.runtime.goal_notices.run_command',side_effect=send):
             self.settle()
         self.assertEqual([x['outlet']['destination'] for x in seen],['group','buyer'])
-        self.assertTrue(all(n['status']=='delivered' for n in self.call('read_work_goal',{'goal_id':self.goal['id']})['notices']))
+        self.assertTrue(all(n['status']=='delivered' for n in work_goals.read_goal(self.store,self.goal['id'])['notices']))

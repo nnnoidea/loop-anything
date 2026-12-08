@@ -9,6 +9,7 @@ from loop_anything.runtime.model import Conflict, Invalid, contract
 
 RESOURCE_ID = {'type': 'string', 'maxLength': 80, 'pattern': '^[a-z0-9][a-z0-9_-]*$(?!\\n)'}
 REFERENCES = {'type': 'array', 'items': RESOURCE_ID, 'uniqueItems': True, 'maxItems': 32}
+_INTERNAL_HASH_PREFIXES = ('#work/', '#run/', '#edit/', '#loop/', '#resources', '#loop_definitions')
 
 
 def text(max_length, min_length=1):
@@ -23,14 +24,14 @@ PREVIEW = object_fields({
     'summary': text(1600, 0),
     'facts': {'type': 'array', 'maxItems': 8,
               'items': object_fields({'label': text(60), 'value': text(100)}, ('label', 'value'))},
-    'sections': {'type': 'array', 'maxItems': 4, 'items': object_fields({
+    'sections': {'type': 'array', 'maxItems': 6, 'items': object_fields({
         'title': text(100),
-        'items': {'type': 'array', 'maxItems': 8, 'items': object_fields({
+        'items': {'type': 'array', 'maxItems': 20, 'items': object_fields({
             'title': text(240), 'text': text(900), 'details': text(1200),
+            'link': text(2000), 'link_label': text(60), 'timeline_id': text(80),
         }, ('title', 'text'))},
     }, ('title', 'items'))},
 })
-
 
 REGISTRATION = object_fields({
     'resource_id': RESOURCE_ID,
@@ -49,20 +50,43 @@ def initialize(db):
     )''')
 
 
-def locator_kind(value, label):
-    if value != value.strip() or any(ord(char) < 32 for char in value):
-        raise Invalid(label + ' contains space padding or control characters')
-    if PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute():
-        return 'path'
+def _valid_http_url(value):
     try:
         parsed = urlsplit(value)
         if (parsed.scheme in ('http', 'https') and parsed.hostname and parsed.username is None
                 and '\\' not in value and not any(char.isspace() for char in value)):
             _ = parsed.port
-            return 'url'
+            return True
     except ValueError:
         pass
+    return False
+
+
+def locator_kind(value, label):
+    if value != value.strip() or any(ord(char) < 32 for char in value):
+        raise Invalid(label + ' contains space padding or control characters')
+    if PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute():
+        return 'path'
+    if _valid_http_url(value):
+        return 'url'
     raise Invalid(label + ' must be an absolute path or an HTTP(S) URL without embedded credentials')
+
+
+def _validate_preview_links(preview):
+    if not isinstance(preview, dict):
+        return
+    for section in preview.get('sections') or []:
+        for item in section.get('items') or []:
+            link = item.get('link')
+            if link is None:
+                continue
+            if link != link.strip() or any(ord(c) < 32 for c in link):
+                raise Invalid('Preview item link contains invalid whitespace or control characters')
+            if link.startswith(_INTERNAL_HASH_PREFIXES) and not any(c.isspace() for c in link):
+                continue
+            if _valid_http_url(link):
+                continue
+            raise Invalid('Preview item link must be an HTTP(S) URL or a workbench route hash (#work/..., #run/..., #edit/...)')
 
 
 def _entry(row, include_preview):
@@ -94,6 +118,8 @@ def set_resource(store, arguments):
         raise Invalid('Resource name is required')
     location_kind = locator_kind(location, 'Resource location')
     skill_kind = locator_kind(skill, 'Skill entry')
+    if preview is not None:
+        _validate_preview_links(preview)
     doc = dict(name=name, description=description, location=location, location_kind=location_kind,
                skill=skill, skill_kind=skill_kind)
     with store.connection() as db:
@@ -111,6 +137,92 @@ def set_resource(store, arguments):
                    (resource_id, revision + 1, now, json.dumps(doc, ensure_ascii=False)))
         db.commit()
     return dict(doc, id=resource_id, revision=revision + 1, updated_at=now)
+
+
+def update_preview(store, resource_id, revision, preview):
+    contract(resource_id, RESOURCE_ID, 'resource_id')
+    if type(revision) is not int or revision < 1:
+        raise Invalid('revision must be a positive integer matching the current resource revision')
+    contract(preview, PREVIEW, 'preview')
+    _validate_preview_links(preview)
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        current = db.execute('SELECT * FROM shared_resources WHERE id=?', (resource_id,)).fetchone()
+        if current is None:
+            raise Invalid('Shared resource is not registered: ' + resource_id)
+        if revision != current['revision']:
+            raise Conflict('Shared resource changed; reload the entry before updating preview')
+        doc = json.loads(current['document'])
+        doc['preview'] = preview
+        now = time.time()
+        db.execute('UPDATE shared_resources SET revision=?, updated_at=?, document=? WHERE id=?',
+                   (revision + 1, now, json.dumps(doc, ensure_ascii=False), resource_id))
+        db.commit()
+    return dict(doc, id=resource_id, revision=revision + 1, updated_at=now)
+
+
+def referencing_loops(store, resource_id):
+    refs = []
+    with store.connection() as db:
+        cat_rows = db.execute(
+            "SELECT d.key, d.document FROM loop_definitions d "
+            "LEFT JOIN loop_library l ON l.key=d.key WHERE l.archived_at IS NULL ORDER BY d.key"
+        ).fetchall()
+        draft_rows = db.execute(
+            "SELECT d.id, d.revision, json_extract(d.document,'$.loop_definition') AS bp "
+            "FROM loop_drafts d LEFT JOIN loop_library l ON l.key=d.id "
+            "WHERE l.archived_at IS NULL ORDER BY d.updated_at DESC, d.id"
+        ).fetchall()
+    for row in cat_rows:
+        bp = json.loads(row['document']) if row['document'] else {}
+        nodes = [
+            {'id': nid, 'label': n.get('label') or nid}
+            for nid, n in (bp.get('nodes') or {}).items()
+            if resource_id in (n.get('resources') or [])
+        ]
+        if nodes:
+            refs.append({
+                'kind': 'installed', 'id': row['key'],
+                'loop_id': bp.get('id', ''), 'name': bp.get('name') or bp.get('id', ''),
+                'version': bp.get('version', ''), 'nodes': nodes,
+            })
+    for row in draft_rows:
+        bp = json.loads(row['bp']) if row['bp'] else {}
+        nodes = [
+            {'id': nid, 'label': n.get('label') or nid}
+            for nid, n in (bp.get('nodes') or {}).items()
+            if resource_id in (n.get('resources') or [])
+        ]
+        if nodes:
+            refs.append({
+                'kind': 'draft', 'id': row['id'], 'revision': row['revision'],
+                'loop_id': bp.get('id', ''), 'name': bp.get('name') or bp.get('id', ''),
+                'version': bp.get('version', ''), 'nodes': nodes,
+            })
+    return refs
+
+
+def usage_counts(store):
+    counts = {}
+    seen_per_resource = {}
+    with store.connection() as db:
+        cat_rows = db.execute(
+            "SELECT d.key, d.document FROM loop_definitions d "
+            "LEFT JOIN loop_library l ON l.key=d.key WHERE l.archived_at IS NULL"
+        ).fetchall()
+        draft_rows = db.execute(
+            "SELECT d.id, json_extract(d.document,'$.loop_definition') AS bp "
+            "FROM loop_drafts d LEFT JOIN loop_library l ON l.key=d.id WHERE l.archived_at IS NULL"
+        ).fetchall()
+    for ident, raw in [(r['key'], r['document']) for r in cat_rows] + [(r['id'], r['bp']) for r in draft_rows]:
+        bp = json.loads(raw) if raw else {}
+        loop_id = bp.get('id') or ident
+        for node in (bp.get('nodes') or {}).values():
+            for rid in (node.get('resources') or []):
+                seen_per_resource.setdefault(rid, set()).add(loop_id)
+    for rid, loop_ids in seen_per_resource.items():
+        counts[rid] = len(loop_ids)
+    return counts
 
 
 def resolve(store, node):

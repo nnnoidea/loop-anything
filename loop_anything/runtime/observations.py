@@ -386,10 +386,10 @@ def execute(engine, job):
                 from loop_anything.runtime.notifications import enqueue
                 with engine.store.edit(job['run_id'], _db=db) as current:
                     message = output.get('summary') or job['name']
-                    base = config.get('web_url') or getattr(engine, 'platform_url', '')
-                    from urllib.parse import urlsplit
-                    if base and base.startswith(('https://', 'http://')) and urlsplit(base).hostname not in ('127.0.0.1', 'localhost', '::1'):
-                        message += '\n' + base.rstrip('/') + '/#work/timelines/' + job['timeline_id']
+                    from loop_anything.runtime import work as work_runtime
+                    base = work_runtime.preferred_http_base(config.get('web_url', ''), getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), shareable_only=True)
+                    if base:
+                        message += '\n' + base + '/#work/timelines/' + job['timeline_id']
                     enqueue(engine.store, current, 'observation:' + str(job['id']), {'message': message, 'route': config.get('route', 'default')})
             if db.execute("SELECT 1 FROM observation_jobs WHERE run_id=? AND name=? AND status='failed' AND id<? LIMIT 1",
                           (job['run_id'], job['name'], job['id'])).fetchone():

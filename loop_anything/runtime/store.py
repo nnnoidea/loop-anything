@@ -47,6 +47,8 @@ class Store:
             observations.initialize(db)
             from loop_anything.runtime.run_library import initialize
             initialize(db)
+            from loop_anything.packaging.replay import initialize as initialize_replay
+            initialize_replay(db)
             db.execute("INSERT OR REPLACE INTO platform_settings VALUES ('journal_mode',?)",(json.dumps(mode),));db.commit()
 
     @contextmanager

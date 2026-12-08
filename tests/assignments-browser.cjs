@@ -20,12 +20,12 @@ def append(key,text,refs):
 task=a['assignment']
 if task['kind']=='review':
     runs=call('list_runs',**a['scope'],view='revisions')['runs']
-    facts=call('query_run_facts',source='runs',run_ids=[r['id'] for r in runs],group_by=['status'])
+    facts=call('read_run',view='facts',source='runs',run_ids=[r['id'] for r in runs],group_by=['status'])
     call('append_timeline',timeline_id=a['timeline_id'],kind='progress',key=task['report_key'],text='本次检查了 '+str(len(runs))+' 个 Run。',review=task['review'],review_html='<!DOCTYPE html><html lang="zh-CN"><title>运行回顾</title><style>h1{color:rgb(12,34,56)}</style><h1>本次检查概览</h1><script>document.body.dataset.ran="yes"</script></html>')
 elif task['objective']=='重启后接着做':
     if task.get('reply'):
         assert 'resume' in sys.argv and '12000000-0000-4000-8000-000000000001' in sys.argv
-        old=call('read_work_timeline',timeline_id=a['timeline_id'])
+        old=call('read_timeline',timeline_id=a['timeline_id'])
         assert any(e['key']=='saved' for e in old['entries'])
         append('continued','已从保存的进度继续',[{'steps':[{'title':'核对结果','status':'done'}]}])
     else:
@@ -38,11 +38,11 @@ elif task['objective']=='等待 GPU 样本':
         wait=a['waits'][0]
         assert wait['evidence']['gpu']['data']['free']==8
         assert any(step['title']=='检查 GPU 资源' and step['status']=='waiting' for step in a['saved_steps'])
-        call('acknowledge_wait',session_id=a['session_id'],session_token=a['session_token'],wait_id=wait['id'])
+        call('manage_wait',action='acknowledge',session_id=a['session_id'],session_token=a['session_token'],wait_id=wait['id'])
         append('capacity','资源就绪',[{'steps':[{'title':'可用 GPU 已达 8 张','status':'done'}]}])
     else:
         here=Path(sys.argv[0]).parent
-        m=call('start_monitor',request_id='gpu',interval=1,script={'command':[sys.executable,str(here/'monitor.py'),str(here/'gpu.json')]})['monitor']
+        m=call('manage_monitor',action='start',request_id='gpu',interval=1,script={'command':[sys.executable,str(here/'monitor.py'),str(here/'gpu.json')]})['monitor']
         call('wait_for',timeline_id=a['timeline_id'],session_id=a['session_id'],session_token=a['session_token'],key='gpu',
              sources={'gpu':{'kind':'monitor','id':m['id']}},condition={'op':'ge','args':[{'path':'gpu.data.free'},8]},message='等待 8 张 GPU')
         append('wait','检查资源',[{'steps':[{'title':'检查 GPU 资源','status':'waiting'}]}])
@@ -51,7 +51,7 @@ elif task['objective']=='到点采集再继续':
         wait=a['waits'][0]
         assert wait['evidence']['job']['last_result']['stdout'].strip()=='42'
         assert wait['evidence']['job']['status']=='completed'
-        call('acknowledge_wait',session_id=a['session_id'],session_token=a['session_token'],wait_id=wait['id'])
+        call('manage_wait',action='acknowledge',session_id=a['session_id'],session_token=a['session_token'],wait_id=wait['id'])
         append('done','定时任务已交回结果',[{'steps':[{'title':'采集结果 42','status':'done'}]}])
     else:
         root=str(Path(a['platform_client']).resolve().parents[3])
@@ -78,7 +78,7 @@ elif task['objective']=='支持修改的规划':
         assert task['reply_after_stop']==(message=='从停止处继续')
         if message=='调整等待':
             assert len(pending)==1 and pending[0]['message']=='等原条件'
-            call('cancel_wait',session_id=a['session_id'],session_token=a['session_token'],wait_id=pending[0]['id'])
+            call('manage_wait',action='cancel',session_id=a['session_id'],session_token=a['session_token'],wait_id=pending[0]['id'])
         else:
             assert not pending and not a['waits']
         if message!='调整等待':
@@ -92,7 +92,7 @@ elif task['objective']=='支持修改的规划':
         append('revised-wait' if message else 'original-wait','等待结果',[{'steps':[{'title':'等待结果','status':'waiting'}]}])
 elif a['waits']:
     assert 'resume' in sys.argv
-    call('acknowledge_wait',session_id=a['session_id'],session_token=a['session_token'],wait_id=a['waits'][0]['id'])
+    call('manage_wait',action='acknowledge',session_id=a['session_id'],session_token=a['session_token'],wait_id=a['waits'][0]['id'])
     append('done','条件已满足',[{'steps':[{'title':'确定范围','status':'done'},{'title':'等待暂停','status':'done','note':'已收到暂停信号'}]}])
 else:
     assert sys.argv[sys.argv.index('--model')+1]=='gpt-6.2-sol'
@@ -105,10 +105,10 @@ process.env.PATH=dir+path.delimiter+process.env.PATH;
 withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   const {turn}=await startRun('规划页面验收');
   await page.goto(url+'/#plans');
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('等测试 Run 暂停，再整理结果。\n\n这段原始指令应按需展开。');
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('等测试 Run 暂停，再整理结果。\n\n这段原始指令应按需展开。');
   await page.getByLabel('模型',{exact:true}).fill('gpt-6.2-sol');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'创建计划'}).click();
   const plan=page.locator('.assignment-detail');
   await plan.locator('.plan-focus').getByText('等待测试 Run 暂停').waitFor({timeout:25000});
   await plan.locator('header').getByText('Agent 未运行',{exact:true}).waitFor();
@@ -127,9 +127,9 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   await page.reload();
   await plan.locator('.plan-focus').getByText('等待测试 Run 暂停').waitFor();
   assert.equal(await stepDetails.evaluate(detail=>detail.open),false);
-  await plan.getByText('规划详情',{exact:true}).click();
+  await plan.getByText('计划详情',{exact:true}).click();
   await plan.getByText('这段原始指令应按需展开。',{exact:false}).waitFor();
-  await plan.getByText('规划详情',{exact:true}).click();
+  await plan.getByText('计划详情',{exact:true}).click();
   await stepDetails.locator('summary').click();
   await page.setViewportSize({width:390,height:800});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
@@ -140,9 +140,9 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   assert.equal(await plan.locator('li[data-step=done] details').evaluate(detail=>detail.open),true);
   assert.equal(await plan.locator('li[data-step=done]').count(),2);
   assert.equal(await plan.locator('li[data-step=done] time').first().getAttribute('datetime'),firstTimestamp);
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('支持修改的规划');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('支持修改的规划');
+  await page.getByRole('button',{name:'创建计划'}).click();
   await plan.locator('.plan-focus').getByText('等原条件',{exact:true}).waitFor({timeout:20000});
   const editablePlanURL=page.url();
   const editableTimeline=await plan.getByRole('link',{name:'查看 Timeline →'}).getAttribute('href');
@@ -155,7 +155,7 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   await plan.locator('.plan-focus').getByText('等新条件',{exact:true}).waitFor({timeout:20000});
   await page.reload();
   page.once('dialog',dialog=>dialog.accept());
-  await plan.getByRole('button',{name:'停止规划',exact:true}).click();
+  await plan.getByRole('button',{name:'停止计划',exact:true}).click();
   await plan.locator('header .assignment-state[data-state=stopped]').waitFor();
   assert.equal(await plan.locator('.plan-focus').count(),0);
   assert.equal(await plan.locator('li[data-step=stopped]').count(),1);
@@ -165,23 +165,23 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   await plan.locator('.plan-focus').getByText('完成后补充',{exact:true}).waitFor({timeout:20000});
   assert.equal(page.url(),editablePlanURL);
   assert.equal(await plan.getByRole('link',{name:'查看 Timeline →'}).getAttribute('href'),editableTimeline);
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('等待用户选择');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('等待用户选择');
+  await page.getByRole('button',{name:'创建计划'}).click();
   await page.getByRole('button',{name:'补充说明'}).click({timeout:20000});
   await page.getByLabel('补充说明',{exact:true}).fill('已确认');
   await page.getByRole('button',{name:'提交',exact:true}).click();
   await plan.getByRole('heading',{level:2,name:'等待用户选择'}).waitFor({timeout:20000});
   await plan.locator('li[data-step=done] details summary').click({timeout:20000});
   await plan.getByText('已确认',{exact:true}).waitFor();
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('到点采集再继续');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('到点采集再继续');
+  await page.getByRole('button',{name:'创建计划'}).click();
   await plan.locator('li[data-step=waiting]').getByText('定时采集',{exact:true}).waitFor();
   await plan.getByText('采集结果 42',{exact:true}).waitFor({timeout:25000});
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('等待 GPU 样本');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('等待 GPU 样本');
+  await page.getByRole('button',{name:'创建计划'}).click();
   await plan.getByText('等待受阻',{exact:true}).waitFor({timeout:20000});
   await plan.locator('.assignment-error').filter({hasText:'采集失败'}).waitFor();
   fs.writeFileSync(sample,JSON.stringify({free:4}));
@@ -189,9 +189,9 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   assert.equal(await plan.locator('.assignment-error').count(),0);
   fs.writeFileSync(sample,JSON.stringify({free:8,done:true}));
   await plan.getByText('可用 GPU 已达 8 张',{exact:true}).waitFor({timeout:15000});
-  await page.getByRole('button',{name:'新建规划',exact:true}).click();
-  await page.getByLabel('想安排什么？').fill('重启后接着做');
-  await page.getByRole('button',{name:'开始托管'}).click();
+  await page.getByRole('button',{name:'新建计划',exact:true}).click();
+  await page.getByLabel('想让 Agent 等待什么条件、接着做什么？').fill('重启后接着做');
+  await page.getByRole('button',{name:'创建计划'}).click();
   await plan.getByText('核对结果',{exact:true}).waitFor();
   await plan.locator('header').getByText('Agent 运行中',{exact:true}).waitFor();
   const original=await plan.getByRole('link',{name:'查看 Timeline →'}).getAttribute('href');
@@ -199,17 +199,17 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   await page.reload();
   await plan.getByText('原进程仍在运行').waitFor();
   fs.writeFileSync(path.join(dir,'exit-original'),'');
-  const recover=plan.getByRole('button',{name:'确认停止并继续'});
+  const recover=plan.getByRole('button',{name:'确认已停止并继续'});
   await recover.waitFor({timeout:15000});
   page.once('dialog',dialog=>dialog.accept());
   await recover.click();
   await plan.locator('li[data-step=done]').getByText('核对结果',{exact:true}).waitFor({timeout:20000});
   assert.equal(await plan.getByRole('link',{name:'查看 Timeline →'}).getAttribute('href'),original);
   await page.locator('#loop_definitions-nav').click();
-  await page.getByRole('link',{name:'RSI for loop',exact:true}).click();
-  await page.getByRole('button',{name:'发起回顾',exact:true}).first().click();
+  await page.locator('.catalog-card a', {hasText: '复盘与评测'}).first().click();
+  await page.getByRole('button',{name:'发起复盘',exact:true}).first().click();
   await page.getByText('本次将检查 1 个 Run').waitFor();
-  await page.getByRole('button',{name:'开始回顾'}).click();
+  await page.getByRole('button',{name:'开始复盘'}).click();
   const reportLink=page.getByRole('link',{name:/查看报告/});
   await reportLink.waitFor({timeout:20000});
   assert.equal(await page.locator('.review-row').getByText('本次检查了 1 个 Run。').count(),0);
@@ -222,7 +222,7 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   await reportPage.close();
   await page.locator('.review-row [data-review-loop]').click();
   await page.getByText('本次将检查 1 个 Run').waitFor();
-  await page.getByRole('button',{name:'开始回顾'}).click();
+  await page.getByRole('button',{name:'开始复盘'}).click();
   await page.waitForFunction(async()=>{
     const data=await (await fetch('/api/assignments/review')).json();
     return data.items.length===2 && data.items.every(x=>x.state==='completed') && data.items[0].timeline_id===data.items[1].timeline_id;
@@ -239,7 +239,7 @@ withPlatform(async({page,api,tool,url,startRun,restartAfterCrash})=>{
   const old=await tool('append_timeline',{timeline_id,key:'old-report',kind:'progress',text:'先前的纯文本记录',review:{loop_id:'browser',run_count:1}});
   assert.equal(old.entry.text,'先前的纯文本记录');
   await page.reload();
-  await page.getByRole('link',{name:/查看回顾记录/}).waitFor();
+  await page.getByRole('link',{name:/查看复盘记录/}).waitFor();
   const published=await tool('append_timeline',{timeline_id,key:'timed-report',kind:'progress',text:'定时回顾发现新问题',
     review:{loop_id:'browser',run_count:1},review_html:'<!DOCTYPE html><title>定时报告</title><h1>发现新问题</h1>'});
   assert.equal(published.entry?.text,'定时回顾发现新问题',JSON.stringify(published));

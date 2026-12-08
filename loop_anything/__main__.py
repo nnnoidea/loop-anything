@@ -119,7 +119,7 @@ def main():
     for cmd in (create, run):
         cmd.add_argument('--created-by', default='', help='Human display name for Run grouping')
         cmd.add_argument('--session-id', help='Current registered server Agent session')
-        cmd.add_argument('--session-token', help='Token returned by register_work_session')
+        cmd.add_argument('--session-token', help='Token returned by work_session(action=register)')
         cmd.add_argument('--timeline-id', help='Independent Timeline to continue')
         cmd.add_argument('--continue-run-id', help='Interrupted Run whose progress should be resumed')
         cmd.add_argument('--request-id', required=True, help='Stable startup request ID; reuse on retry')

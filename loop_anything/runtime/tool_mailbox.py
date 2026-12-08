@@ -37,7 +37,7 @@ class ToolMailbox:
     def dispatch(self, packet):
         from loop_anything.interfaces.platform_tools import PlatformTools
         name,args,scope=packet['tool'],packet['arguments'],packet.get('scope',[])
-        if packet.get('client_root') and name=='set_implementation' and 'cwd' in args:
+        if packet.get('client_root') and name=='edit_loop' and args.get('action')=='set_implementation' and 'cwd' in args:
             from loop_anything.runtime.tool_client import module
             args=dict(args,cwd=module('platform_transport').mount_path(args['cwd'],[packet['client_root']],str(self.root)))
         tools=PlatformTools(self.store)
@@ -54,7 +54,12 @@ class ToolMailbox:
                     'database':str(Path(self.store.filename).resolve()),'database_location':'server',
                     'mailbox':str(packet.get('client_root') or self.root),'keep_awake':power}
         if name=='_list':return {'ok':True,'service':service_info(),'instructions':tools.instructions,'tools':tools.definitions()}
-        return tools.respond(name,args)
+        result=tools.respond(name,args)
+        if name=='start_run' and result.get('ok'):
+            from loop_anything.runtime import work as work_runtime
+            base=work_runtime.preferred_http_base(getattr(self.engine,'platform_url',''),getattr(self.engine,'web_url',''))
+            work_runtime.attach_run_urls(self.store,result,base)
+        return result
 
     def tick(self):
         for path in sorted((self.root/'api/requests').glob('*.json'))[:32]:

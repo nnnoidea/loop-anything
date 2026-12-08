@@ -13,7 +13,7 @@ class RunControlTests(unittest.TestCase):
         start = tools.call('start_run',dict(key=case.key,title='Direct controls',request_id='start'))
         run = start['run_id']
         def control(key,op,**args):
-            return tools.call('submit_run_request',dict(request_id=key,run_id=run,operation=op,arguments=args))
+            return tools.call('control_run',dict(action='submit_request',request_id=key,run_id=run,operation=op,arguments=args))
         self.assertEqual(control('pause','command',action='pause')['result']['status'],'paused')
         self.assertEqual(control('resume','command',action='resume')['result']['status'],'running')
         case.initialize(start)
@@ -28,4 +28,4 @@ class RunControlTests(unittest.TestCase):
         control('end','command',action='terminate')
         deleted=control('delete','delete_run',metadata_revision=0)
         self.assertTrue(deleted['result']['deleted'])
-        self.assertEqual(tools.call('read_run_request',{'request_id':'delete'}),deleted)
+        self.assertEqual(tools.call('control_run',{'action':'read_request','request_id':'delete'}),deleted)

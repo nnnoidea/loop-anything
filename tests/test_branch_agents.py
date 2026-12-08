@@ -53,24 +53,24 @@ class BranchTests(unittest.TestCase):
         for ident in ['b', 'join', 'init']:
             before = self.read()
             with self.assertRaises(Conflict):
-                a.call('change_task', {'task_id': ident, 'operation': 'cancel', 'reason': 'out of scope'})
+                a.call('edit_tasks', {'action': 'change_task', 'task_id': ident, 'operation': 'cancel', 'reason': 'out of scope'})
             self.assertEqual(before, self.read())
         with self.assertRaises(Conflict):
             self.complete(a, 'b')
         with self.assertRaises(Conflict):
-            a.call('change_settings', {'revision': self.read()['settings']['revision'], 'change': {'objective': 'steal'}})
+            a.call('control_run', {'action': 'change_settings', 'revision': self.read()['settings']['revision'], 'change': {'objective': 'steal'}})
         with self.assertRaises(Conflict):
-            a.call('add_task', {'key': 'outside', 'node_id': 'reason', 'inputs': {}, 'parent_id': 'b'})
+            a.call('edit_tasks', {'action': 'add_task', 'key': 'outside', 'node_id': 'reason', 'inputs': {}, 'parent_id': 'b'})
         with self.assertRaises(Conflict):
             self.complete(a, 'a', tasks=[task_spec('fake', 'reason', parent_id='b')])
         with self.assertRaises(Conflict):
             self.complete(a, 'a', tasks=[dict(task_spec('fake', 'reason'), outputs={'result': {'id': 'b.result', 'expected_revision': 1}})])
-        child_a = a.call('add_task', {'key': 'next', 'node_id': 'reason', 'inputs': {}})['tasks'][0]
-        child_b = b.call('add_task', {'key': 'next', 'node_id': 'reason', 'inputs': {}})['tasks'][0]
+        child_a = a.call('edit_tasks', {'action': 'add_task', 'key': 'next', 'node_id': 'reason', 'inputs': {}})['tasks'][0]
+        child_b = b.call('edit_tasks', {'action': 'add_task', 'key': 'next', 'node_id': 'reason', 'inputs': {}})['tasks'][0]
         self.assertNotEqual(child_a['id'], child_b['id'])
         self.assertEqual('a', self.read()['tasks'][child_a['id']]['parent_id'])
         a.call('read_task', {'task_id': child_a['id']})
-        a.call('change_task', {'task_id': child_a['id'], 'operation': 'update', 'parameters': {'topic': 'changed'}, 'reason': 'my branch'})
+        a.call('edit_tasks', {'action': 'change_task', 'task_id': child_a['id'], 'operation': 'update', 'parameters': {'topic': 'changed'}, 'reason': 'my branch'})
         extra = acquire(self.store, self.id, 'init')
         with self.store.edit(self.id) as run:release_in_run(run, extra['token'])
         self.complete(a, 'a');a.call('finish', {})

@@ -81,8 +81,8 @@ class EndAndRecoveryTests(unittest.TestCase):
         self.assertEqual([], self.store.get(self.id)['diagnostics'])
         owner = acquire(self.store, self.id)
         self.tools = RunTools(self.store, self.id, owner['token'])
-        self.tools.call('command', {'action': 'pause'})
-        self.tools.call('change_settings', {'revision': 1, 'change': {'termination_signal': 'Purpose achieved'}})
+        self.tools.call('control_run', {'action': 'pause'})
+        self.tools.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'termination_signal': 'Purpose achieved'}})
         self.assertIn(self.id, [r['id'] for r in self.store.scheduling_list()])
         self.engine.tick(self.id)
         run = self.store.get(self.id)
@@ -113,7 +113,7 @@ r=json.loads(sys.stdin.read().split('Run context:'+chr(10),1)[1]);t=RunTools(Sto
 i=t.call('read_task',{'task_id':r['task_id']})
 assert i['skills'][0]['name']=='recovery'
 assert i['task']['origin']['issues']
-for item in t.call('next_tasks',{})['items']:
+for item in t.call('read_run',{'view':'next'})['items']:
  if item['kind']!='task':t.call('defer_task',{'task_id':item['id'],'reason':'User must classify this event'})
 t.call('report_task', {'event':'completed','report_id':'complete','task_id':r['task_id'],'envelope':{'outputs':{}}})
 t.call('finish',{})
@@ -124,7 +124,7 @@ Path(sys.argv[1]).write_text(sys.argv[2])
         enable_fallback(self.bp, self.implementations, {'options': configs, 'default': 'first'})
         self.create()
         self.complete('init', settings={'objective': 'Explicit fallback'})
-        self.tools.call('change_settings', {'revision': 1, 'change': {'bindings': {'fallback': 'chosen'},
+        self.tools.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'bindings': {'fallback': 'chosen'},
             'hooks': [{'id': 'fallback-gate', 'action': 'pause', 'phase': 'before', 'frequency': 'once', 'target': {'node': 'fallback'}}]}})
         self.tools.call('finish', {})
         self.engine.event(self.id, 'unknown', 'not-declared', {})
@@ -206,7 +206,7 @@ else:
  for attempt in range(100):
   t.call('read_task',{'task_id':'init'})
   try:
-   t.call('change_task',{'task_id':'init','operation':'retry','reason':'Previous Agent exited before producing output'})
+   t.call('edit_tasks',{'action':'change_task','task_id':'init','operation':'retry','reason':'Previous Agent exited before producing output'})
    break
   except Conflict:time.sleep(.02)
  else:raise AssertionError('Old process never released its Task')

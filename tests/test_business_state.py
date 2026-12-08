@@ -102,13 +102,13 @@ class BusinessStateTests(unittest.TestCase):
         run = self.store.get(self.base.id)
         tools = PlatformTools(self.store)
         args = {'timeline_id': run['timeline_id']}
-        before = tools.call('export_timeline', args)['document']
+        before = tools.call('manage_timeline', dict(action='export', **args))['document']
         self.engine.command(run['id'], 'terminate')
         delete_run(self.store, run['id'], run.get('metadata_revision', 0))
-        after = tools.call('export_timeline', args)['document']
+        after = tools.call('manage_timeline', dict(action='export', **args))['document']
         self.assertEqual(after['results'], before['results'])
         self.assertEqual(after['state'], before['state'])
-        self.assertEqual(tools.call('read_work_timeline', args)['runs'], [])
+        self.assertEqual(tools.call('read_timeline', args)['runs'], [])
         new = self.store.create(run['loop_key'], 'Continue', **args)
         self.assertEqual(new['business_state']['records'][0]['value'], self.question()['value'])
         self.assertEqual(new['arrangements'], {})
@@ -123,9 +123,9 @@ class BusinessStateTests(unittest.TestCase):
 
     def test_summary_exposes_state_and_original_detail_and_rejects_transcripts(self):
         run=self.first();tools=PlatformTools(self.store)
-        summary=tools.call('read_work_timeline',{'timeline_id':run['timeline_id']})
+        summary=tools.call('read_timeline',{'timeline_id':run['timeline_id']})
         self.assertEqual(summary['business_state']['records'][0]['summary']['status'],'open')
-        detail=tools.call('read_business_state',{'timeline_id':run['timeline_id'],'type':'question','id':'q1'})
+        detail=tools.call('read_timeline_data',{'collection':'state','timeline_id':run['timeline_id'],'type':'question','id':'q1'})
         self.assertEqual(detail['records'][0]['run_id'],run['id'])
         with self.assertRaises(Invalid):tools.call('append_timeline',{'timeline_id':run['timeline_id'],'key':'chat','text':'raw chat','kind':'user'})
 
@@ -138,11 +138,11 @@ class BusinessStateTests(unittest.TestCase):
         old=self.store.get(self.base.id);new=self.second(old)
         owner=next(x for x in new['executions'] if x['node']=='reason')
         current=RunTools(self.store,new['id'],owner['token']);current.call('read_timeline',{})
-        reused=current.call('build_plan',operation['arguments'])
+        reused=current.call('edit_tasks',dict(action='build_plan',**operation['arguments']))
         original=old['arrangements']['experiment:one']['result']
         self.assertEqual(reused,original)
         current.call('read_timeline',{})
-        scheduled=current.call('add_task',{'node_id':'join','key':'judge','inputs':{'a':{'record':'a'},'b':{'record':'b'}},
+        scheduled=current.call('edit_tasks',{'action':'add_task','node_id':'join','key':'judge','inputs':{'a':{'record':'a'},'b':{'record':'b'}},
                                           'after_work':[{'key':'experiment:one','step':'observe'}]})
         self.assertEqual(scheduled['tasks'][0]['after'],original['steps']['observe'])
         self.assertEqual(len([t for t in self.store.get(new['id'])['tasks'] if t.startswith(original['tasks'][0]['id'])]),1)

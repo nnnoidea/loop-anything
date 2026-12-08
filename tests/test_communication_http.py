@@ -19,14 +19,14 @@ c=json.loads((sys.argv[1] if len(sys.argv)>1 else sys.stdin.read()).split("\\n",
 with urlopen(c["platform_url"]+"/api/tools",timeout=10) as f: catalog=json.load(f)
 names=[d["name"] for d in catalog["tools"]]
 assert len(names)==len(set(names)) and "read_capabilities" in names,catalog
-if c["kind"]=="node_execution": assert "resolve_refs" in names and "add_task" in names
+if c["kind"]=="node_execution": assert "read_run" in names and "edit_tasks" in names
 def lookup(name):
  return subprocess.run([sys.executable,c["platform_client"],"list","--name",name],capture_output=True,text=True)
-detail=lookup("read_assistance")
+detail=lookup("collaborate")
 assert detail.returncode==0,(detail.stdout,detail.stderr)
 detail=json.loads(detail.stdout)
-assert detail["name"]=="read_assistance" and "include_logs" in detail["inputSchema"]["properties"]
-assert "tools" not in detail and lookup("create_loop").returncode!=0
+assert detail["name"]=="collaborate" and "include_logs" in detail["inputSchema"]["properties"]
+assert "tools" not in detail and lookup("edit_loop").returncode!=0
 def call(tool,a):
  body={"tool":"communication_execute","arguments":{"request_id":c["request_id"],"token":c["token"],"tool":tool,"arguments":a}}
  r=Request(c["platform_url"]+"/api/tools",data=json.dumps(body).encode(),headers={"Content-Type":"application/json","X-Loop-Anything":"workspace"})
@@ -38,7 +38,7 @@ probe=subprocess.run([sys.executable,str(client),'agents','--tool-url',c['platfo
 assert probe.returncode==0,(probe.stdout,probe.stderr)
 assert json.loads(probe.stdout)['self']==c['self']
 print("执行进度：正在检查",flush=True)
-identity=call("communication_status",{})
+identity=call("communication",{"action":"status"})
 assert identity["self"]==c["self"],identity
 assert "instance_id" not in identity,identity
 call("native_session",{"provider":"custom","id":sys.argv[2] if len(sys.argv)>2 else "session-"+c["request_id"]})
@@ -50,7 +50,7 @@ if c["kind"]=="node_execution":
   assert v.get("ok") and not v.get("pending"),v
   return v
  info=source("read_task",{"task_id":c["task_id"]})
- source("resolve_refs",{})
+ source("read_run",{"view":"refs"})
  source("report_task",{"task_id":c["task_id"],"event":"completed","report_id":"http-node-done","envelope":{"outputs":{"a":"A","b":"B"},"settings":{"objective":"HTTP remote node"}}})
  source("finish",{})
  call("complete",{"result":{}})
@@ -83,25 +83,25 @@ class CommunicationHTTPTests(unittest.TestCase):
                     self.assertTrue(value.get('ok'),value)
                     return value
                 # Trusted workspace operations need no password or login.
-                discovered=tool(0,'communication_status',{})
+                discovered=tool(0,'communication',{'action':'status'})
                 self.assertEqual(discovered['agents'],[])
                 self.assertNotIn('access_token',json.dumps(discovered))
-                self.assertTrue(tool(0,'communication_config',{'operation':'identity','name':'open workspace'})['ok'])
-                independent=tool(0,'request_assistance',{'location':'local','agent_id':'not-configured','message':'independent help'})
-                self.assertEqual(tool(0,'read_assistance',{'request_id':independent['request']['id']})['request']['state'],'unavailable')
-                group=tool(0,'communication_config',{'operation':'team','link':str(root/'nas'),'create':True})
+                self.assertTrue(tool(0,'communication',{'action':'config','operation':'identity','name':'open workspace'})['ok'])
+                independent=tool(0,'collaborate',{'action':'request','location':'local','agent_id':'not-configured','message':'independent help'})
+                self.assertEqual(tool(0,'collaborate',{'action':'read','request_id':independent['request']['id']})['request']['state'],'unavailable')
+                group=tool(0,'communication',{'action':'config','operation':'team','link':str(root/'nas'),'create':True})
                 gid=next(iter(group['configuration']['groups']))
-                tool(1,'communication_config',{'operation':'team','link':str(root/'nas')})
-                tool(1,'set_notification_channels',{'revision':0,'channels':{'test-outlet':{'label':'测试投递','command':[sys.executable,'-c','import json;print(json.dumps({"delivered":True,"channel":"test"}))']}}})
-                binding=tool(1,'communication_config',{'operation':'group_notifications','group_id':gid,'notification_route':'test-outlet'})['notification_binding']
+                tool(1,'communication',{'action':'config','operation':'team','link':str(root/'nas')})
+                tool(1,'notifications_config',{'action':'set_channels','revision':0,'channels':{'test-outlet':{'label':'测试投递','command':[sys.executable,'-c','import json;print(json.dumps({"delivered":True,"channel":"test"}))']}}})
+                binding=tool(1,'communication',{'action':'config','operation':'group_notifications','group_id':gid,'notification_route':'test-outlet'})['notification_binding']
                 for _ in range(100):
-                    discovered=tool(0,'communication_status',{'group_id':gid})['groups']
+                    discovered=tool(0,'communication',{'action':'status','group_id':gid})['groups']
                     if next(g for g in discovered if g['id']==gid).get('notification_bindings',{}).get(binding['sender_instance'],{}).get('id')==binding['id']:break
                     time.sleep(.1)
                 else:self.fail('Group notification binding was not discovered')
-                tool(1,'communication_config',{'operation':'agent','task_confirmed':True,'agent_id':'papers','agent':{'description':'查找研究论文','name':'论文助手','local':True,'groups':[gid],
+                tool(1,'communication',{'action':'config','operation':'agent','task_confirmed':True,'agent_id':'papers','agent':{'description':'查找研究论文','name':'论文助手','local':True,'groups':[gid],
                      'implementation':{'kind':'agent','command':[sys.executable,str(worker)],'agent_cli':'custom','resume_command':[sys.executable,str(worker),'{{prompt}}','{{session_id}}']}}})
-                public=tool(1,'communication_status',{'group_id':gid})
+                public=tool(1,'communication',{'action':'status','group_id':gid})
                 local=next(a for a in public['agents'] if a['location']=='local' and a['id']=='papers')
                 self.assertNotIn('implementation',local)
                 self.assertNotIn('command',json.dumps(public))
@@ -113,7 +113,7 @@ class CommunicationHTTPTests(unittest.TestCase):
                 self.assertEqual(response.returncode,0,response.stderr);accepted=json.loads(response.stdout);self.assertTrue(accepted['ok'])
                 rid=accepted['request']['id']
                 for _ in range(150):
-                    state=tool(1,'read_assistance',{'request_id':rid,'include_details':True})['request']
+                    state=tool(1,'collaborate',{'action':'read','request_id':rid,'include_details':True})['request']
                     if state['state']=='completed' and any(n.get('status')=='waiting_configuration' for n in state.get('notifications',[])):break
                     time.sleep(.05)
                 else:self.fail(str(state))
@@ -121,18 +121,18 @@ class CommunicationHTTPTests(unittest.TestCase):
                 self.assertEqual(state['notification_conversation']['conversation']['thread_root'],'om_isolated')
                 for origin,location in ((1,'local'),(0,'group')):
                     business_context={'task':'分析实验结果并查找相关论文'}
-                    created=tool(origin,'request_assistance',{'location':location,'group_id':gid,'agent_id':'papers','message':'查论文','context':business_context})
+                    created=tool(origin,'collaborate',{'action':'request','location':location,'group_id':gid,'agent_id':'papers','message':'查论文','context':business_context})
                     args={'request_id':created['request']['id']}
-                    self.assertTrue(tool(origin,'read_assistance',{'request_id':args['request_id']})['ok'])
+                    self.assertTrue(tool(origin,'collaborate',{'action':'read','request_id':args['request_id']})['ok'])
                     for _ in range(100):
-                        result=tool(origin,'read_assistance',args)['request']
+                        result=tool(origin,'collaborate',{'action':'read',**args})['request']
                         if result['state'] in ('completed','failed'):break
                         time.sleep(.15)
                     self.assertEqual(result['state'],'completed',result)
                     self.assertEqual(result['result']['papers'],['example'])
                     self.assertEqual(result['result']['context'],business_context)
                     for _ in range(100):
-                        result=tool(origin,'read_assistance',args)['request']
+                        result=tool(origin,'collaborate',{'action':'read',**args})['request']
                         if any(n['state']=='completed' and n['status']=='delivered' for n in result.get('notifications',[])):break
                         time.sleep(.1)
                     else:self.fail('Group notification receipt was not returned')
@@ -140,9 +140,9 @@ class CommunicationHTTPTests(unittest.TestCase):
                     self.assertEqual(result['native_session']['provider'],'custom')
                     self.assertNotIn('worker_token',result)
                     if location=='local':
-                        resumed=tool(origin,'control_assistance',dict(args,action='followup',message='继续解释',resume=True))
+                        resumed=tool(origin,'collaborate',dict(args,action='control',operation='followup',message='继续解释',resume=True))
                         for _ in range(100):
-                            continued=tool(origin,'read_assistance',{'request_id':resumed['request']['id']})['request']
+                            continued=tool(origin,'collaborate',{'action':'read','request_id':resumed['request']['id']})['request']
                             if continued['state'] in ('completed','failed'):break
                             time.sleep(.1)
                         self.assertEqual(continued['state'],'completed',continued)
@@ -151,15 +151,15 @@ class CommunicationHTTPTests(unittest.TestCase):
                 standalone_runs={i:{r['id'] for r in tool(i,'list_runs',{})['runs']} for i in (0,1)}
                 for i,ids in standalone_runs.items():
                     self.assertTrue(ids)
-                    for rid in ids:self.assertIn('collaboration',tool(i,'read_run',{'run_id':rid})['run'])
-                self.assertTrue(tool(0,'communication_workspace',{})['ok'])
+                    for rid in ids:self.assertIn('collaboration',tool(i,'read_run',{'run_id':rid,'view':'full'})['run'])
+                self.assertTrue(tool(0,'communication',{'action':'workspace'})['ok'])
                 import test_timeline_runtime as fixture
                 from loop_anything.runtime.store import Store
                 definition=fixture.RuntimeTests();definition.setUp()
                 try:
                     definition.implementations['init']={'options': {'default': {'kind':'agent','dispatch':{'location':'group','agent_id':'papers'}}}, 'default': 'default'}
                     source_store=Store(root/'a.db');key=source_store.publish(definition.bp,definition.implementations)['key']
-                    tool(0,'communication_config',{'operation':'bind_loop','loop_key':key,'group_id':gid})
+                    tool(0,'communication',{'action':'config','operation':'bind_loop','loop_key':key,'group_id':gid})
                     runid=source_store.create(key,'real remote node')['id']
                     for _ in range(160):
                         actual=source_store.get(runid)

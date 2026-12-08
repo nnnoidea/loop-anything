@@ -201,7 +201,7 @@ class CommunicationTests(unittest.TestCase):
                     self.assertIsInstance(context['available_nodes']['init'],str)
                     node=source('read_loop',{'node_id':'init'})['value']['node']
                     self.assertEqual(node['inputs']['question'],{'type':'string'})
-                    history=source('read_work_timeline',{'timeline_id':context['timeline_id'],'limit':1})
+                    history=source('read_timeline',{'timeline_id':context['timeline_id'],'limit':1})
                     self.assertEqual(history['timeline']['id'],context['timeline_id'])
                     source('report_task',{'task_id':context['task_id'],'event':'completed','report_id':'routed',
                                           'envelope':{'outputs':{'decision':'wait for inspection'}}})
@@ -213,10 +213,10 @@ class CommunicationTests(unittest.TestCase):
                     self.assertEqual(set(context['output_contract']),{'a','b'})
                     self.assertNotIn('outputs',context['context']['task'])
                     self.assertEqual(Path(context['context']['task']['skills'][0]['resolved_path']).read_bytes(),content)
-                    child=comm.worker_call(context['request_id'],context['token'],'request_assistance',{'location':'local','agent_id':'local-helper','message':'无需群组的本机帮助'})['request']
+                    child=comm.worker_call(context['request_id'],context['token'],'collaborate',{'action':'request','location':'local','agent_id':'local-helper','message':'无需群组的本机帮助'})['request']
                     until=time.monotonic()+5
                     while comm.get(child['id'])['state'] not in ('completed','failed') and time.monotonic()<until:time.sleep(.01)
-                    self.assertEqual(comm.worker_call(context['request_id'],context['token'],'read_assistance',{'request_id':child['id']})['request']['result']['papers'],['one'])
+                    self.assertEqual(comm.worker_call(context['request_id'],context['token'],'collaborate',{'action':'read','request_id':child['id']})['request']['result']['papers'],['one'])
                     info=source('read_task',{'task_id':'init'})
                     source('report_task',{'task_id':'init','event':'completed','report_id':'done',
                         'envelope':{'outputs':{'a':'A','b':'B'},'settings':{'objective':'remote'}}})
@@ -250,12 +250,12 @@ class CommunicationTests(unittest.TestCase):
             run=self.a.store.get(runid);token=run['agent_sessions'][0]['token']
             with self.a.store.edit(runid) as current:
                 current['executions'][0]['implementation'].update(command=[sys.executable,'-c','pass'],resume_command=[sys.executable,'-c','pass','{{session_id}}','{{prompt}}'])
-            RunTools(self.a.store,runid,token).call('register_agent_session',{'execution_id':run['executions'][0]['id'],'provider':'custom','session_id':'wait-original-session'})
+            RunTools(self.a.store,runid,token).call('control_run',{'action':'register_session','execution_id':run['executions'][0]['id'],'provider':'custom','session_id':'wait-original-session'})
             self.agent(self.a)
             box = ToolMailbox(self.a.store, self.root/'mail', self.engines[0])
             run = self.a.store.get(runid)
             dispatched = task_context(self.a.store, run, run['executions'][0], 'nas://'+str(box.root), None)
-            self.assertEqual(dispatched['tools']['request_assistance']['bound'], ['source','token'])
+            self.assertEqual(set(dispatched['tools']['collaborate']['bound']), {'source','token','run_id'})
             identity = {k:dispatched[k] for k in ('run_id','task_id','execution_id','token','scope_task','loop_key','platform_url','platform_client','self')}
             with patch.dict(os.environ, LOOP_ANYTHING_SPACES=str(self.root/'spaces.json')), ThreadPoolExecutor(1) as pool:
                 def invoke(name, arguments=None, *flags):
@@ -268,26 +268,26 @@ class CommunicationTests(unittest.TestCase):
                     self.assertTrue(response.stdout, response.stderr.replace(token,'[token]'))
                     return json.loads(response.stdout)
 
-                help_info = invoke('list', {}, '--name', 'request_assistance')
+                help_info = invoke('list', {}, '--name', 'collaborate')
                 self.assertEqual(set(help_info['bound']), {'source','token'})
                 self.assertTrue(help_info['ok'])
                 task = invoke('read_task', {'run_id':runid, 'task_id':'init'})
                 self.assertEqual(task['outputs'], dispatched['output_contract'])
                 self.assertEqual(task['inputs'], dispatched['inputs'])
                 self.assertEqual(invoke('read_run', {'run_id':runid, 'view':'plans'})['plans'], run['loop_definition'].get('plans', {}))
-                invoke('communication_status')
-                ask = {'location':'local','agent_id':'papers','message':'查论文'}
-                different_source = invoke('request_assistance', dict(ask, source={'run_id':runid}))
+                invoke('communication', {'action': 'status'})
+                ask = {'action':'request','location':'local','agent_id':'papers','message':'查论文'}
+                different_source = invoke('collaborate', dict(ask, source={'run_id':runid}))
                 self.assertFalse(different_source['ok'])
                 self.assertIn('operation rights', different_source['error']['message'])
-                req = invoke('request_assistance', ask)['request']
+                req = invoke('collaborate', ask)['request']
                 self.assertEqual(self.a.get(req['id'])['source'], {'run_id':runid,'task_id':'init'})
-                repeated = invoke('request_assistance', dict(ask,source={},request_id=req['id']))['request']
+                repeated = invoke('collaborate', dict(ask,source={},request_id=req['id']))['request']
                 self.assertEqual(repeated['id'], req['id'])
                 self.assertEqual(len(self.a.store.list()), 1)
-                standalone = self.a.request(dict(ask,agent_id='unregistered'))['request']['collaboration']['run_id']
+                standalone = self.a.request(dict(location='local',agent_id='unregistered',message='查论文'))['request']['collaboration']['run_id']
                 invoke('list_runs')
-                separate = invoke('request_assistance',dict(ask,collaboration_id=standalone))['request']
+                separate = invoke('collaborate',dict(ask,collaboration_id=standalone))['request']
                 self.assertEqual(separate['collaboration']['run_id'], standalone)
             self.a.wait_assistance(runid,token,'init',[req['id']],seconds=30)
             RunTools(self.a.store,runid,token).call('finish',{})
@@ -345,7 +345,7 @@ class CommunicationTests(unittest.TestCase):
             RunTools(self.a.store,rid,operator['token']).call('read_task',{'task_id':'init'})
             before_retry=self.a.store.get(rid)
             with self.assertRaisesRegex(Conflict,'original native CLI session'):
-                RunTools(self.a.store,rid,operator['token']).call('change_task',{'task_id':'init','operation':'retry','reason':'Retry old waiting task'})
+                RunTools(self.a.store,rid,operator['token']).call('edit_tasks',{'action':'change_task','task_id':'init','operation':'retry','reason':'Retry old waiting task'})
             after_retry=self.a.store.get(rid)
             self.assertEqual(after_retry['tasks'],before_retry['tasks'])
             self.assertEqual(after_retry['executions'],before_retry['executions'])
@@ -353,7 +353,7 @@ class CommunicationTests(unittest.TestCase):
             with self.a.store.edit(rid) as current:
                 current['tasks']['init']['assistance_resume']={'native_session':{'provider':'custom','id':'recovered-session'}}
             RunTools(self.a.store,rid,operator['token']).call('read_task',{'task_id':'init'})
-            RunTools(self.a.store,rid,operator['token']).call('change_task',{'task_id':'init','operation':'cancel','reason':'User cancelled while waiting'})
+            RunTools(self.a.store,rid,operator['token']).call('edit_tasks',{'action':'change_task','task_id':'init','operation':'cancel','reason':'User cancelled while waiting'})
             self.a.wake_assistance()
             self.assertEqual(self.a.store.get(rid)['tasks']['init']['status'],'cancelled')
         finally:base.tearDown()
@@ -482,16 +482,16 @@ class CommunicationTests(unittest.TestCase):
         parent=self.a.request({'location':'group','group_id':gid,'agent_id':'parent','message':'parent'})['request']
         with self.a.transaction() as db:
             row=self.a.get(parent['id'],db);row.update(state='running',worker_token='parent-token');self.a.save(db,row)
-        child=self.a.worker_call(parent['id'],'parent-token','request_assistance',{'location':'local','agent_id':'helper','message':'help'})['request']
+        child=self.a.worker_call(parent['id'],'parent-token','collaborate',{'action':'request','location':'local','agent_id':'helper','message':'help'})['request']
         self.assertIsNone(child['group_id'])
         with self.a.transaction() as db:
             row=self.a.get(child['id'],db);row.update(state='running',worker_token='helper-token');self.a.save(db,row)
-        directory=self.a.worker_call(child['id'],'helper-token','communication_status',{})
+        directory=self.a.worker_call(child['id'],'helper-token','communication',{'action':'status'})
         self.assertIn(gid,[g['id'] for g in directory['groups']])
-        remote=self.a.worker_call(child['id'],'helper-token','request_assistance',{'location':'group','agent_id':'remote-helper','message':'ask remote'})['request']
+        remote=self.a.worker_call(child['id'],'helper-token','collaborate',{'action':'request','location':'group','agent_id':'remote-helper','message':'ask remote'})['request']
         self.assertEqual(remote['group_id'],gid)
         with self.assertRaises(Conflict):
-            self.a.worker_call(child['id'],'helper-token','request_assistance',{'location':'group','group_id':'another-group','agent_id':'remote-helper','message':'wrong scope'})
+            self.a.worker_call(child['id'],'helper-token','collaborate',{'action':'request','location':'group','group_id':'another-group','agent_id':'remote-helper','message':'wrong scope'})
         with self.a.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM communication_outbox WHERE json_extract(document,'$.request_id')=?",(child['id'],)).fetchone()[0],0)
 
@@ -609,8 +609,8 @@ class CommunicationTests(unittest.TestCase):
                     self.assertEqual(reply['call']['result']['context']['run']['id'],runid)
                     return self.worker(command,prompt,*args,**kw)
                 self.b.worker_call(c['request_id'],c['token'],'native_session',{'provider':'custom','id':'remote-wait-session'})
-                child=self.b.worker_call(c['request_id'],c['token'],'request_assistance',{'location':'group' if remote_child else 'local','group_id':gid,'agent_id':'helper','message':'查论文'})['request']
-                for tool,arguments in [('wait_assistance',{'task_id':'init','request_ids':[child['id']],'seconds':10}),('finish',{})]:
+                child=self.b.worker_call(c['request_id'],c['token'],'collaborate',{'action':'request','location':'group' if remote_child else 'local','group_id':gid,'agent_id':'helper','message':'查论文'})['request']
+                for tool,arguments in [('collaborate',{'action':'wait','task_id':'init','request_ids':[child['id']],'seconds':10}),('finish',{})]:
                     ident=self.b.worker_call(c['request_id'],c['token'],'source_call',{'tool':tool,'arguments':arguments})['call']['id']
                     until=time.monotonic()+6
                     while time.monotonic()<until:

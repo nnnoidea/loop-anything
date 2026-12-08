@@ -30,12 +30,12 @@ def call(tool,args):
 if mode=='initial':
  implementation={'kind':'agent','command':[sys.executable,__file__,'initial',url,filename,'original'],
   'resume_command':[sys.executable,__file__,'resume',url,filename,'{{session_id}}','{{prompt}}'],'prompt':'{{context}}'}
- c=call('start_collaboration',{'message':'Analyse with paper evidence','caller':{'implementation':implementation,
+ c=call('collaborate',{'action':'start','message':'Analyse with paper evidence','caller':{'implementation':implementation,
   'native_session':{'provider':'custom','id':native},'process_id':os.getpid()}})
  state.write_text(json.dumps(dict(c,memory='private reasoning retained',calls=['initial'])))
- r=call('request_assistance',{'location':'local','agent_id':'papers','message':'Find papers',
+ r=call('collaborate',{'action':'request','location':'local','agent_id':'papers','message':'Find papers',
   'source':{'run_id':c['run_id'],'task_id':c['task_id']},'token':c['token']})
- call('wait_assistance',{'run_id':c['run_id'],'task_id':c['task_id'],'token':c['token'],'request_ids':[r['request']['id']]})
+ call('collaborate',{'action':'wait','run_id':c['run_id'],'task_id':c['task_id'],'token':c['token'],'request_ids':[r['request']['id']]})
  call('finish',{'run_id':c['run_id'],'token':c['token']})
  time.sleep(.4)
  saved=json.loads(state.read_text());assert saved['calls']==['initial'],'Resume overlapped old caller'
@@ -223,13 +223,13 @@ class StandaloneCollaborationTests(unittest.TestCase):
                     headers={'Content-Type':'application/json','X-Loop-Anything':'workspace'})
                 with urlopen(r,timeout=10) as f:result=json.load(f)
                 self.assertTrue(result.get('ok'),result);return result
-            call('communication_config',{'operation':'agent','agent_id':'papers','agent':{'name':'Papers','description':'Find research papers',
+            call('communication',{'action':'config','operation':'agent','agent_id':'papers','agent':{'name':'Papers','description':'Find research papers',
                 'implementation':{'kind':'agent','command':[sys.executable,'-c',HELPER_CLI],'prompt':'{{context}}'}}})
             caller=subprocess.Popen([sys.executable,str(script),'initial',url,str(root/'memory.json'),'original'],stdout=log,stderr=log)
             self.assertEqual(caller.wait(timeout=15),0)
             saved=json.loads((root/'memory.json').read_text())
             for _ in range(160):
-                run=call('read_run',{'run_id':saved['run_id']})['run']
+                run=call('read_run',{'run_id':saved['run_id'],'view':'full'})['run']
                 if run['status']=='completed':break
                 time.sleep(.05)
             self.assertEqual(run['status'],'completed',run.get('diagnostics'))

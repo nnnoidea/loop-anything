@@ -42,7 +42,7 @@ class MachineIdentityTests(unittest.TestCase):
         second.config('agent',agent=profile)
         tools=PlatformTools(second.store)
         with patch.object(second,'directory',side_effect=AssertionError('No team transport during registration discovery')):
-            result=tools.call('communication_workspace',{'registered_agents':True})
+            result=tools.call('communication',{'action':'workspace','registered_agents':True})
         agents=result['registered_agents']
         self.assertEqual(len(agents),3)
         self.assertEqual(sum(a['current_workspace'] for a in agents),2)
@@ -87,8 +87,8 @@ class MachineIdentityTests(unittest.TestCase):
         self.assertTrue(all(value == identities[0] for value in identities))
         self.assertRegex(identities[0]['machine_id'], r'^machine-[0-9a-f]{32}$')
         a, b = self.comm('a'), self.comm('b')
-        first = PlatformTools(a.store).call('communication_status', {})
-        second = PlatformTools(b.store).call('communication_status', {})
+        first = PlatformTools(a.store).call('communication', {'action': 'status'})
+        second = PlatformTools(b.store).call('communication', {'action': 'status'})
         self.assertEqual(first['self']['machine_id'], second['self']['machine_id'])
         self.assertNotEqual(first['self']['workspace_id'], second['self']['workspace_id'])
         self.assertNotIn('instance_id',first)
@@ -114,8 +114,8 @@ class MachineIdentityTests(unittest.TestCase):
         a = self.comm('a')
         tools = PlatformTools(a.store)
         draft = seeded_draft(tools,{'name': 'Original'})
-        draft = tools.call('set_loop', {'draft_id':draft['draft_id'], 'revision':draft['revision'], 'handbook':'Initialize the requested work.'})
-        key = tools.call('publish_loop', {'draft_id': draft['draft_id'], 'revision': draft['revision']})['key']
+        draft = tools.call('edit_loop', {'action':'set_loop', 'draft_id':draft['draft_id'], 'revision':draft['revision'], 'handbook':'Initialize the requested work.'})
+        key = tools.call('manage_loop', {'action':'publish', 'draft_id': draft['draft_id'], 'revision': draft['revision']})['key']
         started = runtime_run(tools.store, {'key': key, 'title': 'Original work', 'authorization':'Initialize only'})
         original = a.store.get(started['run_id'])
         path = self.root / 'copy.db'

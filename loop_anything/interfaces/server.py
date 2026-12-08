@@ -88,7 +88,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             parts = urlsplit(self.path).path.strip('/').split('/')
             query = {k:v[-1] for k,v in parse_qs(urlsplit(self.path).query,keep_blank_values=True).items()}
             if len(parts)==4 and parts[:2]==['api','timelines'] and parts[3]=='file':
-                exported = platform_tools.call('export_timeline', {'timeline_id': parts[2]})
+                exported = platform_tools.call('manage_timeline', {'action': 'export', 'timeline_id': parts[2]})
                 self.send(exported['document'])
                 return
             if parts == ['api','spaces']:
@@ -107,6 +107,21 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if parts == ['api', 'workbench']:
                 from loop_anything.runtime.monitoring import workbench_runs
                 self.send(workbench_runs(store))
+                return
+            if parts == ['api', 'monitoring']:
+                from loop_anything.runtime import monitoring
+                opts = {}
+                for k in ('offset', 'limit'):
+                    if k in query:
+                        try: opts[k] = int(query[k])
+                        except ValueError: raise Invalid(k + ' must be an integer')
+                for k in ('charts_only', 'include_charts', 'dashboard_only'):
+                    if k in query:
+                        if query[k] not in ('true', 'false'): raise Invalid(k + ' must be true or false')
+                        opts[k] = query[k] == 'true'
+                if 'run_group' in query:
+                    opts['run_group'] = query['run_group']
+                self.send(monitoring.overview(store, **opts), compressible=True)
                 return
             if len(parts)==4 and parts[:2]==['api','runs'] and parts[3]=='metrics':
                 from loop_anything.runtime.monitoring import charts_for_run
@@ -152,7 +167,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.wfile.write(data)
                 return
             if parts == ['api','notification-channels']:
-                self.send(platform_tools.call('read_notification_channels',{}))
+                self.send(platform_tools.call('notifications_config', {'action': 'read_channels'}))
                 return
             if parts == ['api','assignments','review','report']:
                 from loop_anything.runtime.web_assignments import read_report_html
@@ -180,9 +195,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'workspace_id':engine.communication.settings()['instance_id'], 'service': service_info(), 'space':space, 'system': platform.system(), 'database': str(Path(store.filename).resolve()),
                            'keep_awake': power_status()})
             elif parts == ['api', 'resources']:
-                self.send(platform_tools.call('list_resources', {}))
+                self.send(platform_tools.call('resources', {}))
             elif len(parts) == 3 and parts[:2] == ['api', 'resources']:
-                self.send(platform_tools.call('read_resource', {'resource_id': parts[2]}))
+                self.send(platform_tools.call('resources', {'resource_id': parts[2]}))
             elif parts == ['api', 'catalog']:
                 self.send([dict(item, timeline_guide=timeline_guide) for item in store.catalog(query.get('include_archived')=='true')])
             elif parts == ['api', 'drafts']:
@@ -304,8 +319,8 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     if not 0 < length <= MAX_BYTES:
                         raise Invalid('Timeline 文件大小须在 20 MiB 以内')
                     request_id = self.headers.get('X-Request-Id', '')
-                    result = platform_tools.call('import_timeline', {
-                        'document': json.loads(self.rfile.read(length)), 'request_id': request_id})
+                    result = platform_tools.call('manage_timeline', {
+                        'action': 'import', 'document': json.loads(self.rfile.read(length)), 'request_id': request_id})
                     self.send({'timeline_id': result['timeline']['id']})
                     return
                 if not 0 < length <= 35_000_000:
@@ -363,11 +378,44 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 store.keep_awake(body['enabled'])
                 self.send(power_status())
                 return
+            if parts == ['api', 'monitoring', 'dashboard']:
+                from loop_anything.runtime import monitoring
+                from loop_anything.interfaces.agent_tasks import object_schema
+                from loop_anything.runtime.model import contract
+                contract(body, object_schema({
+                    'offset': {'type': 'integer', 'minimum': 0},
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                    'run_group': {'enum': ['active', 'finished']},
+                    'charts_only': {'type': 'boolean'},
+                    'include_charts': {'type': 'boolean'},
+                    'dashboard_only': {'type': 'boolean'},
+                }, []), 'arguments')
+                self.send(monitoring.overview(store, **body), compressible=True)
+                return
+            if parts == ['api', 'executors', 'poll']:
+                if not isinstance(body.get('worker'), dict):
+                    raise Invalid('worker object required')
+                self.send(dict(ok=True, **engine.executors.poll(body['worker'])))
+                return
+            if parts == ['api', 'executors', 'report']:
+                if not isinstance(body.get('id'), str) or not isinstance(body.get('token'), str) or not isinstance(body.get('update'), dict):
+                    raise Invalid('id, token and update object required')
+                self.send(dict(ok=True, **engine.executors.report(body['id'], body['token'], body['update'])))
+                return
             if parts == ['api', 'tools']:
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
                 result['workspace_id'] = engine.communication.settings()['instance_id']
-                self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400,
-                          compressible=body['tool']=='read_monitor_dashboard')
+                if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
+                    from loop_anything.runtime import work as work_runtime
+                    base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), shareable_only=True)
+                    if not base:
+                        proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+                        if proto not in ('http', 'https'):
+                            origin = (self.headers.get('Origin') or '').strip().lower()
+                            proto = 'https' if origin.startswith('https://') else 'http'
+                        base = work_runtime.validate_host_header(self.headers.get('Host') or '', scheme=proto) or work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
+                    work_runtime.attach_run_urls(store, result, base)
+                self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400)
                 return
             if parts == ['api', 'packages', 'export']:
                 from loop_anything.packaging.packages import make_archive, decode_assets
@@ -426,7 +474,8 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 elif action == 'command':
                     if not body.get('operator_token'):
                         from loop_anything.runtime.store import uid
-                        result = platform_tools.call('submit_run_request', {'request_id': body.get('request_id') or uid('control'),
+                        result = platform_tools.call('control_run', {'action': 'submit_request',
+                            'request_id': body.get('request_id') or uid('control'),
                             'operation': 'command', 'run_id': run_id,
                             'arguments': {k: body[k] for k in ('action', 'hook_firing', 'notification_id') if k in body}})
                     else:
@@ -455,7 +504,8 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             self.server_name, self.server_port = self.server_address
 
     server = LocalHTTPServer((host, port), Handler)
-    engine.web_url = 'http://%s:%s' % ('127.0.0.1' if host in ('0.0.0.0', 'localhost') else host, server.server_port)
+    from loop_anything.runtime.work import format_http_host
+    engine.web_url = format_http_host(host, server.server_port)
     engine.platform_url = public_url or engine.web_url
     if initial_run is not None:
         try:

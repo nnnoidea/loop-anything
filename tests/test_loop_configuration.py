@@ -73,14 +73,14 @@ class LoopConfigurationTests(unittest.TestCase):
         key = install(self.store, raw)['key']
         write(self.store, key, {'inputs': {'dataset': '/data'}}, read(self.store, key)['revision'])
         tools = PlatformTools(self.store)
-        baseline = tools.call('read_loop_models', {'key': key})
+        baseline = tools.call('loop_config', {'action': 'read_models', 'key': key})
         self.assertIsNone(baseline['default'])
         self.assertEqual(baseline['fallback'], 'gpt-6.1-sol')
         self.assertEqual(baseline['nodes']['initialize']['models']['default'], 'gpt-6.2-sol')
         self.assertEqual(baseline['nodes']['initialize']['models']['plain'], 'gpt-6.1-sol')
         self.assertEqual(baseline['nodes']['finish']['candidates'], {'default': 'manual'})
         first = self.store.create(key, 'default')
-        saved = tools.call('set_loop_models', {'key': key, 'revision': baseline['revision'],
+        saved = tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': baseline['revision'],
                           'models': {'default': 'gpt-6.2-sol', 'nodes': {'initialize': 'gpt-6.1-terra'}}})
         self.assertEqual(saved['nodes']['initialize']['override'], 'gpt-6.1-terra')
         self.assertEqual(read(self.store, key)['config']['inputs'], {'dataset': '/data'})
@@ -98,9 +98,9 @@ class LoopConfigurationTests(unittest.TestCase):
             engine.close()
         self.assertNotIn('agent_model', second['implementations']['finish']['options']['default'])
         with self.assertRaises(Invalid):
-            tools.call('set_loop_models', {'key': key, 'revision': saved['revision'],
+            tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'],
                        'models': {'default': '--config some.invalid.value'}})
-        tools.call('set_loop_models', {'key': key, 'revision': saved['revision'], 'models': {'default': 'gpt-6.1-terra'}})
+        tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'], 'models': {'default': 'gpt-6.1-terra'}})
         third = self.store.create(key, 'inherit')
         self.assertEqual(third['implementations']['initialize']['options']['default']['agent_model'], 'gpt-6.1-terra')
 
@@ -151,9 +151,9 @@ class LoopConfigurationTests(unittest.TestCase):
         self.assertTrue(any(c['kind'] == 'cwd' and c['target'] == str(self.root) for c in report['checks']))
         tools = PlatformTools(self.store)
         names = {d['name'] for d in tools.definitions()}
-        self.assertTrue({'read_loop_config', 'set_loop_config'} <= names)
+        self.assertIn('loop_config', names)
         draft = seeded_draft(tools,{'name': 'Config template'})
-        result = tools.call('read_loop_config', {'draft_id': draft['draft_id']})
+        result = tools.call('loop_config', {'action': 'read_config', 'draft_id': draft['draft_id']})
         self.assertEqual(result['path'], TEMPLATE)
         self.assertFalse(result['exists'])
         self.assertEqual(result['config']['implementations'], {})

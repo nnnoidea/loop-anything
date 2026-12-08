@@ -32,7 +32,7 @@ print(json.dumps({'draft_id':case.draft['draft_id']}));case.tearDown()`;
   assert.equal(await page.locator('#author-node-form').count(),0);
   await page.locator('.reader-detail > summary').filter({hasText:'完整节点定义'}).click();
   assert((await page.locator('.reader-node').innerText()).includes('optional'));
-  const tested=await (await page.request.post(base+'/api/tools',{headers:{'X-Loop-Anything':'workspace'},data:{tool:'test_loop',arguments:{draft_id:info.draft_id}}})).json();assert(tested.passed);
+  const tested=await (await page.request.post(base+'/api/tools',{headers:{'X-Loop-Anything':'workspace'},data:{tool:'check_loop',arguments:{mode:'test',draft_id:info.draft_id}}})).json();assert(tested.passed);
   assert.equal((await (await page.request.get(base+'/api/runs')).json()).length,0);
   await page.screenshot({path:path.join(root,'reader.png'),fullPage:true});
   const pinned=await page.evaluate(()=>{const root=document.createElement('div');root.innerHTML=sourceField('result',{records:['a','b'],revisions:[1,2]},{type:'array'});return readSources(root).result;});
@@ -40,7 +40,7 @@ print(json.dumps({'draft_id':case.draft['draft_id']}));case.tearDown()`;
   // Public discovery is available without writer credentials.
   const catalog=await (await page.request.get(base+'/api/tools')).json();assert(catalog.service.version);assert(catalog.service.capabilities.includes('task_refs'));
   assert.equal(catalog.tools.filter(t=>t.name==='read_capabilities').length,1);
-  const result=await (await page.request.post(base+'/api/tools',{headers:{'X-Loop-Anything':'workspace'},data:{tool:'read_capabilities',arguments:{capability:'scenarios'}}})).json();assert(result.ok&&result.guide.scenarios.tools.includes('test_loop'));
+  const result=await (await page.request.post(base+'/api/tools',{headers:{'X-Loop-Anything':'workspace'},data:{tool:'read_capabilities',arguments:{capability:'scenarios'}}})).json();assert(result.ok&&result.guide.scenarios.tools.includes('check_loop'));
   assert.deepEqual(errors,[]);console.log(JSON.stringify({passed:true,screenshots:root,cases:['union schema preservation','stable refs preservation','saved scenario real Engine acceptance','no real Run side effect','public discovery']},null,2));
  }catch(e){if(browser){const p=browser.contexts()[0]?.pages()[0];console.error((await p.locator('body').innerText()).slice(-1800));await p.screenshot({path:path.join(root,'failure.png'),fullPage:true});}throw e;}
  finally{if(browser)await browser.close();server.kill('SIGINT');await new Promise(r=>server.exitCode!==null?r():server.once('exit',r));}

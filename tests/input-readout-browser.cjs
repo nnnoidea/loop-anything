@@ -13,7 +13,7 @@ withPlatform(async({page,url,api,tool})=>{
   const {token}=await tool('acquire_run',{run_id});
   const ids={};
   for(const name of ['A','B']){
-    const result=await tool('add_task',{run_id,token,key:name,node_id:'train',inputs:{
+    const result=await tool('edit_tasks',{action:'add_task',run_id,token,key:name,node_id:'train',inputs:{
       experiment:{literal:{question:'验证 '+name+'？',hypothesis:name+' 可以提升召回',private_note:'仅供执行'}}}});
     ids[name]=result.tasks[0].id;
   }

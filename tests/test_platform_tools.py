@@ -32,7 +32,7 @@ class PlatformToolTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def edit(self, name, **arguments):
-        self.draft = self.tools.call(name, dict(draft_id=self.draft['draft_id'], revision=self.draft['revision'], **arguments))
+        self.draft = self.tools.call('edit_loop', dict(action=name, draft_id=self.draft['draft_id'], revision=self.draft['revision'], **arguments))
         return self.draft
 
     def test_conversation_entry_needs_no_form_or_artificial_result(self):
@@ -40,7 +40,7 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual(draft['loop_definition']['nodes']['initialize']['inputs'],{})
         self.assertEqual(draft['loop_definition']['records'],{})
         self.edit('set_loop',handbook='Discuss the objective, then initialize settings.')
-        key=self.tools.call('publish_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        key=self.tools.call('manage_loop',{'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
         started=runtime_run(self.tools.store, {'key':key,'title':'Agreed goal','authorization':'Initialize only'})
         args={'run_id':started['run_id'],'token':started['token']}
         info=self.tools.call('read_task',dict(args,task_id=started['entry_task_id']))
@@ -56,7 +56,7 @@ class PlatformToolTests(unittest.TestCase):
                   skills=[{'name':'Method','content':'Keep this operational detail.'}])
         readout=[{'path':'progress.metrics.count','label':'Reviewed','unit':'items'}]
         self.edit('put_node',node_id='initialize',description='Prepare the agreed work.',readout=readout)
-        key=self.tools.call('publish_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        key=self.tools.call('manage_loop',{'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
         node=self.tools.call('read_loop',{'key':key})['loop']['loop_definition']['nodes']['initialize']
         self.assertEqual(node['description'],'Prepare the agreed work.')
         self.assertEqual(node['readout'],readout)
@@ -67,18 +67,18 @@ class PlatformToolTests(unittest.TestCase):
         self.edit('put_node',node_id='initialize',description='')
         draft=self.tools.call('read_loop',{'draft_id':self.draft['draft_id']})['loop']
         self.assertEqual(draft['loop_definition']['nodes']['initialize']['instructions'],task['instructions'])
-        self.assertTrue(self.tools.call('validate_loop',{'draft_id':self.draft['draft_id']})['valid'])
+        self.assertTrue(self.tools.call('check_loop',{'mode':'validate','draft_id':self.draft['draft_id']})['valid'])
 
     def test_skill_only_entry_can_submit_and_be_scheduled_again(self):
         self.edit('set_loop', handbook='Work with the supplied inputs.')
         self.edit('put_node', node_id='initialize', instructions='', skills=[{'name':'Method'}])
         draft_id = self.draft['draft_id']
-        self.assertFalse(self.tools.call('validate_loop', {'draft_id':draft_id})['valid'])
+        self.assertFalse(self.tools.call('check_loop', {'mode':'validate','draft_id':draft_id})['valid'])
         self.edit('put_node', node_id='initialize', skills=[{'name':'Method','content':'Deliver the result.'}])
-        key = self.tools.call('publish_loop', {'draft_id':draft_id,'revision':self.draft['revision']})['key']
+        key = self.tools.call('manage_loop', {'action':'publish','draft_id':draft_id,'revision':self.draft['revision']})['key']
         started = runtime_run(self.store, {'key':key,'title':'Skill only'})
         scope = {k:started[k] for k in ('run_id','token')}
-        created = self.tools.call('add_task', dict(scope, node_id='initialize', key='next', inputs={}))
+        created = self.tools.call('edit_tasks', dict(scope, action='add_task', node_id='initialize', key='next', inputs={}))
         self.assertEqual(created['tasks'][0]['node'], 'initialize')
         receipt = self.tools.call('report_task', dict(scope, task_id=started['entry_task_id'],
                                   event='completed', report_id='done', envelope={'outputs':{}}))
@@ -93,13 +93,13 @@ class PlatformToolTests(unittest.TestCase):
         bp['records']['spare']={'type':'string'}
         saved=self.store.save_draft(bp,draft['implementations'],draft['id'],draft['revision'])
         self.draft.update(revision=saved['revision'])
-        key=self.tools.call('publish_loop',{'draft_id':saved['id'],'revision':saved['revision']})['key']
+        key=self.tools.call('manage_loop',{'action':'publish','draft_id':saved['id'],'revision':saved['revision']})['key']
         original=next(c for c in self.store.catalog() if c['key']==key)
         old_run=self.store.create(key,'Original')
         self.edit('remove_node',node_id='a')
         doc=self.tools.call('read_loop',{'draft_id':saved['id']})['loop']
         self.assertIn('a.result',doc['loop_definition']['records'])
-        denied=self.tools.respond('set_loop',dict(draft_id=saved['id'],revision=doc['revision'],remove_records=['a.result','spare']))
+        denied=self.tools.respond('edit_loop',dict(action='set_loop',draft_id=saved['id'],revision=doc['revision'],remove_records=['a.result','spare']))
         self.assertFalse(denied['ok'])
         # b.result was cleaned when its generated output changed; deleting b leaves a shared type for explicit cleanup.
         self.assertNotIn('b.result',doc['loop_definition']['records'])
@@ -108,7 +108,7 @@ class PlatformToolTests(unittest.TestCase):
         doc=self.tools.call('read_loop',{'draft_id':saved['id']})['loop']
         self.assertNotIn('c.out',doc['loop_definition']['records'])
         self.edit('remove_node',node_id='b')
-        report=self.tools.call('validate_loop',{'draft_id':saved['id']})
+        report=self.tools.call('check_loop',{'mode':'validate','draft_id':saved['id']})
         self.assertEqual(report['unused_records'],['a.result','spare'])
         self.edit('set_loop',remove_records=report['unused_records'])
         self.assertEqual(self.tools.call('read_loop',{'draft_id':saved['id']})['loop']['loop_definition']['records'],{})
@@ -136,8 +136,8 @@ class PlatformToolTests(unittest.TestCase):
 
         self.edit('put_step', plan='round', step='finish', node_id='finish')
         self.edit('connect_steps', plan='round', from_step='convert', output='result', to_step='finish', input='value')
-        self.assertTrue(self.tools.call('validate_loop', {'draft_id': self.draft['draft_id']})['valid'])
-        return self.tools.call('publish_loop', {'draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['key']
+        self.assertTrue(self.tools.call('check_loop', {'mode':'validate','draft_id': self.draft['draft_id']})['valid'])
+        return self.tools.call('manage_loop', {'action':'publish','draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['key']
 
     def test_candidate_partial_updates_preserve_fields_and_return_actual_changes(self):
         from loop_anything.runtime.lifecycle import template
@@ -157,7 +157,7 @@ class PlatformToolTests(unittest.TestCase):
         cleared=self.tools.call('read_loop',selected)['value']
         self.assertNotIn('prompt',cleared);self.assertNotIn('timeout',cleared)
         self.assertEqual(cleared['lifecycle'],lifecycle)
-        stale=self.tools.respond('set_implementation',dict(selected,revision=change['revision'],command=['stale']))
+        stale=self.tools.respond('edit_loop',dict(selected,action='set_implementation',revision=change['revision'],command=['stale']))
         self.assertFalse(stale['ok']);self.assertEqual(self.tools.call('read_loop',selected)['value'],cleared)
         before=self.tools.call('read_loop',{'draft_id':self.draft['draft_id']})
         with self.assertRaises(Invalid):self.edit('set_implementation',node_id='$notifications',kind='command',command=['sender'])
@@ -167,7 +167,7 @@ class PlatformToolTests(unittest.TestCase):
         self.edit('set_implementation',node_id='initialize',implementation_id='chosen',parameter_schema=schema)
         self.edit('set_implementation',node_id='initialize',implementation_id='chosen',command=['preserve-contract'])
         self.assertEqual(self.tools.call('read_loop',selected)['value']['parameter_schema'],schema)
-        invalid=self.tools.respond('set_implementation',dict(selected,revision=self.draft['revision'],parameter_schema={'type':'string'}))
+        invalid=self.tools.respond('edit_loop',dict(selected,action='set_implementation',revision=self.draft['revision'],parameter_schema={'type':'string'}))
         self.assertFalse(invalid['ok']);self.assertEqual(invalid['error']['path'][-1],'parameter_schema')
         self.edit('set_implementation',node_id='initialize',implementation_id='chosen',clear=['parameter_schema'])
         self.assertNotIn('parameter_schema',self.tools.call('read_loop',selected)['value'])
@@ -192,7 +192,7 @@ class PlatformToolTests(unittest.TestCase):
         self.assertTrue(file['references']);self.assertTrue(change['changes'][0]['content_changed'])
         self.assertEqual(self.tools.call('read_loop',{'key':key,'asset_path':path})['value']['content'],old)
         revision=self.draft['revision']
-        failed=self.tools.respond('put_asset',{'draft_id':draft_id,'revision':revision-1,'path':path,'remove':True})
+        failed=self.tools.respond('edit_loop',{'action':'put_asset','draft_id':draft_id,'revision':revision-1,'path':path,'remove':True})
         self.assertFalse(failed['ok'])
         self.assertFalse(self.tools.respond('read_loop',{'draft_id':draft_id,'asset_path':'../outside'})['ok'])
         self.edit('put_asset',path=path,remove=True)
@@ -203,7 +203,7 @@ class PlatformToolTests(unittest.TestCase):
         self.build()
         draft_id=self.draft['draft_id'];revision=self.draft['revision']
         before=self.tools.call('read_loop',{'draft_id':draft_id})
-        error=self.tools.respond('set_implementation',{'draft_id':draft_id,'revision':revision,'node_id':'convert','timeout':-1})
+        error=self.tools.respond('edit_loop',{'action':'set_implementation','draft_id':draft_id,'revision':revision,'node_id':'convert','timeout':-1})
         self.assertFalse(error['ok'])
         self.assertEqual(error['error']['path'],['implementations','convert','options','default','timeout'])
         self.assertEqual(before,self.tools.call('read_loop',{'draft_id':draft_id}))
@@ -212,34 +212,34 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual(edited['validation']['issues'][0]['path'],['plans','round','steps','finish','inputs','value'])
         # An unfinished draft remains editable and reports the precise missing input.
         self.edit('connect_steps',plan='round',from_step='convert',output='result',to_step='finish',input='value')
-        self.assertTrue(self.tools.call('validate_loop',{'draft_id':draft_id})['valid'])
+        self.assertTrue(self.tools.call('check_loop',{'mode':'validate','draft_id':draft_id})['valid'])
 
     def test_frequent_edits_keep_identity_and_automatically_skip_installed_versions(self):
         key = self.build()
         before = self.store.catalog()
         run = self.store.create(key, 'Existing Run', {'request': 'original'})
         snapshot = self.store.get(run['id'])
-        second = self.tools.call('copy_loop', {'key': key, 'new_version': True})
-        self.tools.call('publish_loop', {'draft_id': second['draft_id'], 'revision': second['revision'], 'auto_version': True})
-        third = self.tools.call('copy_loop', {'key': key, 'new_version': True})
+        second = self.tools.call('edit_loop', {'action':'copy','key': key, 'new_version': True})
+        self.tools.call('manage_loop', {'action':'publish','draft_id': second['draft_id'], 'revision': second['revision'], 'auto_version': True})
+        third = self.tools.call('edit_loop', {'action':'copy','key': key, 'new_version': True})
         doc = self.tools.call('read_loop', {'draft_id': third['draft_id']})['loop']
         self.assertEqual('3', doc['loop_definition']['version'])
-        changed = self.tools.call('set_loop', {'draft_id': self.draft['draft_id'], 'revision': self.draft['revision'], 'description': 'new requirements'})
-        published = self.tools.call('publish_loop', {'draft_id': changed['draft_id'], 'revision': changed['revision'], 'auto_version': True})
+        changed = self.tools.call('edit_loop', {'action':'set_loop','draft_id': self.draft['draft_id'], 'revision': self.draft['revision'], 'description': 'new requirements'})
+        published = self.tools.call('manage_loop', {'action':'publish','draft_id': changed['draft_id'], 'revision': changed['revision'], 'auto_version': True})
         self.assertEqual('3', published['version'])
         self.assertEqual(snapshot, self.store.get(run['id']))
         self.assertEqual(before[0], next(c for c in self.store.catalog() if c['key'] == key))
         self.assertEqual(1, len({c['loop_definition']['id'] for c in self.store.catalog()}))
-        stale = self.tools.respond('publish_loop', {'draft_id': changed['draft_id'], 'revision': changed['revision'], 'auto_version': True})
+        stale = self.tools.respond('manage_loop', {'action':'publish','draft_id': changed['draft_id'], 'revision': changed['revision'], 'auto_version': True})
         self.assertFalse(stale['ok'])
 
     def test_saving_unchanged_available_draft_reuses_version(self):
         self.build()
         current = self.tools.call('read_loop', {'draft_id': self.draft['draft_id']})['loop']
-        args = {'draft_id': current['id'], 'revision': current['revision'], 'auto_version': True}
+        args = {'action':'publish','draft_id': current['id'], 'revision': current['revision'], 'auto_version': True}
         before = self.store.catalog()
-        first = self.tools.call('publish_loop', args)
-        second = self.tools.call('publish_loop', dict(args, revision=first['revision']))
+        first = self.tools.call('manage_loop', args)
+        second = self.tools.call('manage_loop', dict(args, revision=first['revision']))
         self.assertEqual(first['key'], second['key'])
         self.assertEqual(first['revision'], second['revision'])
         self.assertEqual(before, self.store.catalog())
@@ -254,10 +254,10 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual([], self.store.get(id)['executions'])
         entry = call('read_task', task_id=started['entry_task_id'])
         call('report_task', event='completed', report_id='complete', task_id=started['entry_task_id'], envelope={'settings': {'objective': 'Use the author Loop', 'completion_rule': {'op': 'and', 'args': [{'op': 'ge', 'args': [{'path': ['completed', 'finish']}, 1]}, {'op': 'eq', 'args': [{'path': 'active_tasks'}, 0]}]}}, 'outputs': {'result': 'hello'}})
-        batch_tasks = call('build_plan', name='round', key='first', values={}, round='第1轮')['tasks']
+        batch_tasks = call('edit_tasks', action='build_plan', name='round', key='first', values={}, round='第1轮')['tasks']
         for _ in range(100):
             self.engine.tick(id)
-            tasks = call('next_tasks')['items']
+            tasks = call('read_run', view='next')['items']
             if any(t['spec']['node'] == 'finish' and t['status'] == 'decision' for t in self.store.get(id)['tasks'].values()):
                 break
             time.sleep(.02)
@@ -312,7 +312,7 @@ class PlatformToolTests(unittest.TestCase):
         for f in list(self.engine.futures): f.result()
         notice = self.store.get(started[0]['run_id'])['notifications'][0]
         self.assertEqual('fault',notice['status']); self.assertIn('bridge offline',notice['error'])
-        agent(0,'change_settings',revision=1,change={'notification_command':commands[1]})
+        agent(0,'control_run',action='change_settings',revision=1,change={'notification_command':commands[1]})
         self.engine.close(); self.store = Store(root / 'runs.db'); self.engine = Engine(self.store)
         sender.write_text(original)
         self.engine.command(started[0]['run_id'],'retry_notification',notification_id='notice',operator_token=started[0]['token'])
@@ -324,7 +324,7 @@ class PlatformToolTests(unittest.TestCase):
             self.assertNotIn('sender',messages[0]); self.assertNotIn('token',messages[0])
             self.assertEqual('delivered',self.store.get(started[i]['run_id'])['notifications'][0]['status'])
         # Completion follows the explicitly updated destination and emits once.
-        agent(0,'change_settings',revision=2,change={'termination_signal':'User goal met'})
+        agent(0,'control_run',action='change_settings',revision=2,change={'termination_signal':'User goal met'})
         agent(0,'finish')
         for _ in range(3): self.engine.tick(started[0]['run_id'])
         for f in list(self.engine.futures): f.result()
@@ -334,7 +334,7 @@ class PlatformToolTests(unittest.TestCase):
         # An ended Run can retry delivery without reopening its business state.
         with self.store.edit(started[0]['run_id']) as run:
             run['notifications'][-1]['status'] = 'fault'
-        self.assertTrue(self.tools.call('submit_run_request', {'request_id':'retry-ended-notice','run_id':started[0]['run_id'],'operation':'command','arguments':{'action':'retry_notification','notification_id':notices[-1]['id']}})['status']=='completed')
+        self.assertTrue(self.tools.call('control_run', {'action':'submit_request','request_id':'retry-ended-notice','run_id':started[0]['run_id'],'operation':'command','arguments':{'action':'retry_notification','notification_id':notices[-1]['id']}})['status']=='completed')
         self.assertEqual('completed',self.store.get(started[0]['run_id'])['status'])
 
 
@@ -390,13 +390,13 @@ class PlatformToolTests(unittest.TestCase):
         command = [sys.executable, '/custom bridge/send.py', '--destination', 'chosen-chat']
         path = Path(self.tmp.name) / 'command.json'; path.write_text(json.dumps(command))
         for tool,args in [('start_run',{'key':'loop','title':'Example','authorization':'test'}),
-                          ('change_settings',{'run_id':'r','token':'own-token','revision':3,'change':{'guidance':'keep this'}})]:
+                          ('control_run',{'action':'change_settings','run_id':'r','token':'own-token','revision':3,'change':{'guidance':'keep this'}})]:
             argv = [str(script),tool,'--url','http://127.0.0.1:8767','--notification-command','@'+str(path),'--arguments',json.dumps(args)]
             with client_work('http://127.0.0.1:8767',[('loop','loop'),('run','r')]), patch.object(sys,'argv',argv), patch.object(client,'fetch',return_value={'ok':True,'workspace_id':'test-workspace'}) as send, patch('sys.stdout',new=io.StringIO()):
                 with self.assertRaises(SystemExit) as done: client.main()
             self.assertEqual(0,done.exception.code)
             posted = json.loads(send.call_args.kwargs['data'])['arguments']
-            if tool=='change_settings':
+            if tool=='control_run':
                 self.assertEqual('keep this',posted['change']['guidance']); posted=posted['change']
             self.assertEqual(command,posted['notification_command'])
 
@@ -415,32 +415,32 @@ class PlatformToolTests(unittest.TestCase):
             snapshot = self.tools.call('read_run',{'run_id':rid,'view':'snapshot'})
             self.assertTrue(snapshot['read_only'])
             self.assertEqual(rid,snapshot['run_id'])
-            self.tools.call('next_tasks',{'run_id':rid})
+            self.tools.call('read_run',{'run_id':rid,'view':'next'})
             plans = self.tools.call('read_run',{'run_id':rid,'view':'plans'})
             self.assertEqual(plans,{'plans':self.store.get(rid)['loop_definition']['plans']})
             task = self.tools.call('read_task',{'run_id':rid,'task_id':terminal['entry_task_id']})
-            raw = self.tools.call('read_run',{'run_id':rid})
+            raw = self.tools.call('read_run',{'run_id':rid,'view':'full'})
             self.assertNotIn(terminal['token'],json.dumps(raw))
         self.assertEqual(before,self.store.get(rid))
         extra=runtime_acquire(self.tools.store, {'run_id':rid})
         self.tools.call('finish',{'run_id':rid,'token':extra['token']})
-        self.assertFalse(self.tools.respond('change_settings',{'run_id':rid,'revision':1,'change':{'objective':'Client cannot write directly'}})['ok'])
+        self.assertFalse(self.tools.respond('control_run',{'action':'change_settings','run_id':rid,'revision':1,'change':{'objective':'Client cannot write directly'}})['ok'])
         task=write(terminal,'read_task',task_id=terminal['entry_task_id'])
         write(terminal,'report_task', event='completed', report_id='complete', task_id=terminal['entry_task_id'],envelope={'settings':{'objective':'Original objective'},'outputs':{'result':'Evidence from terminal'}})
-        batch = write(terminal,'build_plan',name='round',key='one',values={})['tasks']
+        batch = write(terminal,'edit_tasks',action='build_plan',name='round',key='one',values={})['tasks']
         write(terminal,'finish')
         with self.assertRaises(Conflict): write(terminal,'read_timeline')
         # A fresh Agent with no chat history can inspect facts and edit the same Run.
         feishu = runtime_acquire(self.tools.store, {'run_id':rid})
         self.assertNotEqual(feishu['token'],terminal['token'])
         timeline = write(feishu,'read_timeline'); self.assertFalse(timeline['read_only'])
-        record = self.tools.call('read_record',{'run_id':rid,'id':'initial.result'})
+        record = self.tools.call('read_timeline_data',{'collection':'results','run_id':rid,'id':'initial.result'})
         self.assertEqual('Evidence from terminal',record['record']['value'])
         from tests.runtime_fixture import update_work
         update_work(self.tools.store,rid,{'objective':'Revised in Feishu','constraints':'Use the saved evidence'})
         write(feishu,'read_timeline')
         convert = next(t for t in batch if t['node']=='convert')
-        write(feishu,'change_task',task_id=convert['id'],operation='update',inputs={'value':{'literal':'new input'}},reason='User changed the input')
+        write(feishu,'edit_tasks',action='change_task',task_id=convert['id'],operation='update',inputs={'value':{'literal':'new input'}},reason='User changed the input')
         write(feishu,'finish')
         weixin = self.tools.call('read_timeline',{'run_id':rid})
         self.assertEqual('Revised in Feishu',weixin['timeline']['objective'])
@@ -460,11 +460,11 @@ class PlatformToolTests(unittest.TestCase):
         run = self.store.create(key,'Inspectable',inputs={'request':'test'})
         rid = run['id']; self.engine.tick(rid)
         before = self.store.get(rid)
-        work = self.tools.call('next_tasks',{'run_id':rid})
+        work = self.tools.call('read_run',{'run_id':rid,'view':'next'})
         self.assertFalse(any(i.get('task_id')=='initialize' for i in work['items']))
         self.assertTrue(any(i.get('task_id')=='initialize' for i in work['waiting']))
         token = before['agent_sessions'][0]['token']
-        self.assertTrue(any(i.get('task_id')=='initialize' for i in self.tools.call('next_tasks',{'run_id':rid,'token':token})['items']))
+        self.assertTrue(any(i.get('task_id')=='initialize' for i in self.tools.call('read_run',{'run_id':rid,'token':token,'view':'next'})['items']))
         after=self.store.get(rid)
         for name in ('revision','tasks','settings','records','history'):self.assertEqual(before[name],after[name])
         self.assertFalse(self.tools.respond('read_timeline',{'run_id':rid,'token':'invalid'})['ok'])
@@ -476,7 +476,7 @@ class PlatformToolTests(unittest.TestCase):
     def test_skill_paths_resolve_resources_after_installing_on_another_machine(self):
         self.edit('set_loop', handbook_path='skills/loop/SKILL.md')
         self.edit('put_node', node_id='initialize', skills=[{'name': 'initializer', 'path': 'skills/node/SKILL.md'}])
-        self.assertFalse(self.tools.call('validate_loop', {'draft_id': self.draft['draft_id']})['valid'])
+        self.assertFalse(self.tools.call('check_loop', {'mode':'validate','draft_id': self.draft['draft_id']})['valid'])
         resources = {
             'skills/loop/SKILL.md': 'Read [method](references/method.md).',
             'skills/loop/references/method.md': 'Loop business method',
@@ -487,8 +487,8 @@ class PlatformToolTests(unittest.TestCase):
         for path, content in resources.items():
             self.edit('put_asset', path=path, content=content)
         self.edit('set_implementation', node_id='initialize', kind='agent')
-        self.assertTrue(self.tools.call('validate_loop', {'draft_id': self.draft['draft_id']})['valid'])
-        archive = self.tools.call('export_loop', {'draft_id': self.draft['draft_id']})
+        self.assertTrue(self.tools.call('check_loop', {'mode':'validate','draft_id': self.draft['draft_id']})['valid'])
+        archive = self.tools.call('manage_loop', {'action':'export','draft_id': self.draft['draft_id']})
         target = Store(Path(self.tmp.name) / 'receiving machine' / 'runs.db')
         key = install(target, base64.b64decode(archive['base64']))['key']
         tools = PlatformTools(target)
@@ -507,7 +507,7 @@ class PlatformToolTests(unittest.TestCase):
         self.assertEqual(str(loop_entry), tools.call('read_run', dict(arguments,view='snapshot'))['handbook']['resolved_path'])
         document, _ = load_installed(target.filename, key)
         self.assertEqual({'instructions': '', 'path': 'skills/loop/SKILL.md'}, document['loop_definition']['handbook'])
-        copied = tools.call('copy_loop', {'key': key})
+        copied = tools.call('edit_loop', {'action':'copy','key': key})
         draft = tools.call('read_loop', {'draft_id': copied['draft_id']})['loop']
         self.assertNotIn('resolved_path', draft['loop_definition']['handbook'])
         self.assertEqual('skills/node/SKILL.md', draft['loop_definition']['nodes']['initialize']['skills'][0]['path'])
@@ -515,15 +515,32 @@ class PlatformToolTests(unittest.TestCase):
     def test_stale_edits_and_bad_connections_do_not_change_the_draft(self):
         before = self.tools.call('read_loop', {'draft_id': self.draft['draft_id']})
         with self.assertRaises(Conflict):
-            self.tools.call('set_loop', {'draft_id': self.draft['draft_id'], 'revision': 0, 'name': 'overwrite'})
+            self.tools.call('edit_loop', {'action':'set_loop','draft_id': self.draft['draft_id'], 'revision': 0, 'name': 'overwrite'})
         self.assertEqual(before, self.tools.call('read_loop', {'draft_id': self.draft['draft_id']}))
-        self.assertFalse(self.tools.respond('publish_loop', {'draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['ok'])
+        self.assertFalse(self.tools.respond('manage_loop', {'action':'publish','draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['ok'])
         self.assertEqual([], self.store.catalog())
         key = self.build()
         original = self.tools.call('read_loop', {'key': key})
-        copied = self.tools.call('copy_loop', {'key': key})
-        self.tools.call('set_loop', {'draft_id': copied['draft_id'], 'revision': copied['revision'], 'name': 'Changed copy'})
+        copied = self.tools.call('edit_loop', {'action':'copy','key': key})
+        self.tools.call('edit_loop', {'action':'set_loop','draft_id': copied['draft_id'], 'revision': copied['revision'], 'name': 'Changed copy'})
         self.assertEqual(original, self.tools.call('read_loop', {'key': key}))
+
+    def test_empty_token_rejected_on_notify_and_host_validation_blocks_injection(self):
+        from loop_anything.runtime import work
+        key = self.build()
+        started = runtime_run(self.tools.store, {'key': key, 'title': 'Token guard', 'inputs': {'request': 'x'}, 'authorization': 'test'})
+        # P0-7: empty string token must never bypass run_id token auth
+        res = self.tools.respond('notify', {'run_id': started['run_id'], 'token': '', 'title': 'Injected', 'body': 'Should fail'})
+        self.assertFalse(res['ok'])
+        # P0-8 / P1-9 / P1-10: host header validation & URL preference helpers
+        self.assertEqual(work.validate_host_header('evil.example\r\nX-Injected: 1'), '')
+        self.assertEqual(work.validate_host_header('evil.example/path'), '')
+        self.assertEqual(work.validate_host_header('user@evil.example'), '')
+        self.assertEqual(work.validate_host_header('demo.example:8443', scheme='https'), 'https://demo.example:8443')
+        self.assertEqual(work.validate_host_header('[::1]:8767'), 'http://[::1]:8767')
+        self.assertEqual(work.format_http_host('::1', 8767), 'http://[::1]:8767')
+        self.assertEqual(work.preferred_http_base('http://127.0.0.1:8767', 'https://team.example.com/'), 'https://team.example.com')
+        self.assertEqual(work.preferred_http_base('http://127.0.0.1:8767', 'http://[::1]:8767', shareable_only=True), '')
 
 
 if __name__ == '__main__':

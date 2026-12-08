@@ -69,7 +69,7 @@ class RuntimeTests(unittest.TestCase):
         if owner is None:raise Conflict('Agent execution has already finished')
         info = tools.call('read_task', {'task_id': e['task_id']})
         tools.call('report_task', {'event':'completed','report_id':'complete','task_id': e['task_id'], 'envelope': envelope})
-        if not tools.call('next_tasks', {})['has_tasks']:
+        if not tools.call('read_run', {'view': 'next'})['has_tasks']:
             tools.call('finish', {})
         return self.read()
 
@@ -222,7 +222,7 @@ class RuntimeTests(unittest.TestCase):
             self.engine.tick(self.id)
         self.assertEqual(2, len(self.read()['tasks']))
         self.assertEqual(1, len(self.read()['executions']))
-        self.assertTrue(RunTools(self.store, self.id, self.read()['agent_sessions'][0]['token']).call('next_tasks', {})['has_tasks'])
+        self.assertTrue(RunTools(self.store, self.id, self.read()['agent_sessions'][0]['token']).call('read_run', {'view': 'next'})['has_tasks'])
         self.assertEqual('dependency_gap', self.read()['diagnostics'][0]['kind'])
 
     def test_new_record_revision_preserves_pinned_old_source(self):

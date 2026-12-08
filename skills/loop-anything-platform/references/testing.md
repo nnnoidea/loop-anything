@@ -1,22 +1,23 @@
 # Construction previews and workflow acceptance
 
-Discover the running service's tools with `read_capabilities` and `list`. There are four verification levels:
+Discover the running service's tools with `read_capabilities` and `list`. There are five verification levels:
 
 | Question | Entry | Actual behavior |
 | --- | --- | --- |
-| Are definitions and contracts structurally valid? | validate_loop, validate_parameters | Static validation; no commands |
-| Which tasks will a template create? | preview_plan; edit_tasks preview for an existing Run | Expand real parameters, candidates, references, dependencies, and omission reasons |
-| Does the path progress as the author expects? | test_loop | Isolated database, real Engine, authored simulated reports/assertions |
-| Are external environments and agent startup usable? | smoke_runtime and real business integration checks | smoke_runtime starts actual agent commands and may invoke a model; follow task authorization |
+| Are definitions and contracts structurally valid? | `check_loop(mode="validate"\|"validate_parameters")` | Static validation; no commands |
+| Which tasks will a template create? | `check_loop(mode="preview_plan")`; `edit_tasks` preview for an existing Run | Expand real parameters, candidates, references, dependencies, and omission reasons |
+| Does the path progress as the author expects? | `check_loop(mode="test")` | Isolated database, real Engine, authored simulated reports/assertions |
+| Are external environments and agent startup usable? | `check_loop(mode="smoke")` and real business integration checks | `smoke` starts actual agent commands and may invoke a model; follow task authorization |
+| Did a Skill or node edit improve real historical decisions without regressing earlier cases? | `check_loop(mode="eval_cases")` + `check_loop(mode="replay")` | Freezes real point-in-time historical snapshots into per-Loop regression cases and replays a single Agent decision node in an isolated throwaway store (zero external training/notifications) |
 
 Workflow acceptance does not execute training, downloads, models, or notification senders. It does not prove model compliance with a Skill, remote identity, dependencies, or artifact availability.
 
 ## Save and run scenarios
 
-Use `set_loop.scenarios` to save scenarios in the draft/package. Ordinary edits preserve them; omission retains the current list, while supplying it replaces the list. Call `test_loop` with either draft_id or installed key. Omitted scenarios use the saved list; supplied scenarios override it only for this test.
+Use `edit_loop(action="set_loop").scenarios` to save scenarios in the draft/package. Ordinary edits preserve them; omission retains the current list, while supplying it replaces the list. Call `check_loop(mode="test")` with either draft_id or installed key. Omitted scenarios use the saved list; supplied scenarios override it only for this test.
 
 ```json
-{"draft_id":"DRAFT_ID"}
+{"mode":"test","draft_id":"DRAFT_ID"}
 ```
 
 Check both tool `ok` and result `passed`. ok=true means the call completed; passed=false means acceptance found a problem. Each result includes error/failed_step, assertions, state, receipts, and intercepted_calls. The real database, drafts, and Runs remain unchanged.
@@ -104,3 +105,28 @@ Use deterministic path/op/args expressions with eq/le/ge/add/len/and/or. Array p
 Assertions must state the author's expected behavior precisely. The platform does not infer a correct answer from prose. Parameter errors, missing references, unexpected transitions, and waiting tasks remain in results; a lack of exceptions does not establish Run completion.
 
 Scenarios run the declared entry and matching routes. Supply simulated results for the selected business or flow decision task.
+
+## Offline decision replay and regression eval suites
+
+Use offline replay when iterating on a Loop's decision-node Skills, prompts, or local structure without paying to re-run external training jobs or risking live Runs. **The Agent drives the optimization loop** (curating cases, writing structured assertions, editing drafts, running replays, and analyzing diffs); the Loop detail page's `复盘与评测` tab (`Loop → Loop 库 → <Loop> → 复盘与评测`) acts as the read-only review board for diagnostic reports, eval history, field-level diffs, and saved cases.
+
+Recommended Agent closed-loop workflow:
+
+1. **Capture or review historical decision points** (`eval_cases` stay in the platform SQLite database and are never bundled into exported `.loop.zip` packages; users can also bookmark weak tasks in the Run page with「存为回归用例」and hand you `case_id`s):
+
+```json
+{"mode":"eval_cases","operation":"capture","run_id":"RUN_ID","task_id":"TASK_ID","name":"Round 3 convergence choice","notes":"Should switch method instead of repeating","tags":["regression"],"assertions":[{"message":"Must choose new method","test":{"op":"eq","args":[{"path":"candidate.outputs.decision.action"},"switch"]}}]}
+```
+
+Other `eval_cases` operations: `list` (`loop_id?`, `node_id?`, `tag?`), `read` (`case_id`), `update` (`case_id`, `name?`, `notes?`, `tags?`, `assertions?`), `delete` (`case_id`), `list_runs` (`loop_id?`), and `read_run` (`eval_run_id`).
+
+2. **Edit the draft** (`edit_loop(action="copy", new_version=true)` + `put_node` / `put_asset`), optionally check the assembled prompt at zero token cost with `dry_run:true`.
+3. **Run isolated offline replay and record why this revision was tested** (supply a concise `notes` summary describing the draft change so the web review board's history list is self-explanatory):
+
+```json
+{"mode":"replay","draft_id":"DRAFT_ID","tag":"regression","notes":"Tighten hard-constraint checks and require rollback checkpoint on regression"}
+```
+
+You can also target one `case_id`, an explicit `case_ids` list, a `node_id`, or an ad-hoc `source_run_id` + `task_id`. Replay runs only the selected local Agent decision node inside an isolated throwaway database and ephemeral loopback endpoint. Downstream tasks arranged via `edit_tasks` or `report_task.envelope.operations` are intercepted and returned under `candidate.planned_tasks` without executing them, and notifications are never delivered externally.
+
+4. **Read diffs, critique qualitatively, and iterate**: each item returns `baseline` vs `candidate`, structured `diff`, and `assertions` evaluated over `{baseline, candidate, diff, contract_valid}`. Summarize which cases improved, which regressed, and why before asking the user to publish (`manage_loop(action="publish")`) or iterating another draft revision.

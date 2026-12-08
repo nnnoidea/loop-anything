@@ -104,20 +104,20 @@ class PlatformLoopTests(unittest.TestCase):
             self.approve(old, proposal_record='forged')
         owner = acquire(self.store, self.id)
         tools = RunTools(self.store, self.id, owner['token'])
-        tools.call('command', {'action': 'pause'})
+        tools.call('control_run', {'action': 'pause'})
         tools.call('read_timeline', {})
         decision_record = self.read()['tasks'][old['task_id']]['spec']['outputs']['decision']['id']
         affected = [w['id'] for w in self.read()['tasks'].values() if w['id'] == old['task_id'] or
                     any(v.get('record') == decision_record for v in w['spec']['inputs'].values())]
         for task_id in affected:
-            tools.call('change_task', {'task_id': task_id, 'operation': 'cancel', 'reason': 'User explicitly replaces the old approval and route'})
+            tools.call('edit_tasks', {'action': 'change_task', 'task_id': task_id, 'operation': 'cancel', 'reason': 'User explicitly replaces the old approval and route'})
         update_work(self.store,self.id,{'constraints':'目的地北京，预算2200，预订必须确认'})
         with self.assertRaises(Conflict):
             self.approve(old)
         # Reread independent Timeline changes before making further decisions.
         tools.call('read_timeline',{})
         # Arrange the user-requested replacement before resuming deterministic advancement.
-        tools.call('build_plan', {'name': 'replan', 'key': 'changed-requirements', 'values': {'reason': 'User changed requirements'}})
+        tools.call('edit_tasks', {'action': 'build_plan', 'name': 'replan', 'key': 'changed-requirements', 'values': {'reason': 'User changed requirements'}})
         tools.call('finish', {})
         self.engine.command(self.id, 'resume')
         current = self.pending('approval')

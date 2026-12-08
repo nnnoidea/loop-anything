@@ -1,0 +1,185 @@
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+
+function createContext() {
+  const fields = new Map();
+  const field = id => {
+    if (!fields.has(id)) fields.set(id, {innerHTML: '', textContent: '', value: '', options: []});
+    return fields.get(id);
+  };
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const ctx = vm.createContext({
+    document: {addEventListener() {}},
+    $: field,
+    page: 'evals',
+    activeRoute: {type: 'evals'},
+    esc,
+    runDate: v => String(v),
+    routeHash: r => '#' + r.type + (r.loopId ? '?loop=' + encodeURIComponent(r.loopId) : ''),
+    toast() {},
+    dismissToast() {},
+    safely: fn => fn(),
+  });
+  vm.runInContext(fs.readFileSync('loop_anything/web/evals.js', 'utf8'), ctx);
+  return {ctx, field};
+}
+
+test('computeDecisionDiffs detects added, removed, and changed fields across outputs, state, and planned tasks', () => {
+  const {ctx} = createContext();
+  ctx.base = {
+    outputs: {report: {decision: 'continue', old_key: 1, same: true}},
+    state_updates: [{type: 'judgment', id: 'j1', value: {effect: 'continue'}}],
+    planned_tasks: [{node: 'train', ref: 'r1'}],
+  };
+  ctx.cand = {
+    outputs: {report: {decision: 'resolve', rollback_to: 'r3', same: true}},
+    state_updates: [{type: 'judgment', id: 'j1', value: {effect: 'resolve'}}],
+    planned_tasks: [{node: 'verify', ref: 'v1'}],
+  };
+  const diffs = vm.runInContext('computeDecisionDiffs(base, cand)', ctx);
+  const byPath = Object.fromEntries(diffs.map(d => [`${d.path}:${d.kind}`, d]));
+  assert.equal(byPath['outputs.report.decision:changed'].before, 'continue');
+  assert.equal(byPath['outputs.report.decision:changed'].after, 'resolve');
+  assert.equal(byPath['outputs.report.rollback_to:added'].after, 'r3');
+  assert.equal(byPath['outputs.report.old_key:removed'].before, 1);
+  assert.equal(byPath['state.judgment.j1.effect:changed'].after, 'resolve');
+  assert.equal(byPath['planned_tasks:added'].after, 'verify · v1');
+  assert.equal(byPath['planned_tasks:removed'].before, 'train · r1');
+  assert.equal(diffs.some(d => d.path === 'outputs.report.same'), false);
+});
+
+test('evalRunsListHTML renders selectable history rows with notes and empty Agent hint without run triggers', () => {
+  const {ctx} = createContext();
+  ctx.runs = [{
+    id: 'evalrun-2', loop_id: 'iter-opt', created_at: '2026-12-08',
+    notes: '收紧 <FPR> 红线并增加早停规则',
+    target: {kind: 'draft', name: '迭代寻优', version: '1.2', revision: 2},
+    summary: {total: 2, passed: 2, failed: 0, changed: 1},
+  }];
+  const html = vm.runInContext('evalRunsListHTML(runs, "evalrun-2")', ctx);
+  assert.match(html, /is-active/);
+  assert.match(html, /收紧 &lt;FPR&gt; 红线并增加早停规则/);
+  assert.match(html, /2\/2 通过/);
+  assert.match(html, /1 处变化/);
+  assert.match(html, /data-eval-select-run="evalrun-2"/);
+
+  const emptyHtml = vm.runInContext('evalRunsListHTML([], "")', ctx);
+  assert.match(emptyHtml, /eval-copy-agent-hint/);
+});
+
+test('evalResultsHTML renders field-level diff chips, assertions, and escapes HTML', () => {
+  const {ctx} = createContext();
+  ctx.res = {
+    eval_run_id: 'evalrun-1',
+    notes: '测试 <draft> 改动',
+    target: {kind: 'draft', name: '<Draft A>', version: '2', revision: 4, loop_id: 'iter-opt'},
+    summary: {total: 1, passed: 1, failed: 0, changed: 1, dry_run: false},
+    results: [{
+      case_id: 'eval-1', case_name: '<Case 1>', node_id: 'decide', passed: true, elapsed_seconds: 1.2,
+      baseline: {loop_version: '1', outputs: {report: {strategy: 'old'}}, state_updates: [], planned_tasks: []},
+      candidate: {status: 'completed', outputs: {report: {strategy: 'new'}}, state_updates: [], planned_tasks: [{node: 'train'}]},
+      diff: {changed: true},
+      assertions: [{message: 'Must pick new', passed: true}],
+    }],
+  };
+  const html = vm.runInContext('evalResultsHTML(res)', ctx);
+  assert.match(html, /&lt;Draft A&gt;/);
+  assert.match(html, /&lt;Case 1&gt;/);
+  assert.doesNotMatch(html, /<Case 1>/);
+  assert.match(html, /测试 &lt;draft&gt; 改动/);
+  assert.match(html, /字段级差异/);
+  assert.match(html, /outputs\.report\.strategy/);
+  assert.match(html, /历史线上基线/);
+  assert.match(html, /本次离线回放/);
+  assert.match(html, /Must pick new/);
+});
+
+test('evalCasesHTML stays read-only with snapshot inspection and copy-ID handoff (no web replay or delete buttons)', () => {
+  const {ctx} = createContext();
+  ctx.cases = [{
+    id: 'eval-1', loop_id: 'iter-opt', loop_name: '迭代寻优', node_label: '决策节点',
+    name: '第3轮收敛决策', notes: '避免继续降阈值', tags: ['benchmark'],
+    assertion_count: 2,
+    baseline_summary: {loop_version: '1', output_keys: ['decision'], state_update_count: 1, planned_task_count: 1},
+    last_eval: {passed: true, changed: true},
+  }];
+  const html = vm.runInContext('evalCasesHTML(cases)', ctx);
+  assert.match(html, /第3轮收敛决策/);
+  assert.match(html, /避免继续降阈值/);
+  assert.match(html, /上次通过/);
+  assert.match(html, /2 条断言/);
+  assert.match(html, /data-eval-inspect-case="eval-1"/);
+  assert.match(html, /data-eval-copy-id="eval-1"/);
+  assert.doesNotMatch(html, /data-eval-run-case/);
+  assert.doesNotMatch(html, /data-eval-delete-case/);
+});
+
+test('loopDiagnosticReviewHTML renders Loop-scoped diagnostic report or empty prompt with escaped content', () => {
+  const {ctx} = createContext();
+  ctx.items = [{
+    id: 's1', title: '<Iter> Loop', state: 'completed', count: 4, reported_at: 1000,
+    scope: {loop_id: 'iter-opt'}, report_url: '/api/assignments/review/report?k=1',
+  }];
+  const html = vm.runInContext('loopDiagnosticReviewHTML("iter-opt", items, true)', ctx);
+  assert.match(html, /&lt;Iter&gt; Loop/);
+  assert.match(html, /覆盖 4 个 Run/);
+  assert.match(html, /查看报告/);
+  assert.match(html, /data-review-loop="iter-opt"/);
+
+  const empty = vm.runInContext('loopDiagnosticReviewHTML("other-loop", items, true, "pkg-2")', ctx);
+  assert.match(empty, /还没有运行复盘报告/);
+  assert.match(empty, /data-review-loop="other-loop"/);
+  assert.match(empty, /data-review-key="pkg-2"/);
+});
+
+test('computeDecisionDiffs handles key order, null vs undefined, duplicate planned tasks, and multi-revision state', () => {
+  const {ctx} = createContext();
+  ctx.base = {
+    outputs: {a: {x: 1, y: 2}, b: {v: null}},
+    state_updates: [
+      {type: 'judgment', id: 'j1', value: {step: 1}},
+      {type: 'judgment', id: 'j1', value: {step: 2}},
+    ],
+    planned_tasks: [{node: 'train', ref: 'r1'}],
+  };
+  ctx.cand = {
+    outputs: {a: {y: 2, x: 1}, b: {}},
+    state_updates: [
+      {type: 'judgment', id: 'j1', value: {step: 1}},
+      {type: 'judgment', id: 'j1', value: {step: 3}},
+    ],
+    planned_tasks: [{node: 'train', ref: 'r1'}, {node: 'train', ref: 'r1'}],
+  };
+  const diffs = vm.runInContext('computeDecisionDiffs(base, cand)', ctx);
+  assert.equal(diffs.some(d => d.path.startsWith('outputs.a')), false);
+  const byPath = Object.fromEntries(diffs.map(d => [`${d.path}:${d.kind}`, d]));
+  assert.equal(byPath['outputs.b.v:removed'].before, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(byPath['state.judgment.j1:changed'].before)), [{step: 1}, {step: 2}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(byPath['state.judgment.j1:changed'].after)), [{step: 1}, {step: 3}]);
+  assert.equal(byPath['planned_tasks:added'].after, 'train · r1');
+  assert.equal(diffs.filter(d => d.path === 'planned_tasks').length, 1);
+});
+
+test('evalResultsHTML handles errored replay with missing candidate without bogus removals', () => {
+  const {ctx} = createContext();
+  ctx.res = {
+    eval_run_id: 'evalrun-err',
+    target: {kind: 'draft', name: 'Draft', version: '1', revision: 1, loop_id: 'iter-opt'},
+    summary: {total: 1, passed: 0, failed: 1, changed: 0, dry_run: false},
+    results: [{
+      case_id: 'eval-err', case_name: 'Broken Case', node_id: 'decide', passed: false,
+      error: 'Execution timed out',
+      baseline: {loop_version: '1', outputs: {report: {strategy: 'old'}}, state_updates: [], planned_tasks: []},
+      candidate: null,
+      diff: {changed: false},
+      assertions: [],
+    }],
+  };
+  const html = vm.runInContext('evalResultsHTML(res)', ctx);
+  assert.match(html, /Execution timed out/);
+  assert.match(html, /未完成回放/);
+  assert.doesNotMatch(html, /is-removed/);
+});

@@ -53,15 +53,15 @@ Verify a representative complete path before expanding other requested branches/
 | Goals, constraints, guidance, authorization | Timeline settings | Agreed business meaning |
 | Situational progression decisions | Built-in flow agent + explicit event routes | Natural-language rules, decision points, executor; no default progression or extra flow node; [flow agents](flow-agent.md) |
 | Known automatic work | command/external candidates | Real commands, parameters, inputs/outputs; observe for async work |
-| Conditional, exclusive, composed parameters | parameter_schema, validate_parameters | Actual candidate contracts; [contracts](contracts.md) |
-| Select tasks/results by business item | ref, after_refs, task_ref/task_refs, resolve_refs | Unique refs, members, output ports |
-| Expansion and workflow acceptance | preview_plan, test_loop, set_loop.scenarios | Sample inputs, simulated reports, observable expectations; [testing](testing.md) |
+| Conditional, exclusive, composed parameters | parameter_schema, check_loop(mode="validate_parameters") | Actual candidate contracts; [contracts](contracts.md) |
+| Select tasks/results by business item | ref, after_refs, task_ref/task_refs, read_run(view="refs") | Unique refs, members, output ports |
+| Expansion and workflow acceptance | check_loop(mode="preview_plan"\|"test"), edit_loop(action="set_loop").scenarios | Sample inputs, simulated reports, observable expectations; [testing](testing.md) |
 | Reusable work group | plan, input sources, after | Responsibilities, real data handoffs, ordering |
 | Batch a list then collect results | plan each, input collect | List path, item parameters, required outputs; reuse generated Task/record IDs |
-| Include a step or omit it | plan when, build_plan.steps.skip | Explicit choice and valid downstream inputs after omission |
+| Include a step or omit it | plan when, edit_tasks(action="build_plan").steps.skip | Explicit choice and valid downstream inputs after omission |
 | Preview/commit several task edits | edit_tasks | Ordered add_task/build_plan/change_task operations within the caller's execution scope |
 | Generate another round from results/events | node routes → plan | Event, condition, parameter sources; upstream reports, platform creates Tasks |
-| Append unplanned work | add_task / build_plan | Explicit node, parameters, inputs, dependencies |
+| Append unplanned work | edit_tasks (`action="add_task"\|"build_plan"`) | Explicit node, parameters, inputs, dependencies |
 | External progress and recovery | external reports, lifecycle, optional fallback | Finite events, mechanical conditions, permitted retries/handoffs |
 | Pause, notify, wait | Hooks, notify, timer/event | Trigger locations, questions, events |
 | End the Run | settings.completion_rule / termination_signal | Mechanical condition or an agent's actual completion judgment |
@@ -76,9 +76,9 @@ Verify relationships separately from execution states. `after` delays already-cr
 
 ## Declare events and parameter sources
 
-Choose each node’s user-facing progress and result when designing its reports. Use the optional `put_node.readout` field described in [the node reference](build-reference.md).
+Choose each node’s user-facing progress and result when designing its reports. Use the optional `edit_loop(action="put_node").readout` field described in [the node reference](build-reference.md).
 
-Use put_node.routes for event → plan → parameter origin. For example, research.completed maps outputs.requests to plan experiments; each expands experiments and collect aggregates them. Runtime submits `{requests:[PARAMETER_SET_1,PARAMETER_SET_2]}` and the platform generates Tasks, dependencies, and output IDs. An aggregation node can use when to decide whether the same rules should create another round.
+Use `edit_loop(action="put_node").routes` for event → plan → parameter origin. For example, research.completed maps outputs.requests to plan experiments; each expands experiments and collect aggregates them. Runtime submits `{requests:[PARAMETER_SET_1,PARAMETER_SET_2]}` and the platform generates Tasks, dependencies, and output IDs. An aggregation node can use when to decide whether the same rules should create another round.
 
 Route mapping can bind candidates, Task parameters, and inputs while retaining plan conditions, omission, batching, and collection. Timers or matching external-event nodes report completed and trigger routes too. Authors specify source output schemas, conditions, and destination plans; business decisions are not inferred. See [event-driven generation](build-reference.md#event-triggered-task-generation).
 
@@ -113,7 +113,7 @@ For grouped task changes, preview with edit_tasks(preview=true), inspect IDs/par
 
 ## Verify that intent becomes action
 
-Use validate_parameters and preview_plan, then save meaningful paths as scenarios and run test_loop. It uses the real Engine while intercepting commands/models. Explicit smoke_runtime or real integration tests verify external environments; simulated reports are not real business evidence.
+Use `check_loop(mode="validate_parameters")` and `check_loop(mode="preview_plan")`, then save meaningful paths as scenarios and run `check_loop(mode="test")`. It uses the real Engine while intercepting commands/models. Explicit `check_loop(mode="smoke")` or real integration tests verify external environments; simulated reports are not real business evidence.
 
 Check observable behavior along representative paths, limited to branches this Loop uses:
 
@@ -129,7 +129,7 @@ Check observable behavior along representative paths, limited to branches this L
 
 Business output fields named satisfied, terminated, or completion_rule do not end a Run themselves. Identify who writes platform settings and ensure helpers do not filter that step out. finish only releases scope, and no remaining tasks does not imply completion. Pause/notification fields likewise need actual consumers/platform actions.
 
-Validate definitions/assets with validate_loop; check task construction, parameter handoff, and submission recovery in isolation; use [runtime checks](build-reference.md#runtime-verification) when needed, then authorized real-business acceptance. A dry-run plan, static validation, minimal agent response, and real external work are distinct evidence; report what passed and remains unverified. Prove one integration path before expanding similar candidates.
+Validate definitions/assets with `check_loop(mode="validate")`; check task construction, parameter handoff, and submission recovery in isolation; use [runtime checks](build-reference.md#runtime-verification) when needed, then authorized real-business acceptance. A dry-run plan, static validation, minimal agent response, and real external work are distinct evidence; report what passed and remains unverified. Prove one integration path before expanding similar candidates.
 
 Locate faults in business methods, Loop adaptation, environment, or generic platform contracts. Record concrete cases/minimal gaps for missing platform capability; business-specific mappings remain in the implementation. Do not promote one workflow's timeouts, repair thresholds, or research objects into universal rules.
 
@@ -141,7 +141,7 @@ On initial completion or changes to nodes, branches, cycles, or task generation,
 
 The web interface supports reading and runtime operations, not lightweight editing, changing defaults, or standalone chat. An external building agent edits definitions, contracts, Skills/scripts, and rules through authoring tools, or edits source and repackages. Node sessions only handle their current Run tasks.
 
-Keep saving the same draft using returned revisions. Use `publish_loop` when the user requests an updated locally usable version or wants to start it. Use `export_loop` for sharing, not every edit. Existing Runs keep their snapshots.
+Keep saving the same draft using returned revisions. Use `manage_loop(action="publish")` when the user requests an updated locally usable version or wants to start it. Use `manage_loop(action="export")` for sharing, not every edit. Existing Runs keep their snapshots.
 
 Report the actual business path, implementation/environment dependencies, verification boundary, and genuinely missing user information. See [authoring details](build-reference.md#modify-an-existing-design) for edits/conflicts/assets and [run.md](run.md) for operations.
 

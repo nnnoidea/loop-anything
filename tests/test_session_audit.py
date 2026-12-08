@@ -128,11 +128,11 @@ class SessionAuditTests(unittest.TestCase):
         task=tools.call('read_task',{'task_id':'init'})
         tools.call('report_task', {'event':'completed','report_id':'complete','task_id':'init','envelope':{'settings':{'objective':'Inspect'},'outputs':{'result':'manual'}}})
         execution_id=self.store.get(run['id'])['executions'][0]['id']
-        value=tools.call('register_agent_session',{'execution_id':execution_id,'provider':'codex','session_id':'native-exact-123','cwd':self.case.tmp.name})
+        value=tools.call('control_run',{'action':'register_session','execution_id':execution_id,'provider':'codex','session_id':'native-exact-123','cwd':self.case.tmp.name})
         self.assertEqual('native-exact-123',value['native_session']['id'])
         with self.assertRaises(Conflict):resume(self.engine,self.rid,self.eid,self.args)
         tools.call('finish',{})
-        with self.assertRaises(Conflict):tools.call('register_agent_session',{'execution_id':execution_id,'provider':'codex','session_id':'stale-token'})
+        with self.assertRaises(Conflict):tools.call('control_run',{'action':'register_session','execution_id':execution_id,'provider':'codex','session_id':'stale-token'})
 
     def test_naturally_exiting_interactive_cli_does_not_leave_child_running(self):
         marker=Path(self.case.tmp.name)/'child-pid';beat=Path(self.case.tmp.name)/'child-beat'

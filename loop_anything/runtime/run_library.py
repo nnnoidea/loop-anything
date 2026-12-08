@@ -31,6 +31,7 @@ def initialize(db):
         'runs_author': "json_extract(document,'$.created_by'), json_extract(document,'$.last_activity_at') DESC, id",
         'runs_parent': "json_extract(document,'$.parent_call.run_id')",
         'runs_loop': "json_extract(document,'$.loop_key')",
+        'runs_timeline': "json_extract(document,'$.timeline_id')",
     }.items():
         db.execute('CREATE INDEX IF NOT EXISTS '+name+' ON runs ('+fields+')')
 

@@ -5,18 +5,6 @@ from loop_anything.interfaces.agent_tasks import RunTools, apply_task_changes, o
 from loop_anything.runtime.model import Conflict, Invalid, contract, digest
 
 
-def definitions():
-    text = {'type':'string','minLength':1}
-    actions = ['command','update_run','delete_run','edit_tasks','follow_loop_updates','refresh_observation','set_task_rounds']
-    request = object_schema({'request_id':text,'run_id':text,'operation':{'enum':actions},
-                             'arguments':{'type':'object'},'message':{'type':'string'}},
-                            ['request_id','run_id','operation','arguments'])
-    return [dict(name=name,description=description,inputSchema=schema,annotations={'readOnlyHint':read})
-            for name,description,schema,read in [
-                ('submit_run_request','Apply explicit Run controls and persist the result atomically.',request,False),
-                ('read_run_request','Read the saved result of a Run operation.',object_schema({'request_id':text}),True)]]
-
-
 def call(store, name, a):
     ident = a['request_id']
     with store.connection() as db:
@@ -46,7 +34,8 @@ def call(store, name, a):
                     result = {'applied':True}
                 elif op == 'refresh_observation':
                     from loop_anything.runtime.observations import refresh
-                    result = refresh(db,run,args.get('name'))
+                    contract(args, object_schema({'name': {'type': 'string', 'minLength': 1}}, ['name']), 'arguments')
+                    result = refresh(db, run, args['name'])
                 elif op == 'follow_loop_updates':
                     from loop_anything.runtime.run_methods import configure
                     contract(args,object_schema({'follow':{'type':'boolean'}}),'arguments')
@@ -69,8 +58,15 @@ def call(store, name, a):
                     result = {'tasks':len(rounds)}
                 elif op == 'command':
                     tools = RunTools(store,run_id)
-                    schema = next(d['inputSchema'] for d in tools.definitions() if d['name']=='command')
+                    schema = object_schema({
+                        'action': {'type': 'string', 'enum': ['pause', 'resume', 'terminate', 'release_gate', 'retry_notification']},
+                        'hook_firing': {'type': 'string', 'minLength': 1}, 'notification_id': {'type': 'string', 'minLength': 1},
+                    }, ['action'])
                     contract(args,schema,'arguments')
+                    if args['action'] == 'release_gate' and 'hook_firing' not in args:
+                        raise Invalid('release_gate requires hook_firing')
+                    if args['action'] == 'retry_notification' and 'notification_id' not in args:
+                        raise Invalid('retry_notification requires notification_id')
                     tools.runtime.command_in_run(run,**args)
                     result = {'status':run['status']}
                 else:

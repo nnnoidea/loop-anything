@@ -41,6 +41,8 @@ test('late Timeline read cannot replace a newer page',async()=>{
 test('Timeline detail links to the existing Run and exposes continuation only when supplied',async()=>{
   const {ctx,field}=context({page:'timeline',activeRoute:{type:'timeline',id:'t1'},platformCall:async()=>({timeline:{title:'Work',objective:'Goal',constraints:'Limits'},runs:[{id:'run1',title:'Result',status:'paused'}],entries:[{at:1,kind:'progress',text:'My <progress>'}],has_more:true,cursor:100})});
   await vm.runInContext("showWorkTimeline('t1')",ctx);
+  assert.match(field('timeline-mode-switch').innerHTML,/进展与结论/);
+  assert.match(field('timeline-mode-switch').innerHTML,/执行过程 \(Run\)/);
   assert.match(field('timeline-content').innerHTML,/href="#run\/run1" data-route-link/);
   assert.match(field('timeline-content').innerHTML,/My &lt;progress>/);
   assert.match(field('work-entries').innerHTML,/data-after="100"/);
@@ -89,4 +91,19 @@ test('local saved results are readable through the Timeline without a source Run
   const {ctx}=context();
   const html=vm.runInContext("savedResultsHTML({timeline:{},results:{records:[{id:'a<1',type:'score',revision:2}],complete:true}},'local')",ctx);
   assert.match(html,/已保存结果/);assert.match(html,/data-result-timeline="local"/);assert.match(html,/data-work-result="a&lt;1"/);assert.doesNotMatch(html,/#run\//);
+});
+test('work overview surfaces active progress and charts without peripheral needs or empty schedules',()=>{
+  const {ctx}=context({navLink:(r,label)=>`<a href="#${r.type}/${r.id||''}">${label}</a>`});
+  const html=vm.runInContext(`workOverviewHTML({
+    active_total:1,
+    active:[{id:'r1',title:'Eval A',status:'running',loop_name:'自动研究',created_by:'alice',latest_progress:'第 3 轮 +1.2%',last_activity_at:10}],
+    active_charts:[{run_id:'r1',run_title:'Eval A',name:'主指标',summary:'best 0.91',series:[{label:'acc',points:[[1,0.8],[2,0.91]]}]}],
+    attention:[],recent:[],goal_needs:[{id:'n1',goal_id:'g1',goal_title:'G',text:'Hidden need',requester:'bob',status:'posted'}]
+  },[])`,ctx);
+  assert.match(html,/进行中的任务/);
+  assert.match(html,/自动研究 · alice/);
+  assert.match(html,/第 3 轮 \+1\.2%/);
+  assert.match(html,/运行指标走势/);
+  assert.match(html,/best 0\.91/);
+  assert.doesNotMatch(html,/团队需求|Hidden need|尚无定时任务/);
 });

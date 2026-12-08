@@ -71,11 +71,11 @@ class ExecutionGuardTests(unittest.TestCase):
     def test_client_reads_do_not_grant_runtime_write_identity(self):
         read = self.platform.call('read_task', {'run_id': self.ident, 'task_id': 'pending'})
         before = self.store.get(self.ident)
-        with self.assertRaises(Invalid):self.platform.call('change_task', {'run_id': self.ident,
+        with self.assertRaises(Invalid):self.platform.call('edit_tasks', {'action': 'change_task', 'run_id': self.ident,
             'task_id': 'pending', 'operation': 'cancel', 'reason': 'missing execution identity'})
         self.assertEqual(self.store.get(self.ident), before)
         with self.assertRaises(Invalid):
-            self.platform.call('change_task', {'run_id': self.ident, 'task_id': 'pending', 'operation': 'cancel', 'reason': 'user adjustment'})
+            self.platform.call('edit_tasks', {'action': 'change_task', 'run_id': self.ident, 'task_id': 'pending', 'operation': 'cancel', 'reason': 'user adjustment'})
         self.assertEqual(self.store.get(self.ident), before)
         self.assertEqual([o['token'] for o in self.store.get(self.ident)['agent_sessions']],
                          [o['token'] for o in before['agent_sessions']])
@@ -85,9 +85,9 @@ class ExecutionGuardTests(unittest.TestCase):
     def test_identical_append_retry_is_not_a_new_task(self):
         read = self.platform.call('read_timeline', {'run_id': self.ident})
         caller = self.global_agent()
-        args = {'run_id': self.ident, 'token': caller.token, 'key': 'stable-append', 'node_id': 'reason', 'inputs': {}}
-        first = self.platform.call('add_task', args)
-        self.assertEqual(first, self.platform.call('add_task', args))
+        args = {'action': 'add_task', 'run_id': self.ident, 'token': caller.token, 'key': 'stable-append', 'node_id': 'reason', 'inputs': {}}
+        first = self.platform.call('edit_tasks', args)
+        self.assertEqual(first, self.platform.call('edit_tasks', args))
         self.assertEqual(1, sum(t['id'] == first['tasks'][0]['id'] for t in self.store.get(self.ident)['tasks'].values()))
 
     def test_read_bookkeeping_preserves_business_revision_and_expired_execution_cannot_write(self):
@@ -105,7 +105,7 @@ class ExecutionGuardTests(unittest.TestCase):
     def test_reads_are_pure_and_edits_need_no_prior_read(self):
         caller = self.global_agent()
         before = self.store.get(self.ident)
-        for name,args in [('read_task',{'task_id':'pending'}),('read_run',{}),('read_timeline',{}),('next_tasks',{}),('read_record',{'id':'init.result'})]:
+        for name,args in [('read_task',{'task_id':'pending'}),('read_run',{}),('read_timeline',{}),('read_run',{'view':'next'}),('read_timeline_data',{'collection':'results','id':'init.result'})]:
             view=caller.call(name,args)
             self.assertNotIn('basis',view)
             self.assertNotIn('task_version',view)
@@ -116,7 +116,7 @@ class ExecutionGuardTests(unittest.TestCase):
         caller.call('edit_tasks', {'changes': edits, 'preview': True})
         self.assertEqual(before,self.store.get(self.ident))
         caller.call('edit_tasks', {'changes': edits})
-        caller.call('add_task',{'key':'after-own-write','node_id':'reason','inputs':{}})
+        caller.call('edit_tasks',{'action':'add_task','key':'after-own-write','node_id':'reason','inputs':{}})
         self.assertEqual({'v': 1}, self.store.get(self.ident)['tasks']['pending']['spec']['parameters'])
 
     def test_remote_finish_does_not_release_the_task_before_process_completion(self):
@@ -127,12 +127,12 @@ class ExecutionGuardTests(unittest.TestCase):
             release_in_run(run, self.a.token)
         caller = self.global_agent();caller.call('read_task', {'task_id': 'a'})
         with self.assertRaises(Conflict):acquire(self.store, self.ident, 'a')
-        with self.assertRaises(Conflict):caller.call('change_task', {'task_id': 'a', 'operation': 'retry', 'reason': 'Too early'})
-        self.assertTrue(caller.call('add_task', {'key': 'unrelated', 'node_id': 'reason', 'inputs': {}})['tasks'])
+        with self.assertRaises(Conflict):caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Too early'})
+        self.assertTrue(caller.call('edit_tasks', {'action': 'add_task', 'key': 'unrelated', 'node_id': 'reason', 'inputs': {}})['tasks'])
         with self.store.edit(self.ident) as run:
             next(e for e in run['executions'] if e['task_id'] == 'a')['communication_state'] = 'completed'
         caller.call('read_task', {'task_id': 'a'})
-        caller.call('change_task', {'task_id': 'a', 'operation': 'retry', 'reason': 'Remote process exited'})
+        caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Remote process exited'})
 
     def test_interrupted_historical_process_claim_survives_restart_until_confirmed(self):
         from loop_anything.runtime.native_sessions import confirm_stopped
@@ -158,8 +158,8 @@ class ExecutionGuardTests(unittest.TestCase):
             release_in_run(run, self.a.token)
         caller = self.global_agent();caller.call('read_task', {'task_id': 'a'})
         with self.assertRaises(Conflict):acquire(self.store, self.ident, 'a')
-        with self.assertRaises(Conflict):caller.call('change_task', {'task_id': 'a', 'operation': 'retry', 'reason': 'Caller still running'})
+        with self.assertRaises(Conflict):caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Caller still running'})
         with self.store.edit(self.ident) as run:
             next(e for e in run['executions'] if e['task_id'] == 'a').pop('collaboration_caller_pid')
         caller.call('read_task', {'task_id': 'a'})
-        caller.call('change_task', {'task_id': 'a', 'operation': 'retry', 'reason': 'Caller exited'})
+        caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Caller exited'})

@@ -87,8 +87,8 @@ class PlanTests(unittest.TestCase):
         self.start()
         args = {'name': 'round', 'key': 'first', 'values': {'experiments': ['a', 'b', 'c']},
                 'steps': {'prepare': {'skip': True}, 'train': {'inputs': {'data': {'record': 'cached', 'revision': 1}}}}}
-        self.tools.call('build_plan', args)
-        self.tools.call('build_plan', args)  # Idempotent; no duplicate batch.
+        self.tools.call('edit_tasks', dict(action='build_plan', **args))
+        self.tools.call('edit_tasks', dict(action='build_plan', **args))  # Idempotent; no duplicate batch.
         self.assertEqual(5, len(self.store.get(self.run_id)['tasks']))
         self.commit()
         before = self.store.get(self.run_id)
@@ -107,25 +107,25 @@ class PlanTests(unittest.TestCase):
         self.start()
         args = {'name': 'round', 'key': 'conditional', 'values': {'experiments': ['a', 'b'], 'enabled': False}}
         before = self.store.get(self.run_id)
-        self.assertFalse(self.tools.respond('build_plan', args)['ok'])
+        self.assertFalse(self.tools.respond('edit_tasks', dict(action='build_plan', **args))['ok'])
         self.assertEqual(self.store.get(self.run_id)['tasks'], before['tasks'])
         args['steps'] = {'train': {'inputs': {'data': {'record': 'cached'}}}}
         preview = edit_tasks(self.store, self.run_id, [{'tool': 'build_plan', 'arguments': args}], token=self.e['token'],  preview=True)
         self.assertEqual(preview['omitted'][0]['reason'], 'condition_false')
         self.assertEqual(self.store.get(self.run_id), before)
-        result = self.tools.call('build_plan', args)
+        result = self.tools.call('edit_tasks', dict(action='build_plan', **args))
         self.assertEqual(result['omitted'][0]['step'], 'prepare')
         self.assertEqual(sorted(x['node'] for x in result['tasks']), ['judge', 'train', 'train'])
-        self.tools.call('build_plan', args)
+        self.tools.call('edit_tasks', dict(action='build_plan', **args))
         run = self.store.get(self.run_id)
         self.assertEqual(sum(h['kind'] == 'plan_built' for h in run['history']), 1)
         self.assertFalse(any(t['status'] == 'skipped' for t in run['tasks'].values()))
         for value in [None, 'false', 0, [], {}]:
             bad = dict(args, key='invalid', values={'experiments': ['a'], 'enabled': value})
-            self.assertFalse(self.tools.respond('build_plan', bad)['ok'])
-        self.assertFalse(self.tools.respond('build_plan', dict(args, key='missing', values={'experiments': ['a']}))['ok'])
+            self.assertFalse(self.tools.respond('edit_tasks', dict(action='build_plan', **bad))['ok'])
+        self.assertFalse(self.tools.respond('edit_tasks', dict(args, action='build_plan', key='missing', values={'experiments': ['a']}))['ok'])
         self.assertEqual(self.store.get(self.run_id)['tasks'], run['tasks'])
-        allowed = self.tools.call('build_plan', dict(args, key='included', values={'experiments': ['a'], 'enabled': True}))
+        allowed = self.tools.call('edit_tasks', dict(args, action='build_plan', key='included', values={'experiments': ['a'], 'enabled': True}))
         self.assertEqual(allowed['omitted'], [])
         self.assertIn('prepare', [t['node'] for t in allowed['tasks']])
 
@@ -138,13 +138,13 @@ class PlanTests(unittest.TestCase):
         preview = edit_tasks(self.store, self.run_id, [{'tool': 'build_plan', 'arguments': dict(args, parent_id='')}],  preview=True)
         self.assertEqual([], preview['changes'])
         self.assertEqual(self.store.get(self.run_id), before)
-        result = self.tools.call('build_plan', args)
+        result = self.tools.call('edit_tasks', dict(action='build_plan', **args))
         self.assertEqual(result['tasks'], [])
         self.assertEqual(len(result['omitted']), 3)
         self.assertEqual(list(self.store.get(self.run_id)['tasks']), ['init'])
-        self.tools.call('build_plan', args)
+        self.tools.call('edit_tasks', dict(action='build_plan', **args))
         changed = dict(args, values={'experiments': ['a'], 'enabled': True})
-        self.assertFalse(self.tools.respond('build_plan', changed)['ok'])
+        self.assertFalse(self.tools.respond('edit_tasks', dict(action='build_plan', **changed))['ok'])
         self.assertEqual(list(self.store.get(self.run_id)['tasks']), ['init'])
         self.assertEqual(sum(h['kind'] == 'plan_built' for h in self.store.get(self.run_id)['history']), 1)
 
@@ -152,7 +152,7 @@ class PlanTests(unittest.TestCase):
         self.bp['plans']['round']['steps']['train']['parameters']={'bad':{'$':['values','experiments',5]}}
         self.start()
         before=self.store.get(self.run_id)
-        result=self.tools.respond('build_plan',{'name':'round','key':'invalid','values':{'experiments':['x']}})
+        result=self.tools.respond('edit_tasks',{'action':'build_plan','name':'round','key':'invalid','values':{'experiments':['x']}})
         self.assertFalse(result['ok']);self.assertEqual(result['error']['code'],'invalid_request')
         self.assertIn('experiments',result['error']['message'])
         self.assertEqual(self.store.get(self.run_id),before)
@@ -162,7 +162,7 @@ class PlanTests(unittest.TestCase):
 
     def test_defaults_construct_all_steps_and_execute_prepare(self):
         self.start()
-        self.tools.call('build_plan', {'name': 'round', 'key': 'default', 'values': {'experiments': ['a', 'b']}})
+        self.tools.call('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'default', 'values': {'experiments': ['a', 'b']}})
         self.commit()
         run, judges = self.until_judge()
         self.assertEqual(['fresh:a', 'fresh:b'], judges[0]['inputs']['results'])
@@ -170,7 +170,7 @@ class PlanTests(unittest.TestCase):
 
     def test_omitted_input_source_requires_explicit_reuse(self):
         self.start()
-        response = self.tools.respond('build_plan', {'name': 'round', 'key': 'missing', 'values': {'experiments': ['a']}, 'steps': {'prepare': {'skip': True}}})
+        response = self.tools.respond('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'missing', 'values': {'experiments': ['a']}, 'steps': {'prepare': {'skip': True}}})
         self.assertFalse(response['ok'])
         self.assertIn('bind an existing record', response['error']['message'])
         self.assertEqual(['init'], list(self.store.get(self.run_id)['tasks']))
@@ -181,7 +181,7 @@ class PlanTests(unittest.TestCase):
                 args = {'name': 'round', 'key': 'bad', 'values': {'experiments': ['a']},
                         'steps': {'prepare': {'skip': True}, 'train': {'inputs': {'data': source}}}}
                 self.start()
-                response = self.tools.respond('build_plan', args)
+                response = self.tools.respond('edit_tasks', dict(action='build_plan', **args))
                 if 'literal' in source:
                     self.assertFalse(response['ok'])
                 else:
@@ -224,7 +224,7 @@ class PlanTests(unittest.TestCase):
     def test_aggregate_waits_for_last_committed_result(self):
         self.implementations['train'] = {'options': {'default': {'kind': 'agent'}}, 'default': 'default'}
         self.start()
-        self.tools.call('build_plan', {'name': 'round', 'key': 'join', 'values': {'experiments': ['a', 'b']},
+        self.tools.call('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'join', 'values': {'experiments': ['a', 'b']},
             'steps': {'prepare': {'skip': True}, 'train': {'inputs': {'data': {'record': 'cached'}}}}})
         self.commit()
         self.engine.tick(self.run_id)
@@ -241,16 +241,16 @@ class PlanTests(unittest.TestCase):
     def test_changed_batch_key_is_rejected_without_partial_writes(self):
         self.start()
         args = {'name': 'round', 'key': 'replace', 'values': {'experiments': ['a', 'b']}}
-        self.tools.call('build_plan', args)
+        self.tools.call('edit_tasks', dict(action='build_plan', **args))
         before = self.store.get(self.run_id)
         args['values'] = {'experiments': ['c']}
-        self.assertFalse(self.tools.respond('build_plan', args)['ok'])
+        self.assertFalse(self.tools.respond('edit_tasks', dict(action='build_plan', **args))['ok'])
         self.assertEqual(before, self.store.get(self.run_id))
 
     def test_plan_tools_are_not_restricted_to_wakeup_node_plan_list(self):
         self.bp['nodes']['init']['plan_nodes'] = []
         self.start()
-        self.tools.call('build_plan', {'name': 'round', 'key': 'allowed', 'values': {'experiments': ['a']}})
+        self.tools.call('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'allowed', 'values': {'experiments': ['a']}})
         self.assertEqual(4, len(self.store.get(self.run_id)['tasks']))
 
     def test_public_writer_rolls_back_budget_failure(self):
@@ -323,7 +323,7 @@ class PlanTests(unittest.TestCase):
     def test_requirement_change_preserves_records_and_scheduled_work(self):
         self.bp['seed']['policy'] = 'current'
         self.start()
-        self.tools.call('build_plan', {'name': 'round', 'key': 'reuse', 'values': {'experiments': ['a']},
+        self.tools.call('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'reuse', 'values': {'experiments': ['a']},
             'steps': {'prepare': {'skip': True}, 'train': {'inputs': {'data': {'record': 'cached'}}}}})
         self.commit()
         update_work(self.store,self.run_id,{'constraints':'New intent'})

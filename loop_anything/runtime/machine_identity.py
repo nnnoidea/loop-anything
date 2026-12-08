@@ -16,8 +16,8 @@ def workspace_id():
 
 
 class MachineIdentity:
-    def __init__(self):
-        root = Path(os.environ.get('LOOP_ANYTHING_IDENTITY_DIR') or data_directory()).expanduser()
+    def __init__(self, root=None):
+        root = Path(root if root is not None else (os.environ.get('LOOP_ANYTHING_IDENTITY_DIR') or data_directory())).expanduser()
         if not root.is_absolute():raise Invalid('LOOP_ANYTHING_IDENTITY_DIR must be an absolute local directory')
         root.mkdir(parents=True, exist_ok=True)
         self.filename = root / 'identity.sqlite3'

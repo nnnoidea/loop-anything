@@ -11,7 +11,11 @@ import uuid
 from loop_anything.runtime.host_runtime import run_command, CommandNotStopped
 from loop_anything.runtime.process_session import ProcessSession
 from loop_anything.runtime.team_transport import core
-from loop_anything.runtime.tool_client import request, module
+from loop_anything.runtime.tool_client import module
+
+
+def http_post(url, path, payload):
+    return module('call').fetch(url.rstrip('/') + path, json.dumps(payload).encode())
 
 
 class Receiver:
@@ -56,7 +60,7 @@ class Receiver:
             core.Nas({'path':str(folder)}).put('reports/'+ident+'.json',payload)
             job['delivered']=content
             return (folder/'acks'/(ident+'.json')).exists()
-        answer=request(self.url,'executor_report',{'id':ident,**payload})
+        answer=http_post(self.url,'/api/executors/report',{'id':ident,**payload})
         if not answer.get('ok'):raise ValueError(str(answer))
         job['delivered']=content;job['accepted']=answer.get('terminal',False)
         return job['accepted']
@@ -86,7 +90,7 @@ class Receiver:
             packets=[core.read_message(p) for p in sorted((folder/'inbox').glob('*.json'))]
             controls={p.stem:core.read_message(p) for p in (folder/'controls').glob('*.json')}
         else:
-            response=request(self.url,'executor_poll',{'worker':self.metadata()})
+            response=http_post(self.url,'/api/executors/poll',{'worker':self.metadata()})
             if not response.get('ok'):raise ValueError(str(response))
             packets=response['jobs'];controls=response['controls']
         for packet in packets:

@@ -92,7 +92,7 @@ class LifecycleTests(unittest.TestCase):
         tools.call('report_task',dict(progress,report_id='progress-2'))
         run=self.base.read()
         self.assertEqual(len([h for h in run['history'] if h['kind']=='transition' and h['detail']['event']=='progress']),2)
-        tools.call('change_settings',{'revision':run['settings']['revision'],'change':{'hooks':[
+        tools.call('control_run',{'action':'change_settings','revision':run['settings']['revision'],'change':{'hooks':[
             {'id':'notify','action':'notify','phase':'after','target':{'tasks':'init'},'route':'workspace','frequency':'always'}]}})
         info=tools.call('read_task',{'task_id':'init'})
         completed=dict(progress,event='completed',report_id='final',envelope={'outputs':{'a':'A','b':'B'},'settings':{'objective':'One commit'}})
@@ -143,7 +143,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(e['lifecycle_state'], 'waiting')
         self.assertEqual(run['tasks']['job']['status'], 'waiting')
         self.assertIn('Network unavailable', e['observation_error'])
-        self.assertEqual(RunTools(self.store,self.base.id).call('next_tasks',{})['state'], 'unexpected')
+        self.assertEqual(RunTools(self.store,self.base.id).call('read_run',{'view':'next'})['state'], 'unexpected')
         old_token = e['token']
         with self.store.edit(self.base.id) as run:
             change_task_in_run(run, {'task_id': 'job', 'operation': 'retry', 'reason': 'Connection restored'})
@@ -189,7 +189,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.call(dict(captured,token='wrong'), 'progress', 'wrong')
         with self.assertRaises(Conflict):
-            RunTools(self.store,self.base.id,captured['token']).call('change_settings',{'revision':1,'change':{'objective':'forbidden'}})
+            RunTools(self.store,self.base.id,captured['token']).call('control_run',{'action':'change_settings','revision':1,'change':{'objective':'forbidden'}})
 
     def test_monitor_handoff_stops_polling_and_resumes_prior_state(self):
         import threading
@@ -372,7 +372,7 @@ assert client.report(context,'progress',report_id='late')['stale']
         self.assertEqual(attempts[-1]['lifecycle_state'],'agent')
         fallback=next(e for e in run['executions'] if e['node']=='recover');tools=RunTools(self.store,self.base.id,fallback['token'])
         tools.call('read_task',{'task_id':'work'})
-        tools.call('change_task',{'task_id':'work','operation':'retry','parameters':{'fixed':True},'reason':'Repair original task'})
+        tools.call('edit_tasks',{'action':'change_task','task_id':'work','operation':'retry','parameters':{'fixed':True},'reason':'Repair original task'})
         info=tools.call('read_task',{'task_id':fallback['task_id']})
         tools.call('report_task', {'event':'completed','report_id':'complete','task_id':fallback['task_id'],'envelope':{'outputs':{}}});tools.call('finish',{})
         run=self.advance(lambda r:r['tasks']['work']['status']=='completed')

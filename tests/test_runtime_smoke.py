@@ -38,7 +38,7 @@ class RuntimeSmokeTests(unittest.TestCase):
         result = install(self.store, make_archive(doc, {'probe.py': (script, False)}))
         loaded, root = load_installed(self.store.filename, result['key'])
         before = copy.deepcopy(loaded)
-        report = PlatformTools(self.store).call('smoke_runtime', {'key': result['key'], 'timeout': 3})
+        report = PlatformTools(self.store).call('check_loop', {'mode': 'smoke', 'key': result['key'], 'timeout': 3})
         rows = {r['node']: r for r in report['checks']}
         self.assertEqual(rows['initialize']['status'], 'pass')
         self.assertEqual(Path(rows['initialize']['cwd']), root)

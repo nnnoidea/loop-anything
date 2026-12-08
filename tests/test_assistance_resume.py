@@ -25,7 +25,7 @@ state_path,mode,native,prompt=sys.argv[1:]
 c=json.loads(prompt.split('Run context:'+chr(10),1)[-1]);remote=c.get('kind')=='node_execution'
 if c.get('node_id')=='$flow_agent':assert c.get('flow_trigger',{}).get('event')=='completed','Flow trigger missing on this executor'
 def call(name,args):
- if not remote and name not in ('request_assistance','read_assistance'):args=dict(args,run_id=c['run_id'],token=c['token'])
+ if not remote and not (name=='collaborate' and args.get('action') in ('request','read')):args=dict(args,run_id=c['run_id'],token=c['token'])
  r=Request(c['platform_url']+'/api/tools',data=json.dumps({'tool':name,'arguments':args}).encode(),headers={'Content-Type':'application/json','X-Loop-Anything':'workspace'})
  with urlopen(r,timeout=30) as f:v=json.load(f)
  assert v.get('ok'),v
@@ -35,11 +35,11 @@ if mode=='new':
  assert not p.exists(),'Starting a new session again loses the conversation'
  state={'session':native,'memory':'reasoning-before-assistance','calls':['new'],'tokens':[c['token']]}
  p.write_text(json.dumps(state))
- call('register_agent_session',{'execution_id':c['execution_id'],'provider':'custom','session_id':native})
- args={'location':'local','agent_id':'helper','message':'find paper'}
+ call('control_run',{'action':'register_session','execution_id':c['execution_id'],'provider':'custom','session_id':native})
+ args={'action':'request','location':'local','agent_id':'helper','message':'find paper'}
  if not remote:args.update(source={'run_id':c['run_id'],'task_id':c['task_id']},token=c['token'])
- created=call('request_assistance',args);helper=created['request']
- call('wait_assistance',{'task_id':c['task_id'],'request_ids':[helper['id']],'seconds':30})
+ created=call('collaborate',args);helper=created['request']
+ call('collaborate',{'action':'wait','task_id':c['task_id'],'request_ids':[helper['id']],'seconds':30})
 else:
  state=json.loads(p.read_text());assert native==state['session'],'Wrong session ID'
  assert c['token']!=state['tokens'][-1],'Old credential reused'
@@ -49,8 +49,8 @@ else:
  assert c['assistance_results'][0]['result']['paper']=='paper-found',c
  assert not {'logs','last_sent','history','context'} & c['assistance_results'][0].keys(),c
  assert 'HELPER_LOG' not in json.dumps(c['assistance_results']),c
- lookup={'request_id':c['assistance_results'][0]['id']}
- assert call('read_assistance',lookup)['request']['result']['paper']=='paper-found'
+ lookup={'action':'read','request_id':c['assistance_results'][0]['id']}
+ assert call('collaborate',lookup)['request']['result']['paper']=='paper-found'
  info=call('read_task',{'task_id':c['task_id']})
  envelope={'outputs':{'decision':{'memory':state['memory'],'paper':c['assistance_results'][0]['result']['paper']}}} if c.get('flow_trigger') else {'settings':{'objective':'continuous reasoning'},'outputs':{'a':state['memory'],'b':c['assistance_results'][0]['result']['paper']}}
  call('report_task',{'task_id':c['task_id'],'event':'completed','report_id':'after-assistance','envelope':envelope})
@@ -106,13 +106,13 @@ class AssistanceResumeTests(unittest.TestCase):
                     'resume_command':[sys.executable,str(script),str(root/'session.json'),'fail' if fail else 'resume','{{session_id}}','{{prompt}}'],
                     'terminal':True,'agent_cli':'custom','prompt':'{{context}}'}
                 executor=1 if remote else 0
-                tool(executor,'communication_config',{'operation':'agent','agent_id':'helper','agent':{'name':'helper','description':'Provide research assistance','local':True,'implementation':{'kind':'agent','command':[sys.executable,'-c',HELPER_CLI],'prompt':'{{context}}'}}})
+                tool(executor,'communication',{'action':'config','operation':'agent','agent_id':'helper','agent':{'name':'helper','description':'Provide research assistance','local':True,'implementation':{'kind':'agent','command':[sys.executable,'-c',HELPER_CLI],'prompt':'{{context}}'}}})
                 source=Store(root/'0.db');case=fixture.RuntimeTests();case.setUp()
                 try:
                     if remote:
-                        config=tool(0,'communication_config',{'operation':'team','link':str(root/'nas'),'create':True})['configuration'];gid=next(iter(config['groups']))
-                        tool(1,'communication_config',{'operation':'team','link':str(root/'nas')})
-                        tool(1,'communication_config',{'operation':'agent','task_confirmed':True,'agent_id':'research','agent':{'name':'research','description':'Research experimental results','groups':[gid],'implementation':implementation}})
+                        config=tool(0,'communication',{'action':'config','operation':'team','link':str(root/'nas'),'create':True})['configuration'];gid=next(iter(config['groups']))
+                        tool(1,'communication',{'action':'config','operation':'team','link':str(root/'nas')})
+                        tool(1,'communication',{'action':'config','operation':'agent','task_confirmed':True,'agent_id':'research','agent':{'name':'research','description':'Research experimental results','groups':[gid],'implementation':implementation}})
                         case.implementations['init']={'options': {'default': {'kind':'agent','dispatch':{'location':'group','agent_id':'research'}}}, 'default': 'default'}
                     else:case.implementations['init']={'options': {'default': implementation}, 'default': 'default'}
                     if builtin:
@@ -122,7 +122,7 @@ class AssistanceResumeTests(unittest.TestCase):
                         initial={'settings':{'objective':'Use help in a flow decision'},'outputs':{'a':'initial','b':'initial'}}
                         case.implementations['init']={'options': {'default': {'kind':'command','command':[sys.executable,'-c','print('+repr(json.dumps({'event':'completed','envelope':initial}))+')']}}, 'default': 'default'}
                     key=source.publish(case.bp,case.implementations)['key']
-                    if remote:tool(0,'communication_config',{'operation':'bind_loop','loop_key':key,'group_id':gid})
+                    if remote:tool(0,'communication',{'action':'config','operation':'bind_loop','loop_key':key,'group_id':gid})
                     rid=source.create(key,'wait and resume')['id']
                     paused_admission=False
                     deadline=time.monotonic()+40
@@ -130,13 +130,13 @@ class AssistanceResumeTests(unittest.TestCase):
                         run=source.get(rid);task=next((t for t in run['tasks'].values() if t.get('origin',{}).get('flow_agent')),None) if builtin else run['tasks']['init']
                         if task is None:time.sleep(.1);continue
                         if remote and not fail and task.get('assistance_wait') and not paused_admission:
-                            tool(1,'communication_config',{'operation':'agent','agent_id':'research','agent':{'enabled':False}})
-                            tool(1,'communication_config',{'operation':'leave','group_id':gid})
-                            tool(0,'communication_config',{'operation':'bind_loop','run_id':rid})
+                            tool(1,'communication',{'action':'config','operation':'agent','agent_id':'research','agent':{'enabled':False}})
+                            tool(1,'communication',{'action':'config','operation':'leave','group_id':gid})
+                            tool(0,'communication',{'action':'config','operation':'bind_loop','run_id':rid})
                             paused_admission=True
                         if task['status'] in ('completed','fault') and not run['agent_sessions']:
                             if not remote:break
-                            request=tool(0,'read_assistance',{'request_id':run['executions'][-1]['communication_id']})['request']
+                            request=tool(0,'collaborate',{'action':'read','request_id':run['executions'][-1]['communication_id']})['request']
                             if request['state'] in ('completed','failed'):break
                         time.sleep(.1)
                     diagnostic = run['history']
@@ -160,7 +160,7 @@ class AssistanceResumeTests(unittest.TestCase):
                     if remote:
                         if not fail:self.assertTrue(paused_admission)
                         self.assertEqual(tool(1,'list_runs',{})['runs'],[])
-                        requests=tool(0,'communication_workspace',{})['requests']
+                        requests=tool(0,'communication',{'action':'workspace'})['requests']
                         nodes=[r for r in requests if r['kind']=='node_execution']
                         self.assertEqual(len({(r['executor'],r['agent_id']) for r in nodes}),1)
                         self.assertEqual(nodes[0]['session']['mode'],'resume')

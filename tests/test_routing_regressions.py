@@ -27,19 +27,19 @@ class RoutingRegressionTests(unittest.TestCase):
         self.spaces.configure({'local_url':'http://127.0.0.1:1111','team_url':'http://127.0.0.1:2222','default_space':'local'})
     def test_resource_keeps_actual_verified_work_and_rejects_same_url_other_workspace(self):
         empty=self.ledger.choose('check',{})
-        original=self.ledger.choose('list_monitor_scripts',{})
+        original=self.ledger.choose('read_monitor',{'view':'scripts'})
         self.ledger.verify(original['id'],'workspace-a')
-        self.ledger.finish(original['id'],'list_monitor_scripts',{}, {'ok':True,'scripts':[{'id':'script'}]})
-        chosen=self.ledger.choose('register_monitor',{'script_id':'script','revision':1})
+        self.ledger.finish(original['id'],'read_monitor',{'view':'scripts'}, {'ok':True,'scripts':[{'id':'script'}]})
+        chosen=self.ledger.choose('manage_monitor',{'action':'register','script_id':'script','revision':1})
         self.assertEqual(chosen['id'],original['id'])
         self.assertIsNone(self.ledger.get(empty['id'])['workspace'])
         replacement=self.ledger.choose('check',{})
         self.ledger.verify(replacement['id'],'workspace-b')
-        with self.assertRaises(ValueError):self.ledger.choose('register_monitor',{'script_id':'script','revision':1},work=replacement['id'])
+        with self.assertRaises(ValueError):self.ledger.choose('manage_monitor',{'action':'register','script_id':'script','revision':1},work=replacement['id'])
         with self.assertRaises(ValueError):self.ledger.verify(chosen['id'],'workspace-b')
         # Another work on the same confirmed origin is valid, not an alias to another workspace.
         same=self.ledger.choose('check',{});self.ledger.verify(same['id'],'workspace-a')
-        self.assertEqual(self.ledger.choose('register_monitor',{'script_id':'script','revision':1},work=same['id'])['id'],same['id'])
+        self.assertEqual(self.ledger.choose('manage_monitor',{'action':'register','script_id':'script','revision':1},work=same['id'])['id'],same['id'])
     def test_business_id_reuses_first_transport_receipt_and_origin(self):
         stores={url:Store(self.root/(name+'.db')) for url,name in [('http://127.0.0.1:1111','a'),('http://127.0.0.1:2222','b')]}
         client=module('call')
@@ -48,12 +48,12 @@ class RoutingRegressionTests(unittest.TestCase):
             if data is None:return {'workspace_id':'workspace-'+('a' if base.endswith('1111') else 'b')}
             packet=json.loads(data);return PlatformTools(stores[base]).respond(packet['tool'],packet['arguments'])
         def invoke(args,flags=(),ok=True):
-            argv=['call','start_monitor','--arguments',json.dumps(args),*flags]
+            argv=['call','manage_monitor','--arguments',json.dumps(args),*flags]
             with patch.object(sys,'argv',argv),patch.object(client,'fetch',side_effect=fetch),patch('sys.stdout',new_callable=io.StringIO) as out,patch('sys.stderr',new_callable=io.StringIO):
                 with self.assertRaises(SystemExit) as done:client.main()
             self.assertEqual(done.exception.code==0,ok,out.getvalue())
             return json.loads(out.getvalue()) if out.getvalue() else None
-        args={'request_id':'business-once','script':{'command':[sys.executable,'-c','print("{}")']},'interval':3600}
+        args={'action':'start','request_id':'business-once','script':{'command':[sys.executable,'-c','print("{}")']},'interval':3600}
         first=invoke(args)
         self.spaces.configure({'default_space':'team'})
         again=invoke(args)
@@ -61,14 +61,14 @@ class RoutingRegressionTests(unittest.TestCase):
         self.assertEqual(again['platform_url'],first['platform_url'])
         invoke(args,['--space','team'],ok=False)
         invoke(dict(args,interval=7200),ok=False)
-        self.assertEqual(len(PlatformTools(stores['http://127.0.0.1:1111']).respond('list_monitors',{})['monitors']),1)
-        self.assertEqual(PlatformTools(stores['http://127.0.0.1:2222']).respond('list_monitors',{})['monitors'],[])
+        self.assertEqual(len(PlatformTools(stores['http://127.0.0.1:1111']).respond('read_monitor',{'view':'list'})['monitors']),1)
+        self.assertEqual(PlatformTools(stores['http://127.0.0.1:2222']).respond('read_monitor',{'view':'list'})['monitors'],[])
     def test_business_origin_is_reserved_before_a_response_and_with_concurrent_transports(self):
         from concurrent.futures import ThreadPoolExecutor
-        args={'request_id':'pending-business','script':{},'interval':1}
+        args={'action':'start','request_id':'pending-business','script':{},'interval':1}
         def choose(transport):
             ledger=self.routing.Ledger()
-            try:return ledger.choose('start_monitor',args,request_id=transport,save_request=True)
+            try:return ledger.choose('manage_monitor',args,request_id=transport,save_request=True)
             finally:ledger.close()
         with ThreadPoolExecutor(max_workers=2) as pool:works=list(pool.map(choose,['same-transport','same-transport']))
         self.assertEqual(works[0]['id'],works[1]['id'])
@@ -86,9 +86,9 @@ class RoutingRegressionTests(unittest.TestCase):
         boxes=[ToolMailbox(store,self.root/('mailbox-'+name),engine) for store,engine,name in zip(stores,engines,('a','b'))]
         urls=[box.root.as_uri().replace('file:','nas:') for box in boxes]
         self.spaces.configure({'team_url':urls[0],'default_space':'team'})
-        args={'request_id':'pending-monitor','script':{'command':['unused-test-script']},'interval':3600}
+        args={'action':'start','request_id':'pending-monitor','script':{'command':['unused-test-script']},'interval':3600}
         def invoke(flags):
-            p=subprocess.run([sys.executable,str(CLIENT),'start_monitor','--arguments',json.dumps(args),'--wait','0',*flags],cwd=ROOT,text=True,capture_output=True)
+            p=subprocess.run([sys.executable,str(CLIENT),'manage_monitor','--arguments',json.dumps(args),'--wait','0',*flags],cwd=ROOT,text=True,capture_output=True)
             self.assertEqual(p.returncode,0,p.stdout+p.stderr)
             return json.loads(p.stdout)
         first=invoke(['--request-id','first-nas-attempt']);self.assertTrue(first['pending'])
@@ -101,8 +101,8 @@ class RoutingRegressionTests(unittest.TestCase):
         boxes[0].tick();boxes[1].tick()
         done=invoke(['--request-id','first-nas-attempt'])
         self.assertEqual(done['routing_request_id'],first['routing_request_id'])
-        self.assertEqual(len(PlatformTools(stores[0]).respond('list_monitors',{})['monitors']),1)
-        self.assertEqual(PlatformTools(stores[1]).respond('list_monitors',{})['monitors'],[])
+        self.assertEqual(len(PlatformTools(stores[0]).respond('read_monitor',{'view':'list'})['monitors']),1)
+        self.assertEqual(PlatformTools(stores[1]).respond('read_monitor',{'view':'list'})['monitors'],[])
 
     def test_scoped_tool_catalog_is_covered_including_read_asset(self):
         work=self.ledger.choose('list',{})
@@ -112,17 +112,17 @@ class RoutingRegressionTests(unittest.TestCase):
         sid=a.config('space',path=str(nas),name='Research')['space_id']
         groups=a.config('group',space_id=sid,name='Papers',create=True)['configuration']['groups'];group=next(iter(groups.values()))
         b.config('space',path=str(nas),name='Research')
-        work=self.ledger.choose('communication_workspace',{'discover':True});self.ledger.verify(work['id'],'b')
-        result=PlatformTools(b.store).respond('communication_workspace',{'discover':True})
-        self.ledger.finish(work['id'],'communication_workspace',{'discover':True},result)
+        work=self.ledger.choose('communication',{'action':'workspace','discover':True});self.ledger.verify(work['id'],'b')
+        result=PlatformTools(b.store).respond('communication',{'action':'workspace','discover':True})
+        self.ledger.finish(work['id'],'communication',{'action':'workspace','discover':True},result)
         self.spaces.configure({'default_space':'team'})
-        args={'operation':'group','space_id':sid,'relative_path':group['relative_path'],'group_id':group['id']}
-        self.assertEqual(self.ledger.choose('communication_config',args)['id'],work['id'])
-        self.assertTrue(PlatformTools(b.store).respond('communication_config',args)['ok'])
+        args={'action':'config','operation':'group','space_id':sid,'relative_path':group['relative_path'],'group_id':group['id']}
+        self.assertEqual(self.ledger.choose('communication',args)['id'],work['id'])
+        self.assertTrue(PlatformTools(b.store).respond('communication',args)['ok'])
     def test_injected_work_cannot_be_overridden_by_another_platform(self):
         a=self.ledger.choose('check',{});b=self.ledger.choose('check',{},space='team')
         with patch.dict(os.environ,LOOP_ANYTHING_WORK=a['id']),self.assertRaises(ValueError):
-            self.ledger.choose('create_timeline',{},work=b['id'])
+            self.ledger.choose('manage_timeline',{'action':'create'},work=b['id'])
 
 class WorkspaceReplacementHTTPTests(unittest.TestCase):
     def test_failed_initial_check_cannot_later_redirect_an_existing_resource(self):
@@ -147,13 +147,13 @@ class WorkspaceReplacementHTTPTests(unittest.TestCase):
                     self.assertNotEqual(cli('check')[0],0)
                     stores={name:Store(root/(name+'.db')) for name in ('a','b')}
                     script={'command':[sys.executable,'-c','print("{}")'],'description':'original'}
-                    for store in stores.values():self.assertTrue(PlatformTools(store).respond('register_monitor',{'script_id':'shared','revision':0,'script':script})['ok'])
-                    a=start('a',port);self.assertEqual(cli('list_monitor_scripts')[0],0)
+                    for store in stores.values():self.assertTrue(PlatformTools(store).respond('manage_monitor',{'action':'register','script_id':'shared','revision':0,'script':script})['ok'])
+                    a=start('a',port);self.assertEqual(cli('read_monitor',{'view':'scripts'})[0],0)
                     a.terminate();a.wait(timeout=10)
                     start('b',port)
-                    code,out,error=cli('register_monitor',{'script_id':'shared','revision':1,'script':dict(script,description='wrong')})
+                    code,out,error=cli('manage_monitor',{'action':'register','script_id':'shared','revision':1,'script':dict(script,description='wrong')})
                     self.assertNotEqual(code,0);self.assertIn('another platform workspace',out+error)
-                    for store in stores.values():self.assertEqual(PlatformTools(store).respond('list_monitor_scripts',{})['scripts'][0]['script']['description'],'original')
+                    for store in stores.values():self.assertEqual(PlatformTools(store).respond('read_monitor',{'view':'scripts'})['scripts'][0]['script']['description'],'original')
             finally:
                 for p,stream in processes:
                     if p.poll() is None:

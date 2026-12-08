@@ -10,7 +10,7 @@ def tool(api, name, **arguments):
 
 
 def register(api):
-    registered = tool(api, 'register_work_session',
+    registered = tool(api, 'work_session', action='register',
                 native_session={'provider': 'custom', 'id': uuid.uuid4().hex, 'cwd': os.getcwd()},
                 implementation={'kind': 'agent', 'command': [sys.executable, '-c', 'pass'],
                                 'resume_command': [sys.executable,'-c','pass','{{session_id}}','{{prompt}}']},

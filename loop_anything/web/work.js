@@ -3,10 +3,25 @@
 let workOverviewBusy=false,workOverviewLast=0,workOverviewSignature='';
 function overviewRun(row, attention=false){
   const status=row.superseded_by?'continued':row.status;
+  const meta=[row.loop_name,row.created_by].filter(Boolean).join(' · ');
   return `<li><div class="overview-run-name">
     ${navLink({type:'run',id:row.id},row.title)}
-    ${attention?`<small>${row.attention_count} 个节点需查看</small>`:''}
+    ${attention?`<small class="overview-alert-note">${row.attention_count} 项待处理</small>`:
+      `${meta?`<small class="overview-run-meta">${esc(meta)}${row.attention_count?` · <span class="overview-alert-note">${row.attention_count} 项待处理</span>`:''}</small>`:row.attention_count?`<small class="overview-alert-note">${row.attention_count} 项待处理</small>`:''}
+       ${row.latest_progress?`<p class="overview-run-progress">${esc(row.latest_progress)}</p>`:''}`}
   </div><div class="overview-run-state">${badge(status)}${!attention&&row.last_activity_at?`<small>${esc(runDate(row.last_activity_at))}</small>`:''}</div></li>`;
+}
+function overviewChartsHTML(charts){
+  if(!charts?.length)return '';
+  return `<section class="overview-panel overview-charts">
+    <header><h2>运行指标走势</h2>${navLink({type:'monitors'},'全部监控 →')}</header>
+    <div class="overview-chart-grid">${charts.map(chart=>`<article class="overview-chart-card">
+      <div class="overview-chart-head"><div><strong>${esc(chart.run_title)}</strong><small>${esc(chart.name)}</small></div>
+      <a href="${esc(routeHash({type:'run',id:chart.run_id}))}" data-route-link>查看 Run →</a></div>
+      ${chart.summary?`<p class="small muted">${esc(chart.summary)}</p>`:''}
+      ${observationFigure(chart.series)}
+    </article>`).join('')}</div>
+  </section>`;
 }
 function overviewSchedule(job){
   const {definition,runtime:{status,next_at,last_result:result}}=job;
@@ -17,30 +32,45 @@ function overviewSchedule(job){
   </li>`;
 }
 function workOverviewHTML(runs,schedules){
-  return `<div class="work-overview">
+  const activeCount=runs.active_total||0;
+  const attentionCount=runs.attention?.length||0;
+  const chartCount=runs.active_charts?.length||0;
+  const recentCount=runs.recent?.length||0;
+  const kpiStrip=`<section class="overview-kpi-strip" aria-label="运行概况">
+    <div class="overview-kpi"><span class="overview-kpi-label">进行中任务</span><strong class="overview-kpi-value">${activeCount}</strong><small>${activeCount?'后台持续推进中':'当前空闲'}</small></div>
+    <div class="overview-kpi ${attentionCount?'is-alert':''}"><span class="overview-kpi-label">待你处理</span><strong class="overview-kpi-value">${attentionCount}</strong><small>${attentionCount?'有等待确认或异常项':'全部清空'}</small></div>
+    <div class="overview-kpi"><span class="overview-kpi-label">追踪中图表</span><strong class="overview-kpi-value">${chartCount}</strong><small>${navLink({type:'monitors'},'查看监控 →')}</small></div>
+    <div class="overview-kpi"><span class="overview-kpi-label">近期已结束</span><strong class="overview-kpi-value">${recentCount}</strong><small>${navLink({type:'compare'},'横向对比 →')}</small></div>
+  </section>`;
+  return `${kpiStrip}<div class="work-overview">
     <div class="overview-main">
       <section class="overview-panel">
-        <header><h2>当前运行 <span>${runs.active_total}</span></h2>${navLink({type:'run-list'},'全部运行 →')}</header>
-        ${runs.active.length?`<ul class="overview-run-list">${runs.active.map(row=>overviewRun(row)).join('')}</ul>`:'<p class="muted">当前没有运行中的 Run。</p>'}
+        <header><h2>进行中的任务 <span>${runs.active_total}</span></h2>${navLink({type:'timelines'},'全部任务 →')}</header>
+        ${runs.active.length?`<ul class="overview-run-list">${runs.active.map(row=>overviewRun(row)).join('')}</ul>`:'<p class="muted">当前没有进行中的任务。可以直接在飞书或终端里向 Agent 发起。</p>'}
       </section>
+      ${overviewChartsHTML(runs.active_charts)}
       <section class="overview-panel">
         <header><h2>最近结束</h2>${navLink({type:'monitors',group:'finished'},'历史指标 →')}</header>
-        ${runs.recent.length?`<ul class="overview-run-list">${runs.recent.map(row=>overviewRun(row)).join('')}</ul>`:'<p class="muted">暂无已结束的 Run。</p>'}
+        ${runs.recent.length?`<ul class="overview-run-list">${runs.recent.map(row=>overviewRun(row)).join('')}</ul>`:'<p class="muted">暂无已结束的任务。</p>'}
       </section>
     </div>
     <div class="overview-side">
       <section class="overview-panel overview-attention">
         <header><h2>需要处理</h2></header>
-        ${runs.attention.length?`<ul class="overview-run-list">${runs.attention.map(row=>overviewRun(row,true)).join('')}</ul>`:'<p class="muted">当前没有待处理的节点。</p>'}
+        ${runs.attention.length?`<ul class="overview-run-list">${runs.attention.map(row=>overviewRun(row,true)).join('')}</ul>`:'<p class="muted">目前没有待处理事项。</p>'}
       </section>
-      <section class="overview-panel">
-        <header><h2>团队需求</h2>${navLink({type:'needs'},'需求看板 →')}</header>
-        ${runs.goal_needs?.length?`<ul class="overview-run-list">${runs.goal_needs.map(n=>`<li><div>${navLink({type:'goals',id:n.goal_id,need:n.id},n.text)}<small>${esc(n.goal_title)} · ${esc(needStatus(n))} · ${esc(n.requester)}</small></div></li>`).join('')}</ul>`:'<p class="muted">还没有团队需求。</p>'}
-      </section>
-      <section class="overview-panel overview-schedules">
-        <header><h2>定时任务</h2>${navLink({type:'schedules'},'查看任务 →')}</header>
-        ${schedules?.length?`<ul>${schedules.slice(0,3).map(overviewSchedule).join('')}</ul>`:
-          `<p class="muted">${schedules?'尚无定时任务。':'暂时无法读取定时任务。'}</p>`}
+      ${schedules?.length?`<section class="overview-panel overview-schedules">
+        <header><h2>定时任务</h2>${navLink({type:'schedules'},'管理任务 →')}</header>
+        <ul>${schedules.slice(0,3).map(overviewSchedule).join('')}</ul>
+      </section>`:''}
+      <section class="overview-panel overview-shortcuts">
+        <header><h2>常用入口</h2></header>
+        <ul>
+          <li>${navLink({type:'compare'},'横向对比')}<small>按专题标签或勾选多条任务，对比指标走势与结论</small></li>
+          <li>${navLink({type:'timelines'},'全部任务')}<small>浏览任务进展、管理标签或导入交接文件</small></li>
+          <li>${navLink({type:'catalog'},'Loop 库')}<small>浏览流程图、节点说明、复盘报告与回归评测</small></li>
+          <li>${navLink({type:'resources'},'共享资源')}<small>查阅外部经验库摘要、实验证据链接与挂载节点</small></li>
+        </ul>
       </section>
     </div>
   </div>`;
@@ -65,17 +95,32 @@ async function refreshWorkOverview(force=false){
 }
 let workReadSerial=0;
 const workEntryLabels={note:'记录',progress:'进展',decision:'决定',action:'执行',change:'目标 / 限制变更',view:'工作概览',state:'业务状态',result:'已保存结果'};
-const timelineGroupPages=new Map(),openTimelineGroups=new Set();
+const timelineGroupPages=new Map(),openTimelineGroups=new Set(),selectedCompareTimelines=new Set();
+let currentTimelineTags=[];
+function timelineCompareBarHTML(){
+  const n=selectedCompareTimelines.size;
+  return `<div id="timeline-compare-bar" class="compare-select-bar" ${n?'':'hidden'}><span>已选 <strong>${n}</strong> 条任务</span><div><button type="button" class="primary" id="timeline-compare-go">横向对比 →</button><button type="button" id="timeline-compare-clear">清空</button></div></div>`;
+}
+function syncTimelineCompareBar(){
+  const bar=$('timeline-compare-bar');
+  if(!bar)return;
+  const n=selectedCompareTimelines.size;
+  bar.hidden=!n;
+  const count=bar.querySelector('strong');
+  if(count)count.textContent=String(n);
+}
 function timelineCards(items){
   return `<div class="progress-list">${items.map(t=>{
     const progress=t.progress, run=t.active_run;
     const timelineUrl=esc(routeHash({type:'timeline',id:t.id}));
     const runLink=run?`<a class="work-run-link" href="${esc(routeHash({type:'run',id:run.id}))}" data-route-link>${timelineRunLabel(run.status)} · ${esc(run.title||run.id)} ${badge(run.status)}</a>`:'暂无当前 Run';
-    return `<article class="progress-list-row">
+    const tags=(t.tags||[]).map(tag=>`<a class="tag-chip tag-chip-sm" href="${esc(routeHash({type:'compare',tag}))}" data-route-link>#${esc(tag)}</a>`).join('');
+    return `<article class="progress-list-row progress-list-selectable">
+      <input type="checkbox" class="compare-check" data-select-timeline="${esc(t.id)}" aria-label="选择对比 ${esc(t.title||t.objective||t.id)}" ${selectedCompareTimelines.has(t.id)?'checked':''}>
       <a class="work-title-link" href="${timelineUrl}" data-route-link><small>${esc(t.loop_name||'临时工作')}</small><h3>${esc(t.title||t.objective||t.id)}</h3>
       <p>${esc(progress?.text || (t.objective?'目标 · '+t.objective:'尚无进展记录'))}</p>
       ${t.user_action?`<strong class="work-action-note">等待你处理 · ${esc(t.user_action.label)}</strong>`:''}</a>
-      <div class="list-meta">${runLink}<time>${esc(runDate(progress?.at||t.created_at))}</time></div></article>`;
+      <div class="list-meta">${tags?`<div class="tag-list tag-list-right">${tags}</div>`:''}${runLink}<time>${esc(runDate(progress?.at||t.created_at))}</time></div></article>`;
   }).join('')}</div>`;
 }
 async function workbenchPage(args){
@@ -92,18 +137,29 @@ async function workbenchPage(args){
   }
   return data;
 }
-let libraryReadAt=0,libraryMarkup='';
+let libraryReadAt=0,libraryMarkup='',timelineQueryTimer;
 async function showWorkLibrary(background=false){
   if(background && Date.now()-libraryReadAt<10000)return;
   libraryReadAt=Date.now();
   const serial=++workReadSerial;
-  if(!background)$('timelines-list').innerHTML='<p class="empty-inline">正在读取 Timeline…</p>';
-  const data=await workbenchPage({limit:4});
+  const activeTag=activeRoute.tag||'';
+  const query=($('timelines-query')?.value||'').trim();
+  if(!background)$('timelines-list').innerHTML='<p class="empty-inline">正在读取任务…</p>';
+  const args={...(activeTag?{tag:activeTag}:{}),...(query?{query}:{}),limit:(activeTag||query)?30:6};
+  const data=await workbenchPage(args);
   if(serial!==workReadSerial||page!=='timelines')return;
-  const html=data.groups.length?(data.timelines.length?timelineCards(data.timelines):'')+'<h3 class="work-section-title">按 Loop 浏览</h3>'+data.groups.map(g=>{
-    const key=JSON.stringify(g.loop_id);
-    return `<details class="timeline-group" data-timeline-group="${esc(key)}" ${openTimelineGroups.has(key)?'open':''}><summary><span class="timeline-group-icon" aria-hidden="true">${g.loop_id===null?'◎':'◇'}</span><span class="timeline-group-name"><strong>${esc(g.name)}</strong><small>${g.loop_id===null?'没有关联 Loop 的工作':esc(g.loop_id)}</small></span><span class="timeline-group-count">${g.count} 条 Timeline</span><span class="timeline-group-chevron" aria-hidden="true">›</span></summary><div class="timeline-group-body"></div></details>`;
-  }).join(''):'<div class="work-empty"><span aria-hidden="true">◎</span><h3>从一件想做的事开始</h3><p>与 Agent 讨论目标，Timeline 会保存目标、限制和后续进度。</p></div>';
+  const tags=data.tags||[];
+  const tagBar=(tags.length||activeTag)?`<div class="timeline-filter-bar"><div class="tag-list"><a class="tag-chip ${activeTag?'':'active'}" href="#work/timelines" data-route-link>全部</a>${tags.map(t=>`<a class="tag-chip ${activeTag===t.tag?'active':''}" href="${esc(routeHash({type:'timelines',tag:t.tag}))}" data-route-link>#${esc(t.tag)} <span>${t.count}</span></a>`).join('')}</div>${activeTag?`<a class="button primary" href="${esc(routeHash({type:'compare',tag:activeTag}))}" data-route-link>对比 #${esc(activeTag)} →</a>`:''}</div>`:'';
+  let bodyHTML;
+  if(activeTag||query){
+    bodyHTML=data.timelines.length?timelineCards(data.timelines):`<div class="work-empty"><span aria-hidden="true">◎</span><h3>没有匹配的任务</h3><p>${activeTag?`标签 #${esc(activeTag)} 下暂无符合条件的任务。`:'换个关键词试试，或清空搜索条件。'}</p></div>`;
+  }else{
+    bodyHTML=data.groups.length?(data.timelines.length?timelineCards(data.timelines):'')+'<h3 class="work-section-title">按 Loop 浏览</h3>'+data.groups.map(g=>{
+      const key=JSON.stringify(g.loop_id);
+      return `<details class="timeline-group" data-timeline-group="${esc(key)}" ${openTimelineGroups.has(key)?'open':''}><summary><span class="timeline-group-icon" aria-hidden="true">${g.loop_id===null?'◎':'◇'}</span><span class="timeline-group-name"><strong>${esc(g.name)}</strong><small>${g.loop_id===null?'没有关联 Loop 的工作':esc(g.loop_id)}</small></span><span class="timeline-group-count">${g.count} 条 Timeline</span><span class="timeline-group-chevron" aria-hidden="true">›</span></summary><div class="timeline-group-body"></div></details>`;
+    }).join(''):'<div class="work-empty"><span aria-hidden="true">◎</span><h3>从一件想做的事开始</h3><p>与 Agent 讨论目标，Timeline 会保存目标、限制和后续进度。</p></div>';
+  }
+  const html=tagBar+timelineCompareBarHTML()+bodyHTML;
   if(background && html===libraryMarkup)return;
   $('timelines-list').innerHTML=html;libraryMarkup=html;
   await Promise.all([...$('timelines-list').querySelectorAll('[data-timeline-group][open]')].map(group=>loadTimelineGroup(group)));
@@ -262,6 +318,11 @@ document.addEventListener('keydown',event=>{
   if(!Object.hasOwn(next,event.key))return;
   event.preventDefault();chartSelect(svg,next[event.key]);
 });
+function obsChartGradId(lines){
+  const key=lines.map(s=>`${s.label}:${s.points.length}:${s.points[0]?.join(',')}:${s.points.at(-1)?.join(',')}`).join('|');
+  let h=0;for(let i=0;i<key.length;i++)h=((h<<5)-h+key.charCodeAt(i))|0;
+  return 'obs-area-'+((h>>>0).toString(36));
+}
 function observationFigure(series){
   const lines=series.filter(s=>s.points.length);
   if(!lines.length)return '';
@@ -269,17 +330,24 @@ function observationFigure(series){
   for(const line of lines)for(const [x,y] of line.points){
     x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
   }
+  const padY=y1===y0?Math.abs(y0||1)*0.1:(y1-y0)*0.08;
+  const loY=y0-padY,hiY=y1+padY;
   const x=v=>46+(x1===x0?.5:(v-x0)/(x1-x0))*490;
-  const y=v=>108-(y1===y0?.5:(v-y0)/(y1-y0))*90;
-  const colors=['#315ccb','#b96128','#21806c','#854aa4','#476883'];
+  const y=v=>108-(hiY===loY?.5:(v-loY)/(hiY-loY))*90;
+  const colors=['var(--chart-1)','var(--chart-2)','var(--chart-3)','var(--chart-4)','var(--chart-6)'];
+  const gradId=obsChartGradId(lines);
   const marks=lines.map((line,i)=>{
     const color=colors[i%colors.length];
-    const points=line.points.map(([a,b])=>x(a)+','+y(b)).join(' ');
-    return '<g fill="'+color+'" data-chart-series="'+i+'"><polyline fill="none" stroke="'+color+'" stroke-width="2" points="'+points+'"/>'+
-      line.points.map(([a,b])=>chartPoint(x(a),y(b),3,line.label,a,b)).join('')+'</g>';
+    const coords=line.points.map(([a,b])=>[x(a),y(b)]);
+    const points=coords.map(([cx,cy])=>cx.toFixed(1)+','+cy.toFixed(1)).join(' ');
+    const area=i===0&&coords.length>1
+      ?'<path class="chart-area" d="M'+coords[0][0].toFixed(1)+',108 L'+coords.map(([cx,cy])=>cx.toFixed(1)+','+cy.toFixed(1)).join(' L')+' L'+coords[coords.length-1][0].toFixed(1)+',108 Z" fill="url(#'+gradId+')"/>'
+      :'';
+    return '<g fill="'+color+'" data-chart-series="'+i+'">'+area+'<polyline fill="none" stroke="'+color+'" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" points="'+points+'"/>'+
+      line.points.map(([a,b])=>chartPoint(x(a).toFixed(1),y(b).toFixed(1),3.5,line.label,a,b)).join('')+'</g>';
   }).join('');
   const number=n=>esc(new Intl.NumberFormat('zh-CN',{maximumFractionDigits:3}).format(n));
-  return '<figure class="observation-chart interactive-chart"><svg viewBox="0 0 560 135" data-interactive-chart tabindex="0" role="group" aria-label="'+esc(lines.map(s=>s.label).join('、'))+'，使用方向键查看数据点"><path d="M46 12 V108 H536" fill="none" stroke="#b7c1ce"/><g fill="currentColor" font-size="10"><text x="2" y="22">'+number(y1)+'</text><text x="2" y="110">'+number(y0)+'</text><text x="46" y="126">'+number(x0)+'</text><text text-anchor="end" x="536" y="126">'+number(x1)+'</text></g>'+marks+'</svg>'+chartTooltip()+'<figcaption>'+
+  return '<figure class="observation-chart interactive-chart"><svg viewBox="0 0 560 135" data-interactive-chart tabindex="0" role="group" aria-label="'+esc(lines.map(s=>s.label).join('、'))+'，使用方向键查看数据点"><defs><linearGradient id="'+gradId+'" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="'+colors[0]+'" stop-opacity="0.14"/><stop offset="100%" stop-color="'+colors[0]+'" stop-opacity="0"/></linearGradient></defs><line x1="46" y1="18" x2="536" y2="18" stroke="var(--chart-grid)"/><line x1="46" y1="63" x2="536" y2="63" stroke="var(--chart-grid)"/><line x1="46" y1="108" x2="536" y2="108" stroke="var(--chart-axis)"/><g fill="currentColor" font-size="10"><text x="40" y="22" text-anchor="end">'+number(y1)+'</text><text x="40" y="111" text-anchor="end">'+number(y0)+'</text><text x="46" y="126">'+number(x0)+'</text><text text-anchor="end" x="536" y="126">'+number(x1)+'</text></g>'+marks+'</svg>'+chartTooltip()+'<figcaption>'+
     lines.map((s,i)=>'<span data-chart-legend="'+i+'" style="color:'+colors[i%colors.length]+'">● '+esc(s.label)+'</span>').join(' · ')+'</figcaption></figure>';
 }
 function observationHTML(data,featured){
@@ -289,7 +357,7 @@ function observationHTML(data,featured){
   const triggerLabels={result:'结果提交',state:'业务状态更新',task:'任务状态变化',run:'运行状态变化',current_run:'接续运行变化',run_deleted:'运行删除',monitor:'监控更新',signal:'指定事件发生'};
   return '<section class="work-history">'+(featured?'':'<h3>工作概览</h3>')+Array.from(names,name=>{
     const view=views.get(name),plan=plans.get(name);
-    const status={pending:'等待生成',claimed:'等待生成',preparing:'正在生成',running:'正在生成',remote:'等待执行端',failed:'生成失败',unknown:'上次执行待核实'}[plan?.status];
+    const status={pending:'等待生成',claimed:'等待生成',preparing:'正在生成',running:'正在生成',remote:'等待执行端',failed:'生成失败',unknown:'上次状态待确认'}[plan?.status];
     const lead=name===featured;
     return (lead?'<article class="progress-focus"><div class="focus-label">'+esc(name)+'<time>'+esc(runDate(view.at))+'</time></div>':'<article class="work-entry"><strong>'+esc(name)+'</strong>')+
       (status?'<p class="small">'+esc(status)+(plan.error?' · '+esc(plan.error):'')+'</p>':'')+
@@ -337,14 +405,14 @@ function timelineSections(data,id){
   })).concat((data.recent_entries||data.entries).filter(e=>['note','progress','decision'].includes(e.kind)&&e.actor!=='platform'))
     .sort((a,b)=>b.at-a.at).filter(e=>e.at!==p?.at || e.kind!==p?.kind).slice(0,4);
   return {
-    'work-intent':`<div class="timeline-intent progress-intent"><p>${esc(data.timeline.objective||'尚未记录目标')}</p>${data.timeline.constraints?`<details><summary>工作限制</summary><p>${esc(data.timeline.constraints)}</p></details>`:''}</div>`,
-    'work-goals':(data.goals||[]).map(g=>navLink({type:'goals',id:g.id},'协作目标 · '+g.title)).join(' · '),
+    'work-intent':`<div class="timeline-intent progress-intent"><p>${esc(data.timeline.objective||'尚未记录目标')}</p>${data.timeline.constraints?`<details><summary>约束条件</summary><p>${esc(data.timeline.constraints)}</p></details>`:''}</div>`,
+    'work-goals':'',
     'work-run-relation':active?`<div class="run-relation"><strong>${timelineRunLabel(active.status)}</strong>${runLink(active)}</div>`:
       `<p class="empty-relation">${others.length?'暂无当前 Run':'本平台暂无关联 Run'}</p>`,
     'work-focus':featured?'':`<section class="progress-focus"><div class="focus-label">${esc(p?workEntryLabels[p.kind]:'当前进展')}${p?.at?`<time>${esc(runDate(p.at))}</time>`:''}</div>
       <h3>${esc(p?.text||'尚未提交业务进展')}</h3>${evidenceHTML(p?.refs,id,data,p?.source_timeline_id)}${p?.evidence?.length?`<details class="focus-evidence"><summary>判断依据 · ${p.evidence.length}</summary>${evidenceHTML(p.evidence,id,data)}</details>`:''}${sourceTaskLink(data,p?.run_id,p?.task_id)}
       </section>`,
-    'work-dependencies':taskDependenciesHTML(data),
+    'work-dependencies':'',
     'timeline-observations':observationHTML(data.observations,featured),
     'work-trail':trail.length?`<section class="work-history progress-trail"><h3>近期工作脉络</h3>${trail.map(e=>workEntryHTML(e,id,data)).join('')}</section>`:'',
     'work-state':businessStateCards(data.business_state,id,data),
@@ -359,9 +427,10 @@ async function refreshObservations(force=false){
   if(!root||timelinePolling||(!force&&Date.now()-timelinePollAt<5000))return;
   timelinePolling=true;timelinePollAt=Date.now();
   try{
-    const data=await platformCall('read_work_timeline',{timeline_id:id,newest_first:true,limit:15});
+    const data=await platformCall('read_timeline',{timeline_id:id,newest_first:true,limit:15});
     if(root!==$('work-focus')||page!=='timeline'||activeRoute.id!==id||serial!==workReadSerial)return;
-    $('timeline-title').textContent=data.timeline.title||'Timeline';
+    $('timeline-title').textContent=data.timeline.title||'任务详情';
+    renderTimelineModeSwitch(data,id);
     const archive=$('work-entries');
     if(archive && data.entries.length){
       const first=archive.latestSequence||0;
@@ -386,12 +455,33 @@ async function refreshObservations(force=false){
 function olderEntriesButton(data,id){
   return data.has_more?`<button id="work-more" data-work-timeline="${esc(id)}" data-after="${data.cursor}">查看更早记录</button>`:'';
 }
+function renderTimelineModeSwitch(data,id){
+  const el=$('timeline-mode-switch');
+  if(!el)return;
+  const active=(data.runs||[]).find(r=>r.id===data.timeline.active_run_id)||data.runs?.[0];
+  const execTab=active
+    ?`<a href="${esc(routeHash({type:'run',id:active.id}))}" data-route-link>执行过程 (Run) ${badge(active.status)}</a>`
+    :`<span class="task-view-disabled">执行过程（尚未启动 Run）</span>`;
+  el.innerHTML=`<nav class="task-view-tabs" aria-label="任务视图"><a class="active" aria-current="page" href="${esc(routeHash({type:'timeline',id}))}" data-route-link>进展与结论</a>${execTab}</nav>`;
+}
+function renderTimelineTagsBar(id,tags,editing=false){
+  const el=$('timeline-tags');
+  if(!el)return;
+  currentTimelineTags=Array.isArray(tags)?[...tags]:[];
+  if(editing){
+    el.innerHTML=`<form id="timeline-tags-form" class="timeline-tags-form" data-timeline-id="${esc(id)}"><input name="tags" value="${esc(currentTimelineTags.join(', '))}" placeholder="输入标签，逗号或空格分隔（如：基线对比, 消融实验）" autofocus><button type="submit" class="primary">保存</button><button type="button" data-cancel-timeline-tags="${esc(id)}">取消</button></form>`;
+    return;
+  }
+  const chips=currentTimelineTags.map(tag=>`<a class="tag-chip" href="${esc(routeHash({type:'compare',tag}))}" data-route-link title="对比同标签任务">#${esc(tag)}</a>`).join('');
+  el.innerHTML=`<div class="tag-list">${chips}<button type="button" class="tag-edit-btn" data-edit-timeline-tags="${esc(id)}">${currentTimelineTags.length?'编辑标签':'+ 添加标签'}</button></div>`;
+}
 async function showWorkTimeline(id,after=0){
   const serial=++workReadSerial;
-  if(!after){$('timeline-title').textContent='Timeline';$('timeline-content').innerHTML='<p class="empty-inline">正在读取工作进度…</p>';}
-  const data=await platformCall('read_work_timeline',{timeline_id:id,after,newest_first:true,limit:15});
+  if(!after){$('timeline-title').textContent='任务详情';if($('timeline-tags'))$('timeline-tags').innerHTML='';if($('timeline-mode-switch'))$('timeline-mode-switch').innerHTML='';$('timeline-content').innerHTML='<p class="empty-inline">正在读取工作进度…</p>';}
+  const data=await platformCall('read_timeline',{timeline_id:id,after,newest_first:true,limit:15});
   if(serial!==workReadSerial||page!=='timeline'||activeRoute.id!==id)return;
-  $('timeline-title').textContent=data.timeline.title||'Timeline';
+  $('timeline-title').textContent=data.timeline.title||'任务详情';
+  if(!after){renderTimelineTagsBar(id,data.timeline.tags||[]);renderTimelineModeSwitch(data,id);}
   const entries=data.entries.map(e=>workEntryHTML(e,id,data)).join('');
   if(!after){
     const sections=timelineSections(data,id);
@@ -406,16 +496,16 @@ async function showWorkTimeline(id,after=0){
 document.addEventListener('click',event=>safely(async()=>{
   const button=event.target.closest('button');if(!button)return;
   if(button.dataset.refreshObservation){
-    await platformCall('submit_run_request',{run_id:button.dataset.observationRun,request_id:randomKey(),
+    await platformCall('control_run',{action:'submit_request',run_id:button.dataset.observationRun,request_id:randomKey(),
       operation:'refresh_observation',arguments:{name:button.dataset.refreshObservation}});
     await refreshObservations(true);return;
   }
   if(button.dataset.workResult){
-    const data=await platformCall('read_work_result',{timeline_id:button.dataset.resultTimeline,id:button.dataset.workResult,revision:Number(button.dataset.resultRevision)});
+    const data=await platformCall('read_timeline_data',{collection:'results',timeline_id:button.dataset.resultTimeline,id:button.dataset.workResult,revision:Number(button.dataset.resultRevision)});
     button.parentElement.querySelector('.business-record-detail').innerHTML=resultView(data.record.value)+readerJSON('结果与来源',data.record);
   }
   if(button.dataset.businessTimeline){
-    const data=await platformCall('read_business_state',{timeline_id:button.dataset.businessTimeline,type:button.dataset.businessType,id:button.dataset.businessId,...(button.dataset.businessRevision?{revision:Number(button.dataset.businessRevision)}:{})});
+    const data=await platformCall('read_timeline_data',{collection:'state',timeline_id:button.dataset.businessTimeline,type:button.dataset.businessType,id:button.dataset.businessId,...(button.dataset.businessRevision?{revision:Number(button.dataset.businessRevision)}:{})});
     button.parentElement.querySelector('.business-record-detail').innerHTML=resultView(data.records[0]?.value)+readerJSON('记录与来源',data.records[0]||{})+evidenceHTML(data.records[0]?.refs,button.dataset.businessTimeline);
   }
   if(button.dataset.timelinePage!==undefined)await loadTimelineGroup(button.closest('[data-timeline-group]'),Number(button.dataset.timelinePage));
@@ -424,6 +514,16 @@ document.addEventListener('click',event=>safely(async()=>{
   if(button.id==='timeline-import-confirm')await importSelectedTimeline();
   if(button.id==='timelines-refresh')await showWorkLibrary();
   if(button.id==='timeline-refresh')await showWorkTimeline(activeRoute.id);
+  if(button.id==='timeline-compare-go'&&selectedCompareTimelines.size){
+    await navigateTo({type:'compare',timelines:[...selectedCompareTimelines].slice(0,12)});return;
+  }
+  if(button.id==='timeline-compare-clear'){
+    selectedCompareTimelines.clear();
+    document.querySelectorAll('[data-select-timeline]').forEach(el=>el.checked=false);
+    syncTimelineCompareBar();return;
+  }
+  if(button.dataset.editTimelineTags){renderTimelineTagsBar(button.dataset.editTimelineTags,currentTimelineTags,true);return;}
+  if(button.dataset.cancelTimelineTags){renderTimelineTagsBar(button.dataset.cancelTimelineTags,currentTimelineTags,false);return;}
   if(button.dataset.workTimeline){
     if(button.id==='work-more')await showWorkTimeline(button.dataset.workTimeline,Number(button.dataset.after));
     else {if($('detail-dialog').open)$('detail-dialog').close();await navigateTo({type:'timeline',id:button.dataset.workTimeline});}
@@ -459,7 +559,31 @@ async function selectTimelineFile(file){
     $('timeline-import-error').hidden=false;
   }
 }
-document.addEventListener('change',event=>{if(event.target.id==='timeline-file')selectTimelineFile(event.target.files[0]);});
+document.addEventListener('input',event=>{
+  if(event.target.id!=='timelines-query')return;
+  clearTimeout(timelineQueryTimer);
+  timelineQueryTimer=setTimeout(()=>safely(()=>showWorkLibrary(false)),200);
+});
+document.addEventListener('change',event=>{
+  if(event.target.id==='timeline-file')selectTimelineFile(event.target.files[0]);
+  if(event.target.dataset?.selectTimeline){
+    const id=event.target.dataset.selectTimeline;
+    if(event.target.checked)selectedCompareTimelines.add(id);else selectedCompareTimelines.delete(id);
+    syncTimelineCompareBar();
+  }
+});
+document.addEventListener('submit',event=>{
+  if(event.target.id!=='timeline-tags-form')return;
+  event.preventDefault();
+  const id=event.target.dataset.timelineId;
+  const tags=event.target.elements.tags.value.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
+  safely(async()=>{
+    const result=await platformCall('manage_timeline',{action:'set_tags',timeline_id:id,tags});
+    renderTimelineTagsBar(id,result.timeline.tags||[],false);
+    libraryMarkup='';
+    toast('标签已更新');
+  });
+});
 async function importSelectedTimeline(){
   if(!selectedTimelineImport)return;
   const button=$('timeline-import-confirm'),file=$('timeline-file'),serial=timelineImportSerial;

@@ -23,7 +23,7 @@ class NotificationWaitTests(unittest.TestCase):
     def test_outlet_snapshot_dedup_and_transition_notification(self):
         self.store.notification_channels({'chat':{'command':['sender-a'],'identity':'bot-a','destination':'room-a'}},0)
         e=self.base.start();tools=self.owner()
-        tools.call('change_settings',{'revision':1,'change':{'notification_route':'chat'}})
+        tools.call('control_run',{'action':'change_settings','revision':1,'change':{'notification_route':'chat'}})
         args={'key':'progress','message':'one update'}
         first=tools.call('notify',args);self.assertEqual(first,tools.call('notify',args))
         with self.assertRaises(Conflict):tools.call('notify',dict(args,message='different'))
@@ -34,9 +34,9 @@ class NotificationWaitTests(unittest.TestCase):
         self.assertEqual(seen[0][0],['sender-a']);self.assertEqual(seen[0][1]['outlet']['destination'],'room-a')
         self.assertEqual(len(self.base.read()['notifications']),1)
         self.assertNotIn('notification_channels',self.store.catalog()[0]['loop_definition'])
-        tools.call('change_settings',{'revision':2,'change':{'notification_route':'missing'}})
+        tools.call('control_run',{'action':'change_settings','revision':2,'change':{'notification_route':'missing'}})
         tools.call('notify',{'key':'missing','message':'keep original target'})
-        tools.call('change_settings',{'revision':3,'change':{'notification_route':'chat'}})
+        tools.call('control_run',{'action':'change_settings','revision':3,'change':{'notification_route':'chat'}})
         self.assertEqual(self.base.read()['notifications'][-1]['route'],'missing')
         self.store.notification_channels({'missing':{'command':['fixed-sender']}},2)
         self.engine.command(self.base.id,'retry_notification',notification_id='notice:missing',operator_token=tools.token)
@@ -52,7 +52,7 @@ class NotificationWaitTests(unittest.TestCase):
         tools.call('notify', {'key': 'missing-outlet', 'message': 'Configure delivery', 'route': 'missing'})
         tools.call('notify', {'key': 'missing-command', 'message': 'Configure sender', 'route': 'user'})
         tools.call('notify', {'key': 'default', 'message': 'Available locally'})
-        self.assertEqual(tools.call('next_tasks', {})['state'], 'normal')
+        self.assertEqual(tools.call('read_run', {'view': 'next'})['state'], 'normal')
         self.engine.recover()
         for _ in range(4):self.engine.tick(self.base.id);self.settle()
         run = self.base.read()
@@ -72,7 +72,7 @@ class NotificationWaitTests(unittest.TestCase):
         with patch('loop_anything.runtime.timeline_runtime.run_command', return_value=subprocess.CompletedProcess(['sender'], 1, '', 'offline')):
             self.engine.tick(self.base.id);self.settle()
         self.assertEqual(self.base.read()['notifications'][-1]['status'], 'fault')
-        self.assertTrue(any(i.get('notification_id') == 'notice:failed-send' for i in tools.call('next_tasks', {})['items']))
+        self.assertTrue(any(i.get('notification_id') == 'notice:failed-send' for i in tools.call('read_run', {'view': 'next'})['items']))
 
     def test_question_event_reply_and_timeout_are_persistent(self):
         self.base.implementations['produce']={'options': {'default': {'kind':'event','event':'reply','wait':{'key':'{parameters.question}','timeout':60}}}, 'default': 'default'}

@@ -12,95 +12,220 @@ from loop_anything.runtime.store import uid
 from loop_anything.runtime.implementations import options, default_id
 from loop_anything.interfaces.communication_tools import CHAT_CONTEXT
 
-WORKFLOW = ('Use drafts to author a Loop. create_loop, copy_loop and read_loop provide authoring context. '
+WORKFLOW = ('Use drafts to author a Loop. edit_loop(action=create|copy) and read_loop provide authoring context. '
             'read_capabilities describes supported mechanisms and schema keywords. '
-            'Managed executions use the identity supplied at dispatch. External callers use submit_run_request '
+            'Managed executions use the identity supplied at dispatch. External callers use control_run(action=submit_request) '
             'for Run controls or acquire_run for scoped edits. Keep task keys and report IDs stable on retries.')
 TEXT = {'type': 'string'}
 OBJ = {'type': 'object'}
 BOOL = {'type': 'boolean'}
+INT = {'type': 'integer'}
 STRINGS = {'type': 'array', 'items': TEXT}
 READOUT = {'type': 'array', 'items': object_schema({'path': TEXT, 'label': TEXT, 'unit': TEXT}, ['path', 'label']),
            'description': 'Ordered facts to show for this execution. Use inputs.<port>[.<field>] for task-card context, progress.phase, progress.progress, progress.metrics.<key> or outputs.<port>[.<field>]. Label in user terms; unit optional.'}
 PORTS = {'type': 'array', 'items': object_schema({'name': TEXT, 'type': TEXT, 'schema': OBJ}, ['name'])}
 REPORT = object_schema({'event': TEXT, 'report_id': TEXT, 'envelope': OBJ, 'detail': OBJ,
-                        'external_id': TEXT, 'poll_after': {'type':'number'}}, ['event'])
+                        'external_id': TEXT, 'poll_after': {'type': 'number'}}, ['event'])
 SCENARIO = object_schema({
     'name': TEXT, 'inputs': OBJ, 'bindings': OBJ,
-    'steps': {'type':'array', 'maxItems':200, 'items': {'oneOf': [
-        object_schema({'task_id':TEXT,'ref':TEXT,'node':TEXT,'attempt':{'type':'integer','minimum':1},
-                       'report':REPORT,'accepted':BOOL,'duplicate':BOOL,'expect_error':TEXT}, ['report']),
-        object_schema({'send_event':object_schema({'event_id':TEXT,'name':TEXT,'key':TEXT,'payload':OBJ,'task_id':TEXT}, ['event_id','name','payload'])}),
-        object_schema({'ticks':{'type':'integer','minimum':1,'maximum':20}})]}},
-    'assertions': {'type':'array','minItems':1,'items':object_schema({'message':TEXT,'test':OBJ})}
-}, ['name','steps','assertions'])
-SCENARIOS = {'type':'array','maxItems':20,'items':SCENARIO}
+    'steps': {'type': 'array', 'maxItems': 200, 'items': {'oneOf': [
+        object_schema({'task_id': TEXT, 'ref': TEXT, 'node': TEXT, 'attempt': {'type': 'integer', 'minimum': 1},
+                       'report': REPORT, 'accepted': BOOL, 'duplicate': BOOL, 'expect_error': TEXT}, ['report']),
+        object_schema({'send_event': object_schema({'event_id': TEXT, 'name': TEXT, 'key': TEXT, 'payload': OBJ, 'task_id': TEXT}, ['event_id', 'name', 'payload'])}),
+        object_schema({'ticks': {'type': 'integer', 'minimum': 1, 'maximum': 20}})]}},
+    'assertions': {'type': 'array', 'minItems': 1, 'items': object_schema({'message': TEXT, 'test': OBJ})}
+}, ['name', 'steps', 'assertions'])
+SCENARIOS = {'type': 'array', 'maxItems': 20, 'items': SCENARIO}
 ROUTES = {'type': 'array', 'items': {'oneOf': [
     object_schema({'id': TEXT, 'event': TEXT, 'plan': TEXT, 'values': OBJ,
                    'each': TEXT, 'when': OBJ, 'steps': OBJ, 'round': ROUND_TEMPLATE}, ['id', 'event', 'plan', 'values']),
     object_schema({'id': TEXT, 'event': TEXT, 'flow_agent': {'const': True}, 'when': OBJ, 'instructions': TEXT, 'skill_path': TEXT}, ['id', 'event', 'flow_agent'])]}}
 
+_DRAFT = {'draft_id': TEXT, 'revision': INT}
+
+_EDIT_LOOP_SCHEMAS = {
+    'create': object_schema({'name': TEXT, 'id': TEXT}, ['name']),
+    'copy': object_schema({'key': TEXT, 'name': TEXT, 'new_version': BOOL}, ['key']),
+    'set_loop': object_schema(dict(_DRAFT, flow_agent={'type': ['object', 'null']}, name=TEXT, version=TEXT, description=TEXT,
+                                   handbook=TEXT, handbook_path={**TEXT, 'description': 'Package-relative common Skill entry. Empty clears the binding.'},
+                                   defaults=OBJ, limits=OBJ, state=OBJ, observations=OBJ, guide=OBJ, checks=OBJ,
+                                   requires={**STRINGS, 'description': 'Required platform capability IDs.'}, scenarios=SCENARIOS,
+                                   fallback_node={**TEXT, 'description': 'Declared recovery node for unresolved Run issues.'},
+                                   global_agent_node=TEXT, remove_records=STRINGS), ['draft_id', 'revision']),
+    'put_node': object_schema(dict(_DRAFT, node_id=TEXT, instructions=TEXT, readout=READOUT, details=DETAILS,
+                                   resources=shared_resources.REFERENCES,
+                                   description={'type': 'string', 'description': 'Optional brief purpose for users: what this node does and delivers, without API fields or duplicated contracts. Empty clears the visible introduction.'},
+                                   label=TEXT, inputs=PORTS, outputs=PORTS,
+                                   skills={'type': 'array', 'items': object_schema({'name': TEXT, 'content': TEXT, 'path': TEXT}, ['name'])},
+                                   plan_nodes={**STRINGS, 'description': 'Nodes a script may arrange explicitly.'},
+                                   routes={**ROUTES, 'description': 'All matching event routes run. Plan routes expand values with $ references. A decision route dispatches flow_agent with its own instructions or a bound skill_path. An empty list clears routes.'},
+                                   parameter_schema=OBJ, agent_settings_schema=OBJ, assertions={'type': 'array', 'items': OBJ}),
+                              ['draft_id', 'revision', 'node_id']),
+    'remove_node': object_schema(dict(_DRAFT, node_id=TEXT), ['draft_id', 'revision', 'node_id']),
+    'set_implementation': object_schema(dict(
+        _DRAFT, node_id=TEXT,
+        kind={'type': 'string', 'enum': ['agent', 'command', 'external', 'event', 'approval', 'timer', 'loop']},
+        command={**STRINGS, 'description': 'Command argv. Interactive agents receive {{prompt}} or {{prompt_file}}. Other agents receive stdin.'},
+        observe={**STRINGS, 'description': 'External job observation argv.'},
+        cwd=TEXT, timeout={'type': 'number'}, event=TEXT,
+        wait={**OBJ, 'description': 'Timers accept seconds or timezone-aware until. Events accept key and optional timeout.'},
+        loop={**OBJ, 'description': 'Child Loop key, optional inputs and seed, and result envelope mapping. Retries reuse the child Run.'},
+        prompt={**TEXT, 'description': 'Replaces the default Agent prompt. {{context}} expands the dispatch JSON.'},
+        terminal=BOOL, agent_cli={'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+        resume_command={**STRINGS, 'description': 'Resume argv with {{session_id}} and {{prompt}} or {{prompt_file}}.'},
+        executor={**TEXT, 'description': 'Registered headless receiver ID for an agent, command or external job. Mutually exclusive with dispatch.'},
+        dispatch={**OBJ, 'description': 'Named Agent in the Run group: location=group plus agent_id or capability.'},
+        lifecycle={**OBJ, 'description': 'Replaces the initial state and from/event/to transitions, with optional conditions, notifications or retries.'},
+        parameter_schema={**OBJ, 'description': 'Additional validation of Task parameters for this candidate.'},
+        label=TEXT, description=TEXT,
+        clear={**STRINGS, 'description': 'Remove named optional fields; clearing lifecycle restores the kind template.'},
+        unbind=BOOL, implementation_id={**TEXT, 'description': 'Named candidate; omit for the compact default candidate.'},
+        default={**BOOL, 'description': 'Select this candidate or clear the Loop default.'},
+    ), ['draft_id', 'revision', 'node_id']),
+    'put_asset': object_schema(dict(_DRAFT, path=TEXT, content=TEXT, executable=BOOL, remove=BOOL), ['draft_id', 'revision', 'path']),
+    'put_step': object_schema(dict(
+        _DRAFT, plan=TEXT, step=TEXT, node_id=TEXT,
+        inputs={**OBJ, 'description': 'Map ports to source objects: literal, record(s), run, settings, task_ref(s) with port, or from/port with optional collect.'},
+        parameters={'type': 'object', 'description': 'Task parameter template with $ references to values/item/index.'},
+        after=STRINGS, ref={'type': ['string', 'object'], 'description': 'Run-unique authored Task label.'},
+        after_refs={'type': ['array', 'object'], 'items': TEXT, 'description': 'Authored Task labels to await before this step.'},
+        each={'type': 'string', 'description': 'Array path relative to build_plan values, e.g. experiments.'},
+        plan_parameters={**OBJ, 'description': 'Schema for build_plan values.'},
+        implementation=TEXT, when={**OBJ, 'description': 'Condition over values. False omits the step; {} clears the condition.'},
+    ), ['draft_id', 'revision', 'plan', 'step', 'node_id']),
+    'remove_step': object_schema(dict(_DRAFT, plan=TEXT, step=TEXT), ['draft_id', 'revision', 'plan', 'step']),
+    'connect_steps': object_schema(dict(_DRAFT, plan=TEXT, from_step=TEXT, output=TEXT, to_step=TEXT, input=TEXT, collect=BOOL),
+                                   ['draft_id', 'revision', 'plan', 'from_step', 'output', 'to_step', 'input']),
+}
+
+_CHECK_LOOP_SCHEMAS = {
+    'validate': object_schema({'draft_id': TEXT}, ['draft_id']),
+    'preview_plan': object_schema({'draft_id': TEXT, 'key': TEXT, 'name': TEXT, 'batch_key': TEXT, 'values': OBJ,
+                                   'steps': OBJ, 'bindings': OBJ, 'round': TEXT}, ['name', 'batch_key', 'values']),
+    'validate_parameters': object_schema({'draft_id': TEXT, 'key': TEXT, 'node_id': TEXT,
+                                          'implementation_id': TEXT, 'parameters': OBJ}, ['node_id', 'parameters']),
+    'test': object_schema({'draft_id': TEXT, 'key': TEXT, 'scenarios': SCENARIOS}, []),
+    'smoke': object_schema({'key': TEXT, 'node_id': TEXT, 'implementation_id': TEXT,
+                            'timeout': {'type': 'number'}, 'cases': {'type': 'array', 'items': OBJ}}, ['key']),
+    'eval_cases': object_schema({
+        'operation': {'type': 'string', 'enum': ['capture', 'list', 'read', 'update', 'delete', 'list_runs', 'read_run']},
+        'run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
+        'case_id': TEXT, 'eval_run_id': TEXT,
+        'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT, 'limit': INT,
+        'name': TEXT, 'notes': TEXT, 'tags': STRINGS,
+        'assertions': {'type': 'array', 'items': object_schema({'message': TEXT, 'test': OBJ}, ['message', 'test'])},
+    }, ['operation']),
+    'replay': object_schema({
+        'draft_id': TEXT, 'key': TEXT,
+        'case_id': TEXT, 'case_ids': STRINGS, 'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT,
+        'source_run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
+        'implementation_id': TEXT, 'timeout': {'type': 'number'}, 'dry_run': BOOL, 'save_run': BOOL, 'notes': TEXT,
+    }, []),
+}
+
+_MANAGE_LOOP_SCHEMAS = {
+    'publish': object_schema(dict(_DRAFT, auto_version=BOOL), ['draft_id', 'revision']),
+    'export': object_schema({'draft_id': TEXT}, ['draft_id']),
+    'archive': object_schema({'key': TEXT, 'draft_id': TEXT, 'revision': INT, 'archived': BOOL}, ['archived']),
+    'delete': object_schema({'key': TEXT, 'draft_id': TEXT, 'revision': INT}, []),
+}
+
+_LOOP_CONFIG_SCHEMAS = {
+    'read_models': object_schema({'key': TEXT}, ['key']),
+    'set_models': object_schema({'key': TEXT, 'revision': TEXT, 'models': OBJ}, ['key', 'models']),
+    'read_config': object_schema({'key': TEXT, 'draft_id': TEXT}, []),
+    'set_config': object_schema({'key': TEXT, 'revision': TEXT, 'config': OBJ}, ['key', 'config']),
+}
+
+_RESOURCES_SCHEMAS = {
+    'read': object_schema({'resource_id': shared_resources.RESOURCE_ID}, []),
+    'update_preview': object_schema({
+        'resource_id': shared_resources.RESOURCE_ID,
+        'revision': INT,
+        'preview': shared_resources.PREVIEW,
+    }, ['resource_id', 'revision', 'preview']),
+    'set': shared_resources.REGISTRATION,
+}
+
+_NOTIFICATIONS_CONFIG_SCHEMAS = {
+    'read_cc_connect': object_schema({}, []),
+    'configure_cc_connect': object_schema({'revision': INT, 'connection': {**OBJ, 'description': 'config_path is the actual running config. executable and data_dir are optional local overrides.'}}, ['connection']),
+    'read_channels': object_schema({}, []),
+    'set_channels': object_schema({'revision': INT, 'channels': OBJ}, ['channels']),
+}
+
+_SKIP_RUN_TOOLS = {'read_capabilities', 'read_run', 'read_timeline', 'read_timeline_data', 'control_run'}
+
+
+def _merged(key, key_schema, schemas, overrides=None):
+    props = {key: key_schema}
+    for schema in schemas.values():
+        props.update(schema['properties'])
+    if overrides:
+        props.update(overrides)
+    return props
+
 
 class PlatformTools:
     instructions = WORKFLOW
+
     def __init__(self, store):
         self.store = store
-        self.run_definitions = [d for d in RunTools(store, '', '').definitions() if d['name'] != 'read_capabilities']
+        self.run_definitions = [d for d in RunTools(store, '', '').definitions() if d['name'] not in _SKIP_RUN_TOOLS]
 
-    def _run_call(self,run_id,token,name,arguments):
-        if token is not None or name == 'send_event' or next(d for d in self.run_definitions if d['name']==name)['annotations']['readOnlyHint']:
-            return RunTools(self.store,run_id,token).call(name,arguments)
-        raise Invalid('Use submit_run_request; runtime writes require the supplied execution identity')
+    def _run_call(self, run_id, token, name, arguments):
+        if bool(token) or name == 'send_event' or next(d for d in self.run_definitions if d['name'] == name)['annotations']['readOnlyHint']:
+            return RunTools(self.store, run_id, token or None).call(name, arguments)
+        raise Invalid('Use control_run(action=submit_request); runtime writes require the supplied execution identity')
 
     def definitions(self):
-        draft = {'draft_id': TEXT, 'revision': {'type': 'integer'}}
+        edit_loop_props = _merged(
+            'action',
+            {'type': 'string', 'enum': list(_EDIT_LOOP_SCHEMAS),
+             'description': 'create: new editable draft; copy: copy installed Loop to draft; set_loop: update metadata/handbook/state/observations/scenarios/records; put_node/remove_node: edit nodes; set_implementation: configure node candidate; put_asset: write/remove package file (including docs/flow.md and docs/flow.html); put_step/remove_step/connect_steps: edit plan templates.'},
+            _EDIT_LOOP_SCHEMAS,
+            {'inputs': {'type': ['array', 'object'], 'description': 'For put_node: array of port declarations. For put_step: map of port names to source objects.'}},
+        )
+        check_loop_props = _merged(
+            'mode',
+            {'type': 'string', 'enum': list(_CHECK_LOOP_SCHEMAS),
+             'description': 'validate: static validation of a draft; preview_plan: expand a plan template without creating a Run; validate_parameters: validate prospective Task parameters against node + candidate contracts; test: run simulated scenarios in a throwaway database; smoke: explicitly test real Agent startup and simulated external transitions for an installed Loop; eval_cases: capture/list/read/update/delete offline regression eval cases (and eval run history) from historical decision Tasks; replay: run isolated offline single-node replay against a draft or installed Loop (one historical task or saved regression suite) with baseline vs candidate diff.'},
+            _CHECK_LOOP_SCHEMAS,
+        )
+        manage_loop_props = _merged(
+            'action',
+            {'type': 'string', 'enum': list(_MANAGE_LOOP_SCHEMAS),
+             'description': 'publish: install validated draft (auto_version=true picks next version); export: export draft as Loop ZIP base64; archive: archive/restore installed version or draft; delete: delete draft or unused installed version.'},
+            _MANAGE_LOOP_SCHEMAS,
+        )
+        loop_config_props = _merged(
+            'action',
+            {'type': 'string', 'enum': list(_LOOP_CONFIG_SCHEMAS),
+             'description': 'read_models/set_models: read or update Loop default and per-node model overrides; read_config/set_config: read recipient config.json (by key) or config.example.json template (by draft_id), or replace recipient config.json.'},
+            _LOOP_CONFIG_SCHEMAS,
+        )
+        notif_props = _merged(
+            'action',
+            {'type': 'string', 'enum': list(_NOTIFICATIONS_CONFIG_SCHEMAS),
+             'description': 'read_cc_connect: discover machine cc-connect Bots without secrets; configure_cc_connect: save shared cc-connect connection; read_channels: read named notification outlets and cc_connect Bot catalog; set_channels: replace local notification outlets.'},
+            _NOTIFICATIONS_CONFIG_SCHEMAS,
+        )
+
         defs = [
-            ('preview_plan', 'Expand an existing draft or installed plan without creating a Run or executing commands. Returns concrete tasks, refs and omitted steps; validates candidate parameters and dependencies. For live Run references use edit_tasks preview.', {'draft_id':TEXT,'key':TEXT,'name':TEXT,'batch_key':TEXT,'values':OBJ,'steps':OBJ,'bindings':OBJ,'round':TEXT}, ['name','batch_key','values'], True),
-            ('validate_parameters', 'Validate prospective Task parameters against both node and selected candidate contracts, without creating a Task. Returns valid/errors. Reads the exact same schemas as execution; never injects defaults or filters fields.', {'draft_id':TEXT,'key':TEXT,'node_id':TEXT,'implementation_id':TEXT,'parameters':OBJ}, ['node_id','parameters'], True),
-            ('test_loop', 'Run saved or supplied author scenarios in a throwaway database with real Engine dispatch, input resolution and report routing. Commands/models/notification transports are intercepted. Each scenario requires name, steps and assertions; reports select task_id/ref/node. Assertions use the existing deterministic expression over status/task_count/counts/by_ref/by_id/records/route_count. Returns passed, step errors, assertions and resolved tasks. Does not install, start or modify a real Run. Read references/testing.md via read_capabilities for complete examples.', {'draft_id':TEXT,'key':TEXT,'scenarios':SCENARIOS}, [], True),
             ('read_capabilities', 'Read platform capabilities, supported contract keywords and service version. An optional capability ID selects its guide, examples and tool names.', {'capability': TEXT}, [], True),
-            ('read_cc_connect', 'Discover this machine cc-connect connection and configured Bots without sending or starting Agents. Bots have project, platform, selectable and optional ambiguity errors; configuration presence is not proof the daemon loaded it or a Bot joined a chat. Credentials are never returned. Use this before mapping an Agent or creating a cc-connect outlet; do not write wrapper scripts or inspect secrets.', {}, [], True),
-            ('configure_cc_connect', 'Save this machine’s shared cc-connect configuration. An empty connection disconnects it.', {'revision':{'type':'integer'},'connection':{**OBJ,'description':'config_path is the actual running config. executable and data_dir are optional local overrides.'}}, ['connection'], False),
-            ('read_notification_channels', 'Read named notification outlets and this machine cc_connect Bot catalog. A cc-connect outlet uses cc_connect={project,platform}, destination and optional label; no per-Bot adapter command or directory. Not part of Loop packages.', {}, [], True),
-            ('set_notification_channels', 'Replace local notification outlets. Commands use the existing notification adapter stdin/receipt contract. Does not send messages.', {'revision':{'type':'integer'},'channels':OBJ}, ['channels'], False),
-            ('list_resources', 'List shared resource entries on this platform, without previews. Entries identify a directory or URL and its usage Skill.', {}, [], True),
-            ('read_resource', 'Read a shared resource registration and its optional preview by resource_id. Does not read its files or fetch URLs.', {'resource_id': shared_resources.RESOURCE_ID}, ['resource_id'], True),
+            ('notifications_config', 'Discover and configure this machine’s cc-connect bridge and local named notification outlets.', notif_props, ['action'], False),
+            ('resources', 'List/read shared resources (default action=read), refresh an existing resource preview after writing to an external experience library (action=update_preview), or register/update a resource entry (action=set). Does not read files or fetch URLs.',
+             _merged('action', {'type': 'string', 'enum': list(_RESOURCES_SCHEMAS), 'description': 'read (default): list all resources or read one with its preview and referencing Loops; update_preview: refresh only preview (summary/facts/sections/links) with optimistic revision lock; set: register or update full metadata (revision=0 to create).'}, _RESOURCES_SCHEMAS),
+             [], False),
             ('list_loops', 'List installed Loops and drafts; archived items are hidden unless include_archived=true.', {'include_archived': BOOL}, [], True),
-            ('archive_loop', 'Archive or restore a Loop version or draft without changing Runs. Supply key or draft_id; drafts also require revision.', {'key':TEXT,'draft_id':TEXT,'revision':{'type':'integer'},'archived':BOOL}, ['archived'], False),
-            ('delete_loop', 'Delete a draft or unused installed Loop version. Existing Run or Loop-call references prevent deletion; archive instead to retain history. Does not delete Runs or external artifacts; modified package directories or incidental runtime files are retained. Drafts require their revision.', {'key':TEXT,'draft_id':TEXT,'revision':{'type':'integer'}}, [], False),
-            ('smoke_runtime', 'Test actual Agent startup and simulated external transitions for an installed Loop. Configured Agent commands, including fallback candidates, may call models. Simulates external lifecycle reports in a temporary Timeline; never calls business submit/observe commands. Optional node_id/implementation_id select candidates. cases supplies node, implementation, state, event and optional attempt/inputs/parameters/settings/detail/expected for conditional transitions. Does not start or change a business Run.', {'key': TEXT, 'node_id': TEXT, 'implementation_id': TEXT, 'timeout': {'type': 'number'}, 'cases': {'type': 'array', 'items': OBJ}}, ['key'], False),
             ('read_loop', 'Read a Loop draft or installed definition, in full or by selector. Optional node_id (+ implementation_id), plan (+ step), or asset_path selects one part and its explicit references. Without selectors returns the complete Loop. Targeted reads include draft revision; asset text is decoded UTF-8.', {'draft_id': TEXT, 'key': TEXT, 'node_id': TEXT, 'implementation_id': TEXT, 'plan': TEXT, 'step': TEXT, 'asset_path': TEXT}, [], True),
-            ('create_loop', 'Create an editable Loop with no mandatory entry. The current starter reads the Timeline and handbook and arranges tasks using the current method. Add business nodes and implementations as needed.', {'name': TEXT, 'id': TEXT}, ['name'], False),
-            ('copy_loop', 'Copy an installed Loop and its resources to an editable draft. Existing Runs stay on their original version.', {'key': TEXT, 'name': TEXT, 'new_version': BOOL}, ['key'], False),
-            ('set_loop', 'Update Loop metadata, shared handbook, record types and Run defaults in a draft. Omitted fields keep their values. Only unused record types may be removed.', dict(draft, flow_agent={'type':['object','null']}, name=TEXT, version=TEXT, description=TEXT, handbook=TEXT, handbook_path={**TEXT,'description':'Package-relative common Skill entry. Empty clears the binding.'}, defaults=OBJ, limits=OBJ, state=OBJ, observations=OBJ, guide=OBJ, checks=OBJ, requires={**STRINGS,'description':'Required platform capability IDs.'}, scenarios=SCENARIOS, fallback_node={**TEXT,'description':'Declared recovery node for unresolved Run issues.'}, global_agent_node=TEXT, remove_records=STRINGS), ['draft_id', 'revision'], False),
-            ('put_node', 'Add or edit a business node in a Loop draft. The node method can come from instructions, skills with content or a path, or both. Supplied port, Skill and route lists replace their previous values. Each matching event route is applied once per accepted report.', dict(draft, node_id=TEXT, instructions=TEXT, readout=READOUT, details=DETAILS, resources=shared_resources.REFERENCES, description={"type":"string","description":"Optional brief purpose for users: what this node does and delivers, without API fields or duplicated contracts. Empty clears the visible introduction."}, label=TEXT, inputs=PORTS, outputs=PORTS, skills={'type': 'array', 'items': object_schema({'name': TEXT, 'content': TEXT, 'path': TEXT}, ['name'])}, plan_nodes={**STRINGS,'description':'Nodes a script may arrange explicitly.'},
-                  routes={**ROUTES,'description':'All matching event routes run. Plan routes expand values with $ references. A decision route dispatches flow_agent with its own instructions or a bound skill_path. An empty list clears routes.'}, parameter_schema=OBJ, agent_settings_schema=OBJ, assertions={'type': 'array', 'items': OBJ}), ['draft_id', 'revision', 'node_id'], False),
-            ('remove_node', 'Remove a draft node only after removing steps that use it. The initialization node cannot be deleted.', dict(draft, node_id=TEXT), ['draft_id', 'revision', 'node_id'], False),
-            ('set_implementation', 'Configure one execution candidate for a draft node. Only supplied fields change. Changing kind requires a new lifecycle or clearing the old one and any incompatible fields.', dict(draft, node_id=TEXT, kind={'type': 'string', 'enum': ['agent', 'command', 'external', 'event', 'approval', 'timer', 'loop']}, command={**STRINGS,'description':'Command argv. Interactive agents receive {{prompt}} or {{prompt_file}}. Other agents receive stdin.'},
-                  observe={**STRINGS,'description':'External job observation argv.'}, cwd=TEXT, timeout={'type': 'number'}, event=TEXT, wait={**OBJ,'description':'Timers accept seconds or timezone-aware until. Events accept key and optional timeout.'},
-                  loop={**OBJ,'description':'Child Loop key, optional inputs and seed, and result envelope mapping. Retries reuse the child Run.'},
-                  prompt={**TEXT,'description':'Replaces the default Agent prompt. {{context}} expands the dispatch JSON.'}, terminal=BOOL, agent_cli={"type":"string","enum":["codex","claude","custom"]}, resume_command={**STRINGS,'description':'Resume argv with {{session_id}} and {{prompt}} or {{prompt_file}}.'},
-                  executor={**TEXT,'description':'Registered headless receiver ID for an agent, command or external job. Mutually exclusive with dispatch.'},
-                  dispatch={**OBJ,'description':'Named Agent in the Run group: location=group plus agent_id or capability.'},
-                  lifecycle={**OBJ,'description':'Replaces the initial state and from/event/to transitions, with optional conditions, notifications or retries.'},
-                  parameter_schema={**OBJ,'description':'Additional validation of Task parameters for this candidate.'}, label=TEXT, description=TEXT, clear={**STRINGS,'description':'Remove named optional fields; clearing lifecycle restores the kind template.'},
-                  unbind=BOOL, implementation_id={**TEXT,'description':'Named candidate; omit for the compact default candidate.'},
-                  default={**BOOL,'description':'Select this candidate or clear the Loop default.'}), ['draft_id', 'revision', 'node_id'], False),
-            ('put_asset', 'Write or explicitly remove one package file. docs/flow.html is the Agent-authored overview shown by the editor; docs/flow.md retains its source. read_capabilities(flow_diagram) describes the bundled renderer/template. Supply content (UTF-8) to write, or remove=true to delete. Unspecified executable preserves its previous value. Paths are package-relative; removal does not delete referenced nodes or other resources.', dict(draft, path=TEXT, content=TEXT, executable=BOOL, remove=BOOL), ['draft_id', 'revision', 'path'], False),
-            ('put_step', 'Add or edit a step in a named plan template. Supplied inputs and dependency lists replace their previous values. Editing a template does not schedule work.', dict(draft, plan=TEXT, step=TEXT, node_id=TEXT, inputs={**OBJ,'description':'Map ports to source objects: literal, record(s), run, settings, task_ref(s) with port, or from/port with optional collect.'}, parameters={"type":"object","description":"Task parameter template. Values may use $ references to values/item/index; a sole {\"$\":\"values.options\"} references the entire object. Template and call-time parameter objects are expanded before merging; call-time fields win."}, after=STRINGS, ref={'type':['string','object'],'description':'Run-unique authored Task label. A template may use values or item.'},
-                  after_refs={'type':['array','object'],'items':TEXT,'description':'Authored Task labels to await before this step.'}, each={"type":"string","description":"Array path relative to build_plan values, e.g. experiments. Expands one Task per item; matching each paths bind corresponding outputs, collect aggregates all outputs."}, plan_parameters={**OBJ,'description':'Schema for build_plan values.'}, implementation=TEXT, when={**OBJ,'description':'Condition over values. False omits the step; {} clears the condition.'}), ['draft_id', 'revision', 'plan', 'step', 'node_id'], False),
-            ('remove_step', 'Remove a batch step if no other step depends on it. Reconnect its consumers first.', dict(draft, plan=TEXT, step=TEXT), ['draft_id', 'revision', 'plan', 'step'], False),
-            ('connect_steps', 'Connect an existing batch step output to another step input; collect=true aggregates all outputs of a list-expanded step. This records the source, not a new task.', dict(draft, plan=TEXT, from_step=TEXT, output=TEXT, to_step=TEXT, input=TEXT, collect=BOOL), ['draft_id', 'revision', 'plan', 'from_step', 'output', 'to_step', 'input'], False),
-            ('validate_loop', 'Validate a draft and report missing implementations separately. Validation never runs handlers.', {'draft_id': TEXT}, ['draft_id'], True),
-            ('publish_loop', 'Publish a validated draft through the existing Loop package installer. auto_version=true selects a new version if already installed, preserving the Loop ID and old Runs. Returns the current draft revision. Does not start a Run.', dict(draft, auto_version=BOOL), ['draft_id', 'revision'], False),
-            ('export_loop', 'Export draft definition and attached resources as a Loop ZIP. The CLI client can save the returned base64 via --output.', {'draft_id': TEXT}, ['draft_id'], True),
-            ('read_loop_models', 'Read the effective Loop default, per-node overrides, and which Agent candidates use these settings.', {'key':TEXT}, ['key'], True),
-            ('set_loop_models', 'Update only model preferences. models accepts default and a nodes map of explicit overrides. Omit a node to inherit its Loop default. Applies to newly created Runs and explicit method upgrades.', {'key':TEXT,'revision':TEXT,'models':OBJ}, ['key','models'], False),
-            ('read_loop_config', 'Read recipient config.json with key, or the shareable config.example.json template with draft_id (exactly one). Returns path/revision and author execution targets. Missing files use the package template or generated empty overrides. No online probes.', {'key': TEXT, 'draft_id': TEXT}, [], True),
-            ('set_loop_config', 'Replace recipient run configuration. inputs holds this Loop startup parameters (e.g. data paths/service URLs); bindings selects candidates; implementations maps declared node IDs to candidate IDs to execution-field overrides. A new local candidate requires kind=agent/command/external and explicit bindings to select it. clear explicitly removes optional execution fields. Workflow nodes/routes/lifecycle/Skill stay in the Loop. Changes affect new Runs, never existing Runs; local values are not exported with the package.', {'key': TEXT, 'revision': TEXT, 'config': OBJ}, ['key', 'config'], False),
-            ('acquire_run','Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.',{'run_id':TEXT,'task_id':TEXT},['run_id'],False),
-            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Registered session details are optional. Supply timeline_id to use saved work; continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work. A new Timeline uses objective/constraints. Keep request_id stable on retries.', {'request_id':TEXT, 'session_id':TEXT,'session_token':TEXT,'timeline_id':TEXT,'continue_run_id':TEXT,'objective':TEXT,'constraints':TEXT,'chat_context':CHAT_CONTEXT,'key':TEXT,'title':TEXT,'created_by':TEXT,'inputs':OBJ,'bindings':OBJ,'notification_command':STRINGS,'notification_route':TEXT}, ['request_id','key','title'], False),
-            ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name (empty means unsigned), query searches titles/IDs/people/Loop names/objectives. Unix date bounds are inclusive from, exclusive to. Default last_activity_at desc excludes archived Runs. Reads and unchanged polling do not count as activity. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps. Pass the last complete inventory as known_revisions to page only changed/new Runs and see removed_run_ids. Follow next_offset. Continuing work never requires a new Run.', {'view':{'enum':['summary','revisions']},'known_revisions':{'type':'array','items':object_schema({'id':TEXT,'revision':{'type':'integer'},'observation_stamp':{'type':['string','null']}})},'run_ids':{'type':'array','items':TEXT},'query':TEXT,'status':TEXT,'created_by':TEXT,'loop_key':TEXT,'loop_id':TEXT,'created_from':{'type':'number'},'created_to':{'type':'number'},'active_from':{'type':'number'},'active_to':{'type':'number'},'sort':{'enum':['created_at','last_activity_at']},'order':{'enum':['asc','desc']},'archived':{'enum':['exclude','include','only']},'root_only':BOOL,'parent_run_id':TEXT,'kind':{'enum':['workflow','collaboration']},'limit':{'type':'integer','minimum':1,'maximum':200},'offset':{'type':'integer','minimum':0}}, [], True),
+            ('edit_loop', 'Create, copy, or author a Loop draft: metadata/handbook/state/observations (set_loop), nodes (put_node, remove_node), implementations (set_implementation), package files (put_asset), and plan steps (put_step, remove_step, connect_steps).', edit_loop_props, ['action'], False),
+            ('check_loop', 'Validate a draft, preview a plan expansion, validate prospective Task parameters, run simulated author scenarios (test), run explicit real-Agent startup probes (smoke), manage saved offline regression eval cases (eval_cases), or run isolated offline decision-node replay against a draft or installed Loop (replay).', check_loop_props, ['mode'], False),
+            ('manage_loop', 'Publish a validated draft, export a draft as a Loop ZIP, archive/restore a Loop or draft, or delete an unused Loop version or draft.', manage_loop_props, ['action'], False),
+            ('loop_config', 'Read or update recipient Loop execution configuration (inputs, bindings, implementation overrides) and Agent model preferences.', loop_config_props, ['action'], False),
+            ('acquire_run', 'Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.', {'run_id': TEXT, 'task_id': TEXT}, ['run_id'], False),
+            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Registered session details are optional. Supply timeline_id to use saved work; continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work. A new Timeline uses objective/constraints and optional topic tags. Keep request_id stable on retries.', {'request_id': TEXT, 'session_id': TEXT, 'session_token': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'chat_context': CHAT_CONTEXT, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'notification_command': STRINGS, 'notification_route': TEXT}, ['request_id', 'key', 'title'], False),
+            ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name (empty means unsigned), query searches titles/IDs/people/Loop names/objectives. Unix date bounds are inclusive from, exclusive to. Default last_activity_at desc excludes archived Runs. Reads and unchanged polling do not count as activity. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps. Pass the last complete inventory as known_revisions to page only changed/new Runs and see removed_run_ids. Follow next_offset. Continuing work never requires a new Run.', {'view': {'enum': ['summary', 'revisions']}, 'known_revisions': {'type': 'array', 'items': object_schema({'id': TEXT, 'revision': INT, 'observation_stamp': {'type': ['string', 'null']}})}, 'run_ids': {'type': 'array', 'items': TEXT}, 'query': TEXT, 'status': TEXT, 'created_by': TEXT, 'loop_key': TEXT, 'loop_id': TEXT, 'created_from': {'type': 'number'}, 'created_to': {'type': 'number'}, 'active_from': {'type': 'number'}, 'active_to': {'type': 'number'}, 'sort': {'enum': ['created_at', 'last_activity_at']}, 'order': {'enum': ['asc', 'desc']}, 'archived': {'enum': ['exclude', 'include', 'only']}, 'root_only': BOOL, 'parent_run_id': TEXT, 'kind': {'enum': ['workflow', 'collaboration']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}, 'offset': {'type': 'integer', 'minimum': 0}}, [], True),
         ]
         result = [{'name': n, 'description': d, 'inputSchema': object_schema(p, required), 'annotations': {'readOnlyHint': ro}}
                   for n, d, p, required, ro in defs]
@@ -108,18 +233,16 @@ class PlatformTools:
         result.extend(communication_definitions())
         from loop_anything.interfaces.executor_tools import definitions as executor_definitions
         result.extend(executor_definitions())
-        from loop_anything.interfaces.run_controls import definitions as control_definitions
-        result.extend(control_definitions())
         from loop_anything.interfaces.work_tools import definitions as work_definitions
         result.extend(work_definitions())
         for original in self.run_definitions:
             d = copy.deepcopy(original)
             d['inputSchema']['properties'].update(run_id=TEXT, token=TEXT)
-            if d['name'] == 'add_task':
+            if d['name'] == 'edit_tasks':
                 d['inputSchema']['required'].append('token')
                 d['inputSchema']['properties']['token'] = {
-                    **TEXT, 'description': 'Direct add_task requires a current Run operation token. The managed client supplies it. '
-                    'Independent callers can use acquire_run for a token or submit_run_request with operation=edit_tasks.'}
+                    **TEXT, 'description': 'Direct edit_tasks requires a current Run operation token. The managed client supplies it. '
+                    'Independent callers can use acquire_run for a token or control_run(action=submit_request, operation=edit_tasks).'}
             d['inputSchema']['required'] += ['run_id']
             result.append(d)
         return result
@@ -214,8 +337,8 @@ class PlatformTools:
                     if route.get('plan') == plan:
                         add(['loop_definition', 'nodes', ident, 'routes', index], route)
         if node:
-            if any(r.get('flow_agent') for r in bp['nodes'].get(node,{}).get('routes',[])):
-                add(['loop_definition','flow_agent'],bp.get('flow_agent'))
+            if any(r.get('flow_agent') for r in bp['nodes'].get(node, {}).get('routes', [])):
+                add(['loop_definition', 'flow_agent'], bp.get('flow_agent'))
             for key in ('entry', 'fallback_node', 'global_agent_node'):
                 if not impl and bp.get(key) == node:
                     add(['loop_definition', key], node)
@@ -223,7 +346,6 @@ class PlatformTools:
                 if not impl and node in item.get('plan_nodes', []):
                     add(['loop_definition', 'nodes', ident, 'plan_nodes'], item['plan_nodes'])
             if impl and default_id(loop['implementations'].get(node)) == impl:
-                entry = loop['implementations'][node]
                 add(['implementations', node, 'default'], impl)
             if bp.get('seed', {}).get('node') == node and (not impl or bp['seed'].get('implementation') == impl):
                 add(['loop_definition', 'seed'], bp['seed'])
@@ -286,9 +408,9 @@ class PlatformTools:
             from loop_anything.packaging.packages import member_path, decode_assets, load_installed, installed_asset
             asset = member_path(asset)
             if 'revision' in loop:
-                files = decode_assets([f for f in loop.get('assets', []) if f['path']==asset])
+                files = decode_assets([f for f in loop.get('assets', []) if f['path'] == asset])
                 if asset not in files:
-                    raise Invalid('Unknown package file: '+asset)
+                    raise Invalid('Unknown package file: ' + asset)
                 content, executable = files[asset]
             else:
                 document, directory = load_installed(self.store.filename, loop['key'])
@@ -307,84 +429,163 @@ class PlatformTools:
             raise Invalid('Unknown platform tool')
         contract(arguments, definitions[name]['inputSchema'], 'arguments')
         a = copy.deepcopy(arguments)
-        if name == 'list_resources':
-            return {'resources': shared_resources.list_resources(self.store)}
-        if name == 'read_resource':
-            return {'resource': shared_resources.read_resource(self.store, a['resource_id'])}
+        if name == 'resources':
+            action = a.pop('action', 'read')
+            contract(a, _RESOURCES_SCHEMAS[action], 'arguments')
+            if action == 'update_preview':
+                return {'resource': shared_resources.update_preview(self.store, a['resource_id'], a['revision'], a['preview'])}
+            if action == 'set':
+                return {'resource': shared_resources.set_resource(self.store, a)}
+            if 'resource_id' in a:
+                rid = a['resource_id']
+                return {'resource': shared_resources.read_resource(self.store, rid),
+                        'used_by': shared_resources.referencing_loops(self.store, rid)}
+            return {'resources': shared_resources.list_resources(self.store),
+                    'usage': shared_resources.usage_counts(self.store)}
         from loop_anything.interfaces.work_tools import definitions as work_definitions, call as work_call
-        if name in {d['name'] for d in work_definitions()}:return work_call(self.store,name,a)
-        from loop_anything.interfaces.run_controls import definitions as control_definitions, call as control_call
-        if name in {d['name'] for d in control_definitions()}:
-            return control_call(self.store, name, a)
+        if name in {d['name'] for d in work_definitions()}:
+            return work_call(self.store, name, a)
         from loop_anything.interfaces.executor_tools import definitions as executor_definitions, call as executor_call
-        if name in {d['name'] for d in executor_definitions()}:return executor_call(self.store,name,a)
+        if name in {d['name'] for d in executor_definitions()}:
+            return executor_call(self.store, name, a)
         from loop_anything.interfaces.communication_tools import definitions as communication_definitions, call as communication_call
         if name in {d['name'] for d in communication_definitions()}:
             return communication_call(self.store, name, a)
         if name in {d['name'] for d in self.run_definitions}:
-            return self._run_call(a.pop('run_id'),a.pop('token',None),name,a)
-        if name in ('preview_plan','test_loop','validate_parameters'):
-            if bool(a.get('draft_id')) == bool(a.get('key')):raise Invalid('Supply exactly one draft_id or key')
-            document = self._draft(a['draft_id']) if a.get('draft_id') else self._installed(a['key'])
-            if name == 'test_loop':
-                from loop_anything.packaging.scenarios import run_scenarios
-                return run_scenarios(document,a.get('scenarios'))
-            if name == 'validate_parameters':
-                from loop_anything.runtime.implementations import check_parameters
-                node = document['loop_definition']['nodes'].get(a['node_id'])
-                if node is None:raise Invalid('Unknown node_id')
-                entry = document['implementations'].get(a['node_id'])
-                ident = a.get('implementation_id',default_id(entry))
-                candidate = options(entry).get(ident)
-                if candidate is None:raise Invalid('Select a declared implementation')
-                try:
-                    contract(a['parameters'],node.get('parameter_schema',{'type':'object'}),'Node parameters')
-                    check_parameters(candidate,a['parameters'],'Implementation parameters')
-                except Invalid as exc:return {'valid':False,'errors':[str(exc)],'implementation_id':ident}
-                return {'valid':True,'errors':[],'implementation_id':ident}
-            from loop_anything.packaging.scenarios import preview_plan
-            return preview_plan(document,a['name'],a['batch_key'],a['values'],a.get('steps'),a.get('bindings'),a.get('round'))
-        if name == 'smoke_runtime':
-            from loop_anything.packaging.packages import load_installed
-            from loop_anything.packaging.runtime_smoke import runtime_smoke
-            from loop_anything.packaging.configuration import installed
-            document, root, configuration = installed(self.store.filename, a.pop('key'))
-            return runtime_smoke(document, root, configuration=configuration['config'], **a)
+            return self._run_call(a.pop('run_id'), a.pop('token', None), name, a)
         if name == 'read_capabilities':
             from loop_anything.capabilities import discover
             return discover(a.get('capability'))
-        if name == 'read_cc_connect':
-            from loop_anything.runtime.cc_connect import read
-            return read()
-        if name == 'configure_cc_connect':
-            from loop_anything.runtime.cc_connect import configure
-            return configure(**a)
-        if name == 'read_notification_channels':
-            from loop_anything.runtime.cc_connect import read
-            return dict(self.store.notification_channels(),cc_connect=read())
-        if name == 'set_notification_channels':return self.store.notification_channels(a['channels'],a.get('revision'))
-        if name in ('read_loop_models', 'set_loop_models'):
-            from loop_anything.packaging.configuration import read_models, write_models
-            if name == 'set_loop_models':
-                return write_models(self.store, a['key'], a['models'], a.get('revision'))
-            return read_models(self.store, a['key'])
-        if name in ('read_loop_config', 'set_loop_config'):
+        if name == 'notifications_config':
+            action = a.pop('action')
+            contract(a, _NOTIFICATIONS_CONFIG_SCHEMAS[action], 'arguments')
+            if action == 'read_cc_connect':
+                from loop_anything.runtime.cc_connect import read
+                return read()
+            if action == 'configure_cc_connect':
+                from loop_anything.runtime.cc_connect import configure
+                return configure(a.get('revision'), a['connection'])
+            if action == 'read_channels':
+                from loop_anything.runtime.cc_connect import read
+                return dict(self.store.notification_channels(), cc_connect=read())
+            return self.store.notification_channels(a['channels'], a.get('revision'))
+        if name == 'loop_config':
+            action = a.pop('action')
+            contract(a, _LOOP_CONFIG_SCHEMAS[action], 'arguments')
+            if action in ('read_models', 'set_models'):
+                from loop_anything.packaging.configuration import read_models, write_models
+                if action == 'set_models':
+                    return write_models(self.store, a['key'], a['models'], a.get('revision'))
+                return read_models(self.store, a['key'])
             from loop_anything.packaging.configuration import read, write
-            if name == 'set_loop_config':return write(self.store, a['key'], a['config'], a.get('revision'))
-            if bool(a.get('key')) == bool(a.get('draft_id')):raise Invalid('Supply exactly one key or draft_id')
-            if a.get('key'):return read(self.store, a['key'])
+            if action == 'set_config':
+                return write(self.store, a['key'], a['config'], a.get('revision'))
+            if bool(a.get('key')) == bool(a.get('draft_id')):
+                raise Invalid('Supply exactly one key or draft_id')
+            if a.get('key'):
+                return read(self.store, a['key'])
             from loop_anything.packaging.configuration import template, decode, TEMPLATE
             draft = self._draft(a['draft_id'])
             asset = next((x for x in draft.get('assets', []) if x['path'] == TEMPLATE), None)
             return {'path': TEMPLATE, 'exists': asset is not None, 'revision': draft['revision'],
                     'config': decode(base64.b64decode(asset['base64'])) if asset else template(draft),
-                    'scope': 'package_template', 'write_tool': 'put_asset'}
-        if name in ('archive_loop','delete_loop'):
-            from loop_anything.runtime.run_library import manage_loop
-            return manage_loop(self.store, delete=name=='delete_loop', **a)
+                    'scope': 'package_template', 'write_tool': 'edit_loop'}
+        if name == 'check_loop':
+            mode = a.pop('mode')
+            contract(a, _CHECK_LOOP_SCHEMAS[mode], 'arguments')
+            if mode == 'validate':
+                return self._validation(self._draft(a['draft_id']))
+            if mode == 'eval_cases':
+                from loop_anything.packaging import replay as replay_mod
+                op = a.pop('operation')
+                if op == 'capture':
+                    if 'run_id' not in a or 'task_id' not in a:
+                        raise Invalid('capture requires run_id and task_id')
+                    return replay_mod.capture_case(
+                        self.store, a['run_id'], a['task_id'],
+                        **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions') if k in a},
+                    )
+                if op == 'list':
+                    return replay_mod.list_cases(self.store, **{k: a[k] for k in ('loop_id', 'node_id', 'tag', 'limit') if k in a})
+                if op == 'read':
+                    if 'case_id' not in a:
+                        raise Invalid('read requires case_id')
+                    return replay_mod.read_case(self.store, a['case_id'])
+                if op == 'update':
+                    if 'case_id' not in a:
+                        raise Invalid('update requires case_id')
+                    return replay_mod.update_case(
+                        self.store, a['case_id'],
+                        **{k: a[k] for k in ('name', 'notes', 'tags', 'assertions') if k in a},
+                    )
+                if op == 'delete':
+                    if 'case_id' not in a:
+                        raise Invalid('delete requires case_id')
+                    return replay_mod.delete_case(self.store, a['case_id'])
+                if op == 'list_runs':
+                    return replay_mod.list_eval_runs(self.store, **{k: a[k] for k in ('loop_id', 'limit') if k in a})
+                if op == 'read_run':
+                    if 'eval_run_id' not in a:
+                        raise Invalid('read_run requires eval_run_id')
+                    return replay_mod.read_eval_run(self.store, a['eval_run_id'])
+            if mode == 'replay':
+                from loop_anything.packaging import replay as replay_mod
+                return replay_mod.replay(self.store, **a)
+            if mode == 'smoke':
+                from loop_anything.packaging.runtime_smoke import runtime_smoke
+                from loop_anything.packaging.configuration import installed
+                document, root, configuration = installed(self.store.filename, a.pop('key'))
+                return runtime_smoke(document, root, configuration=configuration['config'], **a)
+            if bool(a.get('draft_id')) == bool(a.get('key')):
+                raise Invalid('Supply exactly one draft_id or key')
+            document = self._draft(a['draft_id']) if a.get('draft_id') else self._installed(a['key'])
+            if mode == 'test':
+                from loop_anything.packaging.scenarios import run_scenarios
+                return run_scenarios(document, a.get('scenarios'))
+            if mode == 'validate_parameters':
+                from loop_anything.runtime.implementations import check_parameters
+                node = document['loop_definition']['nodes'].get(a['node_id'])
+                if node is None:
+                    raise Invalid('Unknown node_id')
+                entry = document['implementations'].get(a['node_id'])
+                ident = a.get('implementation_id', default_id(entry))
+                candidate = options(entry).get(ident)
+                if candidate is None:
+                    raise Invalid('Select a declared implementation')
+                try:
+                    contract(a['parameters'], node.get('parameter_schema', {'type': 'object'}), 'Node parameters')
+                    check_parameters(candidate, a['parameters'], 'Implementation parameters')
+                except Invalid as exc:
+                    return {'valid': False, 'errors': [str(exc)], 'implementation_id': ident}
+                return {'valid': True, 'errors': [], 'implementation_id': ident}
+            from loop_anything.packaging.scenarios import preview_plan
+            return preview_plan(document, a['name'], a['batch_key'], a['values'], a.get('steps'), a.get('bindings'), a.get('round'))
+        if name == 'manage_loop':
+            action = a.pop('action')
+            contract(a, _MANAGE_LOOP_SCHEMAS[action], 'arguments')
+            if action in ('archive', 'delete'):
+                from loop_anything.runtime.run_library import manage_loop
+                return manage_loop(self.store, delete=action == 'delete', **a)
+            draft = self._draft(a['draft_id'], a.get('revision'))
+            bp, implementations = draft['loop_definition'], draft['implementations']
+            from loop_anything.runtime.run_methods import published
+            from loop_anything.packaging.packages import make_archive, decode_assets, install, read_archive
+            if action == 'publish' and a.get('auto_version'):
+                raw = make_archive({'loop_definition': bp, 'implementations': implementations, 'checks': draft.get('checks', {})}, decode_assets(draft.get('assets', [])))
+                key = read_archive(raw)[2]
+                if any(item['key'] == key for item in self.store.catalog()):
+                    return dict(published(self.store, install(self.store, raw)), draft_id=draft['id'], revision=draft['revision'])
+            if action == 'publish' and a.get('auto_version') and any(item['loop_definition']['id'] == bp['id'] and item['loop_definition']['version'] == bp['version'] for item in self.store.catalog()):
+                bp['version'] = self._next_version(bp)
+            raw = make_archive({'loop_definition': bp, 'implementations': implementations, 'checks': draft.get('checks', {})}, decode_assets(draft.get('assets', [])))
+            if action == 'publish':
+                if a.get('auto_version'):
+                    draft = self.store.save_draft(bp, implementations, draft['id'], draft['revision'], draft.get('assets'), draft.get('checks'))
+                return dict(published(self.store, install(self.store, raw)), draft_id=draft['id'], revision=draft['revision'])
+            return {'filename': bp['id'] + '.loop.zip', 'base64': base64.b64encode(raw).decode()}
         if name == 'list_loops':
-            return {'loops': [{'key': d['key'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'name': d['loop_definition'].get('name', d['loop_definition']['id']), 'archived_at':d.get('archived_at')} for d in self.store.catalog(a.get('include_archived',False))],
-                    'drafts': [{'draft_id': d['id'], 'revision': d['revision'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'updated_at': d['updated_at'], 'name': d['loop_definition'].get('name'), 'archived_at':d.get('archived_at')} for d in self.store.drafts(a.get('include_archived',False))]}
+            return {'loops': [{'key': d['key'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'name': d['loop_definition'].get('name', d['loop_definition']['id']), 'archived_at': d.get('archived_at')} for d in self.store.catalog(a.get('include_archived', False))],
+                    'drafts': [{'draft_id': d['id'], 'revision': d['revision'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'updated_at': d['updated_at'], 'name': d['loop_definition'].get('name'), 'archived_at': d.get('archived_at')} for d in self.store.drafts(a.get('include_archived', False))]}
         if name == 'read_loop':
             if bool(a.get('draft_id')) == bool(a.get('key')):
                 raise Invalid('Supply exactly one draft_id or key')
@@ -398,210 +599,197 @@ class PlatformTools:
                         node['skills'] = [resolve_skill(self.store.filename, a['key'], skill) for skill in node['skills']]
             from loop_anything.authoring_guidance import authoring_context
             if any(k in a for k in ('node_id', 'implementation_id', 'plan', 'step', 'asset_path')):
-                return dict(self._read_selection(loop, a), platform_guide={'tool':'read_capabilities','reference':'references/platform-capabilities.md'})
+                return dict(self._read_selection(loop, a), platform_guide={'tool': 'read_capabilities', 'reference': 'references/platform-capabilities.md'})
             return {'loop': loop, 'authoring_context': authoring_context(),
-                    'run_configuration': {'template_asset': 'config.example.json', 'read_tool': 'read_loop_config', 'write_tool': 'set_loop_config', 'note': 'Recipient execution configuration is separate; inspect before adapting paths, Agents or services.'}}
+                    'run_configuration': {'template_asset': 'config.example.json', 'tool': 'loop_config', 'read_action': 'read_config', 'write_action': 'set_config',
+                                          'note': 'Recipient execution configuration is separate; inspect before adapting paths, Agents or services.'}}
         if name == 'acquire_run':
             from loop_anything.interfaces.agent_tasks import acquire
-            return acquire(self.store,a['run_id'],a.get('task_id'))
+            return acquire(self.store, a['run_id'], a.get('task_id'))
         if name == 'start_run':
             from loop_anything.runtime.work import start_run
-            return start_run(self.store,a)
+            return start_run(self.store, a)
         if name == 'list_runs':
             from loop_anything.runtime.run_library import list_runs
             return list_runs(self.store, **a)
-        if name == 'create_loop':
-            bp = {'schema_version': 2, 'id': a.get('id') or uid('loop'), 'name': a['name'], 'version': '1',
-                  'handbook': {'instructions': ''}, 'defaults': {}, 'records': {}, 'nodes': {}, 'plans': {}}
-            return self._summary(self.store.save_draft(bp, {}), authoring=True)
-        if name == 'copy_loop':
-            source = self._installed(a['key'])
-            assets, checks = [], {}
-            if source.get('package_key'):
-                from loop_anything.packaging.packages import load_installed, installed_assets
-                doc, root = load_installed(self.store.filename, a['key'])
-                source = dict(doc, loop_definition=source['loop_definition'])
-                assets = [{'path': n, 'base64': base64.b64encode(data).decode(), 'executable': executable}
-                          for n, (data, executable) in installed_assets(doc, root).items()]
-                checks = doc.get('checks', {})
-            from loop_anything.packaging.packages import effective_definition
-            bp = effective_definition(source)
-            if a.get('new_version'):
-                bp['version'] = self._next_version(bp)
-            else:
-                bp['id'] = uid('loop')
-                bp['name'] = a.get('name', bp.get('name', bp['id']) + ' · 副本')
-                bp['version'] = '1'
-            return self._summary(self.store.save_draft(bp, source['implementations'], assets=assets, checks=checks), authoring=True)
-        draft = self._draft(a['draft_id'], a.get('revision'))
-        before = copy.deepcopy(draft)
-        bp, implementations = draft['loop_definition'], draft['implementations']
-        if name == 'validate_loop':
-            return self._validation(draft)
-        if name in ('publish_loop', 'export_loop'):
-            from loop_anything.runtime.run_methods import published
-            from loop_anything.packaging.packages import make_archive, decode_assets, install, read_archive
-            if name == 'publish_loop' and a.get('auto_version'):
-                raw = make_archive({'loop_definition': bp, 'implementations': implementations, 'checks': draft.get('checks', {})}, decode_assets(draft.get('assets', [])))
-                key = read_archive(raw)[2]
-                if any(item['key'] == key for item in self.store.catalog()):
-                    return dict(published(self.store,install(self.store,raw)), draft_id=draft['id'], revision=draft['revision'])
-            if name == 'publish_loop' and a.get('auto_version') and any(item['loop_definition']['id'] == bp['id'] and item['loop_definition']['version'] == bp['version'] for item in self.store.catalog()):
-                bp['version'] = self._next_version(bp)
-            raw = make_archive({'loop_definition': bp, 'implementations': implementations, 'checks': draft.get('checks', {})}, decode_assets(draft.get('assets', [])))
-            if name == 'publish_loop':
-                if a.get('auto_version'):
-                    draft = self.store.save_draft(bp, implementations, draft['id'], draft['revision'], draft.get('assets'), draft.get('checks'))
-                return dict(published(self.store,install(self.store,raw)), draft_id=draft['id'], revision=draft['revision'])
-            return {'filename': bp['id'] + '.loop.zip', 'base64': base64.b64encode(raw).decode()}
-        if name == 'set_loop':
-            if 'remove_records' in a:
-                from loop_anything.runtime.timeline_model import unused_records
-                removable = set(unused_records(bp))
-                if set(a['remove_records']) - removable:
-                    raise Invalid('Only existing unreferenced record types can be removed')
-                for record in set(a['remove_records']):
-                    del bp['records'][record]
-            for field in ('name', 'version', 'description', 'defaults', 'limits', 'guide', 'fallback_node', 'global_agent_node', 'flow_agent','requires', 'scenarios', 'state','observations'):
-                if field in a:
-                    bp[field] = a[field]
-            if 'fallback_node' in a:
-                bp['fallback_node'] = a['fallback_node'] or None
-            if 'checks' in a:
-                draft['checks'] = a['checks']
-            if 'handbook' in a:
-                bp.setdefault('handbook', {})['instructions'] = a['handbook']
-            if 'handbook_path' in a:
-                handbook = bp.setdefault('handbook', {})
-                if a['handbook_path']:
-                    handbook['path'] = a['handbook_path']
+        if name == 'edit_loop':
+            action = a.pop('action')
+            contract(a, _EDIT_LOOP_SCHEMAS[action], 'arguments')
+            if action == 'create':
+                bp = {'schema_version': 2, 'id': a.get('id') or uid('loop'), 'name': a['name'], 'version': '1',
+                      'handbook': {'instructions': ''}, 'defaults': {}, 'records': {}, 'nodes': {}, 'plans': {}}
+                return self._summary(self.store.save_draft(bp, {}), authoring=True)
+            if action == 'copy':
+                source = self._installed(a['key'])
+                assets, checks = [], {}
+                if source.get('package_key'):
+                    from loop_anything.packaging.packages import load_installed, installed_assets
+                    doc, root = load_installed(self.store.filename, a['key'])
+                    source = dict(doc, loop_definition=source['loop_definition'])
+                    assets = [{'path': n, 'base64': base64.b64encode(data).decode(), 'executable': executable}
+                              for n, (data, executable) in installed_assets(doc, root).items()]
+                    checks = doc.get('checks', {})
+                from loop_anything.packaging.packages import effective_definition
+                bp = effective_definition(source)
+                if a.get('new_version'):
+                    bp['version'] = self._next_version(bp)
                 else:
-                    handbook.pop('path', None)
-        elif name == 'put_node':
-            id = a['node_id']
-            if not re.fullmatch(r'[a-zA-Z0-9_-]+', id):
-                raise Invalid('Node ID accepts letters, numbers, underscore and hyphen')
-            node = bp['nodes'].setdefault(id, {'instructions': '', 'inputs': {}, 'outputs': {}})
-            for field in ('instructions', 'description', 'readout', 'details', 'resources', 'label', 'skills', 'plan_nodes', 'routes', 'parameter_schema', 'agent_settings_schema', 'assertions'):
-                if field in a:
-                    node[field] = a[field]
-            for direction in ('inputs', 'outputs'):
-                if direction not in a:
-                    continue
-                ports = {}
-                for port in a[direction]:
-                    if not port['name'] or port['name'] in ports:
-                        raise Invalid('Ports need unique nonempty names')
-                    schema = port.get('schema') or ({'type': port['type']} if 'type' in port else None)
-                    if schema is None:
-                        raise Invalid('Each port requires type or schema')
-                    check_schema(schema)
-                    if direction == 'inputs':
-                        ports[port['name']] = schema
+                    bp['id'] = uid('loop')
+                    bp['name'] = a.get('name', bp.get('name', bp['id']) + ' · 副本')
+                    bp['version'] = '1'
+                return self._summary(self.store.save_draft(bp, source['implementations'], assets=assets, checks=checks), authoring=True)
+            draft = self._draft(a['draft_id'], a.get('revision'))
+            before = copy.deepcopy(draft)
+            bp, implementations = draft['loop_definition'], draft['implementations']
+            if action == 'set_loop':
+                if 'remove_records' in a:
+                    from loop_anything.runtime.timeline_model import unused_records
+                    removable = set(unused_records(bp))
+                    if set(a['remove_records']) - removable:
+                        raise Invalid('Only existing unreferenced record types can be removed')
+                    for record in set(a['remove_records']):
+                        del bp['records'][record]
+                for field in ('name', 'version', 'description', 'defaults', 'limits', 'guide', 'fallback_node', 'global_agent_node', 'flow_agent', 'requires', 'scenarios', 'state', 'observations'):
+                    if field in a:
+                        bp[field] = a[field]
+                if 'fallback_node' in a:
+                    bp['fallback_node'] = a['fallback_node'] or None
+                if 'checks' in a:
+                    draft['checks'] = a['checks']
+                if 'handbook' in a:
+                    bp.setdefault('handbook', {})['instructions'] = a['handbook']
+                if 'handbook_path' in a:
+                    handbook = bp.setdefault('handbook', {})
+                    if a['handbook_path']:
+                        handbook['path'] = a['handbook_path']
                     else:
-                        type_id = id + '.' + port['name']
-                        bp['records'][type_id] = schema
-                        ports[port['name']] = {'record_type': type_id}
-                node[direction] = ports
-            if id == bp.get('entry'):
-                bp['seed']['inputs'] = {p: bp['seed']['inputs'].get(p, {'run': p}) for p in node['inputs']}
-                bp['seed']['outputs'] = {p: bp['seed']['outputs'].get(p, {'id': 'initial.' + p}) for p in node['outputs']}
-        elif name == 'remove_node':
-            id = a['node_id']
-            if id == bp.get('entry'):
-                raise Invalid('Cannot remove the initialization node')
-            if id in (bp.get('fallback_node'), bp.get('global_agent_node')):
-                raise Invalid('Disable or change the fallback/global Agent selection before removing this node')
-            if any(s['node'] == id for plan in bp['plans'].values() for s in plan['steps'].values()):
-                raise Invalid('Remove batch steps using this node first')
-            del bp['nodes'][id]
-            implementations.pop(id, None)
-            for node in bp['nodes'].values():
-                node['plan_nodes'] = [n for n in node.get('plan_nodes', []) if n != id]
-        elif name == 'set_implementation':
-            node, ident = a['node_id'], a.get('implementation_id', 'default')
-            if node not in bp['nodes']:
-                raise Invalid('Unknown node_id')
-            from loop_anything.runtime.implementations import catalog_copy, validate_candidates
-            fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
-            clear = set(a.get('clear', []))
-            if clear - (fields - {'kind'}):
-                raise Invalid('clear names optional implementation fields')
-            candidates = catalog_copy(implementations.get(node))
-            created = ident not in candidates['options']
-            config = copy.deepcopy(candidates['options'].get(ident, {}))
-            if a.get('unbind'):
-                candidates['options'].pop(ident, None)
-                if candidates['default'] == ident:
-                    candidates['default'] = None
-            else:
-                if config.get('kind') and 'kind' in a and a['kind'] != config['kind'] and 'lifecycle' not in a:
-                    config.pop('lifecycle', None)
-                for key in clear:
-                    config.pop(key, None)
-                config.update({key: a[key] for key in fields if key in a})
-                try:
-                    validate_candidates({'options': {ident: config}, 'default': ident})
-                except Invalid as exc:
-                    raise Invalid(str(exc), path=['implementations', node] + (exc.path or [])) from None
-                candidates['options'][ident] = config
-                if a.get('default') is True or (created and 'implementation_id' not in a and 'default' not in a):
-                    candidates['default'] = ident
-                elif a.get('default') is False and candidates['default'] == ident:
-                    candidates['default'] = None
-            implementations[node] = candidates
-        elif name == 'put_asset':
-            from loop_anything.packaging.packages import member_path
-            path = member_path(a['path'])
-            old = next((x for x in draft.get('assets', []) if x['path'] == path), None)
-            if a.get('remove'):
-                if old is None:
-                    raise Invalid('Unknown package file: ' + path)
-                draft['assets'] = [x for x in draft.get('assets', []) if x['path'] != path]
-            else:
-                if 'content' not in a:
-                    raise Invalid('Supply content to write, or remove=true to delete')
-                draft['assets'] = [x for x in draft.get('assets', []) if x['path'] != path] + [
-                    {'path': path, 'base64': base64.b64encode(a['content'].encode('utf-8')).decode(),
-                     'executable': a.get('executable', (old or {}).get('executable', False))}]
-        elif name == 'put_step':
-            if a['node_id'] not in bp['nodes'] or a['node_id'] == bp.get('entry'):
-                raise Invalid('A batch step must reference a declared non-entry node')
-            plan = bp['plans'].setdefault(a['plan'], {'parameters': {'type': 'object'}, 'steps': {}})
-            if 'plan_parameters' in a:
-                check_schema(a['plan_parameters'])
-                plan['parameters'] = a['plan_parameters']
-            step = plan['steps'].setdefault(a['step'], {'inputs': {}})
-            step['node'] = a['node_id']
-            for field in ('inputs', 'parameters', 'after', 'each', 'implementation', 'ref', 'after_refs'):
-                if field in a:
-                    step[field] = a[field]
-            if 'when' in a:
-                if a['when']:
-                    step['when'] = copy.deepcopy(a['when'])
+                        handbook.pop('path', None)
+            elif action == 'put_node':
+                ident = a['node_id']
+                if not re.fullmatch(r'[a-zA-Z0-9_-]+', ident):
+                    raise Invalid('Node ID accepts letters, numbers, underscore and hyphen')
+                node = bp['nodes'].setdefault(ident, {'instructions': '', 'inputs': {}, 'outputs': {}})
+                for field in ('instructions', 'description', 'readout', 'details', 'resources', 'label', 'skills', 'plan_nodes', 'routes', 'parameter_schema', 'agent_settings_schema', 'assertions'):
+                    if field in a:
+                        node[field] = a[field]
+                for direction in ('inputs', 'outputs'):
+                    if direction not in a:
+                        continue
+                    ports = {}
+                    for port in a[direction]:
+                        if not port['name'] or port['name'] in ports:
+                            raise Invalid('Ports need unique nonempty names')
+                        schema = port.get('schema') or ({'type': port['type']} if 'type' in port else None)
+                        if schema is None:
+                            raise Invalid('Each port requires type or schema')
+                        check_schema(schema)
+                        if direction == 'inputs':
+                            ports[port['name']] = schema
+                        else:
+                            type_id = ident + '.' + port['name']
+                            bp['records'][type_id] = schema
+                            ports[port['name']] = {'record_type': type_id}
+                    node[direction] = ports
+                if ident == bp.get('entry'):
+                    bp['seed']['inputs'] = {p: bp['seed']['inputs'].get(p, {'run': p}) for p in node['inputs']}
+                    bp['seed']['outputs'] = {p: bp['seed']['outputs'].get(p, {'id': 'initial.' + p}) for p in node['outputs']}
+            elif action == 'remove_node':
+                ident = a['node_id']
+                if ident == bp.get('entry'):
+                    raise Invalid('Cannot remove the initialization node')
+                if ident in (bp.get('fallback_node'), bp.get('global_agent_node')):
+                    raise Invalid('Disable or change the fallback/global Agent selection before removing this node')
+                if any(s['node'] == ident for plan in bp['plans'].values() for s in plan['steps'].values()):
+                    raise Invalid('Remove batch steps using this node first')
+                del bp['nodes'][ident]
+                implementations.pop(ident, None)
+                for node in bp['nodes'].values():
+                    node['plan_nodes'] = [n for n in node.get('plan_nodes', []) if n != ident]
+            elif action == 'set_implementation':
+                node, ident = a['node_id'], a.get('implementation_id', 'default')
+                if node not in bp['nodes']:
+                    raise Invalid('Unknown node_id')
+                from loop_anything.runtime.implementations import catalog_copy, validate_candidates
+                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
+                clear = set(a.get('clear', []))
+                if clear - (fields - {'kind'}):
+                    raise Invalid('clear names optional implementation fields')
+                candidates = catalog_copy(implementations.get(node))
+                created = ident not in candidates['options']
+                config = copy.deepcopy(candidates['options'].get(ident, {}))
+                if a.get('unbind'):
+                    candidates['options'].pop(ident, None)
+                    if candidates['default'] == ident:
+                        candidates['default'] = None
                 else:
-                    step.pop('when', None)
-            if a.get('each') == '':
-                step.pop('each', None)
-        elif name == 'remove_step':
-            plan = bp['plans'][a['plan']]
-            if len(plan['steps']) == 1:
-                for node_id, node in bp['nodes'].items():
-                    if any(r.get('plan') == a['plan'] for r in node.get('routes', [])):
-                        raise Invalid('Remove the route referencing this plan first: ' + node_id)
-            for key, step in plan['steps'].items():
-                if key != a['step'] and (a['step'] in step.get('after', []) or any(s.get('from') == a['step'] for s in step['inputs'].values())):
-                    raise Invalid('Reconnect dependent step first: ' + key)
-            del plan['steps'][a['step']]
-            if not plan['steps']:
-                del bp['plans'][a['plan']]
-        elif name == 'connect_steps':
-            plan = bp['plans'][a['plan']]
-            source, target = plan['steps'][a['from_step']], plan['steps'][a['to_step']]
-            if a['output'] not in bp['nodes'][source['node']]['outputs'] or a['input'] not in bp['nodes'][target['node']]['inputs']:
-                raise Invalid('Connection must name declared output and input ports')
-            target['inputs'][a['input']] = {'from': a['from_step'], 'port': a['output']}
-            if a.get('collect'):
-                target['inputs'][a['input']]['collect'] = True
-        saved = self.store.save_draft(bp, implementations, draft['id'], draft['revision'], draft.get('assets'), draft.get('checks'))
-        return dict(self._summary(saved), changes=self._changes(before, saved))
+                    if config.get('kind') and 'kind' in a and a['kind'] != config['kind'] and 'lifecycle' not in a:
+                        config.pop('lifecycle', None)
+                    for key in clear:
+                        config.pop(key, None)
+                    config.update({key: a[key] for key in fields if key in a})
+                    try:
+                        validate_candidates({'options': {ident: config}, 'default': ident})
+                    except Invalid as exc:
+                        raise Invalid(str(exc), path=['implementations', node] + (exc.path or [])) from None
+                    candidates['options'][ident] = config
+                    if a.get('default') is True or (created and 'implementation_id' not in a and 'default' not in a):
+                        candidates['default'] = ident
+                    elif a.get('default') is False and candidates['default'] == ident:
+                        candidates['default'] = None
+                implementations[node] = candidates
+            elif action == 'put_asset':
+                from loop_anything.packaging.packages import member_path
+                path = member_path(a['path'])
+                old = next((x for x in draft.get('assets', []) if x['path'] == path), None)
+                if a.get('remove'):
+                    if old is None:
+                        raise Invalid('Unknown package file: ' + path)
+                    draft['assets'] = [x for x in draft.get('assets', []) if x['path'] != path]
+                else:
+                    if 'content' not in a:
+                        raise Invalid('Supply content to write, or remove=true to delete')
+                    draft['assets'] = [x for x in draft.get('assets', []) if x['path'] != path] + [
+                        {'path': path, 'base64': base64.b64encode(a['content'].encode('utf-8')).decode(),
+                         'executable': a.get('executable', (old or {}).get('executable', False))}]
+            elif action == 'put_step':
+                if a['node_id'] not in bp['nodes'] or a['node_id'] == bp.get('entry'):
+                    raise Invalid('A batch step must reference a declared non-entry node')
+                plan = bp['plans'].setdefault(a['plan'], {'parameters': {'type': 'object'}, 'steps': {}})
+                if 'plan_parameters' in a:
+                    check_schema(a['plan_parameters'])
+                    plan['parameters'] = a['plan_parameters']
+                step = plan['steps'].setdefault(a['step'], {'inputs': {}})
+                step['node'] = a['node_id']
+                for field in ('inputs', 'parameters', 'after', 'each', 'implementation', 'ref', 'after_refs'):
+                    if field in a:
+                        step[field] = a[field]
+                if 'when' in a:
+                    if a['when']:
+                        step['when'] = copy.deepcopy(a['when'])
+                    else:
+                        step.pop('when', None)
+                if a.get('each') == '':
+                    step.pop('each', None)
+            elif action == 'remove_step':
+                plan = bp['plans'][a['plan']]
+                if len(plan['steps']) == 1:
+                    for node_id, node in bp['nodes'].items():
+                        if any(r.get('plan') == a['plan'] for r in node.get('routes', [])):
+                            raise Invalid('Remove the route referencing this plan first: ' + node_id)
+                for key, step in plan['steps'].items():
+                    if key != a['step'] and (a['step'] in step.get('after', []) or any(s.get('from') == a['step'] for s in step['inputs'].values())):
+                        raise Invalid('Reconnect dependent step first: ' + key)
+                del plan['steps'][a['step']]
+                if not plan['steps']:
+                    del bp['plans'][a['plan']]
+            elif action == 'connect_steps':
+                plan = bp['plans'][a['plan']]
+                source, target = plan['steps'][a['from_step']], plan['steps'][a['to_step']]
+                if a['output'] not in bp['nodes'][source['node']]['outputs'] or a['input'] not in bp['nodes'][target['node']]['inputs']:
+                    raise Invalid('Connection must name declared output and input ports')
+                target['inputs'][a['input']] = {'from': a['from_step'], 'port': a['output']}
+                if a.get('collect'):
+                    target['inputs'][a['input']]['collect'] = True
+            saved = self.store.save_draft(bp, implementations, draft['id'], draft['revision'], draft.get('assets'), draft.get('checks'))
+            return dict(self._summary(saved), changes=self._changes(before, saved))
+        raise Invalid('Unknown platform tool')

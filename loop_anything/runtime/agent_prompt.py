@@ -157,7 +157,7 @@ def task_material(store, run, execution):
 
 
 TASK_TOOLS = {'report_task', 'finish'}
-ROUTING_TOOLS = {'add_task'}
+ROUTING_TOOLS = {'edit_tasks'}
 REQUEST_TOOLS = {'complete', 'native_session', 'read_context', 'progress', 'source_result'}
 
 
@@ -172,15 +172,34 @@ def tool_context(definitions, context, detailed=TASK_TOOLS):
         arguments = dict(schema['properties'])
         required = schema.get('required', [])
         bound = [k for k in ('run_id', 'timeline_id') if k in required and k in context]
-        if name == 'communication_status' and 'run_id' in arguments and 'run_id' in context:
+        if name in ('read_timeline', 'read_run', 'control_run') and 'run_id' in arguments and 'run_id' in context and 'run_id' not in bound:
             bound.append('run_id')
-        if name == 'request_assistance' and 'source' in arguments:
-            bound.extend(task_assistance_args(context))
-        if 'run_id' in required and 'token' in arguments and 'token' in context:
+        if name == 'read_timeline_data':
+            if 'run_id' in arguments and 'run_id' in context:
+                bound.append('run_id')
+            elif 'timeline_id' in arguments and 'timeline_id' in context and 'request_id' not in context:
+                bound.append('timeline_id')
+        if name == 'observations':
+            for k in ('timeline_id', 'run_id', 'token'):
+                if k in arguments and k in context and k not in bound:
+                    bound.append(k)
+        if name == 'communication' and 'run_id' in arguments and 'run_id' in context:
+            bound.append('run_id')
+        if name == 'collaborate':
+            if 'source' in arguments:
+                for k in task_assistance_args(context):
+                    if k not in bound:
+                        bound.append(k)
+            if 'run_id' in arguments and 'run_id' in context and 'run_id' not in bound:
+                bound.append('run_id')
+            if 'token' in arguments and 'token' in context and 'token' not in bound:
+                bound.append('token')
+        if (('run_id' in required or name in ('read_timeline', 'read_run', 'control_run'))
+                and 'token' in arguments and 'token' in context and 'token' not in bound):
             bound.append('token')
         if name in ('read_task', 'report_task') and 'task_id' in context:
             bound.append('task_id')
-        if name == 'register_agent_session' and 'execution_id' in context:
+        if name == 'control_run' and 'execution_id' in arguments and 'execution_id' in context:
             bound.append('execution_id')
         if name not in detailed:
             summary = tool['description'].partition('. ')[0].rstrip('.') + '.'
@@ -191,9 +210,9 @@ def tool_context(definitions, context, detailed=TASK_TOOLS):
         if name == 'report_task' and 'output_contract' in context:
             ports = {port: {'description': 'Value follows output_contract.' + port}
                      for port in context['output_contract']}
-            outputs = {'type':'object', 'properties':ports, 'required':list(ports), 'additionalProperties':False}
+            outputs = {'type': 'object', 'properties': ports, 'required': list(ports), 'additionalProperties': False}
             envelope = arguments['envelope']
-            arguments['envelope'] = {**envelope, 'properties':{**envelope['properties'], 'outputs':outputs}}
+            arguments['envelope'] = {**envelope, 'properties': {**envelope['properties'], 'outputs': outputs}}
         tools[name] = dict(description=tool['description'], bound=bound,
                            additionalProperties=schema.get('additionalProperties', True),
                            required=[k for k in required if k not in bound], arguments=arguments)
@@ -221,11 +240,11 @@ def task_context(store, run, execution, platform_url, scope_task):
     context.update(run_id=run['id'], created_by=run.get('created_by', ''), execution_id=execution['id'],
                    token=execution['token'], scope_task=scope_task, platform_url=platform_url,
                    execution_executor=execution['implementation'].get('executor'),
-                   communication={'group_id': service(store).run_group(run), 'discovery_tool': 'communication_status',
-                                  'request_tool': 'request_assistance'},
+                   communication={'group_id': service(store).run_group(run), 'discovery_tool': 'communication',
+                                  'request_tool': 'collaborate'},
                    execution_session={'provider': provider_for(execution['implementation']),
                                       'native_session': execution.get('native_session'),
-                                      'registration_tool': 'register_agent_session'})
+                                      'registration_tool': 'control_run'})
     if execution.get('assistance_resume'):
         resume = execution['assistance_resume']
         context.update(assistance_results=[summary(r) for r in task.get('assistance_results', [])],

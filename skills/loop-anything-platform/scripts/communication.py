@@ -10,7 +10,11 @@ def call(context, tool, arguments):
     def invoke(name, values):
         body = {'expected_workspace':context.get('workspace_id') or context.get('self',{}).get('workspace_id'), 'tool': 'communication_execute', 'arguments': {'request_id': context['request_id'], 'token': context['token'], 'tool': name, 'arguments': values}}
         from call import fetch
-        result=fetch((context.get('execution_url') or context['platform_url']).rstrip('/')+'/api/tools',json.dumps(body).encode())
+        from platform_transport import scoped_url
+        base = (context.get('execution_url') or context['platform_url']).rstrip('/')
+        if '/communication/' not in base and '#communication/' not in base:
+            base = scoped_url(base, context['request_id'], context['token'])
+        result=fetch(base+'/api/tools',json.dumps(body).encode())
         if result.get('pending'):
             raise RuntimeError('Tool call remains pending; retrieve NAS receipt '+result['request_id']+' before retrying')
         if not result.get('ok'):

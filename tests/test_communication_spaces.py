@@ -28,7 +28,7 @@ class SharedSpaceTests(unittest.TestCase):
         sid,g=self.create()
         alias=self.root/'b-mount';alias.symlink_to(self.nas,target_is_directory=True)
         self.b.config('space',path=str(alias),name='Ignored local rename')
-        rows=call(self.b.store,'communication_workspace',{'discover':True})['shared_spaces']
+        rows=call(self.b.store,'communication',{'action':'workspace','discover':True})['shared_spaces']
         self.assertEqual(rows[0]['id'],sid)
         self.assertFalse(rows[0]['groups'][0]['joined'])
         self.assertEqual(self.b.settings()['groups'],{})
@@ -100,12 +100,12 @@ class SharedSpaceTests(unittest.TestCase):
 
     def test_tools_expose_setup_without_changing_runtime_status(self):
         schemas={t['name']:t['inputSchema']['properties'] for t in definitions()}
-        self.assertIn('space_id',schemas['communication_config'])
-        self.assertIn('relative_path',schemas['communication_config'])
-        self.assertIn('discover',schemas['communication_workspace'])
+        self.assertIn('space_id',schemas['communication'])
+        self.assertIn('relative_path',schemas['communication'])
+        self.assertIn('discover',schemas['communication'])
         self.create()
-        self.assertNotIn('shared_spaces',call(self.a.store,'communication_workspace',{}))
-        self.assertNotIn('spaces',call(self.a.store,'communication_status',{}))
+        self.assertNotIn('shared_spaces',call(self.a.store,'communication',{'action':'workspace'}))
+        self.assertNotIn('spaces',call(self.a.store,'communication',{'action':'status'}))
         self.assertEqual(self.a.store.list(),[])
 
     def test_new_space_group_accepts_standalone_dispatch_without_recreation(self):

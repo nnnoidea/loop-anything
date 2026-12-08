@@ -35,6 +35,7 @@ withPlatform(async ({page,url})=>{
     await page.locator('[data-settings-tab='+tab+']').click();
     await page.locator(selector).waitFor();
   }
+  await page.locator('#sidebar-more > summary').click();
   await page.locator('#communication-nav').click();
   assert.equal(await page.locator('#communication-page [data-comm-tab=connections]').count(),0);
   await page.getByRole('link',{name:'管理 Agent'}).click();

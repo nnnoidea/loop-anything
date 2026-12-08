@@ -49,7 +49,7 @@ def main():
         info = operate(api, turn, 'read_task', task_id=seed)
         initial = respond(name, 'initialize', {'task_id':seed,'inputs':info['inputs'],
                           'input_sources':info['sources'],'timeline':api('runs/'+id)})
-        tool(api, 'update_timeline', timeline_id=turn['timeline_id'],revision=1,
+        tool(api, 'manage_timeline', action='update', timeline_id=turn['timeline_id'],revision=1,
              change={field:initial['settings'][field] for field in ('objective','constraints')})
         operate(api, turn, 'report_task', task_id=seed,report_id='seed',event='completed',envelope=initial)
         finish_turn(api, turn)
@@ -81,9 +81,9 @@ def main():
             decision_record = old_run['tasks'][old['task_id']]['spec']['outputs']['decision']['id']
             for task in old_run['tasks'].values():
                 if task['id'] == old['task_id'] or any(v.get('record') == decision_record for v in task['spec']['inputs'].values()):
-                    operator('change_task', {'task_id': task['id'], 'operation': 'cancel', 'reason': 'User explicitly replaces old approval and downstream route'})
+                    operator('edit_tasks', {'action': 'change_task', 'task_id': task['id'], 'operation': 'cancel', 'reason': 'User explicitly replaces old approval and downstream route'})
             progress=operator('read_timeline')['timeline']
-            tool(api,'update_timeline',timeline_id=progress['id'],revision=progress['revision'],change={'constraints':'目的地北京，预算2200，预订须确认'})
+            tool(api,'manage_timeline',action='update',timeline_id=progress['id'],revision=progress['revision'],change={'constraints':'目的地北京，预算2200，预订须确认'})
             try:
                 approve(old)
                 raise AssertionError('Stale approval accepted')
@@ -91,17 +91,17 @@ def main():
                 assert exc.code == 409
             checks.append('Explicitly cancelled approval rejected over HTTP (409)')
             run = until(id, lambda r: any(e['id'] == old['id'] and e['status'] == 'cancelled' for e in r['executions']))
-            planned = operator('build_plan', {'name': 'replan', 'key': 'changed-requirements', 'values': {'reason': 'User changed requirements'}})
+            planned = operator('edit_tasks', {'action': 'build_plan', 'name': 'replan', 'key': 'changed-requirements', 'values': {'reason': 'User changed requirements'}})
             replan_id = planned['tasks'][0]['id']
             info = operator('read_task', {'task_id': replan_id})
-            operator('build_plan', {'name': 'confirm', 'key': 'confirm-user-change',
+            operator('edit_tasks', {'action': 'build_plan', 'name': 'confirm', 'key': 'confirm-user-change',
                 'values': {'proposal_record': info['task']['spec']['outputs']['proposal']['id']}})
             operator('report_task', {'event':'completed','report_id':'complete','task_id': replan_id, 'envelope': {'outputs': {'proposal': {'id': 'user-' + replan_id, 'destination': '北京', 'amount': 2200,
                     'reason': 'Simulated user Agent implementing the explicit changed requirements'}}}})
             settings=operator('read_run',{'view':'snapshot'})['settings']
             hooks = [{'id': 'acceptance-gate', 'target': {'node': 'book'}, 'action': 'pause', 'phase': 'before', 'frequency': 'once'},
                      {'id': 'acceptance-notice', 'target': {'node': 'book'}, 'action': 'notify', 'route': 'workspace', 'phase': 'after', 'frequency': 'always', 'message': '差旅预订结果已写入'}]
-            operator('change_settings',{'revision':settings['revision'],'change':{'hooks':hooks}})
+            operator('control_run',{'action':'change_settings','revision':settings['revision'],'change':{'hooks':hooks}})
             finish_turn(api,owner)
             until(id, lambda r: any(e['node'] == 'approve' and e['id'] != old['id'] and e['status'] == 'approval' for e in r['executions']))
             current = pending('approval')

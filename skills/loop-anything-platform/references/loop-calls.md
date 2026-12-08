@@ -1,9 +1,10 @@
 # Call another Loop from a node
 
-Reuse an existing Loop as a node implementation. Find an installed version's `key` on the same service with `list_loops`, then configure `set_implementation`:
+Reuse an existing Loop as a node implementation. Find an installed version's `key` on the same service with `list_loops`, then configure `edit_loop(action="set_implementation")`:
 
 ```json
 {
+  "action":"set_implementation",
   "draft_id":"CURRENT_DRAFT_ID",
   "revision":1,
   "node_id":"analyze",
@@ -46,8 +47,8 @@ The service scheduler durably waits for the child without a waiting script, agen
 
 One Task retains one child Run; creation and association commit atomically. Restarts, repeated ticks, and parent retries reuse it rather than repeating completed work. Retrying cannot change the child key or inputs; create a new Task for another invocation. For a bad result mapping, choose an already-configured corrected candidate and retry the Task without rerunning the child. Draft edits do not change an existing Run's implementations.
 
-Parent and child controls are independent. Pausing the parent does not pause the child. Cancelling the parent Task or ending the parent Run stops waiting, not the child. Use `command` on the child's ID to stop it explicitly. Ancestor recursion into the same Loop version is unsupported; use existing Tasks/plans for iteration.
+Parent and child controls are independent. Pausing the parent does not pause the child. Cancelling the parent Task or ending the parent Run stops waiting, not the child. Use `control_run` on the child's ID to stop it explicitly. Ancestor recursion into the same Loop version is unsupported; use existing Tasks/plans for iteration.
 
 `read_task.execution_state` provides `child_run_id`, the latest observed `child_status`, and `child_revision` when consuming the result; `task.child_call` retains the association. The child's `read_run` includes `parent_call`, and web details link to it. Authorization text and notification origin inherit from the parent. The child supplies its business handbook, implementations, communication team, and completion condition.
 
-`test_loop` remains isolated scenario simulation: scenario steps provide submitted/completed/failed reports without actually creating or running child Loops. Real integration runs parent and child and verifies association, results, and completion conditions. Do not maintain another child-Run mapping table, assemble a separate start_run initializer, or write long polling.
+`check_loop(mode="test")` remains isolated scenario simulation: scenario steps provide submitted/completed/failed reports without actually creating or running child Loops. Real integration runs parent and child and verifies association, results, and completion conditions. Do not maintain another child-Run mapping table, assemble a separate start_run initializer, or write long polling.

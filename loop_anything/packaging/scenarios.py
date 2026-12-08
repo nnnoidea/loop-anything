@@ -94,7 +94,7 @@ def run_scenarios(document, scenarios=None):
     if not validation['valid']:raise Invalid('; '.join(validation['errors']))
     cases = bp.get('scenarios', []) if scenarios is None else scenarios
     validate_scenarios(cases)
-    if not cases:raise Invalid('Supply scenarios or save them with set_loop.scenarios')
+    if not cases:raise Invalid('Supply scenarios or save them with edit_loop(action="set_loop").scenarios')
     results=[]
     for case in cases:
         with tempfile.TemporaryDirectory(prefix='loop-scenario-') as directory:

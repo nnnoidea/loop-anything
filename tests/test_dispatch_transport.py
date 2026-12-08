@@ -31,7 +31,7 @@ class DispatchTests(unittest.TestCase):
             client=Client(root/'client');joined=client.configure(str(shared))
             self.assertEqual(joined['team']['link'],url)
             api=module('platform_transport')
-            api.invoke(joined['team']['link'],'create_loop',{'name':'Same NAS root'},'api-shared-root',wait=0);box.tick()
+            api.invoke(joined['team']['link'],'edit_loop',{'action':'create','name':'Same NAS root'},'api-shared-root',wait=0);box.tick()
             self.assertTrue(api.result(url,'api-shared-root')['ok'])
             comm.config('agent',agent_id='papers',task_confirmed=True,agent={
                 'name':'Papers','description':'Find papers','groups':[gid],

@@ -50,7 +50,7 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
 
     def tearDown(self):self.tmp.cleanup()
     def edit(self,name,**args):
-        self.draft=self.tools.call(name,dict(draft_id=self.draft['draft_id'],revision=self.draft['revision'],**args));return self.draft
+        self.draft=self.tools.call('edit_loop',dict(action=name,draft_id=self.draft['draft_id'],revision=self.draft['revision'],**args));return self.draft
     def target(self,**args):return dict(draft_id=self.draft['draft_id'],**args)
     def report(self):
         return {'event':'completed','report_id':'initial','envelope':{'settings':{'objective':'Review A and C',
@@ -68,21 +68,21 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
 
     def test_agent_discovery_to_saved_scenario_to_real_refs_without_side_effects(self):
         guide=self.tools.call('read_capabilities',{'capability':'scenarios'})
-        self.assertIn('test_loop',guide['guide']['scenarios']['tools'])
+        self.assertIn('check_loop',guide['guide']['scenarios']['tools'])
         self.edit('set_loop',scenarios=[self.scenario()])
         before=self.store.drafts();runs=self.store.list()
         with patch('loop_anything.runtime.timeline_runtime.run_command',side_effect=AssertionError('No external command in scenario')):
-            result=self.tools.call('test_loop',self.target())
+            result=self.tools.call('check_loop',self.target(mode='test'))
         self.assertTrue(result['passed'],result);self.assertTrue(result['simulated'])
         self.assertEqual(self.store.drafts(),before);self.assertEqual(self.store.list(),runs)
         state=result['scenarios'][0]['state'];review=state['by_ref']['review:chosen']
         self.assertEqual(review['after'],[state['by_ref']['work:A']['id'],state['by_ref']['work:C']['id']])
         self.assertNotIn('token',json.dumps(result));self.assertNotIn('must-never-run',json.dumps(result))
-        key=self.tools.call('publish_loop',self.target(revision=self.draft['revision']))['key']
+        key=self.tools.call('manage_loop',self.target(action='publish',revision=self.draft['revision']))['key']
         started=runtime_run(self.tools.store, {'key':key,'title':'Verify refs','authorization':'Only create tasks'})
         owner=RunTools(self.store,started['run_id'],started['token']);info=owner.call('read_task',{'task_id':started['entry_task_id']})
         owner.call('report_task',dict(self.report(),task_id=started['entry_task_id']))
-        refs=owner.call('resolve_refs',{'refs':['work:A','review:chosen']})['references']
+        refs=owner.call('read_run',{'view':'refs','refs':['work:A','review:chosen']})['references']
         self.assertEqual(refs['work:A']['node'],'work')
         preview=owner.call('edit_tasks',{'preview':True,'changes':[
             {'tool':'add_task','arguments':{'key':'later','node_id':'review','ref':'review:later','after_refs':['work:A'],
@@ -90,10 +90,10 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
         self.assertEqual(preview['changes'][0]['after']['spec']['after'],[refs['work:A']['task_id']])
 
     def test_schema_conditions_composition_unknown_keywords_and_preview(self):
-        result=self.tools.call('validate_parameters',self.target(node_id='work',parameters={'value':3,'mode':'a'}))
+        result=self.tools.call('check_loop',self.target(mode='validate_parameters',node_id='work',parameters={'value':3,'mode':'a'}))
         self.assertFalse(result['valid']);self.assertIn('source',result['errors'][0])
         good={'value':3,'mode':'b','template':'T'}
-        self.assertTrue(self.tools.call('validate_parameters',self.target(node_id='work',parameters=good))['valid'])
+        self.assertTrue(self.tools.call('check_loop',self.target(mode='validate_parameters',node_id='work',parameters=good))['valid'])
         original=copy.deepcopy(good);contract(good,self.schema);self.assertEqual(good,original)
         for bad in ({'value':False,'mode':'b','template':'T'},dict(good,extra=True),{'value':3,'mode':'b'}):
             with self.assertRaises(Invalid):contract(bad,self.schema)
@@ -109,20 +109,20 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
         with self.assertRaises(Invalid):contract({'flag':True},{'properties':{'flag':{'const':1}}})
         with self.assertRaises(Invalid):contract({'v':'bad'},{'additionalProperties':{'type':'integer'}})
         before=self.store.list()
-        p=self.tools.call('preview_plan',self.target(name='work',batch_key='demo',values={'jobs':[{'id':'A','params':good}]}))
+        p=self.tools.call('check_loop',self.target(mode='preview_plan',name='work',batch_key='demo',values={'jobs':[{'id':'A','params':good}]}))
         self.assertEqual(p['tasks'][0]['parameters'],good);self.assertIn('work:A',p['references']);self.assertEqual(self.store.list(),before)
-        with self.assertRaises(Invalid):self.tools.call('preview_plan',self.target(name='work',batch_key='bad',values={'jobs':[{'id':'A','params':{'value':1,'mode':'a'}}]}))
+        with self.assertRaises(Invalid):self.tools.call('check_loop',self.target(mode='preview_plan',name='work',batch_key='bad',values={'jobs':[{'id':'A','params':{'value':1,'mode':'a'}}]}))
 
     def test_missing_duplicate_and_forward_refs_and_failed_assertions(self):
         case=self.scenario();case['steps'][0]['report']['envelope']['outputs']['groups'][0]['members']=['work:missing']
-        result=self.tools.call('test_loop',self.target(scenarios=[case]))
+        result=self.tools.call('check_loop',self.target(mode='test',scenarios=[case]))
         self.assertFalse(result['passed']);self.assertIn('Unknown Task ref',result['scenarios'][0]['error']);self.assertEqual(result['scenarios'][0]['state']['task_count'],1)
         case=self.scenario();case['steps'][0]['report']['envelope']['outputs']['jobs'][1]['id']='A'
-        result=self.tools.call('test_loop',self.target(scenarios=[case]));self.assertFalse(result['passed']);self.assertIn('Duplicate Task ref',result['scenarios'][0]['error'])
+        result=self.tools.call('check_loop',self.target(mode='test',scenarios=[case]));self.assertFalse(result['passed']);self.assertIn('Duplicate Task ref',result['scenarios'][0]['error'])
         self.edit('put_node',node_id='initialize',routes=list(reversed(self.routes)))
-        self.assertTrue(self.tools.call('test_loop',self.target(scenarios=[self.scenario()]))['passed'])
+        self.assertTrue(self.tools.call('check_loop',self.target(mode='test',scenarios=[self.scenario()]))['passed'])
         case=self.scenario();case['assertions'][0]['test']=equal('status','paused')
-        result=self.tools.call('test_loop',self.target(scenarios=[case]));self.assertFalse(result['passed']);self.assertFalse(result['scenarios'][0]['assertions'][0]['passed'])
+        result=self.tools.call('check_loop',self.target(mode='test',scenarios=[case]));self.assertFalse(result['passed']);self.assertFalse(result['scenarios'][0]['assertions'][0]['passed'])
 
     def test_package_requirements_and_unknown_service_capability(self):
         document=self.tools.call('read_loop',self.target())['loop']
@@ -136,7 +136,7 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
         with zipfile.ZipFile(buf,'w') as z:z.writestr('loop.json',json.dumps(manifest))
         with self.assertRaisesRegex(Invalid,'future-capability'):read_archive(buf.getvalue())
         self.edit('set_loop',requires=['future-capability'])
-        self.assertFalse(self.tools.call('validate_loop',self.target())['valid'])
+        self.assertFalse(self.tools.call('check_loop',self.target(mode='validate'))['valid'])
         self.assertIn('future-capability',str(self.draft['validation']))
 
     def test_external_monitor_reports_retry_original_task_and_keep_other_results(self):
@@ -155,7 +155,7 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
         case['steps']=steps+[case['steps'][-1]]
         case['assertions'].append({'message':'Retry used original Task','test':equal(['by_ref','work:A','attempt'],2)})
         with patch('loop_anything.runtime.timeline_runtime.run_command',side_effect=AssertionError('No external command')):
-            result=self.tools.call('test_loop',self.target(scenarios=[case]))
+            result=self.tools.call('check_loop',self.target(mode='test',scenarios=[case]))
         self.assertTrue(result['passed'],[(r['error'],r['failed_step']) for r in result['scenarios']])
 
     def test_all_capability_tools_are_callable_and_run_discovery_needs_no_scope(self):
@@ -177,6 +177,6 @@ class AuthoringCapabilitiesTests(unittest.TestCase):
               'assertions':[{'message':'Only initializer','test':equal('task_count',1)},
                             {'message':'No work placeholder','test':equal(['counts','work','total'],0)},
                             {'message':'Explicit completion applied','test':equal('status','completed')}]}
-        result=self.tools.call('test_loop',self.target(scenarios=[case]))
+        result=self.tools.call('check_loop',self.target(mode='test',scenarios=[case]))
         self.assertTrue(result['passed'],result)
         self.assertEqual(result['scenarios'][0]['receipts'][0]['routes'][0]['batches'][0]['omitted'][0]['reason'],'condition_false')

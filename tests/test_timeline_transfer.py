@@ -24,18 +24,18 @@ class TimelineTransferTests(unittest.TestCase):
         for i in range(205):self.tools.call('append_timeline',{'timeline_id':self.timeline,'key':'note-'+str(i),'kind':'progress','text':'Progress '+str(i)})
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.target=Store(Path(self.temp.name)/'target.db');self.target_tools=PlatformTools(self.target)
-        self.package=self.tools.call('export_timeline',{'timeline_id':self.timeline})['document']
+        self.package=self.tools.call('manage_timeline',{'action':'export','timeline_id':self.timeline})['document']
 
     def imported(self,request='import-one'):
-        return self.target_tools.call('import_timeline',{'document':self.package,'request_id':request})['timeline']
+        return self.target_tools.call('manage_timeline',{'action':'import','document':self.package,'request_id':request})['timeline']
 
     def test_full_progress_history_and_results_continue_with_another_method(self):
         result=self.imported();ident=result['id'];self.assertNotEqual(ident,self.timeline)
         self.assertIsNone(result['active_run_id']);self.assertFalse(self.target.list())
-        history=self.target_tools.call('read_business_state',{'timeline_id':ident,'type':'question','id':'q1','revision':1})
+        history=self.target_tools.call('read_timeline_data',{'collection':'state','timeline_id':ident,'type':'question','id':'q1','revision':1})
         self.assertEqual(history['records'][0]['value']['status'],'open')
-        current=self.target_tools.call('read_business_state',{'timeline_id':ident})['records'][0]
-        self.assertEqual(self.target_tools.call('read_work_result',{'timeline_id':ident,'id':'a','revision':1})['record']['value'],'A')
+        current=self.target_tools.call('read_timeline_data',{'collection':'state','timeline_id':ident})['records'][0]
+        self.assertEqual(self.target_tools.call('read_timeline_data',{'collection':'results','timeline_id':ident,'id':'a','revision':1})['record']['value'],'A')
         self.assertEqual(current['revision'],2);self.assertEqual(current['refs'],[{'record':'a','revision':1}])
         with self.target.connection() as db:self.assertGreater(db.execute('SELECT count(*) FROM work_entries WHERE timeline_id=?',(ident,)).fetchone()[0],205)
         bp={'schema_version':2,'id':'different-method','version':'1','handbook':{'instructions':'Read progress and reason'},'records':{},'nodes':{},'state':{'types':{'literature':{'summary':['claim']}}}}
@@ -46,16 +46,16 @@ class TimelineTransferTests(unittest.TestCase):
         key=self.target.publish(bp,impl)['key'];run=self.target.create(key,'Continue here',timeline_id=ident,acquire=True)
         caller=RunTools(self.target,run['id'],run['agent_sessions'][0]['token'])
         read=caller.call('read_timeline',{});self.assertEqual(read['timeline']['objective'],'Compare methods')
-        self.assertEqual(caller.call('read_record',{'id':'a','revision':1})['record']['value'],'A')
+        self.assertEqual(caller.call('read_timeline_data',{'id':'a','revision':1})['record']['value'],'A')
         self.assertEqual(run['tasks'],{});self.assertEqual(run['arrangements'],{})
-        task=caller.call('add_task',{'node_id':'analyze','key':'next','inputs':{'evidence':{'record':'a','revision':1}}})['tasks'][0]
+        task=caller.call('edit_tasks',{'action':'add_task','node_id':'analyze','key':'next','inputs':{'evidence':{'record':'a','revision':1}}})['tasks'][0]
         caller.call('finish',{})
         engine=Engine(self.target);self.addCleanup(engine.close);engine.tick(run['id'])
         for future in list(engine.futures):future.result(timeout=5)
         saved=self.target.get(run['id']);self.assertEqual(saved['tasks'][task['id']]['status'],'completed')
         self.assertEqual(saved['records'][task['outputs']['answer']['id']][0]['value'],'A continued')
         self.assertEqual(len(business_state.read(self.target,ident)['records']),2)
-        again=self.target_tools.call('export_timeline',{'timeline_id':ident})['document']
+        again=self.target_tools.call('manage_timeline',{'action':'export','timeline_id':ident})['document']
         self.assertEqual(len(again['state']),3);self.assertEqual(again['source']['previous']['timeline_id'],self.timeline)
         self.assertTrue(all(r in again['results'] for r in self.package['results']))
 
@@ -65,13 +65,13 @@ class TimelineTransferTests(unittest.TestCase):
         for attempt in self.source.get(self.run['id'])['executions']:self.assertNotIn(attempt['token'],encoded)
         self.assertNotIn('work',self.package)
         self.assertNotIn('training-123',encoded)
-        t=self.imported();read=self.target_tools.call('read_work_timeline',{'timeline_id':t['id']})
+        t=self.imported();read=self.target_tools.call('read_timeline',{'timeline_id':t['id']})
         self.assertEqual(read['runs'],[])
         for field in ('carried_work','activity','work','waits','monitors'):self.assertNotIn(field,read)
         self.assertEqual(self.source.get(self.run['id'])['tasks']['experiment']['status'],'waiting')
 
     def test_retry_is_idempotent_and_does_not_reset_later_local_edits(self):
-        t=self.imported();self.target_tools.call('update_timeline',{'timeline_id':t['id'],'revision':t['revision'],'change':{'objective':'Local next goal'}})
+        t=self.imported();self.target_tools.call('manage_timeline',{'action':'update','timeline_id':t['id'],'revision':t['revision'],'change':{'objective':'Local next goal'}})
         repeated=self.imported();self.assertEqual(repeated['id'],t['id']);self.assertEqual(repeated['objective'],'Local next goal')
         self.package['timeline']['objective']='Different file'
         with self.assertRaises(Conflict):self.imported()
@@ -100,15 +100,15 @@ class TimelineTransferTests(unittest.TestCase):
                     self.assertIsNone(process.poll(),log.read_text());time.sleep(.05)
                 self.assertIsNotNone(url,log.read_text())
                 self.package['entries'][0]['text']='x'*2_100_000
-                args=root/'args.json';args.write_text(json.dumps({'document':self.package,'request_id':'large-import'}))
+                args=root/'args.json';args.write_text(json.dumps({'action':'import','document':self.package,'request_id':'large-import'}))
                 client=project/'skills/loop-anything-platform/scripts/call.py'
                 def call(tool,arguments,extra=()):
                     result=subprocess.run([sys.executable,str(client),tool,'--arguments',arguments,*extra],cwd=project,env=env,text=True,capture_output=True,timeout=30)
                     self.assertEqual(result.returncode,0,result.stderr+result.stdout[:500]);return json.loads(result.stdout)
-                first=call('import_timeline','@'+str(args),['--url',url]);again=call('import_timeline','@'+str(args))
+                first=call('manage_timeline','@'+str(args),['--url',url]);again=call('manage_timeline','@'+str(args))
                 self.assertEqual(first['timeline']['id'],again['timeline']['id'])
                 target=root/'export.timeline.json'
-                receipt=call('export_timeline',json.dumps({'timeline_id':first['timeline']['id']}),['--output',str(target)])
+                receipt=call('manage_timeline',json.dumps({'action':'export','timeline_id':first['timeline']['id']}),['--output',str(target)])
                 exported=json.loads(target.read_text());self.assertEqual(exported['entries'][0]['text'],self.package['entries'][0]['text'])
                 self.assertEqual(receipt['platform_url'],url)
                 self.assertEqual(self.target_tools.call('list_timelines',{})['total'],1)
@@ -147,7 +147,7 @@ class TimelineTransferTests(unittest.TestCase):
                 proc = subprocess.run([sys.executable, str(client), *args, '--request-id', 'export-once',
                                        '--output', str(destination)], capture_output=True, text=True, check=True)
                 return json.loads(proc.stdout)
-            pending = call('export_timeline', '--arguments', json.dumps({'timeline_id': self.timeline}), '--wait', '0')
+            pending = call('manage_timeline', '--arguments', json.dumps({'action':'export','timeline_id': self.timeline}), '--wait', '0')
             self.assertTrue(pending['pending'])
             self.assertFalse(destination.exists())
             mailbox.tick()
@@ -158,7 +158,7 @@ class TimelineTransferTests(unittest.TestCase):
     def test_progress_export_does_not_need_the_original_loop(self):
         with self.source.connection() as db:
             db.execute('DELETE FROM loop_definitions WHERE key=?',(self.run['loop_key'],));db.commit()
-        exported=self.tools.call('export_timeline',{'timeline_id':self.timeline})['document']
+        exported=self.tools.call('manage_timeline',{'action':'export','timeline_id':self.timeline})['document']
         self.assertEqual(exported['state'],self.package['state'])
         self.assertEqual(exported['results'],self.package['results'])
         self.assertNotIn('work',exported)
@@ -210,13 +210,13 @@ class TimelineTransferTests(unittest.TestCase):
         self.assertEqual(task['continuation_source'],{'run_id':self.run['id'],'task_id':'experiment'})
         original=self.tools.call('read_task',task['continuation_source'])
         self.assertIn('training-123',original['execution_state']['external_id'])
-        document=self.tools.call('export_timeline',{'timeline_id':self.timeline})['document']
+        document=self.tools.call('manage_timeline',{'action':'export','timeline_id':self.timeline})['document']
         self.assertNotIn('training-123',json.dumps(document))
 
     def test_export_reads_no_external_files_or_log_references(self):
         self.tools.call('append_timeline',{'timeline_id':self.timeline,'key':'detail','text':'Results are saved; logs optional','refs':[{'path':'/missing/training.log'}]})
         with patch('pathlib.Path.read_bytes',side_effect=AssertionError('No file reads')):
-            exported=self.tools.call('export_timeline',{'timeline_id':self.timeline})
+            exported=self.tools.call('manage_timeline',{'action':'export','timeline_id':self.timeline})
         self.assertEqual(exported['document']['entries'][-1]['refs'],[{'path':'/missing/training.log'}])
 
 if __name__=='__main__':unittest.main()

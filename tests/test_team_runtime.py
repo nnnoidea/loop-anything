@@ -131,12 +131,12 @@ class TeamRuntimeTests(unittest.TestCase):
 
     def test_nas_tools_are_idempotent_and_use_existing_platform_contracts(self):
         store,engine,box,client=self.setup_service()
-        pending=client.invoke(engine.platform_url,'create_loop',{'name':'Shared'},'api-once',wait=0)
+        pending=client.invoke(engine.platform_url,'edit_loop',{'action':'create','name':'Shared'},'api-once',wait=0)
         self.assertTrue(pending['pending']);box.tick()
         answer=client.result(engine.platform_url,'api-once');self.assertTrue(answer['ok'],answer)
-        self.assertEqual(client.invoke(engine.platform_url,'create_loop',{'name':'Shared'},'api-once',0),answer)
+        self.assertEqual(client.invoke(engine.platform_url,'edit_loop',{'action':'create','name':'Shared'},'api-once',0),answer)
         self.assertEqual(len(store.drafts()),1)
-        with self.assertRaises(ValueError):client.invoke(engine.platform_url,'create_loop',{'name':'Changed'},'api-once',0)
+        with self.assertRaises(ValueError):client.invoke(engine.platform_url,'edit_loop',{'action':'create','name':'Changed'},'api-once',0)
         with store.connection() as db:self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0],'delete')
         with Store(store.filename).connection() as db:self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0],'delete')
 
@@ -166,7 +166,7 @@ class TeamRuntimeTests(unittest.TestCase):
                                  text=True,capture_output=True,timeout=15)
             self.assertEqual(reply.returncode,0,reply.stderr+reply.stdout)
             return json.loads(reply.stdout)
-        pending=client('tool','create_loop','--arguments','{"name":"Unified client"}',
+        pending=client('tool','edit_loop','--arguments','{"action":"create","name":"Unified client"}',
                        '--url',engine.platform_url,'--request-id','api-client','--wait','0')
         self.assertTrue(pending['pending']);box.tick()
         result=client('tool','result','--url',engine.platform_url,'--request-id','api-client')
@@ -219,7 +219,7 @@ else:
 
     def test_interrupted_tool_is_unknown_without_repeating_effect(self):
         store,engine,box,client=self.setup_service()
-        client.invoke(engine.platform_url,'create_loop',{'name':'One'},'api-crash',wait=0)
+        client.invoke(engine.platform_url,'edit_loop',{'action':'create','name':'One'},'api-crash',wait=0)
         original=box.dispatch
         def crash(packet):original(packet);raise KeyboardInterrupt()
         with patch.object(box,'dispatch',side_effect=crash):
@@ -290,7 +290,7 @@ def call(name,args):
  result=fetch(c['platform_url']+'/api/tools',json.dumps({'tool':name,'arguments':args}).encode())
  assert result.get('ok') and not result.get('pending'),result
  return result
-call('register_agent_session',{'execution_id':c['execution_id'],'provider':'custom','session_id':'original-session'})
+call('control_run',{'action':'register_session','execution_id':c['execution_id'],'provider':'custom','session_id':'original-session'})
 info=call('read_task',{'task_id':c['task_id']})
 call('report_task',{'task_id':c['task_id'],'event':'completed','report_id':'complete-one','envelope':{'outputs':{'text':'from-agent'}}})
 call('finish',{})
@@ -305,7 +305,7 @@ call('finish',{})
         self.assertEqual(execution['native_session']['id'],'original-session')
         from loop_anything.interfaces.platform_tools import PlatformTools
         tools=PlatformTools(base.store);ids={'run_id':base.id,'execution_id':execution['id']}
-        prepared=tools.respond('read_execution_session',dict(ids,prepare=True))
+        prepared=tools.respond('executors',dict(ids,action='read_session',prepare=True))
         self.assertEqual(prepared['native_session']['id'],'original-session')
         before=base.read()['records'];marker=self.root/'resumed'
         continuation="""import json,sys
@@ -318,7 +318,7 @@ Path(sys.argv[3]).write_text(sys.argv[1])
 r=fetch(c['platform_url']+'/api/tools',json.dumps({'tool':'finish','arguments':{'run_id':c['run_id'],'token':c['token']}}).encode())
 assert r.get('ok'),r
 """
-        restored=tools.respond('control_execution_session',dict(ids,action='resume',continuation={
+        restored=tools.respond('executors',dict(ids,action='control_session',operation='resume',continuation={
             'provider':'custom','native_session_id':'original-session','message':'Explain the previous result',
             'command':[sys.executable,'-c',continuation,'{{session_id}}','{{prompt_file}}',str(marker)]}))
         self.assertTrue(restored['ok'],restored)
@@ -339,8 +339,8 @@ assert r.get('ok'),r
             self.assertIn('already owns this NAS mailbox',duplicate.stderr)
             self.assertFalse(other_database.exists())
             script=Path(__file__).resolve().parents[1]/'skills/loop-anything-platform/scripts/call.py'
-            result=subprocess.run([sys.executable,str(script),'create_loop','--url','nas://'+str(root),
-                '--arguments','{"name":"Terminal only"}'],capture_output=True,text=True,timeout=15)
+            result=subprocess.run([sys.executable,str(script),'edit_loop','--url','nas://'+str(root),
+                '--arguments','{"action":"create","name":"Terminal only"}'],capture_output=True,text=True,timeout=15)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertTrue(json.loads(result.stdout)['ok'])
             status=subprocess.run([sys.executable,str(script),'check','--url','nas://'+str(root)],capture_output=True,text=True,timeout=15)
@@ -356,7 +356,7 @@ assert r.get('ok'),r
     def test_bad_mailbox_entry_does_not_block_valid_work(self):
         store,engine,box,client=self.setup_service()
         (box.root/'api/requests/aaa-bad.json').write_text('{')
-        client.invoke(engine.platform_url,'create_loop',{'name':'Valid'},'api-valid',0)
+        client.invoke(engine.platform_url,'edit_loop',{'action':'create','name':'Valid'},'api-valid',0)
         box.tick()
         self.assertFalse(client.result(engine.platform_url,'aaa-bad')['ok'])
         self.assertTrue(client.result(engine.platform_url,'api-valid')['ok'])
@@ -432,7 +432,13 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
             def log_message(self,*args):pass
             def do_POST(self):
                 data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                body=json.dumps(platform.respond(data['tool'],data['arguments'])).encode()
+                if self.path == '/api/executors/poll':
+                    res = dict(ok=True, **engine.executors.poll(data['worker']))
+                elif self.path == '/api/executors/report':
+                    res = dict(ok=True, **engine.executors.report(data['id'], data['token'], data['update']))
+                else:
+                    res = platform.respond(data['tool'],data['arguments'])
+                body=json.dumps(res).encode()
                 self.send_response(200);self.end_headers();self.wfile.write(body)
         server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
         serving=threading.Thread(target=server.serve_forever);serving.start()
@@ -454,10 +460,10 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
         from loop_anything.interfaces.platform_tools import PlatformTools
         from loop_anything.capabilities import required_capabilities
         store,engine,box,client=self.setup_service();tools=PlatformTools(store)
-        created=tools.respond('create_loop',{'name':'Shared'})
-        created=tools.respond('put_node',{k:created[k] for k in ('draft_id','revision')}|{'node_id':'initialize','instructions':'Execute explicit work'})
-        result=tools.respond('set_implementation',{k:created[k] for k in ('draft_id','revision')}|
-            {'node_id':'initialize','kind':'agent','executor':'executor-test','command':['my-cli']})
+        created=tools.respond('edit_loop',{'action':'create','name':'Shared'})
+        created=tools.respond('edit_loop',{k:created[k] for k in ('draft_id','revision')}|{'action':'put_node','node_id':'initialize','instructions':'Execute explicit work'})
+        result=tools.respond('edit_loop',{k:created[k] for k in ('draft_id','revision')}|
+            {'action':'set_implementation','node_id':'initialize','kind':'agent','executor':'executor-test','command':['my-cli']})
         self.assertTrue(result['ok'],result)
         saved=tools.call('read_loop',{'draft_id':created['draft_id']})['loop']
         self.assertIn('headless_execution',required_capabilities(saved['loop_definition'],saved['implementations']))
@@ -477,7 +483,7 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
         script=self.root/'node.py';script.write_text(prefix+node)
         state=self.root/'session.json'
         from loop_anything.interfaces.platform_tools import PlatformTools
-        PlatformTools(base.store).call('communication_config',{'operation':'agent','agent_id':'helper','agent':{'name':'helper','description':'Find paper','local':True,
+        PlatformTools(base.store).call('communication',{'action':'config','operation':'agent','agent_id':'helper','agent':{'name':'helper','description':'Find paper','local':True,
             'implementation':{'kind':'agent','executor':receiver.ident,'command':[sys.executable,'-c',prefix+helper],'prompt':'{{context}}'}}})
         base.implementations['init']={'options': {'default': {'kind':'agent','executor':receiver.ident,'terminal':True,'agent_cli':'custom','prompt':'{{context}}',
             'command':[sys.executable,str(script),str(state),'new','{{session_id}}','{{prompt}}'],
@@ -526,10 +532,10 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
         from loop_anything.packaging.packages import load_installed
         store,engine,box,client=self.setup_service(database_on_nas=True)
         tools=PlatformTools(store);draft=seeded_draft(tools,{'name':'Portable'})
-        draft=tools.call('set_loop',{k:draft[k] for k in ('draft_id','revision')}|{'handbook':'Portable team workflow.'})
-        saved=tools.call('set_implementation',{k:draft[k] for k in ('draft_id','revision')}|
-            {'node_id':'initialize','kind':'agent','command':['unused']})
-        key=tools.call('publish_loop',{'draft_id':draft['draft_id'],'revision':saved['revision']})['key']
+        draft=tools.call('edit_loop',{k:draft[k] for k in ('draft_id','revision')}|{'action':'set_loop','handbook':'Portable team workflow.'})
+        saved=tools.call('edit_loop',{k:draft[k] for k in ('draft_id','revision')}|
+            {'action':'set_implementation','node_id':'initialize','kind':'agent','command':['unused']})
+        key=tools.call('manage_loop',{'action':'publish','draft_id':draft['draft_id'],'revision':saved['revision']})['key']
         old=str(box.root);alias=self.root/'client-mount';alias.symlink_to(box.root,target_is_directory=True)
         client.invoke('nas://'+str(alias),'_platform',request_id='client-path',wait=0);box.tick()
         status=client.result('nas://'+str(alias),'client-path')
@@ -569,9 +575,9 @@ print(json.dumps({'event':'completed','envelope':{'settings':{'objective':'Trans
         self.assertEqual(attempt['worker_active'],job['id'])
         with self.assertRaises(Conflict):replacement.command(base.id,'retry',attempt['id'])
         tools=PlatformTools(base.store)
-        self.assertFalse(tools.respond('confirm_executor_stopped',{'id':job['id'],'confirmed_stopped':False})['ok'])
+        self.assertFalse(tools.respond('executors',{'action':'confirm_stopped','id':job['id'],'confirmed_stopped':False})['ok'])
         replacement.executors.report(job['id'],job['token'],{'state':'completed','sequence':2,'result':{'returncode':0,'stdout':'late result','stderr':''}})
-        self.assertTrue(tools.respond('confirm_executor_stopped',{'id':job['id'],'confirmed_stopped':True})['ok'])
+        self.assertTrue(tools.respond('executors',{'action':'confirm_stopped','id':job['id'],'confirmed_stopped':True})['ok'])
         self.assertEqual(replacement.executors.get(job['id'])['result']['stdout'],'late result')
         replacement.command(base.id,'retry',attempt['id'])
         self.assertNotIn('worker_active',next(e for e in base.read()['executions'] if e['id']==attempt['id']))

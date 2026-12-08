@@ -147,8 +147,8 @@ class ConversationTests(unittest.TestCase):
         with self.a.transaction() as db:
             parent=self.a.get(parent_id,db);parent.update(executor=self.b.settings()['instance_id'],state='running');self.a.save(db,parent)
         with self.b.transaction() as db:self.b.save(db,dict(parent,worker_token='worker'))
-        args=dict(location='group',agent_id='papers',instance_id='notification-fixture',message='quiet child',notification_route='workspace',notification_level='attention')
-        child=self.b.worker_call(parent_id,'worker','request_assistance',args)['request']
+        args=dict(action='request',location='group',agent_id='papers',instance_id='notification-fixture',message='quiet child',notification_route='workspace',notification_level='attention')
+        child=self.b.worker_call(parent_id,'worker','collaborate',args)['request']
         self.assertEqual(child['notification_policy'],'explicit')
         self.assertNotIn('notification_conversation',child)
         self.assertEqual(child['notification_level'],'attention')
@@ -178,7 +178,7 @@ class ConversationTests(unittest.TestCase):
         with self.a.transaction() as db:
             parent=self.a.get(parent_id,db);parent.update(executor=self.b.settings()['instance_id'],state='running');self.a.save(db,parent)
         with self.b.transaction() as db:self.b.save(db,dict(parent,worker_token='worker'))
-        child=self.b.worker_call(parent_id,'worker','request_assistance',dict(location='group',agent_id='papers',instance_id='notification-fixture',message='child',conversation_id='forged',chat_context={'platform':'feishu','entry_project':'forged','session_key':'feishu:oc_wrong:ou_wrong'}))['request']
+        child=self.b.worker_call(parent_id,'worker','collaborate',dict(action='request',location='group',agent_id='papers',instance_id='notification-fixture',message='child',conversation_id='forged',chat_context={'platform':'feishu','entry_project':'forged','session_key':'feishu:oc_wrong:ou_wrong'}))['request']
         self.assertEqual(child['notification_conversation'],parent['notification_conversation'])
         with self.b.transaction() as db:views=self.b.child_views(parent_id,db)
         with self.a.transaction() as db:self.a.import_children(db,parent,views)
@@ -259,20 +259,30 @@ class BridgeDeliveryTests(unittest.TestCase):
         from tests.runtime_fixture import client_work
         import os
         from io import StringIO
-        for tool in ('request_assistance','start_run','submit_run_request'):
+        for tool,base in [('collaborate',{'action':'request'}),('collaborate',{'action':'start'}),('start_run',{})]:
             for extra in ({},{'notification_route':'workspace'},{'source':{'run_id':'run-a'}}):
                 with self.subTest(tool=tool,extra=extra):
                     calls=[]
                     def fetch(url,data=None,**kwargs):
                         if data is None:return {'workspace_id':'test-workspace'}
                         body=json.loads(data);calls.append(body);return {'ok':True}
-                    argv=['call',tool,'--url','http://remote.example:1','--arguments',json.dumps(dict(message='help',**({'operation':'explain','run_id':'existing-run'} if tool=='submit_run_request' else {}),**extra))]
+                    argv=['call',tool,'--url','http://remote.example:1','--arguments',json.dumps(dict(message='help',**base,**extra))]
                     with client_work('http://remote.example:1',[('run','run-a'),('run','existing-run')]),patch.object(sys,'argv',argv),patch.object(sys,'stdout',new_callable=StringIO),patch.dict(os.environ,{'CC_PROJECT':'entrance','CC_SESSION_KEY':'feishu:oc_chat:ou_user','PATH':''}),patch.object(bridge,'catalog',side_effect=AssertionError('Client must not capture')),patch.object(client,'fetch',side_effect=fetch):
                         with self.assertRaises(SystemExit) as exit:client.main()
                         self.assertEqual(exit.exception.code,0)
                     self.assertEqual(len(calls),1);self.assertEqual(calls[0]['tool'],tool)
                     if not extra:self.assertEqual(calls[0]['arguments']['chat_context'],{'platform':'feishu','entry_project':'entrance','session_key':'feishu:oc_chat:ou_user'})
                     else:self.assertNotIn('chat_context',calls[0]['arguments'])
+        # control_run(action=submit_request) must NOT inject undeclared chat_context
+        calls=[]
+        def fetch_ctrl(url,data=None,**kwargs):
+            if data is None:return {'workspace_id':'test-workspace'}
+            body=json.loads(data);calls.append(body);return {'ok':True}
+        argv=['call','control_run','--url','http://remote.example:1','--arguments',json.dumps({'action':'submit_request','request_id':'r1','run_id':'existing-run','operation':'command','arguments':{'action':'pause'}})]
+        with client_work('http://remote.example:1',[('run','existing-run')]),patch.object(sys,'argv',argv),patch.object(sys,'stdout',new_callable=StringIO),patch.dict(os.environ,{'CC_PROJECT':'entrance','CC_SESSION_KEY':'feishu:oc_chat:ou_user','PATH':''}),patch.object(client,'fetch',side_effect=fetch_ctrl):
+            with self.assertRaises(SystemExit) as exit:client.main()
+            self.assertEqual(exit.exception.code,0)
+        self.assertNotIn('chat_context',calls[0]['arguments'])
 
     def test_generated_sender_preserves_custom_executable_and_data_directory(self):
         import notify_cc_connect as adapter

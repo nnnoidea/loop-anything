@@ -146,7 +146,7 @@ class ContinueProgressTests(unittest.TestCase):
         delete_run(c.store,c.id,0)
         c.id=current['id'];c.engine.tick(c.id)
         entry=next(e for e in c.store.get(c.id)['executions'] if e['task_id']==current['loop_definition']['seed']['id'])
-        RunTools(c.store,c.id,entry['token']).call('change_task',{'task_id':'external','operation':'retry','reason':'resume observation'})
+        RunTools(c.store,c.id,entry['token']).call('edit_tasks',{'action':'change_task','task_id':'external','operation':'retry','reason':'resume observation'})
         c.submit(entry,{'settings':{'objective':'keep plan'},'outputs':{'a':'A','b':'B'}})
         c.engine.tick(c.id)
         c.engine.event(c.id,'received','signal',{'text':'finished'})

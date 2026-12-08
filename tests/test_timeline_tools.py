@@ -80,7 +80,7 @@ class ToolTests(unittest.TestCase):
         self.start()
         task = self.tools.call('read_task', {'task_id': self.e['task_id']})
         candidates = [{'id': 'a', 'x': .3, 'dropout': .1}, {'id': 'b', 'x': .6, 'dropout': .1}]
-        batch = self.tools.call('build_plan', {'name': 'round', 'key': 'one', 'values': {
+        batch = self.tools.call('edit_tasks', {'action': 'build_plan', 'name': 'round', 'key': 'one', 'values': {
             'experiments': candidates, 'plan_record': task['task']['spec']['outputs']['plan']['id']}})['tasks']
         self.assertEqual(4, len(self.store.get(self.run_id)['tasks']))
         metric_ids = [w['outputs']['metric']['id'] for w in batch if w['node'] == 'evaluate']
@@ -90,7 +90,7 @@ class ToolTests(unittest.TestCase):
         run = self.store.get(self.run_id)
         self.assertEqual(4, len(run['tasks']))
         self.assertEqual(metric_ids, run['records'][task['task']['spec']['outputs']['plan']['id']][-1]['value']['metric_ids'])
-        self.assertEqual(2, len(self.tools.call('next_tasks', {})['items']))
+        self.assertEqual(2, len(self.tools.call('read_run', {'view': 'next'})['items']))
 
 
     def test_noop_tick_does_not_rewrite_settings(self):
@@ -157,8 +157,8 @@ class ToolTests(unittest.TestCase):
         from loop_anything.interfaces.agent_tasks import edit_tasks
         self.start()
         self.assertTrue(self.complete(settings={'objective': 'Review'}, outputs={'result': 'original'})['ok'])
-        a = self.tools.call('add_task', {'key': 'a', 'node_id': 'finish', 'inputs': {'value': {'record': 'initial-result'}}})['tasks'][0]
-        b = self.tools.call('add_task', {'key': 'b', 'node_id': 'finish', 'inputs': {'value': {'record': a['outputs']['result']['id']}}})['tasks'][0]
+        a = self.tools.call('edit_tasks', {'action': 'add_task', 'key': 'a', 'node_id': 'finish', 'inputs': {'value': {'record': 'initial-result'}}})['tasks'][0]
+        b = self.tools.call('edit_tasks', {'action': 'add_task', 'key': 'b', 'node_id': 'finish', 'inputs': {'value': {'record': a['outputs']['result']['id']}}})['tasks'][0]
         before = self.store.get(self.run_id)
         change = {'tool': 'change_task', 'arguments': {'task_id': a['id'], 'operation': 'update', 'after': [b['id']], 'reason': 'cycle'}}
         with self.assertRaises(Invalid):

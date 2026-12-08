@@ -46,7 +46,7 @@ document.addEventListener('click',event=>safely(async()=>{
   switch(button.id){
     case 'loop-package':showPackage(true);break;
     case 'import-loop-package':showPackage(false);break;
-    case 'package-export':{const result=editor.installedKey?await api('packages/export',await api('packages/read',{key:editor.installedKey})):await platformCall('export_loop',{draft_id:editor.id});downloadPackage(result.base64,editor.loop_definition.id);$('package-result').textContent='已导出，未启动任何任务。';break;}
+    case 'package-export':{const result=editor.installedKey?await api('packages/export',await api('packages/read',{key:editor.installedKey})):await platformCall('manage_loop',{action:'export',draft_id:editor.id});downloadPackage(result.base64,editor.loop_definition.id);$('package-result').textContent='已导出，未启动任何任务。';break;}
     case 'package-edit':{
       if(!uploadedPackage)return;
       const imported=await api('packages/draft',{base64:uploadedPackage.encoded});
@@ -80,7 +80,7 @@ document.addEventListener('click',event=>safely(async()=>{
   if(button.dataset.loopConfig||button.id==='loop-config-template'){
     const draft=button.id==='loop-config-template'&&!editor.installedKey;
     const args=draft?{draft_id:editor.id}:{key:button.dataset.loopConfig||editor.installedKey};
-    const result=await platformCall('read_loop_config',args);
+    const result=await platformCall('loop_config',{action:'read_config',...args});
     viewedLoopConfig={text:result.raw??pretty(result.config),name:draft?'config.example.json':(button.dataset.loopConfig||editor.installedKey)+'.json'};
     loopConfigDialog.innerHTML=`<div class="dialog-heading"><h2>${draft?'分享用运行配置模板':'接收方运行配置'}</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div><p>${draft?'模板随 Loop 包分享；接收方填写自己的环境配置。':'新 Run 自动读取；本次启动参数优先。修改对应文件或通过 Agent 配置，已有 Run 保持原快照。'}</p><p class="small muted">${draft?'包内文件':'平台服务端文件'}：<code>${esc(result.path)}</code>${result.exists?'':'（尚未单独保存，当前显示模板）'}</p><textarea aria-label="运行配置 JSON" readonly>${esc(result.raw??pretty(result.config))}</textarea>${result.error?`<p class="task-error">${esc(result.error)}；可交给 Agent 修正后保存。</p>`:''}<div class="dialog-tasks"><button type="button" id="download-loop-config">下载配置文件</button><button type="button" class="close-dialog">关闭</button></div>`;
     loopConfigDialog.showModal();

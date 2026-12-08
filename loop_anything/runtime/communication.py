@@ -26,11 +26,12 @@ PRIVATE = {'access_token', 'worker_token', 'source_token', 'launch', 'pending_re
 CHILD_FIELDS=('id','origin','parent_request','kind','source','source_summary','state','message','result','error',
               'native_session','output_source','created_at','revision','agent_id','agent_label','executor','executor_name','location',
               'group_id','scope_group_id','progress','history','deadline','cancellation','selection_decision','notification_origin','notification_route','notification_level','notification_binding','notification_policy','notification_level_explicit','notification_conversation')
-RPC_TOOLS = {'read_loop', 'read_task', 'read_timeline', 'read_record', 'read_capabilities',
-             'next_tasks', 'report_task', 'finish', 'build_plan', 'change_task',
-             'edit_tasks', 'notify', 'defer_task', 'change_settings', 'register_agent_session',
-             'communication_status', 'request_assistance', 'read_assistance', 'wait_assistance', 'read_asset', 'read_context'}
-RPC_TOOLS.update({'read_business_state','read_work_timeline','read_run','resolve_refs','add_task','send_event','command','resolve_request'})
+RPC_TOOLS = {
+    'read_loop', 'read_task', 'read_timeline', 'read_timeline_data', 'read_run',
+    'read_capabilities', 'report_task', 'finish', 'edit_tasks', 'notify',
+    'send_event', 'defer_task', 'control_run', 'communication', 'collaborate',
+    'read_asset', 'read_context',
+}
 
 
 def clean(value):
@@ -63,7 +64,7 @@ def publish_message(path, message):
 class Communication:
     def __init__(self, store):
         from loop_anything.runtime.machine_identity import MachineIdentity, workspace_id
-        self.machine_identity = MachineIdentity()
+        self.machine_identity = MachineIdentity(getattr(store, 'identity_dir', None))
         self.store, self.engine = store, None
         self.lock = threading.RLock()
         self.live = {}
@@ -591,7 +592,7 @@ class Communication:
         if any(old.get(k)!=request.get(k) for k in ('origin','agent_id','group_id')):return None
         if any(old['source'].get(k)!=request['source'].get(k) for k in ('run_id','task_id')):return None
         if (old.get('executor'),old.get('native_session',{}).get('id'))!=(session.get('instance_id'),session.get('native_id')):return None
-        if not any(c['tool']=='wait_assistance' and c['state']=='completed' for c in old.get('rpc',{}).values()):return None
+        if not any(c['tool']=='collaborate' and c.get('arguments',{}).get('action')=='wait' and c['state']=='completed' for c in old.get('rpc',{}).values()):return None
         return old
 
     def assign(self, request, instance, agent):
@@ -691,7 +692,7 @@ class Communication:
                     return {'request': request_summary(row)}
                 reason=a.get('reason','')
                 if not isinstance(reason,str):raise Invalid('Cancellation reason must be text')
-                row['cancellation']={'at':time.time(),'previous_state':row['state'],'reason':reason or 'Cancellation requested through control_assistance'}
+                row['cancellation']={'at':time.time(),'previous_state':row['state'],'reason':reason or 'Cancellation requested through collaborate(action="control")'}
                 row['cancel_requested']=True
                 if row.get('assignment_id'):
                     local=row.get('executor')==self.settings(db)['instance_id']
@@ -1099,7 +1100,7 @@ class Communication:
                         raise Conflict('Report is not from the assigned executor')
                     if kind == 'rpc':
                         self.import_children(db,row,payload.get('children',[]))
-                        if payload.get('tool')=='wait_assistance' and payload.get('resume_ready'):
+                        if payload.get('tool')=='collaborate' and payload.get('arguments',{}).get('action')=='wait' and payload.get('resume_ready'):
                             from loop_anything.runtime.native_sessions import validate_identity
                             native=payload['native_session'];validate_identity(native.get('provider'),native.get('id'))
                             if row.get('native_session') and any(row['native_session'].get(k)!=native.get(k) for k in ('provider','id')):raise Conflict('Native session changed before waiting')
@@ -1345,17 +1346,19 @@ class Communication:
                     return {'call':call}
             if parent['source'].get('run_id') or parent.get('source_reference',{}).get('run_id'):return self.queue_rpc(ident,{'tool':'read_context','arguments':{}})
             return {'context':copy.deepcopy(parent['context'])}
-        if tool in ('communication_status','request_assistance','read_assistance','control_assistance'):
+        if tool in ('communication', 'collaborate'):
             if parent['state'] not in ('starting','running'):raise Conflict('Parent request is no longer executing')
             scope_group=parent.get('scope_group_id',parent.get('group_id'))
-            if tool=='communication_status':
+            action=arguments.get('action')
+            if tool=='communication':
+                if action!='status':raise Invalid('Only communication action=status is available through a request')
                 result=self.directory(scope_group)
                 result['agents']=[x for x in result['agents'] if x['location']=='local' or x.get('group_id')==scope_group]
                 result['groups']=[g for g in result['groups'] if g['id']==scope_group]
                 result['loops']=[x for x in result['loops'] if x['group_id']==scope_group]
                 return result
-            if tool=='request_assistance':
-                args=dict(arguments)
+            if action=='request':
+                args={k:v for k,v in arguments.items() if k!='action'}
                 if args.get('location','local')=='group':
                     if args.get('group_id') not in (None,scope_group) or not scope_group:
                         raise Conflict('Choose the parent request group')
@@ -1363,6 +1366,8 @@ class Communication:
                 for key in ('source','token','context_id','request_id','conversation_id','chat_context'):args.pop(key,None)
                 args['_parent_request']=ident
                 return self.request(args)
+            if action not in ('read','control'):
+                raise Invalid('Only collaborate actions request, read and control are available locally on a request')
             child=self.get(arguments['request_id'])
             parents={ident};previous=parent
             while True:
@@ -1370,8 +1375,8 @@ class Communication:
                 if not previous or previous['id'] in parents:break
                 parents.add(previous['id'])
             if child.get('parent_request') not in parents:raise Conflict('Read/control only your own child assistance')
-            if tool=='read_assistance':return self.read(child['id'],**{k:arguments[k] for k in ('after','include_logs','include_details','offset','max_chars') if k in arguments})
-            return self.control(child['id'],arguments['action'],**{k:v for k,v in arguments.items() if k not in ('request_id','action','token')})
+            if action=='read':return self.read(child['id'],**{k:arguments[k] for k in ('after','include_logs','include_details','offset','max_chars') if k in arguments})
+            return self.control(child['id'],arguments['operation'],**{k:v for k,v in arguments.items() if k not in ('action','request_id','operation','token')})
         if tool == 'source_call':
             return self.queue_rpc(ident, arguments)
         if tool == 'source_result':
@@ -1386,7 +1391,7 @@ class Communication:
             if row['state'] not in ('starting', 'running'):
                 raise Conflict('Request is not executing')
             if tool == 'complete':
-                if row['kind'] == 'node_execution' and not any(c['tool']=='finish' and c['state']=='completed' for c in row.get('rpc',{}).values()):
+                if row['kind'] == 'node_execution' and not any(c['tool']=='finish' and c.get('arguments',{}).get('action','finish')=='finish' and c['state']=='completed' for c in row.get('rpc',{}).values()):
                     raise Conflict('Source finish must be accepted before completing the execution request')
                 contract(arguments['result'], row['result_schema'], 'Assistance result')
                 if row.get('worker_finished') and row['pending_result'] != arguments['result']:
@@ -1413,7 +1418,7 @@ class Communication:
     def queue_rpc(self, ident, arguments, child_id=None):
         if arguments.get('tool') not in RPC_TOOLS:
             raise Invalid('Tool is not available through a request')
-        if arguments['tool']=='register_agent_session':
+        if arguments['tool']=='control_run' and arguments.get('arguments',{}).get('action')=='register_session':
             parent=self.get(ident);a=arguments['arguments']
             if a.get('execution_id')!=parent['source'].get('execution_id'):raise Conflict('Register only the assigned execution')
             self.worker_call(ident,parent['worker_token'],'native_session',{'provider':a['provider'],'id':a['session_id']})
@@ -1429,7 +1434,7 @@ class Communication:
             args.pop('run_id',None);args.pop('token',None)
             call = {'id': identifier(arguments.get('id') or uid('call')), 'tool': arguments['tool'],
                     'arguments': args, 'state': 'pending'}
-            if call['tool']=='wait_assistance':
+            if call['tool']=='collaborate' and call['arguments'].get('action')=='wait':
                 from loop_anything.runtime.native_sessions import resume_config
                 resume_config(row['launch'],row.get('native_session'))
                 row['resume_ready']=True
@@ -1463,7 +1468,11 @@ class Communication:
             if call['state']=='failed':raise Invalid(call['error'])
             if call['state']!='completed':return {'pending':True,'call_id':call['id'],'error':{'code':'pending','message':'Context is not confirmed; poll source_result'}}
             return call['result']
-        local={'communication_status','request_assistance','read_assistance','control_assistance','complete','progress','native_session','source_result'}
+        if tool == 'communication' and args.get('action') == 'status':
+            return self.worker_call(ident, token, tool, args)
+        if tool == 'collaborate' and args.get('action') in ('request', 'read', 'control'):
+            return self.worker_call(ident, token, tool, args)
+        local={'complete','progress','native_session','source_result'}
         if tool in local:return self.worker_call(ident,token,tool,args)
         response=self.queue_rpc(ident,{'tool':tool,'arguments':args})
         call=response['call'];deadline=time.monotonic()+20
@@ -1478,14 +1487,22 @@ class Communication:
 
     def scoped_definitions(self,ident,token):
         if not self.authorized({'request_id':ident,'token':token}):raise Conflict('Invalid execution credential')
-        from loop_anything.interfaces.communication_tools import definitions
-        from loop_anything.interfaces.agent_tasks import RunTools
-        allowed={'communication_status','request_assistance','read_assistance','control_assistance','communication_execute','read_capabilities'}
+        from loop_anything.interfaces.communication_tools import definitions as comm_definitions
+        from loop_anything.interfaces.agent_tasks import RunTools, object_schema
         row = self.get(ident)
         node = row['kind'] == 'node_execution'
-        if node:allowed.add('wait_assistance')
-        result=[d for d in definitions() if d['name'] in allowed]
-        from loop_anything.interfaces.agent_tasks import object_schema
+        result = []
+        for definition in copy.deepcopy(comm_definitions()):
+            if definition['name'] == 'communication':
+                definition['inputSchema']['properties']['action']['enum'] = ['status']
+                definition['inputSchema']['properties'] = {k: v for k, v in definition['inputSchema']['properties'].items() if k in ('action', 'group_id')}
+            elif definition['name'] == 'collaborate':
+                allowed_actions = ['request', 'read', 'control', 'wait'] if node else ['request', 'read', 'control']
+                definition['inputSchema']['properties']['action']['enum'] = allowed_actions
+                for key in ('run_id', 'token', 'source'):
+                    definition['inputSchema']['properties'].pop(key, None)
+                definition['inputSchema']['required'] = [k for k in definition['inputSchema'].get('required', []) if k not in ('run_id', 'token', 'source')]
+            result.append(definition)
         text = {'type': 'string'}
         worker_tools = [
             ('complete', 'Submit the request result matching result_schema. A node execution must first finish its source task.',
@@ -1498,18 +1515,20 @@ class Communication:
         ]
         result.extend(dict(name=name, description=description, inputSchema=schema) for name, description, schema in worker_tools)
         result.append({'name':'read_context','description':'Read the provided context and the associated Loop/task context without acquiring write rights. No Loop is required.','inputSchema':{'type':'object','properties':{},'additionalProperties':False}})
-        for definition in result:
-            if definition['name']=='communication_execute':continue
-            for key in ('run_id','token','source'):definition['inputSchema']['properties'].pop(key,None)
-            definition['inputSchema']['required']=[k for k in definition['inputSchema'].get('required',[]) if k not in ('run_id','token','source')]
-        result += [d for d in RunTools(self.store,'').definitions() if d['name']=='read_capabilities' or node and d['name'] in RPC_TOOLS]
+        run_defs = RunTools(self.store,'').definitions()
+        for definition in run_defs:
+            if definition['name'] == 'read_capabilities' or (node and definition['name'] in RPC_TOOLS):
+                d = copy.deepcopy(definition)
+                if node and d['name'] == 'read_timeline':
+                    d['inputSchema']['properties'].update({'timeline_id': text, 'after': {'type': 'integer', 'minimum': 0}, 'newest_first': {'type': 'boolean'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}})
+                if node and d['name'] == 'read_timeline_data':
+                    d['inputSchema']['properties']['timeline_id'] = text
+                result.append(d)
         if node:
-            from loop_anything.interfaces.work_tools import definitions as work_definitions
-            result += [d for d in work_definitions() if d['name'] in ('read_business_state','read_work_timeline')]
             result += [dict(name='read_loop',description='Read this request’s source Loop definition or select one node by node_id.',inputSchema=object_schema({'node_id':text}, []),annotations={'readOnlyHint':True}),
                        dict(name='read_asset',description='Read a source Loop package asset chunk. The platform normally transfers package resources automatically.',inputSchema=object_schema({'path':{'type':'string'},'offset':{'type':'integer','minimum':0}},['path']),annotations={'readOnlyHint':True})]
         from loop_anything.capabilities import service_info
-        return {'tools':result,'service':service_info(),'instructions':'This URL is scoped to the active communication request. Ordinary platform tools operate the source Run. Do not pass source credentials. Pending tool replies are not confirmation; poll source_result using the execution client. Assistance completes through communication_execute/complete.'}
+        return {'tools':result,'service':service_info(),'instructions':'This URL is scoped to the active communication request. Ordinary platform tools operate the source Run. Do not pass source credentials. Pending tool replies are not confirmation; poll source_result using the execution client. Assistance completes through complete.'}
 
     def process_rpcs(self):
         for row in self.requests():
@@ -1554,11 +1573,15 @@ class Communication:
                         result={'context':{'run':{k:run[k] for k in ('id','title','status')},
                                           'settings':{k:run['settings'].get(k) for k in ('objective','intent','guidance','constraints')},
                                           'loop_definition':clean(run['loop_definition']),'task':clean(task)}}
-                    elif tool in ('read_business_state','read_work_timeline'):
+                    elif tool in ('read_timeline', 'read_timeline_data'):
                         from loop_anything.interfaces.platform_tools import PlatformTools
                         run=self.store.get(row['source']['run_id'])
-                        if call['arguments'].get('timeline_id')!=run['timeline_id']:raise Conflict('Read only the assigned Timeline')
-                        result=PlatformTools(self.store).call(tool,call['arguments'])
+                        args=dict(call['arguments'])
+                        if 'timeline_id' in args:
+                            if args['timeline_id']!=run['timeline_id']:raise Conflict('Read only the assigned Timeline')
+                            result=PlatformTools(self.store).call(tool,args)
+                        else:
+                            result=RunTools(self.store,run['id'],row['source_token']).call(tool,args)
                     elif tool == 'read_asset':
                         from loop_anything.packaging.packages import load_installed, member_path
                         run = self.store.get(row['source']['run_id'])
@@ -1575,12 +1598,20 @@ class Communication:
                         with file.open('rb') as stream:
                             stream.seek(offset);chunk=stream.read(262144)
                         result = {'path':path,'offset':offset,'total':file.stat().st_size,'sha256':document['files'][path]['sha256'],'base64':base64.b64encode(chunk).decode(),'executable':document['files'][path].get('executable',False)}
-                    elif tool in ('communication_status','request_assistance','read_assistance','wait_assistance'):
+                    elif tool in ('communication', 'collaborate'):
                         from loop_anything.interfaces.communication_tools import call as communicate
                         args = dict(call['arguments'])
-                        if tool == 'request_assistance':args.update(source=row['source'],token=row['source_token'])
-                        elif tool in ('communication_status','wait_assistance'):args.update(run_id=row['source']['run_id'],token=row['source_token'])
-                        elif self.get(args['request_id'])['source'] != row['source'] and self.get(args['request_id']).get('parent_request')!=row['id']:raise Conflict('Read only assistance associated with this execution')
+                        action = args.get('action')
+                        if tool == 'communication':
+                            if action != 'status':raise Conflict('Only communication action=status is available')
+                            args.update(run_id=row['source']['run_id'])
+                        else:
+                            if action == 'request':args.update(source=row['source'],token=row['source_token'])
+                            elif action == 'wait':args.update(run_id=row['source']['run_id'],token=row['source_token'])
+                            elif action == 'read':
+                                target=self.get(args['request_id'])
+                                if target['source'] != row['source'] and target.get('parent_request')!=row['id']:raise Conflict('Read only assistance associated with this execution')
+                            else:raise Conflict('Unsupported collaborate action on source Run')
                         result = communicate(self.store,tool,args)
                     elif tool == 'read_loop':
                         run = self.store.get(row['source']['run_id'])

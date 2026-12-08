@@ -13,9 +13,10 @@ const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('pla
   const base='http://127.0.0.1:'+port;await page.goto(base);
   async function settings(tab){await page.locator('#settings-nav').click();await page.locator('[data-settings-tab='+tab+']').click();}
   async function teams(){await settings('connections');await page.locator('#settings-content details').first().locator('summary').first().click();}
-  const discovery=await page.request.post(base+'/api/tools',{data:{tool:'communication_workspace',arguments:{discover:true}},headers:{'X-Loop-Anything':'workspace'}});assert.equal(discovery.status(),200,'Discovery is directly available');
+  const discovery=await page.request.post(base+'/api/tools',{data:{tool:'communication',arguments:{action:'workspace',discover:true}},headers:{'X-Loop-Anything':'workspace'}});assert.equal(discovery.status(),200,'Discovery is directly available');
+  await page.locator('#sidebar-more > summary').click();
   await page.locator('#communication-nav').click();try{await page.locator('#communication-page h1').waitFor();}catch(e){console.error(await page.evaluate(()=>({toast:document.querySelector('#toast').textContent,html:document.querySelector('#communication-page')?.outerHTML,page:page,route:activeRoute})),errors,logs);throw e;}
-  assert.equal(await page.locator('#communication-page h1').textContent(),'Agent 通信');
+  assert.equal(await page.locator('#communication-page h1').textContent(),'Agent 协作');
   const bridgeConfig=path.join(root,'cc-connect.toml');fs.writeFileSync(bridgeConfig,'[[projects]]\nname="papers"\n[[projects.platforms]]\ntype="feishu"\n[projects.platforms.options]\nthread_isolation=true\n');
   await settings('notifications');await page.locator('#notification-outlets').click();await page.locator('#cc-config').fill(bridgeConfig);await page.locator('#cc-executable').fill(python);await page.locator('#save-cc-connection').click();
   await page.waitForFunction(()=>document.querySelector('#cc-connection')?.textContent.includes('papers · feishu'));
@@ -45,10 +46,10 @@ const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('pla
   await page.locator('#communication-space-group [name=space]').selectOption(sid);await page.locator('#communication-space-group [name=name]').fill('验收群组');await page.locator('#communication-space-group [name=description]').fill('跨机器论文协作');await page.locator('#communication-space-group button').click();
   await page.waitForFunction(()=>document.querySelector('[data-comm-leave]'));
   const gid=await page.locator('[data-comm-leave]').getAttribute('data-comm-leave');
-  const workspaceRead=async()=>await (await page.request.post(base+'/api/tools',{data:{tool:'communication_workspace',arguments:{}},headers:{'X-Loop-Anything':'workspace'}})).json();
+  const workspaceRead=async()=>await (await page.request.post(base+'/api/tools',{data:{tool:'communication',arguments:{action:'workspace'}},headers:{'X-Loop-Anything':'workspace'}})).json();
   assert.deepEqual(Object.values((await workspaceRead()).configuration.agents)[0].groups,[],'Joining must not expose local Agents');
   await page.locator('[data-comm-guide]').click();await page.locator('#comm-join-guide').waitFor();
-  const guide=await page.locator('#comm-join-guide').inputValue();assert(guide.includes('request_assistance')&&guide.includes('团队链接'));assert(!guide.includes(nas)&&!guide.includes('urllib.request'));
+  const guide=await page.locator('#comm-join-guide').inputValue();assert(guide.includes('collaborate')&&guide.includes('团队链接'));assert(!guide.includes(nas)&&!guide.includes('urllib.request'));
   await page.screenshot({path:path.join(root,'join-instructions.png'),fullPage:true});await page.locator('#communication-dialog [data-comm-close]').click();
   const peerCode="from loop_anything.runtime.store import Store\nfrom loop_anything.runtime.communication import service\nimport sys\nc=service(Store(sys.argv[1]));sid=c.config('space',path=sys.argv[2])['space_id'];c.config('group',space_id=sid,name='另一台机器创建的群组',create=True)";
   execFileSync(python,['-c',peerCode,path.join(root,'peer.db'),nas]);
@@ -59,7 +60,7 @@ const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('pla
   assert.deepEqual(Object.values((await workspaceRead()).configuration.agents)[0].groups,[gid]);
   await page.locator('#communication-nav').click();await page.waitForFunction(()=>document.querySelector('#communication-members')?.textContent.includes('本机论文助手'));
   await page.screenshot({path:path.join(root,'onboarding.png'),fullPage:true});
-  const outletResponse=await page.request.post(base+'/api/tools',{data:{tool:'set_notification_channels',arguments:{revision:0,channels:{test:{label:'测试群出口',channel:'cc-connect',identity:'project-test',destination:'chat-test',command:[python,'-c','print(\'{"delivered":true}\')']}}}},headers:{'X-Loop-Anything':'workspace'}});
+  const outletResponse=await page.request.post(base+'/api/tools',{data:{tool:'notifications_config',arguments:{action:'set_channels',revision:0,channels:{test:{label:'测试群出口',channel:'cc-connect',identity:'project-test',destination:'chat-test',command:[python,'-c','print(\'{"delivered":true}\')']}}}},headers:{'X-Loop-Anything':'workspace'}});
   assert((await outletResponse.json()).ok);
   await settings('notifications');await page.locator('#notification-outlets').click();assert.equal(await page.locator('[data-outlet-channel]').inputValue(),'cc-connect');await page.locator('#save-outlets').click();await page.locator('#outlet-dialog').waitFor({state:'hidden'});
   const savedOutlets=await (await page.request.get(base+'/api/notification-channels')).json();assert.equal(savedOutlets.channels.test.channel,'cc-connect');
@@ -69,7 +70,7 @@ const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('pla
   await page.screenshot({path:path.join(root,'group-notification-binding.png'),fullPage:true});
   await page.locator('#comm-group-notifications button.primary').click();await page.locator('#communication-dialog').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('#settings-content').textContent.includes('chat-test'));
-  const workspace=await (await page.request.post(base+'/api/tools',{data:{tool:'communication_workspace',arguments:{}},headers:{'X-Loop-Anything':'workspace'}})).json();
+  const workspace=await (await page.request.post(base+'/api/tools',{data:{tool:'communication',arguments:{action:'workspace'}},headers:{'X-Loop-Anything':'workspace'}})).json();
   const group=workspace.configuration.groups[gid];assert.equal(group.notification_bindings[workspace.configuration.instance_id].sender_instance,workspace.configuration.instance_id);assert.equal(group.notification_bindings[workspace.configuration.instance_id].level,'attention');
   assert.equal(workspace.notification_deliveries.length,0,'Saving a binding must not send a message');
   await page.screenshot({path:path.join(root,'groups.png'),fullPage:true});

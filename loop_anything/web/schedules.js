@@ -1,6 +1,6 @@
 'use strict';
 
-const scheduleLabels={registered:'已登记',waiting:'等待触发',checking:'检查条件中',running:'执行中',completed:'已完成',expired:'已到截止时间',failed:'执行失败',stopped:'已停止',offline:'离线',unknown:'执行状态未知'};
+const scheduleLabels={registered:'已登记',waiting:'等待触发',checking:'检查条件中',running:'执行中',completed:'已完成',expired:'已过期',failed:'执行失败',stopped:'已停止',offline:'离线',unknown:'状态未知'};
 const activeScheduleStates=['waiting','checking','running'];
 const scheduleTime=value=>value ? new Date(value*1000).toLocaleString('zh-CN',{hour12:false}) : '—';
 const pendingSchedules=new Set();
@@ -45,7 +45,7 @@ function scheduleCard(task, open){
     ${runtime.status==='waiting'&&(!running?.until||runtime.next_at<Date.parse(running.until)/1000)?`<p class="small muted">${running?.conditional?'下次检查':running?'下次执行':'下次触发'} ${scheduleTime(runtime.next_at)}</p>`:''}
     ${updated?`<p class="small muted">下次启动使用新配置 · ${esc(definition.name)} · ${esc(definition.receiver?'接单端，请通过 CLI 启动':scheduleTrigger(definition))}</p>`:''}
     ${runtime.error?`<p class="notice">${esc(runtime.error)}</p>`:''}
-    ${occupied && !active?'<p class="small muted">上次执行待核实。请通过 CLI 查看进程状态。</p>':''}
+    ${occupied && !active?'<p class="small muted">上次进程状态待确认，请在终端用 CLI 查看。</p>':''}
     <div class="toolbar"><button ${active?'':'class="primary"'} data-schedule-id="${esc(id)}" data-schedule-action="${active?'stop':'start'}" ${blocked?'data-schedule-blocked':''} ${blocked || pendingSchedules.has(id)?'disabled':''}>${active?'停止':'启动'}</button></div>
     ${result?`<details data-schedule-result="${esc(id)}" ${open?'open':''}><summary>最近结果 · ${scheduleTime(result.at)}</summary>
       ${result.returncode!=null?`<p>退出码 ${esc(result.returncode)}</p>`:''}

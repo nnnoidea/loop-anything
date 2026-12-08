@@ -39,8 +39,8 @@ def ensure_loop(store):
         'requires': ['standalone_collaboration'],
         'description': '平台内置：独立会话的协作、结果等待和原会话续跑。',
         'entry': 'coordinate', 'defaults': {'message': ''},
-        'handbook': {'instructions': '推进用户交付的协作任务。先读 communication_status 的主要任务说明选择外援。'
-            'request_assistance 提交临时外援；需要结果时登记真实 session，调用 wait_assistance 后 finish。'
+        'handbook': {'instructions': '推进用户交付的协作任务。先读 communication(action=status) 的主要任务说明选择外援。'
+            'collaborate(action=request) 提交临时外援；需要结果时登记真实 session，调用 collaborate(action=wait) 后 finish。'
             '平台恢复同一 session；完成时 report_task 提交 result，然后 finish。'
             '首次完成 coordinate 时同时提交 settings.objective。'},
         'records': {'result': {'type': 'object'}},
@@ -213,6 +213,6 @@ def start(comm, arguments):
             bind(run, e, caller['native_session']['provider'], caller['native_session']['id'], 'caller', caller['native_session'].get('cwd'))
             acquire_in_run(run, 'background', e['token'], e['id'])
             result.update(mode='caller', token=e['token'], execution_id=e['id'],
-                next='Use source={run_id,task_id} for help; wait_assistance, then finish and exit this Agent process. Resume waits for its exit.')
+                next='Use source={run_id,task_id} for help via collaborate(action=request); call collaborate(action=wait), then finish and exit this Agent process. Resume waits for its exit.')
         comm.store._save(db, run)
     return result

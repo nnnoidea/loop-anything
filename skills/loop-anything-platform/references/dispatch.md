@@ -1,6 +1,6 @@
 # Dispatch work to agents
 
-Use the configured platform tools to find named agents (`communication_status`), send work (`request_assistance`), and retrieve or follow up on a request (`read_assistance`, `control_assistance`). In a running Loop, use the tools supplied with the assignment so the request stays attached to its Task. See [team configuration and managed waits](communication.md).
+Use the configured platform tools to find named agents (`communication(action="status")`), send work (`collaborate(action="request")`), and retrieve or follow up on a request (`collaborate(action="read")`, `collaborate(action="control")`). In a running Loop, use the tools supplied with the assignment so the request stays attached to its Task. See [team configuration and managed waits](communication.md).
 
 ## Dispatch directly through a team link
 
@@ -32,7 +32,7 @@ loop-anything client dispatch wait --arguments '{"request_ids":["request-A","req
 
 The script polls and returns once with complete results on terminal status or timeout. Multiple results are associated by request ID; completed requests are not repeatedly fetched. `finished` means every request is terminal, including failures. `timed_out` ends only this wait, without cancellation, resubmission, or restart; later `read`/`wait` remains available. Base checks no faster than every 15 seconds, NAS defaults to every second. `timeout` defaults to 300 seconds and differs from submit's acceptance deadline `wait_seconds`. Increase `poll_interval` when appropriate. The CLI process waits, not the model. Give the terminal tool enough execution time or use a background command session. Interrupting the wait does not withdraw requests. `--output` also saves complete results without filling agent context.
 
-Managed Loop nodes should use `wait_assistance` / `finish` and exit the CLI for original-session recovery. Do not replace their state-machine wait with this lightweight command.
+Managed Loop nodes should use `collaborate(action="wait")` / `finish` and exit the CLI for original-session recovery. Do not replace their state-machine wait with this lightweight command.
 
 Use `group_id` in agents/submit to select a team explicitly. Among several teams on the same medium, the selected team remains; specify one when none is selected. `leave --arguments '{"group_id":"TEAM_ID"}'` disables that connection for new work; omitting the ID disables the current default. Rejoining reenables it. Reading, waiting, retrying, cancelling, and following up existing requests always use their original connection, regardless of a changed default. One wait can include requests across media.
 
@@ -48,11 +48,11 @@ When the context supplies a scoped `tool_url`, retain it (the same endpoint as p
 loop-anything client dispatch submit --tool-url 'EXISTING_SCOPED_TOOL_URL' --arguments '{"location":"group","agent_id":"papers","message":"..."}'
 ```
 
-The platform associates the request with the current Task and uses the same dispatch implementation. The source platform retains ownership of the Run. Use equivalent native `request_assistance` / `read_assistance` tools when provided; no extra CLI wrapper is needed. Do not bypass the scoped endpoint to create unrelated standalone requests.
+The platform associates the request with the current Task and uses the same dispatch implementation. The source platform retains ownership of the Run. Use equivalent native `collaborate(action="request"|"read")` tools when provided; no extra CLI wrapper is needed. Do not bypass the scoped endpoint to create unrelated standalone requests.
 
 For background nodes supplied with platform_url / run_id / token, use `--platform-url`, `source:{run_id,task_id}`, and the token to register the request. Keep its Task association.
 
-An ordinary platform or local named-agent call can use `--platform-url` with `location:"local"`; it is not published to remote teams. Loop nodes needing assistance before continuing use the supplied `wait_assistance` / `finish` tools and restore their real original session. For automatic recovery of an ordinary chat, use `start_collaboration` first.
+An ordinary platform or local named-agent call can use `--platform-url` with `location:"local"`; it is not published to remote teams. Loop nodes needing assistance before continuing use the supplied `collaborate(action="wait")` / `finish` tools and restore their real original session. For automatic recovery of an ordinary chat, use `collaborate(action="start")` first.
 
 Base creates Agent directory, requests/results, and machine-heartbeat views with readable names, purposes, states, and replies; protocol JSON is hidden by default. Receivers publish directory and acceptance settings; edit purpose through the owning platform. Tools derive online status from heartbeat. Agents use agents/read/wait for the needed records rather than scanning or manually parsing the whole Base.
 

@@ -43,18 +43,20 @@ def lock_database(filename, resource='database'):
     return lock  # Closing the descriptor releases either OS lock.
 
 
-def run_command(command, request_text, timeout, cwd=None, stop=None, session=None, context=None, *, started=None):
+def run_command(command, request_text, timeout, cwd=None, stop=None, session=None, context=None, *, started=None, env_overrides=None, routing_ledger=None):
     env=dict(os.environ);env.pop('LOOP_ANYTHING_WORK',None)
     env.pop('LOOP_ANYTHING_TOOL_ARGS', None)
+    if env_overrides:
+        env.update(env_overrides)
     if context is not None:
         from loop_anything.runtime.tool_client import module, task_assistance_args
-        env['LOOP_ANYTHING_WORK']=module('routing').bind_context(context) or 'unavailable-work-origin'
+        env['LOOP_ANYTHING_WORK']=module('routing').bind_context(context, ledger_path=routing_ledger) or 'unavailable-work-origin'
         if context.get('platform_url'):
             defaults = {name: {k: context[k] for k in tool.get('bound', ()) if k in context}
                         for name, tool in (context.get('tools') or {}).items() if tool.get('bound')}
             assistance = task_assistance_args(context)
             if assistance:
-                defaults['request_assistance'] = assistance
+                defaults['collaborate'] = {**defaults.get('collaborate', {}), **assistance}
             if defaults:
                 env['LOOP_ANYTHING_TOOL_ARGS'] = json.dumps(defaults)
     if session is not None:
