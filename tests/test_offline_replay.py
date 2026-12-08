@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -104,22 +105,28 @@ class OfflineReplayTests(unittest.TestCase):
         })
         self.run_id = started['run_id']
         self.timeline_id = started['timeline_id']
+        self.t0 = time.time() - 100.0
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            # State committed BEFORE decision task (t=100)
+            # Backdate start_run's initial work_entries to t0 so decide-1 (t0+20) chronologically follows start_run
+            for r in db.execute('SELECT key, document FROM work_entries WHERE timeline_id=?', (self.timeline_id,)).fetchall():
+                edoc = json.loads(r['document'])
+                edoc['at'] = self.t0
+                db.execute('UPDATE work_entries SET document=? WHERE timeline_id=? AND key=?', (json.dumps(edoc, ensure_ascii=False), self.timeline_id, r['key']))
+            # State committed BEFORE decision task (t0+10)
             db.execute('INSERT INTO work_state VALUES (?,?,?,?,?)', (
                 self.timeline_id, 'experiment_result', 'r1', 1,
-                json.dumps({'type': 'experiment_result', 'id': 'r1', 'revision': 1, 'value': {'f1': 0.80}, 'refs': [], 'run_id': self.run_id, 'task_id': 'train-0', 'at': 100.0}),
+                json.dumps({'type': 'experiment_result', 'id': 'r1', 'revision': 1, 'value': {'f1': 0.80}, 'refs': [], 'run_id': self.run_id, 'task_id': 'train-0', 'at': self.t0 + 10.0}),
             ))
-            # State committed BY the decision task itself (t=205) -> becomes baseline.state_updates, excluded from pre-snapshot!
+            # State committed BY the decision task itself (t0+25) -> becomes baseline.state_updates, excluded from pre-snapshot!
             db.execute('INSERT INTO work_state VALUES (?,?,?,?,?)', (
                 self.timeline_id, 'judgment', 'j-orig', 1,
-                json.dumps({'type': 'judgment', 'id': 'j-orig', 'revision': 1, 'value': {'strategy': 'OLD_STRATEGY'}, 'refs': [], 'run_id': self.run_id, 'task_id': 'decide-1', 'at': 205.0}),
+                json.dumps({'type': 'judgment', 'id': 'j-orig', 'revision': 1, 'value': {'strategy': 'OLD_STRATEGY'}, 'refs': [], 'run_id': self.run_id, 'task_id': 'decide-1', 'at': self.t0 + 25.0}),
             ))
-            # State committed AFTER the decision task (t=500) -> must NOT leak into point-in-time snapshot!
+            # State committed AFTER the decision task (t0+50) -> must NOT leak into point-in-time snapshot!
             db.execute('INSERT INTO work_state VALUES (?,?,?,?,?)', (
                 self.timeline_id, 'experiment_result', 'r-future', 1,
-                json.dumps({'type': 'experiment_result', 'id': 'r-future', 'revision': 1, 'value': {'f1': 0.99}, 'refs': [], 'run_id': self.run_id, 'task_id': 'train-9', 'at': 500.0}),
+                json.dumps({'type': 'experiment_result', 'id': 'r-future', 'revision': 1, 'value': {'f1': 0.99}, 'refs': [], 'run_id': self.run_id, 'task_id': 'train-9', 'at': self.t0 + 50.0}),
             ))
             db.commit()
 
@@ -137,7 +144,7 @@ class OfflineReplayTests(unittest.TestCase):
                 'implementation': {'kind': 'agent', 'command': [sys.executable, str(self.agent_script)]},
                 'inputs': {'summary': 'round 1 f1=0.80'},
                 'outputs': {'decision': {'strategy': 'OLD_STRATEGY', 'seen_count': 1}},
-                'started_at': 200.0, 'completed_at': 210.0,
+                'started_at': self.t0 + 20.0, 'completed_at': self.t0 + 30.0,
             })
             t_next = add_task(run, {
                 'id': 'train-next', 'node': 'train', 'round': 'round-2',
@@ -253,7 +260,7 @@ class OfflineReplayTests(unittest.TestCase):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT document FROM work_entries WHERE timeline_id=? AND key=?', (self.timeline_id, 'dec-prior')).fetchone()
             edoc = json.loads(row[0])
-            edoc['at'] = 150.0
+            edoc['at'] = self.t0 + 15.0
             db.execute('UPDATE work_entries SET document=? WHERE timeline_id=? AND key=?', (json.dumps(edoc, ensure_ascii=False), self.timeline_id, 'dec-prior'))
             db.commit()
         with self.store.edit(self.run_id) as run:
@@ -395,6 +402,107 @@ class OfflineReplayTests(unittest.TestCase):
         self.assertTrue(res['passed'], res)
         self.assertEqual(res['results'][0]['candidate']['outputs']['decision']['marker'], 'ASSET_V2')
         self.assertGreaterEqual(res['results'][0]['candidate']['outputs']['decision']['files_read'], 2)
+
+    def test_replay_detects_downstream_input_change_missing_finish_rewinds_intent_and_runs_over_50_cases(self):
+        # 1. Modify Timeline objective & constraints AFTER decide-1's cutoff (t=200.0):
+        #    capture must rewind to the pre-cutoff objective & constraints, NOT leak the later budget!
+        tl_before = self.tools.call('read_timeline', {'timeline_id': self.timeline_id})['timeline']
+        self.tools.call('manage_timeline', {
+            'action': 'update', 'timeline_id': self.timeline_id, 'revision': tl_before['revision'],
+            'change': {'objective': 'LATER_OBJECTIVE_SHOULD_NOT_LEAK', 'constraints': 'LATER_BUDGET_100K'},
+        })
+        captured = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1', 'name': 'Intent rewind & diff check',
+        })
+        case_doc = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'read', 'case_id': captured['case_id']})['case']
+        self.assertEqual(case_doc['snapshot']['timeline']['objective'], 'Maximize validation score')
+        self.assertEqual(case_doc['snapshot']['timeline']['constraints'], 'Fixed budget')
+
+        # 2. Downstream task inputs changed (same outputs, same state, same node='train', ONLY inputs changed) -> must report changed=True!
+        input_diff_agent = self.root / 'input_diff_agent.py'
+        input_diff_agent.write_text(textwrap.dedent("""
+            import json, re, subprocess, sys
+            prompt = sys.stdin.read()
+            assert 'LATER_BUDGET_100K' not in prompt, 'Later budget leaked into replay prompt!'
+            assert 'Fixed budget' in prompt, 'Original constraints missing from replay prompt!'
+            client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+            rep = subprocess.run([
+                sys.executable, client, 'report_task', '--arguments', json.dumps({
+                    'report_id': 'rep-inp-1', 'event': 'completed',
+                    'envelope': {
+                        'outputs': {'decision': {'strategy': 'OLD_STRATEGY', 'seen_count': 1}},
+                        'state': [{'type': 'judgment', 'id': 'j-orig', 'value': {'strategy': 'OLD_STRATEGY'}}],
+                        'operations': [{
+                            'tool': 'add_task',
+                            'arguments': {
+                                'node_id': 'train', 'key': 'train-next', 'round': 'round-2',
+                                'inputs': {'plan': {'literal': 'CHANGED_DATASET_V2'}},
+                            },
+                        }],
+                    },
+                })
+            ], capture_output=True, text=True)
+            assert rep.returncode == 0, rep.stderr + rep.stdout
+            subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{}'], stdout=subprocess.DEVNULL)
+        """).strip(), encoding='utf-8')
+        copied = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        rev = self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': copied['draft_id'], 'revision': copied['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(input_diff_agent)],
+        })['revision']
+        res = self.tools.call('check_loop', {'mode': 'replay', 'draft_id': copied['draft_id'], 'case_id': captured['case_id'], 'timeout': 30})
+        self.assertTrue(res['passed'], res)
+        item = res['results'][0]
+        self.assertFalse(item['diff']['outputs_changed'])
+        self.assertFalse(item['diff']['state_changed'])
+        self.assertTrue(item['diff']['planned_tasks_changed'])
+        self.assertTrue(item['diff']['changed'])
+        self.assertTrue(item['candidate']['finished'])
+
+        # 3. Agent forgets to call finish -> replay must FAIL just like production runtime!
+        no_finish_agent = self.root / 'no_finish_agent.py'
+        no_finish_agent.write_text(textwrap.dedent("""
+            import json, re, subprocess, sys
+            prompt = sys.stdin.read()
+            client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+            rep = subprocess.run([
+                sys.executable, client, 'report_task', '--arguments', json.dumps({
+                    'report_id': 'rep-nofin-1', 'event': 'completed',
+                    'envelope': {'outputs': {'decision': {'strategy': 'OLD_STRATEGY', 'seen_count': 1}}},
+                })
+            ], capture_output=True, text=True)
+            assert rep.returncode == 0, rep.stderr + rep.stdout
+            # Intentionally exit 0 without calling finish
+        """).strip(), encoding='utf-8')
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': copied['draft_id'], 'revision': rev,
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(no_finish_agent)],
+        })
+        no_fin = self.tools.call('check_loop', {'mode': 'replay', 'draft_id': copied['draft_id'], 'case_id': captured['case_id'], 'timeout': 30})
+        self.assertFalse(no_fin['passed'])
+        self.assertFalse(no_fin['results'][0]['passed'])
+        self.assertFalse(no_fin['results'][0]['candidate']['finished'])
+        self.assertIn('finish', no_fin['results'][0]['error'])
+
+        # 4. Batch replay by tag must execute all 51+ matching cases (no silent 50-case truncation)
+        with self.store.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for i in range(51):
+                clone = json.loads(json.dumps(case_doc))
+                clone['id'] = f'eval-bulk-{i:03d}'
+                clone['name'] = f'Bulk Case {i}'
+                clone['tags'] = ['bulk-51']
+                db.execute(
+                    'INSERT INTO loop_eval_cases VALUES (?,?,?,?,?,?)',
+                    (clone['id'], clone['loop_id'], clone['node_id'], 1000.0 + i, 1000.0 + i, json.dumps(clone, ensure_ascii=False)),
+                )
+            db.commit()
+        bulk_dry = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': copied['draft_id'], 'tag': 'bulk-51', 'dry_run': True,
+        })
+        self.assertEqual(bulk_dry['summary']['total'], 51)
+        self.assertEqual(len(bulk_dry['results']), 51)
 
 
 if __name__ == '__main__':

@@ -153,9 +153,39 @@ function computeDecisionDiffs(baseline, candidate) {
     }
   }
 
-  // 3. Planned downstream tasks (multiset count comparison with canonicalized parameters)
-  const taskLabel = t => [t.node, t.ref || t.round].filter(Boolean).join(' · ') || 'task';
-  const taskSig = t => canonicalJSON({node: t.node, ref: t.ref, round: t.round, parameters: t.parameters});
+  // 3. Planned downstream tasks (multiset count comparison with canonicalized inputs/parameters/after)
+  const formatInputVal = v => {
+    if (isPlainObj(v) && Object.keys(v).length === 1) {
+      if (Object.hasOwn(v, 'literal')) return evalFormatInline(v.literal, 40);
+      if (Object.hasOwn(v, 'record')) return `record:${v.record}`;
+      if (Object.hasOwn(v, 'records')) return `records:${evalFormatInline(v.records, 40)}`;
+    }
+    return evalFormatInline(v, 40);
+  };
+  const taskLabel = t => {
+    const head = [t.node, t.ref || t.round].filter(Boolean).join(' · ') || 'task';
+    const extras = [];
+    if (t.implementation) extras.push(`impl=${t.implementation}`);
+    if (isPlainObj(t.inputs) && Object.keys(t.inputs).length) {
+      const pairs = Object.keys(t.inputs).sort().map(k => `${k}=${formatInputVal(t.inputs[k])}`);
+      extras.push(`inputs: ${pairs.join(', ')}`);
+    }
+    if (isPlainObj(t.parameters) && Object.keys(t.parameters).length) {
+      const pairs = Object.keys(t.parameters).sort().map(k => `${k}=${evalFormatInline(t.parameters[k], 40)}`);
+      extras.push(`params: ${pairs.join(', ')}`);
+    }
+    if (Array.isArray(t.after) && t.after.length) extras.push(`after: ${t.after.join(',')}`);
+    return extras.length ? `${head} (${extras.join('; ')})` : head;
+  };
+  const taskSig = t => canonicalJSON({
+    node: t.node,
+    ref: t.ref,
+    round: t.round,
+    implementation: t.implementation,
+    parameters: isPlainObj(t.parameters) && Object.keys(t.parameters).length ? t.parameters : undefined,
+    inputs: isPlainObj(t.inputs) && Object.keys(t.inputs).length ? t.inputs : undefined,
+    after: Array.isArray(t.after) && t.after.length ? t.after : undefined,
+  });
   const countTasks = list => {
     const map = new Map();
     for (const t of (list || [])) {

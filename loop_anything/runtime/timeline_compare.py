@@ -105,7 +105,7 @@ def extract_metrics(db, timeline_id, definition=None):
                       WHERE json_array_length(l.value,'$.points')>0)
         ORDER BY json_extract(v.document,'$.at') ASC, v.name
     """, (timeline_id,)).fetchall()
-    parsed_obs = []
+    obs_series = {}
     label_views = {}
     for row in obs_rows:
         for line in json.loads(row['series'] or '[]'):
@@ -114,9 +114,23 @@ def extract_metrics(db, timeline_id, definition=None):
             pts = [{'x': pt[0], 'y': pt[1], 'run_id': row['run_id']}
                    for pt in raw_points if isinstance(pt, list) and len(pt) >= 2 and _is_number(pt[0]) and _is_number(pt[1])]
             if isinstance(label, str) and label and pts:
-                parsed_obs.append((row['name'], label, pts))
+                pair = (row['name'], label)
                 label_views.setdefault(label, set()).add(row['name'])
-    for view_name, label, pts in parsed_obs:
+                existing = obs_series.get(pair)
+                if not existing:
+                    obs_series[pair] = list(pts)
+                elif len(pts) >= len(existing) and [(p['x'], p['y']) for p in pts[:len(existing)]] == [(p['x'], p['y']) for p in existing]:
+                    # Newer Run emitted a full-Timeline superset series; replace without duplicating points.
+                    obs_series[pair] = list(pts)
+                else:
+                    # Merge separate per-Run series chronologically, keeping x monotonic if the new Run restarted x.
+                    last_x = existing[-1]['x']
+                    if pts[0]['x'] <= last_x:
+                        for offset, pt in enumerate(pts, start=1):
+                            existing.append(dict(pt, x=last_x + offset))
+                    else:
+                        existing.extend(pts)
+    for (view_name, label), pts in obs_series.items():
         key = f'{view_name} · {label}' if len(label_views.get(label, ())) > 1 else label
         summary = _summarize_series('observation', pts)
         if summary:

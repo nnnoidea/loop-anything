@@ -183,3 +183,22 @@ test('evalResultsHTML handles errored replay with missing candidate without bogu
   assert.match(html, /未完成回放/);
   assert.doesNotMatch(html, /is-removed/);
 });
+
+test('computeDecisionDiffs detects planned task input changes even when node and ref match', () => {
+  const {ctx} = createContext();
+  ctx.base = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [{node: 'train', ref: 'r1', inputs: {dataset: {literal: 'ds-v1'}, ckpt: {record: 'm1'}}}],
+  };
+  ctx.cand = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [{node: 'train', ref: 'r1', inputs: {dataset: {literal: 'ds-v2'}, ckpt: {record: 'm1'}}}],
+  };
+  const diffs = vm.runInContext('computeDecisionDiffs(base, cand)', ctx);
+  const byKind = Object.fromEntries(diffs.map(d => [d.kind, d]));
+  assert.equal(diffs.length, 2);
+  assert.match(byKind.removed.before, /ds-v1/);
+  assert.match(byKind.added.after, /ds-v2/);
+});

@@ -234,6 +234,42 @@ class TimelineCompareTests(unittest.TestCase):
         cont_list = self.tools.call('list_timelines', {'status': 'continued'})
         self.assertEqual([t['timeline_id'] for t in cont_list['timelines']], [run_a['timeline_id']])
 
+    def test_compare_merges_cross_run_observations_without_losing_historical_best(self):
+        run_1 = self.tools.call('start_run', {
+            'request_id': 'obs-r1', 'key': self.loop_key, 'title': 'Multi-Run Obs', 'tags': ['obs-merge'],
+        })
+        with self.store.edit(run_1['run_id']) as r:
+            r['status'] = 'paused'
+        run_2 = self.tools.call('start_run', {
+            'request_id': 'obs-r2', 'key': self.loop_key, 'title': 'Multi-Run Obs v2',
+            'continue_run_id': run_1['run_id'],
+        })
+        tl_id = run_1['timeline_id']
+        with self.store.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            # Separate per-Run observations with same name 'eval-curve' and label 'f1': Run 1 = 0.95, Run 2 = 0.72
+            db.execute("INSERT INTO observations VALUES (?,?,?,?,?,?,?)", (run_1['run_id'], 'eval-curve', tl_id, 'g1', '{}', 0, None))
+            db.execute("INSERT INTO observation_views VALUES (?,?,?,?,?)", (
+                run_1['run_id'], 'eval-curve', tl_id, 1,
+                '{"at":100,"view":{"series":[{"label":"f1","points":[[1,0.95]]},{"label":"superset","points":[[1,0.80]]}]}}',
+            ))
+            db.execute("INSERT INTO observations VALUES (?,?,?,?,?,?,?)", (run_2['run_id'], 'eval-curve', tl_id, 'g2', '{}', 0, None))
+            db.execute("INSERT INTO observation_views VALUES (?,?,?,?,?)", (
+                run_2['run_id'], 'eval-curve', tl_id, 1,
+                '{"at":200,"view":{"series":[{"label":"f1","points":[[1,0.72]]},{"label":"superset","points":[[1,0.80],[2,0.85]]}]}}',
+            ))
+            db.commit()
+
+        compared = self.tools.call('compare_timelines', {'timeline_ids': [tl_id]})
+        metrics = compared['timelines'][0]['metrics']
+        self.assertEqual(metrics['f1']['max']['value'], 0.95)
+        self.assertEqual(metrics['f1']['min']['value'], 0.72)
+        self.assertEqual(metrics['f1']['latest'], 0.72)
+        self.assertEqual(metrics['f1']['count'], 2)
+        # Full-timeline superset should not duplicate point 1
+        self.assertEqual(metrics['superset']['count'], 2)
+        self.assertEqual(metrics['superset']['max']['value'], 0.85)
+
 
 if __name__ == '__main__':
     unittest.main()
