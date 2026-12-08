@@ -4,7 +4,8 @@
 // via check_loop(mode="eval_cases" | "replay"); the web UI focuses on clear inspection and quick
 // bookmarking ("存为回归用例") from historical Run pages.
 let evalState = {
-  cases: [], tags: [], evalRuns: [], loops: [], drafts: [],
+  cases: [], totalCases: 0, hasMoreCases: false, loadingMoreCases: false,
+  tags: [], evalRuns: [], loops: [], drafts: [],
   reviewItems: [], activeRunId: '', activeResult: null, loadingRun: false,
   loopId: '', editorId: '', lastReviewFetch: 0,
 };
@@ -153,7 +154,70 @@ function computeDecisionDiffs(baseline, candidate) {
     }
   }
 
-  // 3. Planned downstream tasks (multiset count comparison with canonicalized inputs/parameters/after)
+  // 3. Planned downstream tasks (multiset count comparison with order-independent sibling-ID normalization)
+  const normalizePlannedTasks = list => {
+    const items = Array.isArray(list) ? list : [];
+    const siblingIds = new Set(items.map(t => (typeof t?.id === 'string' && t.id) ? t.id : '').filter(Boolean));
+    const refsSibling = src => {
+      if (!isPlainObj(src)) return false;
+      const ids = [...(Object.hasOwn(src, 'record') ? [src.record] : []), ...(Array.isArray(src.records) ? src.records : [])];
+      return ids.some(r => typeof r === 'string' && [...siblingIds].some(sid => r === sid || r.startsWith(sid + '.')));
+    };
+    const ownSortKey = t => {
+      const staticInputs = {};
+      if (isPlainObj(t?.inputs)) {
+        for (const [p, s] of Object.entries(t.inputs)) {
+          if (!refsSibling(s)) staticInputs[p] = s;
+        }
+      }
+      return canonicalJSON({
+        ref: t?.ref || '',
+        node: t?.node || '',
+        round: t?.round || '',
+        implementation: t?.implementation || '',
+        parameters: t?.parameters || {},
+        inputs: staticInputs,
+        sibling_after_count: (Array.isArray(t?.after) ? t.after : []).filter(a => siblingIds.has(a)).length,
+      });
+    };
+    const orderedItems = [...items].sort((a, b) => ownSortKey(a).localeCompare(ownSortKey(b)));
+    const idToAlias = new Map();
+    orderedItems.forEach((t, idx) => {
+      if (typeof t?.id === 'string' && t.id) {
+        idToAlias.set(t.id, t.ref ? `@planned:${t.ref}` : `@planned#${idx}(${t.node || ''})`);
+      }
+    });
+    const orderedIds = [...idToAlias.keys()].sort((a, b) => b.length - a.length);
+    const rewriteRec = recId => {
+      if (typeof recId !== 'string') return recId;
+      for (const tid of orderedIds) {
+        if (recId === tid) return idToAlias.get(tid);
+        if (recId.startsWith(tid + '.')) return idToAlias.get(tid) + recId.slice(tid.length);
+      }
+      return recId;
+    };
+    return items.map(t => {
+      const norm = {...t};
+      if (isPlainObj(t.inputs)) {
+        const nextInputs = {};
+        for (const [port, src] of Object.entries(t.inputs)) {
+          if (isPlainObj(src)) {
+            const c = {...src};
+            if (Object.hasOwn(c, 'record')) c.record = rewriteRec(c.record);
+            if (Array.isArray(c.records)) c.records = c.records.map(rewriteRec);
+            nextInputs[port] = c;
+          } else {
+            nextInputs[port] = src;
+          }
+        }
+        norm.inputs = nextInputs;
+      }
+      if (Array.isArray(t.after)) {
+        norm.after = t.after.map(a => idToAlias.get(a) || a).sort();
+      }
+      return norm;
+    });
+  };
   const formatInputVal = v => {
     if (isPlainObj(v) && Object.keys(v).length === 1) {
       if (Object.hasOwn(v, 'literal')) return evalFormatInline(v.literal, 40);
@@ -188,7 +252,7 @@ function computeDecisionDiffs(baseline, candidate) {
   });
   const countTasks = list => {
     const map = new Map();
-    for (const t of (list || [])) {
+    for (const t of normalizePlannedTasks(list)) {
       const sig = taskSig(t);
       const entry = map.get(sig) || {label: taskLabel(t), count: 0};
       entry.count += 1;
@@ -350,7 +414,7 @@ function evalResultsHTML(result, loading = false) {
     <div class="compare-section-head">
       <div>
         <h3>评测对比详情</h3>
-        <small class="muted">${esc(targetLabel)}${esc(when)} · 隔离沙盒执行，零外部训练副作用</small>
+        <small class="muted">${esc(targetLabel)}${esc(when)} · 隔离平台状态，不派发下游任务与外部通知</small>
       </div>
       <span class="mono small muted">${esc(result.eval_run_id || result.id || '')}</span>
     </div>
@@ -466,7 +530,7 @@ function renderLoopReviewPanelView() {
     <div class="loop-review-head">
       <div>
         <h2>${esc(bp.name || loopId)} · 复盘与评测</h2>
-        <p class="muted">汇总历史 Run 诊断复盘，并对照已沉淀用例审阅 Agent 调优草稿后的离线回归差异（不触发外部训练）。</p>
+        <p class="muted">汇总历史 Run 诊断复盘，并对照已沉淀用例审阅 Agent 调优草稿后的离线回归差异（隔离平台状态，不派发下游任务与外部通知）。</p>
       </div>
       <div class="toolbar">
         ${editor.installedKey ? `<a class="button btn-ghost" href="${esc(routeHash({type: 'run-list', loopId}))}" data-route-link>查看此 Loop 的 Run</a>` : ''}
@@ -501,9 +565,10 @@ function renderLoopReviewPanelView() {
 
     <section class="eval-cases-section">
       <div class="compare-section-head">
-        <div><h3>已沉淀回归用例集（${evalState.cases.length}）</h3><small class="muted">保存在本地平台数据库中，不随 .loop.zip 导出泄漏真实业务数据。</small></div>
+        <div><h3>已沉淀回归用例集（${evalState.totalCases || evalState.cases.length}）</h3><small class="muted">保存在本地平台数据库中，不随 .loop.zip 导出泄漏真实业务数据。</small></div>
       </div>
       ${evalCasesHTML(evalState.cases, tagHref)}
+      ${evalState.hasMoreCases ? `<div class="toolbar" style="margin-top:12px"><button type="button" class="btn-ghost" data-eval-load-more ${evalState.loadingMoreCases ? 'disabled' : ''}>${evalState.loadingMoreCases ? '正在加载…' : `加载更多用例（已显示 ${evalState.cases.length} / ${evalState.totalCases}）`}</button></div>` : ''}
     </section>
   `;
 }
@@ -513,9 +578,9 @@ async function loadLoopReviewBadge(loopItem) {
   const loopId = loopItem.loop_definition.id;
   const serial = ++evalBadgeSerial;
   try {
-    const listed = await platformCall('check_loop', {mode: 'eval_cases', operation: 'list', loop_id: loopId, limit: 100});
+    const listed = await platformCall('check_loop', {mode: 'eval_cases', operation: 'list', loop_id: loopId, limit: 1});
     if (serial !== evalBadgeSerial || editor?.loop_definition?.id !== loopId) return;
-    updateLoopReviewTabBadge((listed.cases || []).length, 0);
+    updateLoopReviewTabBadge(listed.total ?? (listed.cases || []).length, 0);
   } catch {
     if (serial !== evalBadgeSerial || editor?.loop_definition?.id !== loopId) return;
     updateLoopReviewTabBadge(0, 0);
@@ -562,9 +627,12 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
     evalState.lastReviewFetch = Date.now();
     evalState.reviewItems = reviewsData.items || [];
     evalState.cases = listed.cases || [];
+    evalState.totalCases = listed.total ?? evalState.cases.length;
+    evalState.hasMoreCases = Boolean(listed.has_more);
+    evalState.loadingMoreCases = false;
     evalState.tags = listed.tags || [];
     evalState.evalRuns = runsData.eval_runs || [];
-    if (!route.tag) updateLoopReviewTabBadge(evalState.cases.length, evalState.evalRuns.length);
+    if (!route.tag) updateLoopReviewTabBadge(evalState.totalCases, evalState.evalRuns.length);
 
     const keepCurrent = evalState.activeRunId && evalState.evalRuns.some(r => r.id === evalState.activeRunId);
     const nextRunId = keepCurrent ? evalState.activeRunId : (evalState.evalRuns[0]?.id || '');
@@ -635,9 +703,10 @@ function renderEvalsView() {
     ${evalResultsHTML(evalState.activeResult, evalState.loadingRun)}
     <section class="eval-cases-section">
       <div class="compare-section-head">
-        <div><h3>已沉淀回归用例集（${evalState.cases.length}）</h3><small class="muted">保存在本地平台数据库中，不随 .loop.zip 导出泄漏真实业务数据。</small></div>
+        <div><h3>已沉淀回归用例集（${evalState.totalCases || evalState.cases.length}）</h3><small class="muted">保存在本地平台数据库中，不随 .loop.zip 导出泄漏真实业务数据。</small></div>
       </div>
       ${evalCasesHTML(evalState.cases)}
+      ${evalState.hasMoreCases ? `<div class="toolbar" style="margin-top:12px"><button type="button" class="btn-ghost" data-eval-load-more ${evalState.loadingMoreCases ? 'disabled' : ''}>${evalState.loadingMoreCases ? '正在加载…' : `加载更多用例（已显示 ${evalState.cases.length} / ${evalState.totalCases}）`}</button></div>` : ''}
     </section>
   `;
 }
@@ -682,6 +751,9 @@ async function showEvalsPage(route = activeRoute) {
     if (serial !== evalLoadSerial || page !== 'evals') return;
     evalState.loopId = route.loopId || '';
     evalState.cases = listed.cases || [];
+    evalState.totalCases = listed.total ?? evalState.cases.length;
+    evalState.hasMoreCases = Boolean(listed.has_more);
+    evalState.loadingMoreCases = false;
     evalState.tags = listed.tags || [];
     evalState.loops = loopsData.loops || [];
     evalState.drafts = loopsData.drafts || [];
@@ -777,6 +849,37 @@ document.addEventListener('click', event => {
   }
   if (btn.id === 'evals-refresh') { safely(() => showEvalsPage(activeRoute)); return; }
   if (btn.id === 'loop-review-refresh' && editor) { safely(() => showLoopReviewPanel(editor, activeRoute)); return; }
+  if (d.evalLoadMore !== undefined) {
+    if (evalState.loadingMoreCases || !evalState.hasMoreCases) return;
+    evalState.loadingMoreCases = true;
+    renderEvalsView();
+    const serial = evalLoadSerial;
+    const loopId = (page === 'editor' && editor?.loop_definition?.id) || activeRoute.loopId || '';
+    const tag = activeRoute.tag || '';
+    safely(async () => {
+      try {
+        const more = await platformCall('check_loop', {
+          mode: 'eval_cases', operation: 'list',
+          ...(loopId ? {loop_id: loopId} : {}),
+          ...(tag ? {tag} : {}),
+          offset: evalState.cases.length,
+        });
+        if (serial !== evalLoadSerial) return;
+        const seen = new Set(evalState.cases.map(c => c.id));
+        for (const item of (more.cases || [])) {
+          if (!seen.has(item.id)) evalState.cases.push(item);
+        }
+        evalState.totalCases = more.total ?? evalState.cases.length;
+        evalState.hasMoreCases = Boolean(more.has_more);
+      } finally {
+        if (serial === evalLoadSerial) {
+          evalState.loadingMoreCases = false;
+          renderEvalsView();
+        }
+      }
+    });
+    return;
+  }
   if (btn.id === 'eval-copy-agent-hint') {
     const lid = (page === 'editor' && editor?.loop_definition?.id) || activeRoute.loopId;
     const loopPart = lid ? `针对 ${lid} 的最新草稿` : '针对当前修改的 Loop 草稿';

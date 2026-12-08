@@ -209,9 +209,30 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
                         latest_obs[r['name']] = doc
             obs_views = [{'name': name, 'document': doc} for name, doc in latest_obs.items()]
 
+    # Reconstruct each planned task's spec as of this decision's completion:
+    # start from its creation-time 'planned' spec, fold in revisions made by the SAME execution
+    # before finish, and ignore any later human or external-execution modifications.
+    decision_specs = {}
+    cancelled_by_exec = set()
+    for h in run.get('history') or []:
+        kind = h.get('kind')
+        det = h.get('detail') or {}
+        tid = det.get('tasks')
+        if not tid:
+            continue
+        if kind == 'planned' and isinstance(det.get('after'), dict) and tid not in decision_specs:
+            decision_specs[tid] = det['after']
+        elif kind == 'agent_action_change' and (det.get('actor') or {}).get('execution_id') == exec_id:
+            if det.get('operation') == 'cancel':
+                cancelled_by_exec.add(tid)
+            elif isinstance(det.get('after'), dict):
+                cancelled_by_exec.discard(tid)
+                decision_specs[tid] = det['after']
+
     planned_tasks = [
-        _compact_task(t) for t in sorted(run['tasks'].values(), key=lambda x: (x.get('created_at') or 0, x['id']))
-        if t['id'] != task_id and (
+        _compact_task({'id': t['id'], 'spec': decision_specs.get(t['id'], t.get('spec', {}))})
+        for t in sorted(run['tasks'].values(), key=lambda x: (x.get('created_at') or 0, x['id']))
+        if t['id'] != task_id and t['id'] not in cancelled_by_exec and (
             (t.get('origin') or {}).get('agent') == exec_id
             or (t.get('origin') or {}).get('execution') == exec_id
         )
@@ -293,9 +314,11 @@ def capture_case(store, run_id, task_id, *, execution_id=None, name=None, notes=
     return {'case': _case_summary(doc), 'case_id': doc['id']}
 
 
-def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50):
+def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50, offset=0):
     if type(limit) is not int or not 1 <= limit <= 200:
         raise Invalid('limit must be between 1 and 200')
+    if type(offset) is not int or offset < 0:
+        raise Invalid('offset must be a non-negative integer')
     filters, args = [], []
     if loop_id:
         filters.append('loop_id=?')
@@ -309,9 +332,10 @@ def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50):
     where = ' WHERE ' + ' AND '.join(filters) if filters else ''
     with store.connection() as db:
         db.execute('BEGIN')
+        total = db.execute('SELECT count(*) FROM loop_eval_cases' + where, args).fetchone()[0]
         rows = db.execute(
-            'SELECT document FROM loop_eval_cases' + where + ' ORDER BY updated_at DESC, id DESC LIMIT ?',
-            [*args, limit],
+            'SELECT document FROM loop_eval_cases' + where + ' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?',
+            [*args, limit, offset],
         ).fetchall()
         latest_by_case = {}
         run_rows = db.execute(
@@ -339,7 +363,10 @@ def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50):
         docs = [json.loads(r['document']) for r in rows]
     return {
         'cases': [_case_summary(d, latest_by_case.get(d['id'])) for d in docs],
-        'total': len(docs),
+        'total': total,
+        'offset': offset,
+        'limit': limit,
+        'has_more': offset + len(docs) < total,
         'tags': [dict(r) for r in tags_rows],
     }
 
@@ -524,14 +551,88 @@ def _compute_diff(baseline, candidate):
         if b_out.get(k) != c_out.get(k):
             out_diff[k] = {'before': b_out.get(k), 'after': c_out.get(k)}
 
-    b_state = [(s.get('type'), s.get('id'), s.get('value')) for s in (baseline.get('state_updates') or [])]
-    c_state = [(s.get('type'), s.get('id'), s.get('value')) for s in (candidate.get('state_updates') or [])]
+    def _group_state(rows):
+        grouped = {}
+        for s in (rows or []):
+            grouped.setdefault((s.get('type'), s.get('id')), []).append(s.get('value'))
+        return grouped
+
+    b_state = _group_state(baseline.get('state_updates'))
+    c_state = _group_state(candidate.get('state_updates'))
 
     def _plan_sig(tasks):
-        return [
-            {k: t.get(k) for k in ('node', 'ref', 'round', 'implementation', 'parameters', 'inputs', 'after') if t.get(k)}
-            for t in (tasks or [])
-        ]
+        items = list(tasks or [])
+        sibling_ids = {t.get('id') for t in items if isinstance(t.get('id'), str) and t.get('id')}
+
+        def _refs_sibling(src):
+            if not isinstance(src, dict):
+                return False
+            for r in ([src.get('record')] if 'record' in src else []) + (src.get('records') if isinstance(src.get('records'), list) else []):
+                if isinstance(r, str) and any(r == sid or r.startswith(sid + '.') for sid in sibling_ids):
+                    return True
+            return False
+
+        def _own_sort_key(t):
+            static_inputs = {p: s for p, s in (t.get('inputs') or {}).items() if not _refs_sibling(s)} if isinstance(t.get('inputs'), dict) else {}
+            return json.dumps({
+                'ref': t.get('ref') or '',
+                'node': t.get('node') or '',
+                'round': t.get('round') or '',
+                'implementation': t.get('implementation') or '',
+                'parameters': t.get('parameters') or {},
+                'inputs': static_inputs,
+                'sibling_after_count': sum(1 for a in (t.get('after') or []) if a in sibling_ids),
+            }, ensure_ascii=False, sort_keys=True)
+
+        # Assign order-independent sibling aliases so swapping independent parallel tasks
+        # does not produce false diffs while preserving exact dependency topology.
+        ordered_items = sorted(items, key=_own_sort_key)
+        id_to_alias = {}
+        for idx, t in enumerate(ordered_items):
+            tid = t.get('id')
+            if isinstance(tid, str) and tid:
+                id_to_alias[tid] = f"@planned:{t['ref']}" if t.get('ref') else f"@planned#{idx}({t.get('node') or ''})"
+        ordered_ids = sorted(id_to_alias, key=len, reverse=True)
+
+        def _rewrite_record_id(rec_id):
+            if not isinstance(rec_id, str):
+                return rec_id
+            for tid in ordered_ids:
+                if rec_id == tid:
+                    return id_to_alias[tid]
+                if rec_id.startswith(tid + '.'):
+                    return id_to_alias[tid] + rec_id[len(tid):]
+            return rec_id
+
+        def _normalize_inputs(inputs):
+            if not isinstance(inputs, dict):
+                return inputs
+            norm = {}
+            for port, src in inputs.items():
+                if isinstance(src, dict):
+                    copy_src = copy.deepcopy(src)
+                    if 'record' in copy_src:
+                        copy_src['record'] = _rewrite_record_id(copy_src['record'])
+                    if isinstance(copy_src.get('records'), list):
+                        copy_src['records'] = [_rewrite_record_id(r) for r in copy_src['records']]
+                    norm[port] = copy_src
+                else:
+                    norm[port] = src
+            return norm
+
+        normalized = []
+        for t in items:
+            entry = {}
+            for k in ('node', 'ref', 'round', 'implementation', 'parameters'):
+                if t.get(k):
+                    entry[k] = t.get(k)
+            if t.get('inputs'):
+                entry['inputs'] = _normalize_inputs(t['inputs'])
+            if t.get('after'):
+                entry['after'] = sorted(id_to_alias.get(a, a) for a in t['after'])
+            normalized.append(entry)
+        normalized.sort(key=lambda e: json.dumps(e, ensure_ascii=False, sort_keys=True))
+        return normalized
 
     b_plan, c_plan = _plan_sig(baseline.get('planned_tasks')), _plan_sig(candidate.get('planned_tasks'))
     outputs_changed = bool(out_diff)
@@ -832,6 +933,10 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 if needs_session:
                     from loop_anything.runtime.process_session import ProcessSession
                     session = ProcessSession(exec_id, config, secrets=(token,))
+                    def _replay_session_state():
+                        cur = iso_store.get(run_id)
+                        return 'finished' if owner_for(cur, token) is None else None
+                    session.check = _replay_session_state
                 proc = run_command(
                     argv, request_text, min(timeout, config.get('timeout', timeout)),
                     config.get('cwd'), session=session, context=ctx,
@@ -840,7 +945,8 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 )
                 returncode = proc.returncode
                 if proc.returncode:
-                    stderr_tail = (proc.stderr or '').replace(token, '[REDACTED]')[-1500:]
+                    raw_err = proc.stdout if config.get('terminal') else proc.stderr
+                    stderr_tail = (raw_err or '').replace(token, '[REDACTED]')[-1500:]
                     cmd_error = f'Agent exited with code {proc.returncode}'
             except Exception as exc:
                 cmd_error = str(exc).replace(token, '[REDACTED]')
@@ -864,7 +970,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
 
             new_planned = [
                 _compact_task(t) for t in sorted(after_run['tasks'].values(), key=lambda x: (x.get('created_at') or 0, x['id']))
-                if t['id'] != task_obj['id']
+                if t['id'] != task_obj['id'] and t.get('status') != 'cancelled'
             ]
             recorded_notices = [
                 {'message': n.get('message'), 'route': n.get('route'), 'reply': bool(n.get('reply'))}
@@ -1030,6 +1136,6 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
         'results': results,
         'isolated': True,
         'limitations': [
-            'Only the selected Agent decision node runs; planned downstream tasks, external commands, child Loops, and external notifications are intercepted and never executed.',
+            'Only the selected local Agent decision node runs in an isolated throwaway platform store; downstream tasks, child Loops, and platform notifications are intercepted and never executed, while direct local filesystem or network calls made by the Agent command itself remain governed by your local runtime environment.',
         ],
     }
