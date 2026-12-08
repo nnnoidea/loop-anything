@@ -109,6 +109,8 @@ def resize(fd, cols, rows):
 class Session:
     def __init__(self, manager, doc, secrets):
         self.manager, self.doc = manager, doc
+        self.secrets = tuple(sorted({s for s in (secrets or ()) if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True))
+        self._secret_pending = {}
         self.sequence, self.master, self.process = 0, None, None
         self.check = self.capture = self.on_started = None
         self.native_id = None
@@ -122,18 +124,49 @@ class Session:
             self.screen.write_process_input = lambda data: self.responses.extend(data.encode())
             self.stream = Stream(self.screen)
 
+    def _scrub_text(self, value):
+        if not self.secrets or not isinstance(value, str) or not value:
+            return value
+        for secret in self.secrets:
+            if secret in value:
+                value = value.replace(secret, '[REDACTED]')
+        return value
+
+    def _redact(self, stream, text, final=False):
+        if not self.secrets:
+            return text
+        buf = self._secret_pending.pop(stream, '') + text
+        if not buf:
+            return ''
+        buf = self._scrub_text(buf)
+        if not final:
+            hold = 0
+            max_check = min(len(buf), len(self.secrets[0]) - 1)
+            for size in range(max_check, 0, -1):
+                suffix = buf[-size:]
+                if any(s.startswith(suffix) for s in self.secrets):
+                    hold = size
+                    break
+            if hold:
+                self._secret_pending[stream] = buf[-hold:]
+                buf = buf[:-hold]
+        return buf
+
     def save(self):
+        if self.secrets and isinstance(self.doc.get('error'), str):
+            self.doc['error'] = self._scrub_text(self.doc['error'])
         with self.manager.store.connection() as db:
             db.execute('UPDATE execution_sessions SET document=? WHERE id=?', (json.dumps(self.doc), self.doc['id']))
             db.commit()
 
     def decode_output(self, stream, text, final=False):
+        text = self._redact(stream, text, final)
         if self.capture:
             try:self.capture.feed(stream,text,final)
             except (Invalid, Conflict) as exc:
                 # Identity discovery is ancillary; it must not abort work or hide an uncertain stop.
                 self.capture.found=True
-                self.doc['native_session_error']=str(exc)
+                self.doc['native_session_error']=self._scrub_text(str(exc))
                 self.save()
         if self.stream and text:
             with self.manager.lock:

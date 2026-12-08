@@ -184,5 +184,29 @@ time.sleep(60)
             self.assertTrue(session['finished_by_tool']);self.assertEqual(0,session['returncode'])
         finally:engine.close()
 
+    def test_terminal_redacts_secrets_across_single_and_split_chunks(self):
+        from loop_anything.runtime.terminal import TerminalSessions
+        terminals = TerminalSessions(self.store)
+        secret = 'operator-super-secret-token-987654'
+        session = terminals.create('run-sec', 'exec-sec', 'sess-sec', interactive=False, secrets=[secret])
+        # Single-chunk secret
+        session.append('stdout', f'header token={secret} footer\n')
+        # Split-chunk secret spanning two reads
+        session.append('stdout', 'split start ' + secret[:12])
+        session.append('stdout', secret[12:] + ' split end\n')
+        # Partial prefix that turns out NOT to be the secret must still flush cleanly on final=True
+        session.append('stdout', 'safe prefix ' + secret[:6])
+        session.append('stdout', '', final=True)
+        session.doc['error'] = f'failed with {secret}'
+        session.save()
+
+        stored = terminals.read('run-sec', 'exec-sec', 'sess-sec')
+        combined = ''.join(row['text'] for row in stored['output'])
+        self.assertNotIn(secret, combined)
+        self.assertNotIn(secret, session.output_tail)
+        self.assertNotIn(secret, stored['session'].get('error', ''))
+        self.assertEqual(combined.count('[REDACTED]'), 2)
+        self.assertIn('safe prefix ' + secret[:6], combined)
+
 
 if __name__=='__main__':unittest.main()

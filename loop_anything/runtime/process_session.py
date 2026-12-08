@@ -7,10 +7,10 @@ from loop_anything.runtime.native_sessions import Capture, provider_for
 
 
 class ProcessSession(Session):
-    def __init__(self, ident, config, changed=lambda doc:None, output=lambda stream,text:None):
+    def __init__(self, ident, config, changed=lambda doc:None, output=lambda stream,text:None, secrets=()):
         manager=SimpleNamespace(lock=threading.RLock(),live={})
         super().__init__(manager,{'id':ident,'run_id':'','execution_id':ident,'state':'starting',
-            'interactive':config.get('terminal',False),'owner_type':'communication','cols':100,'rows':30},())
+            'interactive':config.get('terminal',False),'owner_type':'communication','cols':100,'rows':30},secrets)
         self.changed,self.output=changed,output
         self.check=lambda:None
         def native(provider,ident):

@@ -617,7 +617,7 @@ class WorkRuntime:
                           + json.dumps(context, ensure_ascii=False))
                 config=resume_config(session['implementation'],session['native_session'])
                 config['native_session']=session['native_session']
-            process=ProcessSession(call,config,changed)
+            process=ProcessSession(call,config,changed,secrets=(session.get('token'),))
             result=run_command(config['command'],prompt,config.get('timeout'),config.get('cwd'),self.engine.stopping,process,context=context)
             error=None if result.returncode==0 else ('Agent exited: '+str(result.returncode)+' '+result.stderr[-500:]).strip()
         except Exception as exc:

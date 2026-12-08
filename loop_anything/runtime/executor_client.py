@@ -167,7 +167,8 @@ class Receiver:
                     with self.lock:
                         events=job['update']['events'];number=job.get('event_id',0)+1;job['event_id']=number
                         events.append({'id':number,'stream':stream,'text':text[-8192:]});del events[:-64]
-                session=ProcessSession(job['packet']['id'],spec,changed,output)
+                job_secrets=tuple(v for v in ((context or {}).get('token'), (context or {}).get('session_token')) if isinstance(v,str) and v)
+                session=ProcessSession(job['packet']['id'],spec,changed,output,secrets=job_secrets)
                 session.native_id=spec.get('native_id') or session.native_id
                 session.check=lambda:job['reason']
                 job['session']=session

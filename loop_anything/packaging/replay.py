@@ -129,12 +129,30 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
     with store.connection() as db:
         db.execute('BEGIN')
         tl = timelines.get(db, timeline_id) if timeline_id else {'title': run.get('title', ''), 'objective': '', 'constraints': '', 'tags': []}
+        tl_objective = tl.get('objective', '')
+        tl_constraints = tl.get('constraints', '')
         entries = []
         state_rows = []
         result_rows = []
         obs_views = []
         baseline_states = []
         if timeline_id:
+            # Rewind any objective/constraints edits committed after this decision's cutoff
+            post_changes = db.execute(
+                "SELECT document FROM work_entries WHERE timeline_id=? AND json_extract(document,'$.kind')='change' "
+                "AND json_extract(document,'$.at')>? ORDER BY sequence DESC",
+                (timeline_id, cutoff),
+            ).fetchall()
+            for cr in post_changes:
+                cdoc = json.loads(cr['document'])
+                for ref in reversed(cdoc.get('refs') or []):
+                    before = ref.get('before') if isinstance(ref, dict) else None
+                    if isinstance(before, dict):
+                        if 'objective' in before and isinstance(before['objective'], str):
+                            tl_objective = before['objective']
+                        if 'constraints' in before and isinstance(before['constraints'], str):
+                            tl_constraints = before['constraints']
+
             raw_entries = db.execute(
                 "SELECT key, sequence, document FROM work_entries WHERE timeline_id=? AND json_extract(document,'$.at')<=? ORDER BY sequence DESC LIMIT 80",
                 (timeline_id, cutoff),
@@ -229,8 +247,8 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'cutoff': cutoff,
             'timeline': {
                 'title': tl.get('title') or run.get('title', ''),
-                'objective': tl.get('objective', ''),
-                'constraints': tl.get('constraints', ''),
+                'objective': tl_objective,
+                'constraints': tl_constraints,
                 'tags': tl.get('tags', []),
             },
             'entries': entries,
@@ -511,7 +529,7 @@ def _compute_diff(baseline, candidate):
 
     def _plan_sig(tasks):
         return [
-            {k: t.get(k) for k in ('node', 'ref', 'round', 'parameters') if t.get(k) is not None}
+            {k: t.get(k) for k in ('node', 'ref', 'round', 'implementation', 'parameters', 'inputs', 'after') if t.get(k)}
             for t in (tasks or [])
         ]
 
@@ -813,7 +831,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 session = None
                 if needs_session:
                     from loop_anything.runtime.process_session import ProcessSession
-                    session = ProcessSession(exec_id, config)
+                    session = ProcessSession(exec_id, config, secrets=(token,))
                 proc = run_command(
                     argv, request_text, min(timeout, config.get('timeout', timeout)),
                     config.get('cwd'), session=session, context=ctx,
@@ -822,10 +840,10 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 )
                 returncode = proc.returncode
                 if proc.returncode:
-                    stderr_tail = (proc.stderr or '')[-1500:]
+                    stderr_tail = (proc.stderr or '').replace(token, '[REDACTED]')[-1500:]
                     cmd_error = f'Agent exited with code {proc.returncode}'
             except Exception as exc:
-                cmd_error = str(exc)
+                cmd_error = str(exc).replace(token, '[REDACTED]')
             finally:
                 httpd.shutdown()
                 thread.join(timeout=5)
@@ -852,7 +870,11 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 {'message': n.get('message'), 'route': n.get('route'), 'reply': bool(n.get('reply'))}
                 for n in after_run.get('notifications', [])
             ]
-            contract_valid = (cmd_error is None) and (after_exec.get('status') == 'completed' or after_task.get('status') == 'completed')
+            finished_cleanly = owner_for(after_run, token) is None
+            task_completed = (after_exec.get('status') == 'completed' or after_task.get('status') == 'completed')
+            if cmd_error is None and not finished_cleanly:
+                cmd_error = 'Agent exited without calling finish'
+            contract_valid = (cmd_error is None) and task_completed and finished_cleanly
             candidate = {
                 'status': after_exec.get('status') or after_task.get('status'),
                 'lifecycle_state': after_exec.get('lifecycle_state'),
@@ -860,6 +882,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 'state_updates': new_states,
                 'planned_tasks': new_planned,
                 'notifications': recorded_notices,
+                'finished': finished_cleanly,
                 'contract_valid': contract_valid,
                 'returncode': returncode,
                 **({'error': cmd_error} if cmd_error else {}),
@@ -935,8 +958,19 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
             cases = [read_case(store, cid)['case'] for cid in case_ids]
         else:
             query_loop = loop_id or target_loop_id
-            listed = list_cases(store, loop_id=query_loop, node_id=node_id, tag=tag, limit=50)['cases']
-            cases = [read_case(store, c['id'])['case'] for c in listed]
+            filters, params = ['loop_id=?'], [query_loop]
+            if node_id:
+                filters.append('node_id=?')
+                params.append(node_id)
+            if tag:
+                filters.append("EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(document,'$.tags'),'[]')) WHERE value=?)")
+                params.append(tag.strip())
+            with store.connection() as db:
+                rows = db.execute(
+                    'SELECT document FROM loop_eval_cases WHERE ' + ' AND '.join(filters) + ' ORDER BY updated_at DESC, id DESC',
+                    params,
+                ).fetchall()
+            cases = [json.loads(r['document']) for r in rows]
 
         if not cases:
             raise Invalid('No matching eval cases found; capture a historical Task first or supply source_run_id + task_id')
