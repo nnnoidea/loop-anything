@@ -247,28 +247,40 @@ class TimelineCompareTests(unittest.TestCase):
         tl_id = run_1['timeline_id']
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            # Separate per-Run observations with same name 'eval-curve' and label 'f1': Run 1 = 0.95, Run 2 = 0.72
+            # Separate per-Run observations with same name 'eval-curve' and label 'f1': Run 1 = 0.95 at step 200, Run 2 = 0.72 at step 200
             db.execute("INSERT INTO observations VALUES (?,?,?,?,?,?,?)", (run_1['run_id'], 'eval-curve', tl_id, 'g1', '{}', 0, None))
             db.execute("INSERT INTO observation_views VALUES (?,?,?,?,?)", (
                 run_1['run_id'], 'eval-curve', tl_id, 1,
-                '{"at":100,"view":{"series":[{"label":"f1","points":[[1,0.95]]},{"label":"superset","points":[[1,0.80]]}]}}',
+                '{"at":100,"view":{"series":[{"label":"f1","points":[[100,0.80],[200,0.95]]},{"label":"superset","points":[[1,0.95]]},{"label":"window","points":[[100,0.70],[200,0.82]]}]}}',
             ))
             db.execute("INSERT INTO observations VALUES (?,?,?,?,?,?,?)", (run_2['run_id'], 'eval-curve', tl_id, 'g2', '{}', 0, None))
             db.execute("INSERT INTO observation_views VALUES (?,?,?,?,?)", (
                 run_2['run_id'], 'eval-curve', tl_id, 1,
-                '{"at":200,"view":{"series":[{"label":"f1","points":[[1,0.72]]},{"label":"superset","points":[[1,0.80],[2,0.85]]}]}}',
+                '{"at":200,"view":{"series":[{"label":"f1","points":[[100,0.60],[200,0.72]]},{"label":"superset","points":[[1,0.95],[2,0.72]]},{"label":"window","points":[[200,0.82],[300,0.91]]}]}}',
             ))
             db.commit()
 
         compared = self.tools.call('compare_timelines', {'timeline_ids': [tl_id]})
         metrics = compared['timelines'][0]['metrics']
         self.assertEqual(metrics['f1']['max']['value'], 0.95)
-        self.assertEqual(metrics['f1']['min']['value'], 0.72)
+        self.assertEqual(metrics['f1']['max']['run_id'], run_1['run_id'])
+        self.assertEqual(metrics['f1']['min']['value'], 0.60)
         self.assertEqual(metrics['f1']['latest'], 0.72)
-        self.assertEqual(metrics['f1']['count'], 2)
-        # Full-timeline superset should not duplicate point 1
+        self.assertEqual(metrics['f1']['count'], 4)
+        # Stride is preserved (100, 200, 300, 400 rather than 100, 200, 201, 202) and original step labels are kept
+        self.assertEqual([pt[0] for pt in metrics['f1']['points']], [100, 200, 300, 400])
+        self.assertEqual(metrics['f1']['points'][2][2], 'step 100')
+        self.assertEqual(metrics['f1']['points'][3][2], 'step 200')
+        # Full-timeline superset should not duplicate point 1 AND must preserve Run 1 provenance on point 1
         self.assertEqual(metrics['superset']['count'], 2)
-        self.assertEqual(metrics['superset']['max']['value'], 0.85)
+        self.assertEqual(metrics['superset']['max']['value'], 0.95)
+        self.assertEqual(metrics['superset']['max']['run_id'], run_1['run_id'])
+        # Partially overlapping sliding window [100, 200] + [200, 300] merges cleanly to [100, 200, 300]
+        self.assertEqual(metrics['window']['count'], 3)
+        self.assertEqual([pt[0] for pt in metrics['window']['points']], [100, 200, 300])
+        self.assertEqual(metrics['window']['max']['value'], 0.91)
+        self.assertEqual(metrics['window']['max']['x'], 300)
+        self.assertEqual(metrics['window']['max']['run_id'], run_2['run_id'])
 
 
 if __name__ == '__main__':

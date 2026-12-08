@@ -111,7 +111,7 @@ _CHECK_LOOP_SCHEMAS = {
         'operation': {'type': 'string', 'enum': ['capture', 'list', 'read', 'update', 'delete', 'list_runs', 'read_run']},
         'run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
         'case_id': TEXT, 'eval_run_id': TEXT,
-        'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT, 'limit': INT,
+        'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT, 'limit': INT, 'offset': INT,
         'name': TEXT, 'notes': TEXT, 'tags': STRINGS,
         'assertions': {'type': 'array', 'items': object_schema({'message': TEXT, 'test': OBJ}, ['message', 'test'])},
     }, ['operation']),
@@ -506,7 +506,7 @@ class PlatformTools:
                         **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions') if k in a},
                     )
                 if op == 'list':
-                    return replay_mod.list_cases(self.store, **{k: a[k] for k in ('loop_id', 'node_id', 'tag', 'limit') if k in a})
+                    return replay_mod.list_cases(self.store, **{k: a[k] for k in ('loop_id', 'node_id', 'tag', 'limit', 'offset') if k in a})
                 if op == 'read':
                     if 'case_id' not in a:
                         raise Invalid('read requires case_id')

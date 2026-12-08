@@ -45,7 +45,9 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   do {
     state=await api('runs/'+run.run_id);
     externalRows=(await api('monitoring/dashboard',{})).external;
-    if(Object.values(state.tasks).some(t=>t.status==='fault') && externalRows.length===2 && externalRows.every(e=>e.sampled_at))break;
+    if(Object.values(state.tasks).some(t=>t.status==='fault') &&
+       Object.values(state.tasks).filter(t=>t.spec.round!=='第 6 轮').every(t=>t.status==='completed') &&
+       externalRows.length===2 && externalRows.every(e=>e.sampled_at))break;
     await new Promise(resolve=>setTimeout(resolve,250));
   }while(Date.now()<deadline);
   assert(externalRows.length===2 && externalRows.every(e=>e.metrics?.loss===0.24),'missing external readings');

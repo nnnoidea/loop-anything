@@ -119,17 +119,34 @@ def extract_metrics(db, timeline_id, definition=None):
                 existing = obs_series.get(pair)
                 if not existing:
                     obs_series[pair] = list(pts)
-                elif len(pts) >= len(existing) and [(p['x'], p['y']) for p in pts[:len(existing)]] == [(p['x'], p['y']) for p in existing]:
-                    # Newer Run emitted a full-Timeline superset series; replace without duplicating points.
-                    obs_series[pair] = list(pts)
                 else:
-                    # Merge separate per-Run series chronologically, keeping x monotonic if the new Run restarted x.
-                    last_x = existing[-1]['x']
-                    if pts[0]['x'] <= last_x:
-                        for offset, pt in enumerate(pts, start=1):
-                            existing.append(dict(pt, x=last_x + offset))
+                    max_overlap = min(len(existing), len(pts))
+                    overlap = 0
+                    for k in range(max_overlap, 0, -1):
+                        if [(p['x'], p['y']) for p in existing[-k:]] == [(p['x'], p['y']) for p in pts[:k]]:
+                            overlap = k
+                            break
+                    if overlap:
+                        # Full-Timeline superset or partially overlapping sliding window:
+                        # preserve earlier Run's provenance on overlapped points and append only new tail points.
+                        obs_series[pair] = existing + pts[overlap:]
                     else:
-                        existing.extend(pts)
+                        # Merge separate per-Run series chronologically; if x restarts, preserve stride & original step label.
+                        last_x = existing[-1]['x']
+                        if pts[0]['x'] <= last_x:
+                            if pts[0]['x'] > 0:
+                                shift = last_x
+                            else:
+                                stride = (pts[1]['x'] - pts[0]['x']) if len(pts) > 1 and pts[1]['x'] > pts[0]['x'] else (
+                                    (existing[-1]['x'] - existing[-2]['x']) if len(existing) > 1 and existing[-1]['x'] > existing[-2]['x'] else 1
+                                )
+                                shift = last_x + stride - pts[0]['x']
+                            for pt in pts:
+                                orig_x = pt['x']
+                                label_text = f'step {orig_x}'
+                                existing.append(dict(pt, x=orig_x + shift, label=pt.get('label') or label_text))
+                        else:
+                            existing.extend(pts)
     for (view_name, label), pts in obs_series.items():
         key = f'{view_name} · {label}' if len(label_views.get(label, ())) > 1 else label
         summary = _summarize_series('observation', pts)

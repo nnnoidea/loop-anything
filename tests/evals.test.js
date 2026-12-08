@@ -202,3 +202,40 @@ test('computeDecisionDiffs detects planned task input changes even when node and
   assert.match(byKind.removed.before, /ds-v1/);
   assert.match(byKind.added.after, /ds-v2/);
 });
+
+test('computeDecisionDiffs ignores Run-scoped sibling task IDs in identical chained plans', () => {
+  const {ctx} = createContext();
+  ctx.base = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [
+      {id: 'task-run1-train', node: 'train', inputs: {dataset: {literal: 'ds-v1'}}},
+      {id: 'task-run1-eval', node: 'eval', after: ['task-run1-train'], inputs: {ckpt: {record: 'task-run1-train.model'}, split: {literal: 'val'}}},
+    ],
+  };
+  ctx.cand = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [
+      {id: 'task-run2-train', node: 'train', inputs: {dataset: {literal: 'ds-v1'}}},
+      {id: 'task-run2-eval', node: 'eval', after: ['task-run2-train'], inputs: {ckpt: {record: 'task-run2-train.model'}, split: {literal: 'val'}}},
+    ],
+  };
+  assert.equal(vm.runInContext('computeDecisionDiffs(base, cand)', ctx).length, 0);
+
+  // Changing a real input on step 2 still registers as a diff
+  ctx.cand.planned_tasks[1].inputs.split = {literal: 'test'};
+  const diffs = vm.runInContext('computeDecisionDiffs(base, cand)', ctx);
+  assert.equal(diffs.length, 2);
+
+  // Swapping two independent parallel tasks (even without refs) registers 0 diffs
+  ctx.base.planned_tasks = [
+    {id: 'a1', node: 'train', inputs: {dataset: {literal: 'ds-A'}}},
+    {id: 'a2', node: 'train', inputs: {dataset: {literal: 'ds-B'}}},
+  ];
+  ctx.cand.planned_tasks = [
+    {id: 'b2', node: 'train', inputs: {dataset: {literal: 'ds-B'}}},
+    {id: 'b1', node: 'train', inputs: {dataset: {literal: 'ds-A'}}},
+  ];
+  assert.equal(vm.runInContext('computeDecisionDiffs(base, cand)', ctx).length, 0);
+});

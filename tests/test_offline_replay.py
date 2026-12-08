@@ -503,6 +503,156 @@ class OfflineReplayTests(unittest.TestCase):
         })
         self.assertEqual(bulk_dry['summary']['total'], 51)
         self.assertEqual(len(bulk_dry['results']), 51)
+        # 5. list_cases reports true total=51 matching tag count and supports offset pagination
+        page1 = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'list', 'loop_id': 'iter-opt', 'tag': 'bulk-51', 'limit': 50})
+        self.assertEqual(len(page1['cases']), 50)
+        self.assertEqual(page1['total'], 51)
+        self.assertTrue(page1['has_more'])
+        page2 = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'list', 'loop_id': 'iter-opt', 'tag': 'bulk-51', 'limit': 50, 'offset': 50})
+        self.assertEqual(len(page2['cases']), 1)
+        self.assertEqual(page2['total'], 51)
+        self.assertFalse(page2['has_more'])
+
+    def test_interactive_finish_original_task_spec_and_chained_plan_diff(self):
+        import os
+        from loop_anything.interfaces.agent_tasks import change_task_in_run
+
+        # 1. Baseline preserves creation-time task spec even after a pending task is manually updated later
+        with self.store.edit(self.run_id) as run:
+            run['tasks'].pop('train-next', None)
+            t_step1 = add_task(run, {
+                'id': 'task-orig-step1', 'node': 'train', 'round': 'round-2',
+                'inputs': {'plan': {'literal': 'ORIGINAL_A'}},
+                'outputs': {'metrics': {'id': 'task-orig-step1.metrics'}},
+            }, {'agent': 'exec-dec-1'})
+            t_step2 = add_task(run, {
+                'id': 'task-orig-step2', 'node': 'train', 'round': 'round-2',
+                'after': ['task-orig-step1'],
+                'inputs': {'plan': {'literal': 'STEP2_B'}},
+                'outputs': {'metrics': {'id': 'task-orig-step2.metrics'}},
+            }, {'agent': 'exec-dec-1'})
+            # Simulate human/operator updating step 1 from ORIGINAL_A to MANUAL_B before capture
+            change_task_in_run(run, {
+                'task_id': t_step1['id'], 'operation': 'update', 'reason': 'Manual post-decision tweak',
+                'inputs': {'plan': {'literal': 'MANUAL_B'}},
+            })
+
+        captured = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1', 'name': 'Chained plan & interactive TUI check',
+        })
+        case_doc = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'read', 'case_id': captured['case_id']})['case']
+        self.assertEqual(case_doc['baseline']['planned_tasks'][0]['inputs']['plan'], {'literal': 'ORIGINAL_A'})
+        self.assertEqual(case_doc['baseline']['planned_tasks'][1]['after'], ['task-orig-step1'])
+
+        # 2. Interactive (terminal=True) agent stays alive after finish AND produces the exact same 2-step chained plan
+        #    with different Run-scoped task IDs -> replay must close cleanly, pass, AND report planned_tasks_changed=False!
+        tui_agent = self.root / 'tui_agent.py'
+        tui_agent.write_text(textwrap.dedent("""
+            import json, pathlib, re, subprocess, sys, time
+            prompt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+            client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+            t1 = json.loads(subprocess.check_output([
+                sys.executable, client, 'edit_tasks', '--arguments', json.dumps({
+                    'action': 'add_task', 'node_id': 'train', 'key': 'step1', 'round': 'round-2',
+                    'inputs': {'plan': {'literal': 'ORIGINAL_A'}},
+                })
+            ], text=True))
+            t1_id = t1['tasks'][0]['id']
+            subprocess.check_call([
+                sys.executable, client, 'edit_tasks', '--arguments', json.dumps({
+                    'action': 'add_task', 'node_id': 'train', 'key': 'step2', 'round': 'round-2',
+                    'after': [t1_id], 'inputs': {'plan': {'literal': 'STEP2_B'}},
+                })
+            ], stdout=subprocess.DEVNULL)
+            subprocess.check_call([
+                sys.executable, client, 'report_task', '--arguments', json.dumps({
+                    'report_id': 'rep-tui-1', 'event': 'completed',
+                    'envelope': {
+                        'outputs': {'decision': {'strategy': 'OLD_STRATEGY', 'seen_count': 1}},
+                        'state': [{'type': 'judgment', 'id': 'j-orig', 'value': {'strategy': 'OLD_STRATEGY'}}],
+                    },
+                })
+            ], stdout=subprocess.DEVNULL)
+            subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{}'], stdout=subprocess.DEVNULL)
+            # Simulate an interactive CLI staying open in its TUI after calling finish
+            time.sleep(30)
+        """).strip(), encoding='utf-8')
+
+        copied = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': copied['draft_id'], 'revision': copied['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'terminal': (os.name == 'posix'),
+            'command': [sys.executable, '-u', str(tui_agent), '{{prompt_file}}'],
+        })
+        res = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': copied['draft_id'], 'case_id': captured['case_id'], 'timeout': 10,
+        })
+        self.assertTrue(res['passed'], res)
+        item = res['results'][0]
+        self.assertTrue(item['candidate']['finished'])
+        self.assertIsNone(item['error'])
+        self.assertFalse(item['diff']['planned_tasks_changed'])
+        self.assertFalse(item['diff']['changed'])
+        self.assertLess(item['elapsed_seconds'], 8)
+
+    def test_diff_symmetry_same_exec_revision_state_order_and_parallel_swap(self):
+        from loop_anything.interfaces.agent_tasks import change_task_in_run
+        from loop_anything.packaging.replay import _compute_diff
+
+        # 1. Same-execution revision before finish IS captured in baseline, while later user edit is ignored
+        with self.store.edit(self.run_id) as run:
+            run['tasks'].pop('train-next', None)
+            t_rev = add_task(run, {
+                'id': 'task-self-rev', 'node': 'train', 'round': 'round-2',
+                'inputs': {'plan': {'literal': 'INIT_A'}},
+                'outputs': {'metrics': {'id': 'task-self-rev.metrics'}},
+            }, {'agent': 'exec-dec-1'})
+            change_task_in_run(run, {
+                'task_id': t_rev['id'], 'operation': 'update', 'reason': 'Agent self-refinement before finish',
+                'inputs': {'plan': {'literal': 'SELF_REVISED_B'}},
+            }, actor={'kind': 'background', 'execution_id': 'exec-dec-1'})
+            change_task_in_run(run, {
+                'task_id': t_rev['id'], 'operation': 'update', 'reason': 'Later manual edit',
+                'inputs': {'plan': {'literal': 'HUMAN_C'}},
+            }, actor={'kind': 'user'})
+
+        cap = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1', 'name': 'Self-revision baseline',
+        })
+        doc = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'read', 'case_id': cap['case_id']})['case']
+        self.assertEqual(doc['baseline']['planned_tasks'][0]['inputs']['plan'], {'literal': 'SELF_REVISED_B'})
+
+        # 2. Cross-record state_updates ordering & swapped independent parallel tasks must NOT trigger false diffs
+        baseline = {
+            'outputs': {'decision': {'ok': True}},
+            'state_updates': [
+                {'type': 'experiment_result', 'id': 'a', 'value': {'f1': 0.8}},
+                {'type': 'judgment', 'id': 'j1', 'value': {'step': 1}},
+                {'type': 'judgment', 'id': 'j1', 'value': {'step': 2}},
+            ],
+            'planned_tasks': [
+                {'id': 't1-a', 'node': 'train', 'ref': 'exp-a', 'inputs': {'plan': {'literal': 'A'}}},
+                {'id': 't1-b', 'node': 'train', 'ref': 'exp-b', 'inputs': {'plan': {'literal': 'B'}}},
+            ],
+        }
+        candidate = {
+            'outputs': {'decision': {'ok': True}},
+            'state_updates': [
+                {'type': 'judgment', 'id': 'j1', 'value': {'step': 1}},
+                {'type': 'experiment_result', 'id': 'a', 'value': {'f1': 0.8}},
+                {'type': 'judgment', 'id': 'j1', 'value': {'step': 2}},
+            ],
+            'planned_tasks': [
+                {'id': 't2-b', 'node': 'train', 'ref': 'exp-b', 'inputs': {'plan': {'literal': 'B'}}},
+                {'id': 't2-a', 'node': 'train', 'ref': 'exp-a', 'inputs': {'plan': {'literal': 'A'}}},
+            ],
+        }
+        diff = _compute_diff(baseline, candidate)
+        self.assertFalse(diff['state_changed'])
+        self.assertFalse(diff['planned_tasks_changed'])
+        self.assertFalse(diff['changed'])
 
 
 if __name__ == '__main__':
