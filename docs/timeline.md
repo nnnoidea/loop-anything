@@ -10,13 +10,13 @@ Timeline 保存目标、限制、业务进度和正式结果。Run 保存任务�
 
 Timeline 独立保存目标、限制、Loop 定义的业务状态和正式结果。Run 使用某个 Loop 版本推进它，保存具体执行过程。切换 Run／Loop 后，业务 Agent 仍按目标、限制和当前状态工作，不执行额外交接流程。用户有效要求直接维护，不归档聊天原话。
 
-`read_work_timeline(timeline_id)` 返回业务状态汇总、关联 Run、结果索引和分页进展记录；`read_business_state` 读取完整业务记录及历史版本。Run 内 `read_timeline` 返回同一业务状态入口，`read_record` 可读同一 Timeline 的已有正式结果。
+`read_timeline(timeline_id=...)` 返回业务状态汇总、关联 Run、结果索引和分页进展记录；`read_timeline_data(collection="state")` 读取完整业务记录及历史版本。Run 内 `read_timeline(run_id=...)` 返回同一业务状态入口，`read_timeline_data(collection="results")` 可读同一 Timeline 的已有正式结果。
 
 业务状态由 Loop 定义、解释和校验。可选的 `state.types` 提供 summary 等展示信息；平台不按 schema、current/append 模式或节点类型白名单阻止状态写入，也不在接续时判定新旧 Loop 业务契约是否兼容。
 
 `report_task(event=completed)` 可同时提交 envelope.state、outputs 和 operations，在同一事务保存。state 每项包含 type、id、value 及可选精确 refs；平台自动保存逐条历史版本，内容和引用未变则复用。未出现在更新中的记录保持不变。
 
-实验用 build_plan.work_key 取得 Timeline 内稳定安排；同键同内容复用原安排，不重复提交。add_task.after_work 使用工作键和步骤名关联已有实验。外部执行由事务外的 Engine 完成。
+实验用 `edit_tasks(action="build_plan", work_key=...)` 取得 Timeline 内稳定安排；同键同内容复用原安排，不重复提交。`edit_tasks(action="add_task", after_work=...)` 使用工作键和步骤名关联已有实验。外部执行由事务外的 Engine 完成。
 
 新 Run 绑定已有 Timeline 后，平台保留在途执行的原身份与已安排任务的定义和已知输入版本；原执行可完成当前 Run 仍等待的状态／结果报告，新安排由当前 Run 负责。接续前，平台核对仍在执行的入口或路由 Agent 的进程状态。优化 Loop 后的业务节点不需要判断自己是否接续。具体契约见[持续工作说明](../skills/loop-anything-platform/references/work.md)。
 
@@ -42,13 +42,13 @@ Loop 的节点是能力模板；一个节点可在同一 Run 中对应多项任�
 
 同一 Run 的 Agent 按具体 Task 的支线归属操作，各范围可以同时思考，提交时校验执行身份、作用范围和任务状态；同 Task 只保留一个有效执行者。普通 Agent 可规划自己支线的后续工作；全局 Agent 可处理整个 Run。正常脚本和外部事件仍按自己的契约执行、写回；不同 Run 不互斥。
 
-- `read_timeline`：目标、限制、业务状态与进度。执行状态、当前设置和任务问题从 `read_run(view="snapshot")` 或 `next_tasks` 查看。
+- `read_timeline`：目标、限制、业务状态与进度。执行状态、当前设置和任务问题从 `read_run(view="snapshot")` 或 `read_run(view="next")` 查看。
 - `read_task`：指定任务的输入、来源、当前实现、输出契约和节点 Skill。
-- `report_task(event=completed)`：使用实际执行身份和稳定 report_id 一次提交完整正式结果。
-- `add_task`：从已声明节点创建单项任务，自动分配输出记录身份。
-- `build_plan`：批量写入本次已确定的任务。
-- `change_task`、`change_settings`：调整授权范围内的后续安排或设置。
-- `next_tasks`：确定性列出当前任务、故障和用户请求，区分正常等待。
+- `report_task(event="completed")`：使用实际执行身份和稳定 `report_id` 一次提交完整正式结果。
+- `edit_tasks(action="add_task")`：从已声明节点创建单项任务，自动分配输出记录身份。
+- `edit_tasks(action="build_plan")`：批量写入本次已确定的任务。
+- `edit_tasks(action="change_task")`、`control_run(action="change_settings")`：调整授权范围内的后续安排或设置。
+- `read_run(view="next")`：确定性列出当前任务、故障和用户请求，区分正常等待。
 - `finish`：完成或明确等待本次唤醒任务、处理本范围异常后，释放自己的操作权；已安排的就绪后续任务可交回 Engine，无需清空任务列表，不直接完成 Run。
 
 需要用户输入或授权时明确记录等待原因，不伪造成功。命令接入见 [Agent 接入](agent-integration.md)，操作顺序见 [平台运行说明](../skills/loop-anything-platform/references/run.md)。
@@ -71,7 +71,7 @@ Loop 的节点是能力模板；一个节点可在同一 Run 中对应多项任�
 
 同一工作或批次 ID 的相同写入不会重复创建；同 ID 不同安排会被拒绝。输出版本冲突不会覆盖已经提交的事实。
 
-批次模板位于 `plans`，支持参数、步骤、`each` 展开、`from` 输入引用、`collect` 聚合和 `after` 顺序依赖。`build_plan` 可按步骤覆盖输入、参数和 implementation，或用 `skip:true` 不创建某一步；有消费者时须显式提供复用来源。
+批次模板位于 `plans`，支持参数、步骤、`each` 展开、`from` 输入引用、`collect` 聚合和 `after` 顺序依赖。`edit_tasks(action="build_plan")` 可按步骤覆盖输入、参数和 implementation，或用 `skip:true` 不创建某一步；有消费者时须显式提供复用来源。
 
 `round` 仅作展示分组，不参与调度。不同任务按真实依赖独立推进，不要求整轮统一完成。
 
@@ -89,18 +89,17 @@ Agent 只通过 read_task/report_task(event=completed) 写入结果，旧 submit
 
 异步实现 start 返回 `{"event":"submitted","external_id":"...","poll_after":10}`，之后由 Engine 观察；observe 用 `event:"progress"` 报告进度，用 `event:"completed"` 和完整 `envelope.outputs` 报告完成。stdout 未指定 `report_id` 时，平台使用本次调用的 ID；旧 `status:"waiting"` 和裸结果对象不接受。外部事件按名称、关联 key 和事件 ID 匹配、去重。
 
-HTTP 写请求携带 `X-Loop-Anything: workspace`。持有 Agent 操作权时，相关写入口还要求当前令牌：
+HTTP 写请求使用 JSON。持有 Agent 操作权时，相关写入口还要求当前令牌（业务编辑与设置变更统一通过 `POST /api/tools` 调用 `edit_tasks` / `control_run`）：
 
 | Run 路由 | 用途 |
 | --- | --- |
 | `/agent` | `{token, tool, arguments}`，调用同一套 Agent 工具 |
-| `/submit` | 仅接收脚本或审批执行的 token 和完整 envelope；Agent 必须用 report_task(event=completed) |
-| `/event` | 写入 event_id、name、key、payload |
-| `/tasks` | 复用 add_task/change_task/build_plan；以 revision 校验，支持只读 preview |
-| `/settings` | 使用 settings revision 更新目标、Bindings、Hooks 或终态条件 |
+| `/submit` | 仅接收脚本或审批执行的 token 和完整 envelope；Agent 必须用 `report_task(event="completed")` |
+| `/event` | 写入 `event_id`、`name`、`key`、`payload` |
 | `/command` | 暂停、恢复、终止、重试及放行等控制操作 |
+| `/request` | 外部同步 Run 请求（对应 `control_run(action="submit_request")`） |
 
-修改目标、要求、约束、授权或 guidance 不会自动使任何任务、审批或结果失效。是否取消或调整工作，由用户决定，或由用户授权的 Agent 明确调用 change_task 落实。取消待确认的审批会撤销其提交令牌；已发生的执行和结果保留。提交仍验证执行身份、作用范围及正式输出契约。旧 policy/intent_revision 不再参与运行。已有外部副作用不会被自动撤回。外部实现应使用稳定的 Run/任务身份处理业务幂等，不能把执行 token 当作永久业务身份。
+修改目标、要求、约束、授权或 guidance 不会自动使任何任务、审批或结果失效。是否取消或调整工作，由用户决定，或由用户授权的 Agent 明确调用 `edit_tasks(action="change_task")` 落实。取消待确认的审批会撤销其提交令牌；已发生的执行和结果保留。提交仍验证执行身份、作用范围及正式输出契约。旧 policy/intent_revision 不再参与运行。已有外部副作用不会被自动撤回。外部实现应使用稳定的 Run/任务身份处理业务幂等，不能把执行 token 当作永久业务身份。
 
 ## 节点事件触发模板
 
@@ -118,13 +117,13 @@ Loop 的可选 `fallback_node` 指向一个真实、可见的非入口节点。�
 
 兜底任务使用正常 Task 派发、Hooks、Agent 操作权和 report_task(event=completed)。origin 保留进入原因。其他全局 Agent 可协助处理问题；兜底 Task 自身仍只有一个有效执行者，全局身份与其他支线可同时存在。处理或明确等待相关事项后，仍需完成兜底节点自身的输出契约，再 finish。
 
-构建时可用 `set_loop.fallback_node` 指定运行异常处理节点。正常业务中的语义判断在节点的显式 `flow_agent` 路由中安排。运行中用 `change_settings.change.fallback_node` 设置节点 ID 或 null。关闭会取消尚未派发的自动兜底任务，已派发调用保留原操作权和实现。未启用时保留问题，不隐式选择其他 Agent。
+构建时可用 `edit_loop(action="set_loop", fallback_node=...)` 指定运行异常处理节点。正常业务中的语义判断在节点的显式 `flow_agent` 路由中安排。运行中用 `control_run(action="change_settings", change={"fallback_node": ...})` 设置节点 ID 或 null。关闭会取消尚未派发的自动兜底任务，已派发调用保留原操作权和实现。未启用时保留问题，不隐式选择其他 Agent。
 
 ## Hooks 与终态
 
 Hook 包含 `id`、`target:{node或tasks}`、`action:pause或notify`、`phase:before或after`、`frequency:once或always`，以及可选消息、发送 route 和 enabled。暂停仅支持执行前拦截；通知可独立于业务推进。放行针对具体 Hook 触发记录。
 
-通知通过平台配置的命名通知出口（或 `start_run` / `change_settings` 指定的 `notification_route` / `notification_command`）投递；只有适配器确认送达才记为 `delivered`。显式 `route:workspace` 仅代表本地收录，出口未配置时标记为可见的 `waiting_configuration` 而不触发异常兜底。失败或结果未知如实记录，不假称已经通知用户。
+通知通过平台配置的命名通知出口（或 `start_run` / `control_run(action="change_settings")` 指定的 `notification_route` / `notification_command`）投递；只有适配器确认送达才记为 `delivered`。显式 `route:workspace` 仅代表本地收录，出口未配置时标记为可见的 `waiting_configuration` 而不触发异常兜底。失败或结果未知如实记录，不假称已经通知用户。
 
 结束统一由 Engine 判定：
 
@@ -147,7 +146,7 @@ Hook 包含 `id`、`target:{node或tasks}`、`action:pause或notify`、`phase:be
 
 运行页默认显示内嵌的任务依赖节点图（支持同轮已完成／已取消节点折叠与取消原因展示），也可切换时间顺序视图。任务卡直接显示流程声明的输入字段与已提交业务结果；定义流程图与状态转移矩阵统一在 Loop 定义页阅读。
 
-任务的增补与调整由运行中的 Agent（在授权的 Task 范围内调用 `add_task`、`build_plan`、`change_task`、`edit_tasks`）完成，网页仅提供暂停／继续、终止、重试、取消等待、询问回复和打开当前任务会话等运行控制，不提供网页直接编排表单。未开始任务可调整 inputs、parameters、implementation、after；已派发的脚本及已完成任务受保护。修改展示仅表示明确变更及依赖关联，不自动推断业务失效。
+任务的增补与调整由运行中的 Agent（在授权的 Task 范围内调用 `edit_tasks` 的 `add_task` / `build_plan` / `change_task`）完成，网页仅提供暂停／继续、终止、重试、取消等待、询问回复和打开当前任务会话等运行控制，不提供网页直接编排表单。未开始任务可调整 inputs、parameters、implementation、after；已派发的脚本及已完成任务受保护。修改展示仅表示明确变更及依赖关联，不自动推断业务失效。
 
 文件输出的声明与路径约定见平台 [构建说明](../skills/loop-anything-platform/references/build-reference.md#generic-result-display)。结果值及来源保留历史；文件本体不会自动归档，作者应提供不同的产物路径。
 
@@ -174,11 +173,11 @@ Task 的 `parent_id` 指向所属的父 Task，顶层为 null；归属固定，�
 接入示例和完整工具约定见平台 Skill 的 [报告说明](../skills/loop-anything-platform/references/run.md#unified-event-and-result-reporting)；作者可封装工具。状态与异常记录可用于后续优化分析，本次没有引入自动改写 Loop 的机制。
 
 
-恢复仍属于同一矩阵：分支条件可读取 Engine 提供的 attempt；必须唯一匹配。retry 固定待应用参数并保存在原执行中，Task 保持 retrying，待原进程确认结束且范围可写后，复用 change_task retry 原子应用并标记 applied；重启不重复应用。agent 进入既有显式兜底路径。查询失败仍恢复同一个外部任务的监控。改参受原有契约约束，执行快照保留；参数变更才增加 Task 修订，下游依赖不变。
+恢复仍属于同一矩阵：分支条件可读取 Engine 提供的 attempt；必须唯一匹配。retry 固定待应用参数并保存在原执行中，Task 保持 retrying，待原进程确认结束且范围可写后，复用 `edit_tasks(action="change_task", operation="retry")` 原子应用并标记 applied；重启不重复应用。agent 进入既有显式兜底路径。查询失败仍恢复同一个外部任务的监控。改参受原有契约约束，执行快照保留；参数变更才增加 Task 修订，下游依赖不变。
 
 ## 稳定任务引用
 
-模板步骤可声明 Run 内唯一 ref；输入的 task_ref/task_refs 和 after_refs 在写入时解析为既有 record/records/after。报告的所有 routes 批次共同解析，允许该报告内前向引用；单次 build_plan 可引用当前 Run 或该批任务。缺失、重复、未知端口及循环均拒绝，不创建占位或另设任务组生命周期。refs 保留在 Task spec，resolve_refs 和构建回执提供映射。
+模板步骤可声明 Run 内唯一 ref；输入的 task_ref/task_refs 和 after_refs 在写入时解析为既有 record/records/after。报告的所有 routes 批次共同解析，允许该报告内前向引用；单次 `edit_tasks(action="build_plan")` 可引用当前 Run 或该批任务。缺失、重复、未知端口及循环均拒绝，不创建占位或另设任务组生命周期。refs 保留在 Task spec，`read_run(view="refs")` 和构建回执提供映射。
 
 参数契约和验收入口见 [contracts.md](../skills/loop-anything-platform/references/contracts.md) 与 [testing.md](../skills/loop-anything-platform/references/testing.md)。
 
@@ -193,9 +192,9 @@ Task 的 `parent_id` 指向所属的父 Task，顶层为 null；归属固定，�
 
 保留任务的 Skill、手册和执行资产从原安装包读取，不另外保存资源镜像。已派发任务沿原执行实际读取的输入版本；其余既有输入逐项固定版本，尚未产生的输出固定生产者的目标版本；原 Run 启动参数保留为已安排任务的输入。接续代理复用原执行精确结果。当前 Run 仍在等待的原执行可以完成已授权的状态和结果报告，但不能安排新工作。
 
-Agent 按需读取目标、限制和状态后工作。Auto Research 通过 `complete_research_decision.py` 一次提交业务状态、正式结果和任务安排；不再保存读取快照，也不要求提交时证明判断未过期。
+Agent 按需读取目标、限制和状态后工作。业务 Loop 可通过作者封装脚本一次提交业务状态、正式结果和任务安排；不再保存读取快照，也不要求提交时证明判断未过期。
 
 
-普通任务上下文不默认携带全局业务摘要；需要研究状态时显式读取 `read_timeline` 或分页 `read_business_state`，完整证据通过具体记录查询。读取不修改运行状态，也不构成后续提交的版本门槛。
+普通任务上下文不默认携带全局业务摘要；需要研究状态时显式读取 `read_timeline` 或分页 `read_timeline_data(collection="state")`，完整证据通过 `read_timeline_data(collection="results")` 查询。读取不修改运行状态，也不构成后续提交的版本门槛。
 
 保留任务按 Task 保存所选实现快照，同一节点选择不同候选的任务不会共用一个实现；后续接续直接复用原快照身份，不继续叠加名称和定义。

@@ -22,16 +22,16 @@
 
 ## 接收方运行配置
 
-每个导出包自动带 `config.example.json`；作者提供同名资源时原样保留。安装后，接收方配置保存在服务工作区的 `loop-configs/<安装key>.json`，不修改包内定义或资源，不随再次导出泄漏。`read_loop_config` 返回实际路径与 revision，`set_loop_config` 保存配置；新 Run 快照配置，旧 Run 和重试保持原样。
+每个导出包自动带 `config.example.json`；作者提供同名资源时原样保留。安装后，接收方配置保存在服务工作区的 `loop-configs/<安装key>.json`，不修改包内定义或资源，不随再次导出泄漏。`loop_config(action="read_config")` 返回实际路径与 revision，`loop_config(action="set_config")` 保存配置；新 Run 快照配置，旧 Run 和重试保持原样。
 
-配置支持启动参数、候选选择、命令／cwd／executor／具名 Agent 等执行字段，以及既有内置流程 Agent。网页“运行配置”可查看和下载；草稿“更多 → 运行配置模板”查看分享模板。字段、覆盖顺序和例子见 [平台 Skill 运行配置](../skills/loop-anything-platform/references/loop-config.md)。没有配置仍沿用现有 Loop；安装不探测外部服务或启动业务任务。
+配置支持启动参数、候选选择、命令／cwd／executor／具名 Agent 等执行字段，以及既有内置流程 Agent。网页「技术资料 → 运行配置文件」可查看和下载；草稿在「技术资料 → 运行配置模板」查看分享模板。字段、覆盖顺序和例子见 [平台 Skill 运行配置](../skills/loop-anything-platform/references/loop-config.md)。没有配置仍沿用现有 Loop；安装不探测外部服务或启动业务任务。
 
 ## 工作台与构建分工
 
-1. Loop 定义、候选实现、状态规则与随包脚本／Skill 由构建 Agent 通过平台工具（或直接编辑源文件后重新打包）完成；新节点不自动绑定 Agent。
-2. 草稿支持 `revision` 冲突检查，`validate_loop` / `test_loop` 校验通过后用 `publish_loop` 发布为可用版本；已有 Run 保留启动时的定义快照。
+1. Loop 定义、候选实现、状态规则与随包脚本／Skill 由构建 Agent 通过 `edit_loop` 等平台工具（或直接编辑源文件后重新打包）完成；新节点不自动绑定 Agent。
+2. 草稿支持 `revision` 冲突检查，`check_loop(mode="validate" | "test")` 校验通过后用 `manage_loop(action="publish")` 发布为可用版本；已有 Run 保留启动时的定义快照。
 3. 网页工作台只读呈现整体流程图、节点职责、输入输出契约、候选实现、执行状态转移矩阵、随包文件与环境检查，并提供 Loop 默认模型与节点 Agent 模型设置；网页不提供定义编辑或直接启动 Run 的表单。
-4. 接收方可在 Loop 库导入 `.loop.zip`（只安装不自动启动），或通过 `export_loop` / CLI `pack` 导出包含资源的 `.loop.zip`。
+4. 接收方可在 Loop 库导入 `.loop.zip`（只安装不自动启动），或通过 `manage_loop(action="export")` / CLI `pack` 导出包含资源的 `.loop.zip`。
 
 复制已安装包时读取的是作者原始绑定和附带资源，不把接收机生成的工作目录带回新包。
 
@@ -60,7 +60,7 @@
 python3 -m loop_anything pack definition.json --include scripts --output example.loop.zip
 python3 -m loop_anything --db ./state/runs.sqlite3 install example.loop.zip
 python3 -m loop_anything --db ./state/runs.sqlite3 smoke <安装返回的key>
-python3 -m loop_anything --db ./state/runs.sqlite3 run <安装返回的key> --port 8767
+python3 -m loop_anything --db ./state/runs.sqlite3 run <安装返回的key> --request-id <稳定请求ID> --port 8767
 ```
 
 纯Loop 定义不传 `--include` 即可；可多次指定 `--include`。文件路径相对于 definition.json 所在目录。
@@ -107,21 +107,21 @@ CLI 有明确失败时退出码为 2；无已知失败时为 0。unknown 不能�
 
 ## Skill 交付
 
-包中的作者说明和节点 Skill 保持原文。作者 Skill 直接保存在对应节点的 skills 中，可用 put_node 编辑；运行节点在派发时直接收到共同手册与本角色绑定的说明。平台操作 Skill 单独安装；需要日常业务对话直接命中某个已安装 Loop 时，可按需运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace` 导出极薄业务启动器 Skill。
+包中的作者说明和节点 Skill 保持原文。作者 Skill 直接保存在对应节点的 skills 中，可用 `edit_loop(action="put_node")` 编辑；运行节点在派发时直接收到共同手册与本角色绑定的说明。平台操作 Skill 单独安装；需要日常业务对话直接命中某个已安装 Loop 时，可按需运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace` 导出极薄业务启动器 Skill。
 
 候选结构和选择工具见 [候选实现与 Binding](implementation-selection.md)。
 
 
 ## 可选运行级检查
 
-由 Agent 显式调用 `smoke_runtime`，或使用 CLI：
+由 Agent 显式调用 `check_loop(mode="smoke")`，或使用 CLI：
 
 ```sh
 python3 -m loop_anything --db ./state/runs.sqlite3 smoke-runtime <key> --timeout 30
 python3 -m loop_anything --db ./state/runs.sqlite3 smoke-runtime <key> --node runtime_repair --implementation repair_agent
 ```
 
-平台工具 `smoke_runtime` 接受相同的 key、node_id、implementation_id、timeout，以及可选 cases 数组。此工具会运行命令；原有 `smoke` 继续只读，网页“环境检查”仅调用后者。
+平台工具 `check_loop(mode="smoke")` 接受相同的 `key`、`node_id`、`implementation_id`、`timeout`，以及可选 `cases` 数组。此工具会运行命令；原有 CLI `smoke` 继续只读，网页「环境检查」仅调用后者。
 
 - Agent 检查按已安装候选的原始 argv、实际 cwd 和当前进程环境发送最小响应请求，包含兜底候选；可能调用已配置模型。timeout 是每次检查的上限，候选更短的显式超时仍有效。平台不添加信任参数、替换模型或修复环境。
 - external 检查在临时 Timeline 中使用真实的 report/retry 写入逻辑，覆盖已声明事件和 process_error/check_error，检查重复事件、原 Task 重试及重试后的观察失败。不会执行真实 submit/observe、发送外部通知或修改业务 Run；模拟输出契约为空，业务输出和服务连通性另行验收。
@@ -137,8 +137,8 @@ python3 -m loop_anything --db ./state/runs.sqlite3 smoke-runtime <key> --node ru
 
 `read_capabilities` 返回服务版本、启动时 build、磁盘 source_build、restart_required 和全部公开工具的能力分组。CLI list 与 HTTP 工具目录同样包含 service 信息；网页显示运行服务版本，后台 Agent 上下文携带实际服务能力。源码更新不会自动升级已启动进程。
 
-`preview_plan` 只展开和校验草稿，`test_loop` 在隔离数据库中运行作者提供的模拟报告和断言。场景保存在 loop_definition.scenarios 并随包交付。入口与详细示例见 [平台测试手册](../skills/loop-anything-platform/references/testing.md)。
+`check_loop(mode="preview_plan")` 只展开和校验草稿，`check_loop(mode="test")` 在隔离数据库中运行作者提供的模拟报告和断言（场景保存在 `loop_definition.scenarios` 并随包交付）。针对决策节点的离线单节点回放与批量回归评测通过 `check_loop(mode="eval_cases" | "replay")` 执行：历史用例保存在本地平台 SQLite，不随 `.loop.zip` 打包导出，避免泄漏业务历史数据。入口与详细示例见 [平台测试手册](../skills/loop-anything-platform/references/testing.md)。
 
-能力发现还包括无需独立工具调用的调度、持久化、重启恢复、实现选择、原生查看和主机服务。create_loop/copy_loop/完整 read_loop 返回 authoring_context；read_capabilities 按机制说明 activation、平台职责、作者职责、配置、边界和组合示例。导出的 platform-capabilities.md 从同一份机制定义生成。
+能力发现还包括无需独立工具调用的调度、持久化、重启恢复、实现选择、原生查看和主机服务。`edit_loop(action="create" | "copy")` 和完整 `read_loop` 返回 `authoring_context`；`read_capabilities` 按机制说明 activation、平台职责、作者职责、配置、边界和组合示例。导出的 `platform-capabilities.md` 从同一份机制定义生成。
 
 候选实现目录统一为 `implementations.NODE = {"options":{"local":{"kind":"command","command":["python3","task.py"]}},"default":"local"}`。单候选也使用此结构，`default` 可省略以等待显式绑定；不接收裸 `{"kind":...}` 节点条目。执行脚本的 stdout 使用显式事件报告，见 [执行接口](timeline.md#执行接口)。

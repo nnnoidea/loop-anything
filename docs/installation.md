@@ -99,7 +99,7 @@ python3 -m loop_anything serve --demo --open
 
 升级前确认没有在途操作，再用新源码或安装包执行原安装命令。统一执行 `python3 install.py`，保留原 `--prefix`；安装器自动沿用已保存的后台服务配置，不再接收安装角色或部署模式参数。先正常停止本机调度和接单进程，升级后按需要明确启动。macOS 安装器先验证设置并备份原程序环境，再停止旧服务、更新并启动；可用性检查、安装或启动失败时恢复原环境、plist 和启动文件，只重新启动升级前正在运行的服务。如果恢复也失败，会保留备份并明确报告位置。不会以新库替代原平台数据。Windows/Linux 保留原前台启动器的平台数据和启动命令；显式 --port 只修改该命令的端口，不猜测自定义任务登记目录对应哪个数据库。前台平台先退出进程再升级。
 
-升级后用原地址再次执行 Skill 导出命令并加 `--replace`。它会更新平台 Skill，并将已安装的两个旧入口文件改名留存。重新加载 Skill 后，使用 `loop-anything check` 检查连接。
+升级后用原地址再次执行 Skill 导出命令并加 `--replace`，更新 Agent 实际加载的平台 Skill。重新加载 Skill 后，使用 `loop-anything check` 检查连接。
 
 安装器不转换旧数据格式，也不以新建空库替代已有平台数据。
 
@@ -142,7 +142,7 @@ curl -kfsS --max-time 5 https://服务器地址/api/health
 
 `--db` 是服务端的数据位置，可在服务器本地或其他持久目录；`--team-dir` 仅用于请求、回执、执行派发和传输分片。Loop 包、运行配置与结果留在服务端，接收端通过通信取得声明的脚本和 Skill。省略 `--db` 时，新部署使用本机默认数据库。已有数据库须通过 `--db` 明确指定；不提供旧格式转换。
 
-NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制，`agents/` 保存具名 Agent 目录、派单、求助和回复。服务端启动时自动连接 `agents/` 团队；具名 Agent 的职责与开放范围仍按用户确认配置。`client dispatch join` 和平台 `communication_config(operation=team,link=...)` 都填写同一个根目录或 `nas:///...` 链接，无需单独记子目录地址。
+NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制，`agents/` 保存具名 Agent 目录、派单、求助和回复。服务端启动时自动连接 `agents/` 团队；具名 Agent 的职责与开放范围仍按用户确认配置。`client dispatch join` 和平台 `communication(action="config", operation="team", link=...)` 都填写同一个根目录或 `nas:///...` 链接，无需单独记子目录地址。
 
 NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目录。新建或重新连接统一 NAS 入口时，用于后续 NAS 派单；飞书 Base 的优先级不变。已退出的具名通信团队不会因服务重启而被自动重新启用。
 
@@ -155,4 +155,4 @@ NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目�
 导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录。如果希望日常按业务任务提问时就能让 Agent 直接定位并启动某个已安装的 Loop，可运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`（或 `--sync-loops`）导出极薄业务启动器 Skill。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
 
 
-当前工作区的工具 API revision 为 15。旧调用 `read_plans` 和 `read_monitor_history` 分别迁移到 `read_run(view=plans)` 和 `read_monitor(view=history)`。平台不为旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
+当前工作区的工具 API revision 为 16（共 36 个收敛后的平台工具，新增跨 Timeline 横向对比 `compare_timelines` 与离线决策节点回归评测 `check_loop(mode="eval_cases" | "replay")`）。平台不为旧工具名或旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
