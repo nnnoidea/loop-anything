@@ -46,9 +46,9 @@ class EditingTests(unittest.TestCase):
             db.execute('CREATE TABLE loop_edit_protection (loop_id TEXT PRIMARY KEY, document TEXT NOT NULL)')
             db.execute('INSERT INTO loop_edit_protection VALUES (?,?)', (self.bp['id'], json.dumps({'digest': 'old'})))
         draft = self.store.save_draft(self.bp, self.impl)
-        change = {'draft_id': draft['id'], 'revision': draft['revision'], 'name': 'Edited directly'}
-        self.assertTrue(self.tools.respond('set_loop', change)['ok'])
-        with self.assertRaises(Conflict):self.tools.call('set_loop', change)
+        change = {'action': 'set_loop', 'draft_id': draft['id'], 'revision': draft['revision'], 'name': 'Edited directly'}
+        self.assertTrue(self.tools.respond('edit_loop', change)['ok'])
+        with self.assertRaises(Conflict):self.tools.call('edit_loop', change)
         self.assertNotIn('set_loop_password', {d['name'] for d in self.tools.definitions()})
         self.assertNotIn('loop_edit_protection', discover()['capabilities'])
         self.assertTrue(all('loop_password' not in d['inputSchema']['properties'] for d in self.tools.definitions()))

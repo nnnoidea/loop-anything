@@ -15,13 +15,13 @@ class CleanupTests(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.store = self.case.store
         self.tools = PlatformTools(self.store)
-        self.session = self.tools.call('register_work_session', {
-            'process_id': os.getpid(), 'native_session': {'provider': 'custom', 'id': 'test', 'cwd': os.getcwd()},
+        self.session = self.tools.call('work_session', {
+            'action': 'register', 'process_id': os.getpid(), 'native_session': {'provider': 'custom', 'id': 'test', 'cwd': os.getcwd()},
             'implementation': {'kind': 'agent', 'command': ['unused'],
                                'resume_command': ['unused', '{{session_id}}', '{{prompt}}']}})
 
     def delete(self, run):
-        return self.tools.call('submit_run_request', {'operation': 'delete_run', 'run_id': run['id'],
+        return self.tools.call('control_run', {'action': 'submit_request', 'operation': 'delete_run', 'run_id': run['id'],
                                'request_id': 'delete-'+run['id'], 'arguments': {'metadata_revision': 0}})
 
     def test_ended_work_and_exact_task_wait_survive_deletion(self):
@@ -29,7 +29,7 @@ class CleanupTests(unittest.TestCase):
         case.base.bp['state']['types']['question']['summary'] = ['status']
         run = case.first(waiting=True)
         timeline = run['timeline_id']
-        monitor = self.tools.call('start_monitor', {'request_id': 'gpu', 'interval': 60,
+        monitor = self.tools.call('manage_monitor', {'action': 'start', 'request_id': 'gpu', 'interval': 60,
                                   'script': {'command': ['unused']}})['monitor']
         def gpu(count):
             import time
@@ -63,10 +63,10 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(state['state'], 'ready')
         self.assertEqual(set(state['evidence']['job']['records']), {'result'})
         self.assertEqual(state['evidence']['task']['outputs'], {'text':'original'})
-        saved = self.tools.call('read_work_timeline', {'timeline_id':timeline})
+        saved = self.tools.call('read_timeline', {'timeline_id':timeline})
         self.assertEqual(saved['business_state']['records'][0]['summary'], {'status':'open'})
         self.assertEqual(self.tools.call('list_timelines', {})['groups'][0]['loop_id'],case.base.bp['id'])
-        self.assertTrue(self.tools.call('export_timeline', {'timeline_id':timeline})['document']['state_definition'])
+        self.assertTrue(self.tools.call('manage_timeline', {'action':'export','timeline_id':timeline})['document']['state_definition'])
         next_run = self.store.create(run['loop_key'], 'Continue', timeline_id=timeline)
         state = work.poll_wait(self.store, follows)
         self.assertEqual(state['state'], 'ready')
@@ -104,22 +104,22 @@ class CleanupTests(unittest.TestCase):
                                request_id='restart',timeline_id=old['timeline_id']))
         tools = RunTools(self.store, turn['run_id'], turn['token'])
         args = report['envelope']['operations'][0]['arguments']
-        reply = tools.call('build_plan', args)
+        reply = tools.call('edit_tasks', dict(action='build_plan', **args))
         actual = self.store.get(turn['run_id'])
         self.assertTrue(reply['tasks'])
         self.assertTrue(all(t['id'] in actual['tasks'] for t in reply['tasks']))
-        self.assertEqual(tools.call('build_plan', args),reply)
+        self.assertEqual(tools.call('edit_tasks', dict(action='build_plan', **args)),reply)
 
     def test_delete_finished_starter_and_predecessor(self):
         # A seedless Run can be renamed, ended and referenced by a continuation.
         bp={'schema_version':2,'id':'cleanup','version':'1','records':{},'nodes':{},'handbook':{'instructions':'test'}}
         key=self.store.publish(bp,{})['key']
         turn=self.tools.call('start_run',dict(self.session,key=key,title='研'*501,request_id='old'))
-        args={'run_id':turn['run_id'],'request_id':'rename','operation':'update_run','arguments':{'metadata_revision':0,'title':'新'*501}}
-        self.tools.call('submit_run_request',args)
+        args={'action':'submit_request','run_id':turn['run_id'],'request_id':'rename','operation':'update_run','arguments':{'metadata_revision':0,'title':'新'*501}}
+        self.tools.call('control_run',args)
         self.case.engine.command(turn['run_id'],'terminate')
         next_run=self.store.create(key,'again',timeline_id=turn['timeline_id'],continue_run_id=turn['run_id'])
         self.case.engine.command(next_run['id'],'terminate')
         args.update(request_id='delete',operation='delete_run',arguments={'metadata_revision':1})
-        self.assertTrue(self.tools.call('submit_run_request',args)['result']['deleted'])
+        self.assertTrue(self.tools.call('control_run',args)['result']['deleted'])
         self.assertEqual(self.store.get(next_run['id'])['timeline_id'],turn['timeline_id'])

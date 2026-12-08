@@ -1,15 +1,48 @@
-# Shared resources
+# Shared resources and external experience libraries
 
-Use `list_resources` to find resources on the connected platform. A registration has a stable ID, name, description, a directory or HTTP(S) URL, and the path or URL of its usage Skill. `read_resource(resource_id=...)` includes its published preview. The platform stores only this metadata. The registry neither opens links nor serves files from a registered directory.
+Use `resources` (default `action="read"`) to discover external experience libraries, shared directories, and URLs on the connected platform. Each registration stores a stable `resource_id`, `name`, `description`, a `location` (directory or HTTP(S) URL), and a `skill` entry explaining how to query or write back to that resource. `resources(resource_id=...)` returns both the registration (with its published `preview`) and `used_by` (every active Loop / draft node referencing this ID). The platform stores only this metadata; it never opens URLs or reads/mutates files inside a registered directory.
 
 ## Register or update a resource
 
-A platform operator with access to the database host runs `loop-anything --db /absolute/path/to/platform.sqlite3 set-resource resource.json`. The JSON file supplies `resource_id`, `name`, `location`, `skill` and `revision`. Readers use the **共享资源** page or the catalog's read tools. Use revision `0` to create, and the returned revision to update. Register paths as seen by the machines that will use them. A remote execution needs its own access to the directory or website and to the Skill entry. The executor maps declared paths inside its NAS team root using the existing mount configuration. Other directories need to resolve as registered.
+You can register or update an entry either through the platform tool:
 
-An optional `preview` object lets the resource author publish selected content for people browsing the workbench. Use `summary` for a brief explanation, `facts` for small label/value pairs, and `sections` for grouped items with `title`, `text` and optional expandable `details`. Include versions or evidence scope where relevant. Omit preview when updating metadata to preserve it. Send an empty preview object to clear it. Refresh it when the source changes and the selected information needs updating.
+```json
+{"action":"set","resource_id":"research-playbook","revision":0,"name":"实验经验库","description":"跨实验沉淀的有效方法、适用边界与已证伪方向","location":"/shared/team/research-playbook","skill":"/shared/team/research-playbook/SKILL.md"}
+```
 
-## Use a resource in a Loop
+or from the database host CLI (`loop-anything --db /absolute/path/to/platform.sqlite3 set-resource resource.json`). Use `revision: 0` to create, and pass the current `revision` on updates (optimistic concurrency lock). Register paths as seen by the machines that will use them; NAS team executors automatically remap paths inside their configured NAS mount root.
 
-Discover the resource ID and use `put_node` with `resources`, for example `["team-handbook"]`. The list replaces the node's existing references when supplied. The Loop package carries IDs. The executing platform resolves the current registrations when it prepares the task, and returns the metadata in `read_task.resources` and the execution context. Entries with `status=missing` indicate that the ID needs registering on this platform. An updated registration applies to subsequent reads and launches. The resource Skill can specify a source revision for reproducible analysis.
+## Refresh the workbench preview after writing new lessons
 
-The node's instructions decide when the lookup matters. Read that resource's Skill and use its own entry points to retrieve relevant material. The original task remains responsible for its decisions and results.
+When an Agent writes newly distilled lessons into an external experience library (for example, at the end of an experiment Timeline or right after `compare_timelines`), refresh the workbench preview without touching `location` or `skill`:
+
+```json
+{
+  "action": "update_preview",
+  "resource_id": "research-playbook",
+  "revision": 1,
+  "preview": {
+    "summary": "最近沉淀的跨实验规律摘要",
+    "facts": [{"label": "已沉淀规律", "value": "12 条"}],
+    "sections": [{
+      "title": "近期核心结论",
+      "items": [{
+        "title": "低预算下教师分歧样本精标收益最高",
+        "text": "5k 标注预算内优先标注教师/学生分歧样本，优于纯伪标签自训练。",
+        "timeline_id": "timeline-xxx",
+        "link": "#work/compare?tag=%E5%9F%BA%E7%BA%BF%E5%AF%B9%E6%AF%94",
+        "link_label": "查看横向对比 →"
+      }]
+    }]
+  }
+}
+```
+
+Each preview item supports optional `details` (expandable text), `timeline_id` (links straight to the source Timeline in the workbench), and `link` / `link_label` (an HTTP(S) URL to the external doc or a workbench hash such as `#work/compare?...` or `#run/...`).
+
+## Recommended linkage loop with an existing experience library
+
+1. **Mount onto decision and summary nodes**: discover the `resource_id` and call `edit_loop(action="put_node", resources=["research-playbook"])`. The Loop package carries only the ID; at runtime (and during isolated offline replays via `check_loop(mode="replay")`), the platform resolves the registration into `read_task.resources` and the execution prompt context.
+2. **Read before deciding**: instruct planning/decision nodes to consult the mounted resource's Skill under the current constraints and cite any applied lesson ID in their decision rationale.
+3. **Write back at natural consolidation points**: after an experiment concludes/falsifies a hypothesis, or after a cross-Timeline `compare_timelines` review, write the distilled lesson (including constraints, conclusion, and the platform's `web_url` / `compare_url` as evidence provenance) into your external library using its Skill, then call `resources(action="update_preview")` so teammates see the latest summary immediately in the workbench.
+4. **Offline replay safety**: isolated offline replays (`check_loop(mode="replay")`) inherit the registered `shared_resources` metadata read-only so decision nodes can resolve mounted libraries cleanly, while blocking `resources(action="set" | "update_preview")` writes.

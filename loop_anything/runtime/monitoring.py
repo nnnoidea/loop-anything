@@ -56,19 +56,45 @@ def charts_for_run(store, run_id):
         return run_charts(db,run)
 
 
+WORKBENCH_EXTRA = """,coalesce(json_extract(runs.document,'$.created_by'),'') AS created_by,
+    (SELECT coalesce(nullif(json_extract(document,'$.name'),''),json_extract(document,'$.id'))
+     FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS loop_name,
+    (SELECT json_extract(document,'$.state')
+     FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS state_def"""
+
+
 def workbench_runs(store):
     active=VISIBLE_RUNS+" AND ("+RUN_STATUS+") IN "+RUN_GROUPS['active']
     finished=VISIBLE_RUNS+" AND ("+RUN_STATUS+") IN "+RUN_GROUPS['finished']
     with store.connection() as db:
         db.execute('BEGIN')
-        header=RUN_HEADER+','+ATTENTION_COUNT
+        header=RUN_HEADER+','+ATTENTION_COUNT+WORKBENCH_EXTRA
         total=db.execute("SELECT count(*)"+active).fetchone()[0]
         current=[dict(r) for r in db.execute(header+active+" ORDER BY last_activity_at DESC,id LIMIT 5")]
         attention=[dict(r) for r in db.execute(header+active+
             " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 4")]
-        recent=[dict(r) for r in db.execute(RUN_HEADER+finished+" ORDER BY last_activity_at DESC,id LIMIT 4")]
+        recent=[dict(r) for r in db.execute(RUN_HEADER+WORKBENCH_EXTRA+finished+" ORDER BY last_activity_at DESC,id LIMIT 4")]
+        from loop_anything.runtime import timelines
+        for row in current+recent:
+            state_def = row.pop('state_def', None)
+            if row.get('timeline_id'):
+                definition = json.loads(state_def) if isinstance(state_def, str) and state_def else None
+                progress=timelines.latest_progress(db,row['timeline_id'],definition)
+                if progress and progress.get('text') is not None:
+                    row['latest_progress']=str(progress.get('text') or '')[:300]
+        for row in attention:
+            row.pop('state_def', None)
+        active_charts=[]
+        for row in current:
+            for chart in run_charts(db,row):
+                active_charts.append(chart)
+                if len(active_charts)>=4:
+                    break
+            if len(active_charts)>=4:
+                break
         from loop_anything.runtime.work_goals import need_summaries
-        return dict(active=current,active_total=total,attention=attention,recent=recent,goal_needs=need_summaries(db,limit=5))
+        return dict(active=current,active_total=total,attention=attention,recent=recent,
+                    active_charts=active_charts,goal_needs=need_summaries(db,limit=5))
 
 
 def overview(store, offset=0, limit=20, run_group='', charts_only=False, include_charts=True, dashboard_only=False):

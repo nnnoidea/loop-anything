@@ -149,6 +149,6 @@ def manage(action, database=None, port=None, host=None, open_browser=False, spac
         import webbrowser
         from loop_anything.runtime.tool_client import module
         client=module('spaces')
-        target=address(config) if option(config,'--space','local')=='team' else client.browser_url(client.read())
-        webbrowser.open(target)
+        open_url=address(config) if option(config,'--space','local')=='team' else client.browser_url(client.read())
+        webbrowser.open(open_url)
     return status()

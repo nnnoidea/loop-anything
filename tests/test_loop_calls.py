@@ -121,8 +121,8 @@ class LoopCallTests(unittest.TestCase):
         self.assertIn('loop.seed', attempt['error'])
         self.assertEqual(len(self.store.list()), 1)
         owner = acquire(self.store,parent['id'])
-        RunTools(self.store,parent['id'],owner['token']).call('change_task',{
-            'task_id':'call','operation':'retry','implementation':'with-seed','reason':'Supply the initial task'})
+        RunTools(self.store,parent['id'],owner['token']).call('edit_tasks',{
+            'action':'change_task','task_id':'call','operation':'retry','implementation':'with-seed','reason':'Supply the initial task'})
         self.until(lambda: self.base.read()['tasks']['call']['status']=='completed')
         self.assertEqual(self.effect.read_text(),'x')
 
@@ -183,7 +183,7 @@ class LoopCallTests(unittest.TestCase):
         self.assertEqual(self.child()['id'],ident);self.assertEqual(self.effect.read_text(),'x')
         self.assertEqual(len(self.store.list()),2)
         tools=PlatformTools(self.store)
-        tools.call('change_task',{'run_id':self.base.id,'token':acquire(self.store,self.base.id)['token'],'task_id':'call','operation':'retry','implementation':'corrected',
+        tools.call('edit_tasks',{'action':'change_task','run_id':self.base.id,'token':acquire(self.store,self.base.id)['token'],'task_id':'call','operation':'retry','implementation':'corrected',
             'reason':'Use corrected result mapping'})
         self.until(lambda:self.base.read()['tasks']['call']['status']=='completed')
         self.assertEqual(self.base.read()['records']['result'][-1]['value'],'A!')
@@ -231,13 +231,13 @@ class LoopCallTests(unittest.TestCase):
     def test_tool_discovery_schema_validation_and_no_wrapper_configuration(self):
         tools=PlatformTools(self.store)
         draft=seeded_draft(tools,{'name':'Calls'})
-        tools.call('set_implementation',{'draft_id':draft['draft_id'],'revision':draft['revision'],
+        tools.call('edit_loop',{'action':'set_implementation','draft_id':draft['draft_id'],'revision':draft['revision'],
             'node_id':'initialize','clear':['lifecycle'],**self.config()})
         config=tools.call('read_loop',{'draft_id':draft['draft_id']})['loop']['implementations']['initialize']
         from loop_anything.runtime.implementations import options,validate_implementation
         self.assertEqual(next(iter(options(config).values()))['loop']['key'],self.key)
         capability=tools.call('read_capabilities',{'capability':'loop_calls'})
-        self.assertIn('set_implementation',capability['guide']['loop_calls']['tools'])
+        self.assertIn('edit_loop',capability['guide']['loop_calls']['tools'])
         from loop_anything.capabilities import required_capabilities
         self.assertIn('loop_calls',required_capabilities(self.base.bp,{'produce':{'options':{'default':self.config()},'default':'default'}}))
         for bad in ({'kind':'loop'},{'kind':'loop','loop':{'key':self.key,'unknown':1}},dict(self.config(),command=['unused'])):
@@ -300,7 +300,7 @@ call('finish',{})
         self.assertEqual(len(self.store.list()),2)
         self.start()
         tools=PlatformTools(self.store)
-        tools.call('change_task',{'run_id':self.base.id,'token':acquire(self.store,self.base.id)['token'],'task_id':'call','operation':'cancel','reason':'Cancel before dispatch'})
+        tools.call('edit_tasks',{'action':'change_task','run_id':self.base.id,'token':acquire(self.store,self.base.id)['token'],'task_id':'call','operation':'cancel','reason':'Cancel before dispatch'})
         self.engine.tick(self.base.id)
         self.assertNotIn('child_call',self.base.read()['tasks']['call'])
         self.assertEqual(len(self.store.list()),3)

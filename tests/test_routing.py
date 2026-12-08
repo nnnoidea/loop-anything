@@ -44,12 +44,12 @@ class RoutingTests(unittest.TestCase):
         self.engine.close();self.tmp.cleanup()
 
     def edit(self, tool, **values):
-        self.draft = self.platform.call(tool, dict(draft_id=self.draft['draft_id'], revision=self.draft['revision'], **values))
+        self.draft = self.platform.call('edit_loop', dict(action=tool, draft_id=self.draft['draft_id'], revision=self.draft['revision'], **values))
         return self.draft
 
     def start(self):
-        self.assertTrue(self.platform.call('validate_loop', {'draft_id':self.draft['draft_id']})['valid'])
-        self.key = self.platform.call('publish_loop', {'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        self.assertTrue(self.platform.call('check_loop', {'mode':'validate','draft_id':self.draft['draft_id']})['valid'])
+        self.key = self.platform.call('manage_loop', {'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
         started = runtime_run(self.platform.store, {'key':self.key,'title':'Parameters only','authorization':'Run the requested work'})
         self.id = started['run_id'];self.task_id=started['entry_task_id']
         self.tools = RunTools(self.store,self.id,started['token'])
@@ -173,7 +173,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(result['validation']['issues'][0]['path'][:3],['nodes','initialize','routes'])
         self.edit('put_node',node_id='initialize',routes=[self.route])
         # Invalid drafts remain editable; restoration retains a valid author contract.
-        self.assertTrue(self.platform.call('validate_loop',{'draft_id':self.draft['draft_id']})['valid'])
+        self.assertTrue(self.platform.call('check_loop',{'mode':'validate','draft_id':self.draft['draft_id']})['valid'])
         self.edit('remove_step',plan='round',step='review')
         with self.assertRaisesRegex(Invalid,'route'):
             self.edit('remove_step',plan='round',step='evaluate')

@@ -1,12 +1,12 @@
 # Built-in flow agent: start with a Skill, stabilize over time
 
-Configure the decision Agent in the Loop definition with `set_loop(flow_agent={...})`. The implementation uses the normal Agent command or dispatch configuration. The recipient can override its execution settings in the Loop configuration file.
+Configure the decision Agent in the Loop definition with `edit_loop(action="set_loop", flow_agent={...})`. The implementation uses the normal Agent command or dispatch configuration. The recipient can override its execution settings in the Loop configuration file.
 
 ## Explicit event decision points
 
 At build time, choose the triggering event. In the routing Agent’s section or reference, identify the route and write the question, evidence to consider and choices the Agent may make. For a semantic fallback alongside a fixed plan, give the plan the known condition and the decision route its complement. Without a `when`, the decision route matches every accepted event of the declared type, even when a plan also matches.
 
-Declare a decision point on the business node with `put_node(routes=...)`:
+Declare a decision point on the business node with `edit_loop(action="put_node", routes=...)`:
 
 ```json
 {"routes":[{"id":"review_next","event":"completed","flow_agent":true,"instructions":"Choose the next investigator using the signed result and current authorization."}]}
@@ -22,11 +22,11 @@ A route receipt reports `fired` or `skipped`. A skipped decision route creates n
 
 A matching route creates an internal decision Task using existing execution, session, retry, and assistance wait/resume mechanisms. It is absent from the author's business-node definition. Decisions can arrange work across the current Run, but thinking never exclusively occupies the Timeline; submissions check execution identity, scope and required outputs. Separate triggers remain separate records rather than being automatically merged.
 
-Use the dispatched handbook, the triggered route’s inline `flow_trigger.instructions` or bound `skill_path` policy, `flow_trigger`, `source_records`, existing tasks and route receipts. Each source result carries the committed record ID and revision. Use `read_record` for additional evidence and refresh mutable arrangements when needed.
+Use the dispatched handbook, the triggered route’s inline `flow_trigger.instructions` or bound `skill_path` policy, `flow_trigger`, `source_records`, existing tasks and route receipts. Each source result carries the committed record ID and revision. Use `read_timeline_data` for additional evidence and refresh mutable arrangements when needed.
 
-Choose the next work by its business purpose and the evidence in this decision. Reuse a declared plan with `build_plan`, or use `add_task` for a single task. Report the decision and rationale through `report_task` and call `finish` after acceptance. To commit a task edit together with the decision, include the existing operation in the completion envelope. If this route owns Run closure, its policy specifies the completion action.
+Choose the next work by its business purpose and the evidence in this decision. Reuse a declared plan with `edit_tasks(action="build_plan")`, or use `edit_tasks(action="add_task")` for a single task. Report the decision and rationale through `report_task` and call `finish` after acceptance. To commit a task edit together with the decision, include the existing operation in the completion envelope. If this route owns Run closure, its policy specifies the completion action.
 
-Assistance waits use the captured session with `wait_assistance`. Manually register its ID when the CLI cannot expose it to the host. Training and other external waits remain external/event/timer work. Decision failure, pause, retry, and process exit use ordinary execution mechanisms, without long agent polling or another workflow-state store.
+Assistance waits use the captured session with `collaborate(action="wait")`. Manually register its ID when the CLI cannot expose it to the host. Training and other external waits remain external/event/timer work. Decision failure, pause, retry, and process exit use ordinary execution mechanisms, without long agent polling or another workflow-state store.
 
 ## Inspect, illustrate, and stabilize
 

@@ -39,7 +39,7 @@ TEAM_DIR/
   agents/     named-agent directory, assistance requests, and replies
 ```
 
-Starting with `--team-dir` creates/connects the `agents/` team too. Named-agent configuration uses `communication_config(operation=team,link=NAS_ROOT)`; standalone dispatch uses `dispatch.py join` with that same root or `nas:///...` URL. Callers need not remember an `agents/` link. Read `communication_status` for the team ID and expose only user-confirmed named agents; connecting does not publish them automatically. Base retains its configured priority. Explicitly joining a unified NAS root selects it for future NAS dispatch when no Base is preferred. Existing Runs, bindings, request IDs, and disabled memberships retain their state. NAS communication uses the unified root layout; existing requests retain their recorded transport without moving messages during execution.
+Starting with `--team-dir` creates/connects the `agents/` team too. Named-agent configuration uses `communication(action="config", operation="team", link=NAS_ROOT)`; standalone dispatch uses `dispatch.py join` with that same root or `nas:///...` URL. Callers need not remember an `agents/` link. Read `communication(action="status")` for the team ID and expose only user-confirmed named agents; connecting does not publish them automatically. Base retains its configured priority. Explicitly joining a unified NAS root selects it for future NAS dispatch when no Base is preferred. Existing Runs, bindings, request IDs, and disabled memberships retain their state. NAS communication uses the unified root layout; existing requests retain their recorded transport without moving messages during execution.
 
 `--db` selects server storage independently of `--team-dir`, which is only the communication mailbox. The database, installed packages, configuration, and final results can remain on server storage; clients need no access to that directory. New mailboxes without `--db` use the normal local default database. Existing databases must be selected explicitly with --db. Nothing is automatically moved or deleted. NAS discovery returns the actual server `database` with `database_location:server`, and the client's own mailbox path separately; do not open that database from a client.
 
@@ -50,7 +50,7 @@ The fixed health URL is `http://SERVER:PORT/api/health`. It uses plain HTTP with
 NAS calls wait up to 30 seconds by default. `pending` means the operation remains queued; do not resubmit:
 
 ```sh
-python3 scripts/call.py create_loop --arguments '{"name":"Research"}' --request-id api-my-operation --wait 0
+python3 scripts/call.py edit_loop --arguments '{"action":"create","name":"Research"}' --request-id api-my-operation --wait 0
 python3 scripts/call.py result --request-id api-my-operation
 ```
 
@@ -58,15 +58,15 @@ Retrying an ID requires identical arguments; the service executes it once. A cra
 
 ## Execute nodes on clients
 
-Register and explicitly start the client's receiver using the [local scheduling reference](local-scheduling.md), then read names, IDs, and online status through `list_executors`. The protocol calls a receiving client an executor; this is not another installation role. Configure through authoring tools:
+Register and explicitly start the client's receiver using the [local scheduling reference](local-scheduling.md), then read names, IDs, and online status through `executors(action="list")`. The protocol calls a receiving client an executor; this is not another installation role. Configure through `edit_loop`:
 
 ```json
-{"draft_id":"RETURNED_DRAFT_ID","revision":1,"node_id":"analyze","kind":"agent","executor":"RETURNED_EXECUTOR_ID","command":["codex","exec","-"],"cwd":"/nas/project"}
+{"action":"set_implementation","draft_id":"RETURNED_DRAFT_ID","revision":1,"node_id":"analyze","kind":"agent","executor":"RETURNED_EXECUTOR_ID","command":["codex","exec","-"],"cwd":"/nas/project"}
 ```
 
 `executor` supports agent, command, and external (both submission and observation run there). Omission executes on the service machine. Named-agent implementations also support executor for central registration with remote execution. `dispatch` retains named-agent communication semantics and cannot coexist with executor in one implementation.
 
-The service owns the single business Run and Task execution. Executors run commands, persist acceptance receipts, and return results; the service owns the directory and notifications. Existing context carries inputs, author Skills, and tools. Do not rebuild receiving, polling, result-writeback, or log services. `execution_executor` is the chosen execution host; `self` still identifies the connected team service. `read_executor_call(id)` returns one call's state, result, and associations. Terminal interaction reaches the original process. `read_execution_session` reads cursor-paginated output; `prepare:true` returns the native session and resume configuration. On user request, `control_execution_session(action=input/resume)` operates that process/exact session without a browser.
+The service owns the single business Run and Task execution. Executors run commands, persist acceptance receipts, and return results; the service owns the directory and notifications. Existing context carries inputs, author Skills, and tools. Do not rebuild receiving, polling, result-writeback, or log services. `execution_executor` is the chosen execution host; `self` still identifies the connected team service. `executors(action="read_call", id=...)` returns one call's state, result, and associations. Terminal interaction reaches the original process. `executors(action="read_session")` reads cursor-paginated output; `prepare:true` returns the native session and resume configuration. On user request, `executors(action="control_session", operation="input"|"resume")` operates that process/exact session without a browser.
 
 After dispatch, the service releases its execution thread and schedules progress/results; offline queues do not exhaust the local worker pool. Completed results are persisted on the receiver before acknowledgement so network retries resend the saved result instead of rerunning the command. Large outputs should be passed as shared artifact file references.
 
@@ -74,7 +74,7 @@ Update the receiving client runtime when enabling private server storage. Declar
 
 Different mounts are adapted only in explicit working-directory, platform-address, and resolved Skill-reference fields. Business names, inputs, instructions, replies, and arbitrary argv text remain unchanged. Use `{{team_root}}/relative/path` explicitly in arguments needing the mailbox root. The service transfers structured context and renders the original prompt template on the executor, without guessed substitutions across prose. Resource snapshots share the existing 32 MiB request bound; declared assets use the existing 20 MiB limit. Completed execution inbox messages and their transport parts are removed; caches remain with the receiver.
 
-Assistance still uses `wait_assistance` + `finish`, resuming the exact native session on its original executor with its ID/command, never `--last`. Service restart reconnects the original call rather than starting another process. Receiver exit/disconnection does not redispatch. Accepted calls with unknown results become unknown; inspect the old process before `confirm_executor_stopped(id,confirmed_stopped=true)` releases unknown occupancy. Late terminal receipts can use the same confirmation path; read their actual results first. Confirmation does not retry the task. A receiver registration cannot run twice concurrently.
+Assistance still uses `collaborate(action="wait")` + `finish`, resuming the exact native session on its original executor with its ID/command, never `--last`. Service restart reconnects the original call rather than starting another process. Receiver exit/disconnection does not redispatch. Accepted calls with unknown results become unknown; inspect the old process before `executors(action="confirm_stopped", id=..., confirmed_stopped=true)` releases unknown occupancy. Late terminal receipts can use the same confirmation path; read their actual results first. Confirmation does not retry the task. A receiver registration cannot run twice concurrently.
 
 ## Persistence boundaries
 

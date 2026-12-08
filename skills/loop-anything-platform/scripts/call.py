@@ -20,8 +20,8 @@ def fetch(url, data=None, request_id=None, wait=30):
     headers = {'Content-Type': 'application/json'}
     request = Request(url, data=data, headers=headers)
     try:
-        # Scoped remote tools return a durable pending handle after at most 20 seconds.
-        with urlopen(request, timeout=30) as response:
+        http_timeout = max(30.0, float(wait)) if wait is not None else 30.0
+        with urlopen(request, timeout=http_timeout) as response:
             return json.load(response)
     except HTTPError as exc:
         try:
@@ -70,16 +70,18 @@ def main():
     parser.add_argument('--space',choices=['local','team'],help='Choose a configured space for this call')
     parser.add_argument('--work', help='Returned work_id for same-name resources or platform-wide follow-up; no address needed')
     parser.add_argument('--request-id', help='Reuse a NAS operation ID, or read it with the result command')
-    parser.add_argument('--wait', type=float, default=30, help='Seconds to wait for a NAS tool receipt; timeout never cancels the operation')
-    parser.add_argument('--notification-command', help='Sender argv as JSON or @UTF8_JSON_FILE (start_run/change_settings only)')
+    parser.add_argument('--wait', type=float, default=None, help='Seconds to wait for a platform HTTP/NAS response (defaults to 30, or longer for check_loop replay/smoke); timeout never cancels the operation')
+    parser.add_argument('--notification-command', help='Sender argv as JSON or @UTF8_JSON_FILE (start_run or control_run action=change_settings only)')
     parser.add_argument('--output', help='Write an exported Loop ZIP or Timeline JSON to this new file')
     parser.add_argument('--if-changed',action='store_true',help='For list_runs with known_revisions: exit 0 on changes, 1 if unchanged, 2 on error.')
     args = parser.parse_args()
-    if args.notification_command is not None and args.tool not in ('start_run', 'change_settings'):
-        parser.error('--notification-command is only for start_run or change_settings')
+    values = load_json(args.arguments)
+    if not isinstance(values,dict):parser.error('Arguments must be an object')
+    if args.notification_command is not None and not (args.tool == 'start_run' or (args.tool == 'control_run' and values.get('action') == 'change_settings')):
+        parser.error('--notification-command is only for start_run or control_run(action=change_settings)')
     profile_path = Path(os.environ.get('LOOP_ANYTHING_PROFILE') or Path.home()/'.config/loop-anything/profile.json')
     profile = {}
-    if args.tool in ('profile','start_run','start_collaboration','request_assistance'):
+    if args.tool in ('profile','start_run','collaborate'):
         try:
             saved=json.loads(profile_path.read_text(encoding='utf-8')) if profile_path.exists() else {}
             name=saved.get('user_name','') if isinstance(saved,dict) else None
@@ -101,27 +103,63 @@ def main():
         print(json.dumps({'user_name':profile.get('user_name',''),'path':str(profile_path)},ensure_ascii=False))
         return
     if args.name is not None and args.tool != 'list':parser.error('--name is for list or profile')
-    if args.created_by is not None and args.tool not in ('start_run','start_collaboration','request_assistance','submit_run_request'):
-        parser.error('--created-by is only for creating Runs or standalone collaboration')
-    values = load_json(args.arguments)
-    if not isinstance(values,dict):parser.error('Arguments must be an object')
+    creates_attributed = args.tool == 'start_run' or (args.tool == 'collaborate' and values.get('action') in ('start', 'request'))
+    if args.created_by is not None and not creates_attributed:
+        parser.error('--created-by is only for start_run or collaborate(action=start|request)')
     if args.tool == 'list' and args.name is not None:
         values['name'] = args.name
     bindings = {}
     if os.environ.get('LOOP_ANYTHING_WORK') and not (args.url or args.space or args.work):
         bindings = json.loads(os.environ.get('LOOP_ANYTHING_TOOL_ARGS', '{}'))
-        defaults = bindings.get(args.tool, {})
-        if 'source' in defaults:
-            if values.get('source') == {}:
-                values.pop('source')
-            if values.get('collaboration_id') or values.get('context_id') or values.get('source', defaults['source']) != defaults['source']:
+        defaults = dict(bindings.get(args.tool, {}))
+        action = values.get('action')
+        if args.tool == 'collaborate':
+            if action == 'request':
+                defaults = {k: defaults[k] for k in ('source', 'token') if k in defaults}
+                if values.get('source') == {}:
+                    values.pop('source')
+                if values.get('collaboration_id') or values.get('context_id') or ('source' in defaults and values.get('source', defaults['source']) != defaults['source']):
+                    defaults = {}
+            elif action == 'wait':
+                defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
+            else:
+                defaults = {}
+        elif args.tool == 'communication':
+            defaults = {k: defaults[k] for k in ('run_id',) if k in defaults} if action == 'status' else {}
+        elif args.tool == 'control_run':
+            if action == 'read_request':
+                defaults = {}
+            elif action in ('submit_request', 'resolve_continuation'):
+                defaults = {k: defaults[k] for k in ('run_id',) if k in defaults}
+            elif action == 'register_session':
+                defaults = {k: defaults[k] for k in ('run_id', 'token', 'execution_id') if k in defaults}
+            else:
+                defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
+        elif args.tool == 'read_run':
+            view = values.get('view', 'snapshot')
+            if view == 'facts':
+                defaults = {} if 'run_ids' in values else {k: defaults[k] for k in ('run_id',) if k in defaults}
+            elif view == 'attempt':
+                defaults = {k: defaults[k] for k in ('run_id',) if k in defaults}
+            else:
+                defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
+        elif args.tool == 'read_timeline':
+            defaults = {} if 'timeline_id' in values else {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
+        elif args.tool == 'read_timeline_data':
+            defaults = {} if ('run_id' in values or 'timeline_id' in values) else defaults
+        elif args.tool == 'observations':
+            if action == 'read':
+                defaults = {k: defaults[k] for k in ('timeline_id',) if k in defaults}
+            elif action == 'refresh':
+                defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
+            else:
                 defaults = {}
         if values.get('run_id', defaults.get('run_id')) == defaults.get('run_id'):
             values = {**defaults, **values}
     if args.if_changed and (args.tool!='list_runs' or 'known_revisions' not in values):
         parser.error('--if-changed needs list_runs with known_revisions')
     if args.created_by is not None:values['created_by']=args.created_by
-    if (args.tool in ('start_run','start_collaboration','request_assistance','submit_run_request')) and 'created_by' not in values:
+    if creates_attributed and 'created_by' not in values:
         author=args.created_by if args.created_by is not None else os.environ.get('LOOP_ANYTHING_USER_NAME',profile.get('user_name',''))
         if author:values['created_by']=author
     if args.notification_command is not None:
@@ -129,7 +167,8 @@ def main():
         if 'notification_command' in target:
             parser.error('Supply notification_command once, in arguments or --notification-command')
         target['notification_command'] = load_json(args.notification_command)
-    if (args.tool in ('request_assistance','start_run','start_collaboration','submit_run_request')) and not any(k in values for k in ('notification_route','notification_command')) and not values.get('source',{}).get('run_id') and os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'):
+    carries_chat_context = creates_attributed
+    if carries_chat_context and not any(k in values for k in ('notification_route','notification_command')) and not values.get('source',{}).get('run_id') and os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'):
         # Carry bridge provenance only; platform adapters resolve and deliver later.
         if 'chat_context' not in values:
             values['chat_context']={'platform':os.environ['CC_SESSION_KEY'].split(':')[0],
@@ -168,11 +207,28 @@ def main():
             if work['workspace']:
                 payload['expected_workspace'] = work['workspace']
             data = None if args.tool == 'list' else json.dumps(payload, ensure_ascii=False).encode('utf-8')
-            result = fetch(url + '/api/tools', data=data, request_id=request_id, wait=args.wait)
+            effective_wait = args.wait
+            if effective_wait is None:
+                if args.tool == 'check_loop' and values.get('mode') in ('replay', 'smoke'):
+                    per_case = values.get('timeout', 180)
+                    effective_wait = max(240.0, float(per_case) + 60.0) if isinstance(per_case, (int, float)) else 240.0
+                else:
+                    effective_wait = 30.0
+            result = fetch(url + '/api/tools', data=data, request_id=request_id, wait=effective_wait)
             ledger.finish(work['id'], args.tool, values, result)
         result.update(platform_url=url, work_id=work['id'])
         if explicit_request or url.startswith('nas:'):
             result['routing_request_id'] = request_id
+        if saved_tool == 'start_run' and result.get('ok') and url.startswith('nas:') and not result.get('web_url') and result.get('timeline_id'):
+            team_web = (space_config().read().get('team_web_url') or '').strip().rstrip('/')
+            if team_web.startswith(('http://', 'https://')) and not any(ord(c) <= 32 for c in team_web):
+                from urllib.parse import quote
+                result['web_url'] = f"{team_web}/#work/timelines/{quote(result['timeline_id'], safe='')}"
+                if result.get('run_id'):
+                    result['run_url'] = f"{team_web}/#run/{quote(result['run_id'], safe='')}"
+                start_tags = json.loads(saved_args).get('tags') or []
+                if isinstance(start_tags, list) and start_tags and isinstance(start_tags[0], str) and start_tags[0].strip():
+                    result['compare_url'] = f"{team_web}/#work/compare?tag={quote(start_tags[0].strip(), safe='')}"
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     finally:
@@ -189,7 +245,7 @@ def main():
         with Path(args.output).open('xb') as output:
             output.write(base64.b64decode(result.pop('base64')))
         result['file'] = str(Path(args.output).resolve())
-    if args.output and result.get('ok') and not result.get('pending') and saved_tool=='export_timeline':
+    if args.output and result.get('ok') and not result.get('pending') and saved_tool=='manage_timeline' and json.loads(saved_args).get('action')=='export':
         with Path(args.output).open('x',encoding='utf-8') as output:
             json.dump(result.pop('document'),output,ensure_ascii=False,separators=(',',':'))
         result['file']=str(Path(args.output).resolve())

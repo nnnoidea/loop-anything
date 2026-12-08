@@ -17,13 +17,14 @@ def sibling(name):
 FIELDS = {
     'goal_id': 'goal', 'parent_goal_id': 'goal', 'consumer_timeline_id': 'timeline',
     'need_id': 'need', 'result_id': 'goal_result', 'notice_id': 'goal_notice',
-    'run_id': 'run', 'continue_run_id': 'run', 'parent_run_id': 'run', 'collaboration_id': 'run',
+    'run_id': 'run', 'active_run_id': 'run', 'source_run_id': 'run', 'continue_run_id': 'run', 'parent_run_id': 'run', 'collaboration_id': 'run',
     'timeline_id': 'timeline', 'draft_id': 'draft', 'monitor_id': 'monitor', 'wait_id': 'wait',
+    'case_id': 'eval_case', 'eval_run_id': 'eval_run',
     'script_id': 'script', 'resource_id': 'resource', 'group_id': 'group', 'agent_id': 'agent',
     'context_id': 'context', 'space_id': 'space', 'binding_id': 'binding', 'loop_key': 'loop',
     'loop_id': 'loop_id', 'executor': 'executor', 'call_id': 'call', 'session_id': 'session',
 }
-LIST_FIELDS = {'source_result_ids': 'goal_result', 'timeline_ids': 'timeline', 'run_ids': 'run', 'request_ids': 'request'}
+LIST_FIELDS = {'source_result_ids': 'goal_result', 'timeline_ids': 'timeline', 'run_ids': 'run', 'request_ids': 'request', 'case_ids': 'eval_case'}
 
 
 def references(tool, a):
@@ -34,12 +35,14 @@ def references(tool, a):
         if isinstance(value, str) and value:
             refs.append((kind, value))
     for field, kind in FIELDS.items():
-        if field == 'script_id' and tool == 'register_monitor' and a.get('revision') == 0:
+        if field == 'script_id' and tool == 'manage_monitor' and a.get('action') == 'register' and a.get('revision') == 0:
+            continue
+        if field == 'resource_id' and tool == 'resources' and a.get('action') == 'set' and a.get('revision') == 0:
             continue
         add(kind, a.get(field))
-    if isinstance(a.get('key'), str) and tool != 'append_timeline':
+    if isinstance(a.get('key'), str) and tool in ('read_loop', 'edit_loop', 'check_loop', 'manage_loop', 'loop_config', 'start_run', 'control_run'):
         add('loop', a['key'])
-    if isinstance(a.get('id'), str):
+    if tool == 'executors' and a.get('action') in ('read_call', 'confirm_stopped') and isinstance(a.get('id'), str):
         add('call', a['id'])
     if isinstance(a.get('request_id'), str):
         add('request', a['request_id'])
@@ -84,6 +87,11 @@ def resources(tool, result):
             found.append((kind, value['id']))
         if kind == 'need' and isinstance(value.get('target'), dict):
             row({'timeline_id': value['target'].get('timeline_id')})
+        if isinstance(value.get('active_run'), dict):
+            row(value['active_run'], 'run')
+        for nested in ('collaboration', 'source'):
+            if isinstance(value.get(nested), dict):
+                row(value[nested])
         for field, typ in FIELDS.items():
             if isinstance(value.get(field), str):
                 found.append((typ, value[field]))
@@ -100,6 +108,7 @@ def resources(tool, result):
         ('monitors', 'monitor'), ('waits', 'wait'), ('calls', 'call'), ('scripts', 'script'),
         ('requests', 'request'), ('resources', 'resource'), ('agents', 'agent'), ('groups', 'group'),
         ('spaces', 'space'), ('executors', 'executor'), ('bindings', 'binding'), ('contexts', 'context'),
+        ('cases', 'eval_case'), ('eval_runs', 'eval_run'),
     ):
         for item in result.get(key, []) if isinstance(result.get(key), list) else []:
             row(item, kind)
@@ -107,6 +116,7 @@ def resources(tool, result):
         ('goal', 'goal'), ('result', 'goal_result'), ('need', 'need'), ('run', 'run'),
         ('timeline', 'timeline'), ('draft', 'draft'), ('session', 'session'), ('monitor', 'monitor'),
         ('wait', 'wait'), ('call', 'call'), ('script', 'script'), ('request', 'request'), ('resource', 'resource'),
+        ('case', 'eval_case'), ('eval_run', 'eval_run'),
     ):
         if isinstance(result.get(key), dict):
             row(result[key], kind)
@@ -131,7 +141,7 @@ def resources(tool, result):
                     found.append((kind, ident))
                     row(value, kind)
     if isinstance(result.get('directory'), dict):
-        found += resources('communication_status', result['directory'])
+        found += resources('communication', result['directory'])
     for space in result.get('shared_spaces', []) if isinstance(result.get('shared_spaces'), list) else []:
         row(space, 'space')
         for group in space.get('groups', []) if isinstance(space, dict) else []:
@@ -144,8 +154,8 @@ def encode(value):
 
 
 class Ledger:
-    def __init__(self):
-        path = sibling('spaces').path().with_suffix('.routing.sqlite3')
+    def __init__(self, path=None):
+        path = Path(path) if path is not None else sibling('spaces').path().with_suffix('.routing.sqlite3')
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=30)
         if os.name != 'nt':
@@ -261,12 +271,12 @@ class Ledger:
                 self.remember(work, references(tool, args) + resources(tool, result))
 
 
-def bind_context(context):
+def bind_context(context, ledger_path=None):
     """Bind a managed Agent subprocess to its launching platform origin."""
     url = context.get('platform_url')
     if not url:
         return None
-    ledger = Ledger()
+    ledger = Ledger(ledger_path)
     try:
         with ledger.db:
             identity = context.get('workspace_id') or (context.get('self') or {}).get('workspace_id')
@@ -283,7 +293,7 @@ def bind_context(context):
                 for alias, source in sources.items():
                     evidence = wait.get('evidence', {}).get(alias)
                     if source.get('kind') == 'need' and isinstance(evidence, dict):
-                        refs += resources('open_goal_need', {'need': evidence})
+                        refs += resources('', {'need': evidence})
             if context.get('loop_key'):
                 refs.append(('loop', context['loop_key']))
             ledger.remember(work, refs)

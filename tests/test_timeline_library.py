@@ -24,7 +24,7 @@ class TimelineLibraryTests(unittest.TestCase):
         first=self.loop('research');second=self.loop('research','2');other=self.loop('other',name='Research')
         ids=[self.store.create(first if i%2 else second,'Trial '+str(i))['timeline_id'] for i in range(5)]
         self.store.create(other,'Separate Loop')
-        temp=self.tools.call('create_timeline',{'title':'Temporary'})['timeline']['id']
+        temp=self.tools.call('manage_timeline',{'action':'create','title':'Temporary'})['timeline']['id']
         with patch.object(self.store,'_load',side_effect=AssertionError('Must not load Run archives')):
             root=self.tools.call('list_timelines',{'limit':1})
             self.assertEqual(root['total'],7);self.assertEqual(len(root['timelines']),1)
@@ -43,14 +43,14 @@ class TimelineLibraryTests(unittest.TestCase):
 
     def test_duplicate_titles_are_detected_across_picker_pages(self):
         for title in ('训练模型','评测','训练模型'):
-            self.tools.call('create_timeline',{'title':title})
+            self.tools.call('manage_timeline',{'action':'create','title':title})
         for offset in range(3):
             timeline, = self.tools.call('list_timelines',{'limit':1,'offset':offset})['timelines']
             self.assertEqual(timeline['duplicate_title'],timeline['title']=='训练模型')
 
     def test_existing_timeline_moves_from_temporary_group_after_run_association(self):
-        ident=self.tools.call('create_timeline',{'title':'Work','objective':'Keep goal'})['timeline']['id']
-        before=self.tools.call('read_work_timeline',{'timeline_id':ident})['timeline']
+        ident=self.tools.call('manage_timeline',{'action':'create','title':'Work','objective':'Keep goal'})['timeline']['id']
+        before=self.tools.call('read_timeline',{'timeline_id':ident})['timeline']
         key=self.loop('research')
         run=self.store.create(key,'Associated',timeline_id=ident)
         result=self.tools.call('list_timelines',{})
@@ -67,17 +67,17 @@ class TimelineLibraryTests(unittest.TestCase):
         self.assertEqual(self.tools.call('list_timelines',{})['groups'][0]['count'],1)
 
     def test_latest_business_progress_and_newest_first_history(self):
-        t=self.tools.call('create_timeline',{'title':'Inventory'})['timeline']['id']
-        self.tools.call('create_timeline',{'title':'Untouched'})
+        t=self.tools.call('manage_timeline',{'action':'create','title':'Inventory'})['timeline']['id']
+        self.tools.call('manage_timeline',{'action':'create','title':'Untouched'})
         for i,kind in enumerate(['progress','decision','progress']):
             self.tools.call('append_timeline',{'timeline_id':t,'key':str(i),'kind':kind,'text':'Update '+str(i)})
         latest=self.tools.call('list_timelines',{'limit':1})['timelines'][0]
         self.assertEqual((latest['id'],latest['progress']['text']),(t,'Update 2'))
-        start=self.tools.call('read_work_timeline',{'timeline_id':t,'newest_first':True,'limit':2})
+        start=self.tools.call('read_timeline',{'timeline_id':t,'newest_first':True,'limit':2})
         self.assertEqual(start['progress']['text'],latest['progress']['text'])
         self.assertEqual([e['text'] for e in start['entries']],['Update 2','Update 1'])
         self.tools.call('append_timeline',{'timeline_id':t,'key':'new','kind':'note','text':'Later'})
-        older=self.tools.call('read_work_timeline',{'timeline_id':t,'newest_first':True,'after':start['cursor']})
+        older=self.tools.call('read_timeline',{'timeline_id':t,'newest_first':True,'after':start['cursor']})
         self.assertEqual([e['text'] for e in older['entries']],['Update 0'])
 
     def test_invalid_filters_and_pagination_are_rejected(self):

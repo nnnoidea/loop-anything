@@ -137,13 +137,13 @@ class TerminalTests(unittest.TestCase):
     def test_public_configuration_roundtrip_and_requirements(self):
         tools=PlatformTools(self.store);draft=seeded_draft(tools,{'name':'Terminal'})
         args={k:draft[k] for k in ('draft_id','revision')}
-        result=tools.call('set_implementation',dict(args,node_id='initialize',kind='agent',terminal=True,command=['codex','{{prompt}}']))
+        result=tools.call('edit_loop',dict(args,action='set_implementation',node_id='initialize',kind='agent',terminal=True,command=['codex','{{prompt}}']))
         doc=tools.call('read_loop',{'draft_id':draft['draft_id']})['loop']
         self.assertIn('agent_terminal',required_capabilities(doc['loop_definition'],doc['implementations']))
-        self.assertIn('set_implementation',discover('agent_terminal')['guide']['agent_terminal']['tools'])
+        self.assertIn('edit_loop',discover('agent_terminal')['guide']['agent_terminal']['tools'])
         for invalid in ({'kind':'command','terminal':True,'command':['x','{{prompt}}']},{'kind':'agent','terminal':True,'command':['x']},{'kind':'agent','terminal':'true'}):
             with self.assertRaises(Invalid):validate_implementation(invalid)
-        tools.call('set_implementation',dict(draft_id=draft['draft_id'],revision=result['revision'],node_id='initialize',clear=['terminal'],command=['codex','exec','-']))
+        tools.call('edit_loop',dict(action='set_implementation',draft_id=draft['draft_id'],revision=result['revision'],node_id='initialize',clear=['terminal'],command=['codex','exec','-']))
 
     @unittest.skipUnless(os.name == 'posix','PTY requires POSIX')
     def test_engine_same_agent_reports_result_and_finish_closes_tui(self):

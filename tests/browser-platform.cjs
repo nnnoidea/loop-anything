@@ -67,7 +67,7 @@ async function withPlatform(check) {
       const turn = await api('runs', {key, title, request_id: randomUUID(), objective: title});
       const {token} = await tool('acquire_run',{run_id:turn.run_id});
       const operate = (tool, args) => api('runs/' + turn.run_id + '/agent', {tool, arguments: args, token});
-      const added = await operate('add_task', {key: 'work', node_id: 'wait', inputs: {}});
+      const added = await operate('edit_tasks', {action: 'add_task', key: 'work', node_id: 'wait', inputs: {}});
       await operate('finish', {});
       return {turn, task: added.tasks[0].id};
     }

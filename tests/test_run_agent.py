@@ -160,9 +160,9 @@ class RunAgentTests(unittest.TestCase):
         self.complete('init', settings={'objective': 'Finish'}, tasks=[task_spec('reason', 'reason'), task_spec('finish', 'finish', {'value': {'record': 'reason.result'}})])
         self.engine.tick(self.id)
         self.assertEqual(2, len(self.read()['executions']))
-        self.assertTrue(any(t.get('task_id') == 'reason' for t in self.tools.call('next_tasks', {})['waiting']))
+        self.assertTrue(any(t.get('task_id') == 'reason' for t in self.tools.call('read_run', {'view': 'next'})['waiting']))
         self.complete('reason')
-        self.tools.call('next_tasks', {})
+        self.tools.call('read_run', {'view': 'next'})
         self.complete('finish')
         self.tools.call('finish', {})
         self.engine.tick(self.id)
@@ -177,7 +177,7 @@ class RunAgentTests(unittest.TestCase):
         self.complete('init', settings={'objective': 'Fix and finish'}, tasks=[task_spec('script', 'script', parameters={'fail': True}),
             task_spec('finish', 'finish', {'value': {'record': 'script.result'}})])
         self.until(lambda r: r['tasks']['script']['status'] == 'fault')
-        tasks = self.tools.call('next_tasks', {})
+        tasks = self.tools.call('read_run', {'view': 'next'})
         self.assertEqual('unexpected', tasks['state'])
         self.assertTrue(any(t.get('task_id') == 'script' for t in tasks['items']))
         self.engine.tick(self.id)
@@ -185,7 +185,7 @@ class RunAgentTests(unittest.TestCase):
         self.assertEqual(2, agent_calls(self.read()))
         self.tools.call('read_task', {'task_id': 'script'})
         self.tools.call('read_timeline', {})
-        self.tools.call('change_task', {'task_id': 'script', 'operation': 'retry', 'parameters': {'fail': False}, 'reason': 'Known test failure; no side effect occurred'})
+        self.tools.call('edit_tasks', {'action': 'change_task', 'task_id': 'script', 'operation': 'retry', 'parameters': {'fail': False}, 'reason': 'Known test failure; no side effect occurred'})
         self.until(lambda r: r['tasks']['script']['status'] == 'completed')
         helper = RunTools(self.store, self.id, next(o['token'] for o in self.read()['agent_sessions'] if o.get('task_id') == fallback['id']))
         info = helper.call('read_task', {'task_id': fallback['id']})
@@ -206,7 +206,7 @@ class RunAgentTests(unittest.TestCase):
         self.until(lambda r: any(e['node'] == 'fallback' for e in r['executions']))
         run = self.read()
         self.tools = RunTools(self.store, self.id, run['agent_sessions'][0]['token'])
-        for task in self.tools.call('next_tasks', {})['items']:
+        for task in self.tools.call('read_run', {'view': 'next'})['items']:
             self.tools.call('defer_task', {'task_id': task['id'], 'reason': 'Need user approval to retry'})
         self.tools.call('finish', {})
         for _ in range(6):
@@ -220,7 +220,7 @@ class RunAgentTests(unittest.TestCase):
         enable_fallback(self.bp, self.implementations)
         self.start()
         self.complete('init', settings={'objective': 'Wait'}, tasks=[task_spec('wait', 'wait', parameters={'event_key': 'wanted'})])
-        self.assertFalse(self.tools.call('next_tasks', {})['has_tasks'])
+        self.assertFalse(self.tools.call('read_run', {'view': 'next'})['has_tasks'])
         self.tools.call('finish', {})
         self.engine.tick(self.id)
         self.assertEqual('normal', self.read()['attention_state'])
@@ -233,8 +233,8 @@ class RunAgentTests(unittest.TestCase):
         before = self.tools.call('read_run', {'view':'snapshot'})['settings']
         self.assertEqual(self.read()['settings']['constraints'], before['constraints'])
         with self.assertRaises(Invalid):
-            self.tools.call('change_settings', {'revision': 1, 'change': {'authorization': 'Do anything'}})
-        self.tools.call('change_settings', {'revision': 1, 'change': {'notification_route': 'workspace'}})
+            self.tools.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'authorization': 'Do anything'}})
+        self.tools.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'notification_route': 'workspace'}})
         self.assertEqual(2, self.tools.call('read_run', {'view':'snapshot'})['settings']['revision'])
         self.assertEqual(before['constraints'], self.read()['settings']['constraints'])
         self.complete('init', settings={'objective': 'Latest state'}, tasks=[task_spec('finish', 'finish', {'value': {'literal': 'ok'}})])
@@ -246,7 +246,10 @@ class RunAgentTests(unittest.TestCase):
         before = self.read()
         result = subprocess.run([sys.executable, '-m', 'loop_anything.interfaces.agent_tasks', '--db', str(self.store.filename), self.id], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(dict(ok=True, **RunTools(self.store, self.id).call('next_tasks', {})), json.loads(result.stdout))
+        self.assertEqual(dict(ok=True, **RunTools(self.store, self.id).call('read_run', {})), json.loads(result.stdout))
+        nxt = subprocess.run([sys.executable, '-m', 'loop_anything.interfaces.agent_tasks', '--db', str(self.store.filename), self.id, '--arguments', '{"view":"next"}'], capture_output=True, text=True)
+        self.assertEqual(0, nxt.returncode, nxt.stderr)
+        self.assertEqual(dict(ok=True, **RunTools(self.store, self.id).call('read_run', {'view': 'next'})), json.loads(nxt.stdout))
         self.assertEqual(before, self.read())
 
     def test_background_finish_releases_before_process_exit_and_old_token_cannot_write(self):
@@ -280,7 +283,7 @@ raise RuntimeError('failure after finish')
             owner = acquire(self.store, self.id)
             old = RunTools(self.store, self.id, old_token)
             with self.assertRaises(Conflict):
-                old.call('change_settings', {'revision': 1, 'change': {'guidance': 'late write'}})
+                old.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'guidance': 'late write'}})
             allow_exit.write_text('exit')
             for future in list(self.engine.futures):
                 future.result(timeout=5)
@@ -364,7 +367,7 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.assertEqual('event-result', run['records']['wait.result'][-1]['value'])
         self.assertEqual('script-result', run['records']['script.result'][-1]['value'])
         self.assertEqual(token, run['agent_sessions'][0]['token'])
-        self.assertTrue(any(i.get('task_id') == 'reason' for i in self.tools.call('next_tasks', {})['waiting']))
+        self.assertTrue(any(i.get('task_id') == 'reason' for i in self.tools.call('read_run', {'view': 'next'})['waiting']))
         self.complete('reason')
         self.assertEqual(2, agent_calls(self.read()))
 
@@ -373,7 +376,7 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.complete('init', settings={'objective': 'Wait'}, tasks=[task_spec('wait', 'wait')])
         self.tools.call('finish', {})
         before = self.read()
-        for operation in (lambda: self.tools.call('change_settings', {'revision': 1, 'change': {'guidance': 'stale'}}),
+        for operation in (lambda: self.tools.call('control_run', {'action': 'change_settings', 'revision': 1, 'change': {'guidance': 'stale'}}),
                           lambda: self.engine.change_settings(self.id, 1, {'guidance': 'stale'}, self.tools.token),
                           lambda: self.engine.command(self.id, 'pause', operator_token=self.tools.token)):
             with self.assertRaises(Conflict):
@@ -385,9 +388,9 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.start()
         user_request(self.store, self.id, 'An independent request during Agent thinking')
         request = user_request(self.store, self.id, 'Change the experiment', operator_token=self.tools.token)
-        self.assertTrue(any(t['id'] == request['id'] for t in self.tools.call('next_tasks', {})['items']))
-        self.tools.call('resolve_request', {'task_id': request['id']})
-        self.assertFalse(any(t['id'] == request['id'] for t in self.tools.call('next_tasks', {})['items']))
+        self.assertTrue(any(t['id'] == request['id'] for t in self.tools.call('read_run', {'view': 'next'})['items']))
+        self.tools.call('finish', {'action': 'resolve_request', 'resolve_request_id': request['id']})
+        self.assertFalse(any(t['id'] == request['id'] for t in self.tools.call('read_run', {'view': 'next'})['items']))
 
     def test_pending_manual_work_can_use_updated_parameters_without_read_proof(self):
         self.start()
@@ -398,7 +401,7 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.assertEqual(before, self.read())
         self.complete('init', settings={'objective': 'Inspect'}, tasks=[task_spec('reason', 'reason')])
         task = self.tools.call('read_task', {'task_id': 'reason'})
-        self.tools.call('change_task', {'task_id': 'reason', 'operation': 'update', 'parameters': {'new': True}, 'reason': 'Updated plan'})
+        self.tools.call('edit_tasks', {'action': 'change_task', 'task_id': 'reason', 'operation': 'update', 'parameters': {'new': True}, 'reason': 'Updated plan'})
         self.complete('reason')
         self.assertEqual('completed', self.read()['tasks']['reason']['status'])
 
@@ -449,7 +452,7 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.engine.command(self.id, 'pause')
         owner = acquire(self.store, self.id)
         tools = RunTools(self.store, self.id, owner['token'])
-        self.assertFalse(tools.call('next_tasks', {})['has_tasks'])
+        self.assertFalse(tools.call('read_run', {'view': 'next'})['has_tasks'])
         task = tools.call('read_task', {'task_id': 'init'})
         with self.assertRaises(Conflict):
             tools.call('report_task', {'event':'completed','report_id':'complete','task_id': 'init', 'envelope': {'settings': {'objective': 'Test'}, 'outputs': {'result': 'done'}}})
@@ -509,16 +512,16 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
                       tasks=[task_spec('declared', 'reason', round='第 2 轮')])
         before=self.read()
         platform=PlatformTools(self.store)
-        request={'run_id':self.id,'operation':'set_task_rounds','request_id':'historical-round',
+        request={'action':'submit_request','run_id':self.id,'operation':'set_task_rounds','request_id':'historical-round',
                  'arguments':{'rounds':{'init':'决策批次 1'}}}
-        self.assertEqual(platform.call('submit_run_request',request)['result'],{'tasks':1})
+        self.assertEqual(platform.call('control_run',request)['result'],{'tasks':1})
         view=read_workspace(self.store,self.engine.timeline_runtime,self.id,{})
         self.assertEqual(view['tasks']['init']['spec']['round'],'决策批次 1')
         self.assertEqual(view['tasks']['declared']['spec']['round'],'第 2 轮')
         self.assertEqual(self.read()['tasks'],before['tasks'])
         self.assertEqual(self.read()['executions'],before['executions'])
         with self.assertRaises(Invalid):
-            platform.call('submit_run_request',dict(request,request_id='override-declared',
+            platform.call('control_run',dict(request,request_id='override-declared',
                           arguments={'rounds':{'declared':'第 3 轮'}}))
 
     def test_workspace_shows_why_a_fault_is_waiting_for_user_input(self):
@@ -527,7 +530,7 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         self.start()
         self.complete('init', settings={'objective': 'Review'}, tasks=[task_spec('script', 'script', parameters={'fail': True})])
         self.until(lambda run: run['tasks']['script']['status'] == 'fault')
-        issue = next(item for item in self.tools.call('next_tasks', {})['items'] if item.get('task_id') == 'script')
+        issue = next(item for item in self.tools.call('read_run', {'view': 'next'})['items'] if item.get('task_id') == 'script')
         note = '请确认故障前的外部提交是否需要保留。'
         self.tools.call('defer_task', {'task_id': issue['id'], 'reason': note})
         view = read_workspace(self.store, self.engine.timeline_runtime, self.id, {})
@@ -544,8 +547,8 @@ print(json.dumps({'event':'completed','envelope':{'outputs':{'result':'fabricate
         ])
         for task_id, note in [('replaced', '旧安排'), ('retried', '已失效的旧取消说明'),
                               ('no-note', '取消任务'), ('replaced', '  已由新一轮结果接替。  ')]:
-            self.tools.call('change_task', {'task_id': task_id, 'operation': 'cancel', 'reason': note})
-        self.tools.call('change_task', {'task_id': 'retried', 'operation': 'retry', 'reason': '再次尝试'})
+            self.tools.call('edit_tasks', {'action': 'change_task', 'task_id': task_id, 'operation': 'cancel', 'reason': note})
+        self.tools.call('edit_tasks', {'action': 'change_task', 'task_id': 'retried', 'operation': 'retry', 'reason': '再次尝试'})
         self.tools.call('finish', {})
         self.engine.command(self.id, 'terminate')
 

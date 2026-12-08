@@ -105,5 +105,5 @@ def join_instructions(comm, group_id):
     if not group:raise Invalid('Unknown group')
     return {'group_id':group_id,'team_link':group['link'],'instructions':
         '在 Loop Anything 中用这个团队链接加入团队：'
-        'communication_config(operation=team,link=...)。用 communication_status 查看成员、request_assistance 派单。需要在本机接单时，由用户确认主要任务后配置具名 Agent。'
+        'communication(action=config,operation=team,link=...)。用 communication(action=status) 查看成员、collaborate(action=request) 派单。需要在本机接单时，由用户确认主要任务后配置具名 Agent。'
         '内部表结构自动管理，无需记表 ID。NAS 使用接收机器上的实际挂载路径。'}

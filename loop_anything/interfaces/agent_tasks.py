@@ -388,17 +388,53 @@ def apply_task_edit(run, tool, arguments, origin, owner=None):
     return {'tasks': specs}
 
 
+def _task_edit_schemas():
+    text, obj = {'type': 'string'}, {'type': 'object'}
+    inputs = {'type': 'object',
+              'description': 'Map every declared node input port to one source object. '
+                             'literal supplies a JSON value, run reads a path in the initial Run inputs, '
+                             'settings reads a path in current Run settings. record or records reads committed '
+                             'record IDs, optionally selecting a nested path and a revision (or a parallel '
+                             'revisions array for records).',
+              'examples': [{'objective': {'settings': 'objective'}, 'constraints': {'settings': 'constraints'},
+                            'context': {'literal': {'question': 'Compare the two observations'}}},
+                           {'evidence': {'record': 'task-123.result', 'revision': 1}}]}
+    create_inputs = {**inputs, 'description': inputs['description'] +
+                     ' task_ref or task_refs with port selects outputs by authored Task reference.'}
+    return {
+        'add_task': object_schema({
+            'key': text, 'node_id': text, 'inputs': create_inputs, 'parameters': obj,
+            'after': {'type': 'array', 'items': text}, 'after_refs': {'type': 'array', 'items': text},
+            'after_work': {'type': 'array', 'items': object_schema({'key': text, 'step': text}, ['key', 'step'])},
+            'ref': text, 'implementation': text, 'round': text, 'parent_id': text,
+        }, ['key', 'node_id', 'inputs']),
+        'build_plan': object_schema({
+            'name': text, 'key': text, 'work_key': text, 'values': obj,
+            'steps': {'type': 'object', 'description': 'Map template step IDs to overrides. parameters merge at the top level; implementation selects a registered candidate; empty string inherits the Run default.',
+                      'additionalProperties': object_schema({'skip': {'type': 'boolean'}, 'inputs': {**create_inputs, 'description': create_inputs['description'] + ' A plan step may also use from and port, with optional collect.'}, 'parameters': obj, 'implementation': text}, [])},
+            'round': text, 'parent_id': text,
+        }, ['name', 'key', 'values']),
+        'change_task': object_schema({
+            'task_id': text, 'operation': {'type': 'string', 'enum': ['update', 'cancel', 'retry']},
+            'inputs': inputs, 'parameters': obj, 'implementation': text,
+            'after': {'type': 'array', 'items': text}, 'reason': text,
+        }, ['task_id', 'operation', 'reason']),
+    }
+
+
+TASK_EDIT_SCHEMAS = _task_edit_schemas()
+
+
 def apply_task_changes(store, run, changes, token=None):
-    definitions = {d['name']: d['inputSchema'] for d in RunTools(store, run['id'], token).definitions()}
     if not isinstance(changes, list) or not changes:
         raise Invalid('Supply task changes')
     omitted = []
     owner = require_owner(run, token) if token else None
     for change in changes:
         tool = change.get('tool')
-        if tool not in ('add_task', 'change_task', 'build_plan'):
+        if tool not in TASK_EDIT_SCHEMAS:
             raise Invalid('Unknown task edit')
-        contract(change.get('arguments'), definitions[tool], 'arguments')
+        contract(change.get('arguments'), TASK_EDIT_SCHEMAS[tool], 'arguments')
         origin = {'agent': owner.get('execution_id') or 'interactive'} if owner else {'user': True}
         result = apply_task_edit(run, tool, change['arguments'], origin, owner)
         omitted.extend(dict(item, plan=change['arguments']['name']) for item in result.get('omitted', []))
@@ -428,46 +464,45 @@ class RunTools:
         self.runtime = TimelineRuntime(SimpleNamespace(store=store, execution=execution))
 
     def definitions(self):
-        text, obj = {'type': 'string'}, {'type': 'object'}
-        inputs = {'type': 'object',
-                  'description': 'Map every declared node input port to one source object. '
-                                 'literal supplies a JSON value, run reads a path in the initial Run inputs, '
-                                 'settings reads a path in current Run settings. record or records reads committed '
-                                 'record IDs, optionally selecting a nested path and a revision (or a parallel '
-                                 'revisions array for records).',
-                  'examples': [{'objective': {'settings': 'objective'}, 'constraints': {'settings': 'constraints'},
-                                'context': {'literal': {'question': 'Compare the two observations'}}},
-                               {'evidence': {'record': 'task-123.result', 'revision': 1}}]}
-        create_inputs = {**inputs, 'description': inputs['description'] +
-                         ' task_ref or task_refs with port selects outputs by authored Task reference.'}
-        task_edit = object_schema({'tool': {'type':'string','enum':['add_task','build_plan','change_task']},
+        text, obj, boolean, integer = {'type': 'string'}, {'type': 'object'}, {'type': 'boolean'}, {'type': 'integer'}
+        task_edit = object_schema({'tool': {'type': 'string', 'enum': ['add_task', 'build_plan', 'change_task']},
                                    'arguments': {**obj, 'description': 'Use the arguments of the selected tool. The enclosing call supplies its Run scope.'}})
-        envelope = {'type':'object', 'properties':{
-            'outputs':{'type':'object', 'description':'Map each declared output port name to its value.'},
-            'tasks':{'type':'array'}, 'settings':obj, 'state':{'type':'array'}, 'operations':{'type':'array','items':task_edit}}}
+        envelope = {'type': 'object', 'properties': {
+            'outputs': {'type': 'object', 'description': 'Map each declared output port name to its value.'},
+            'tasks': {'type': 'array'}, 'settings': obj, 'state': {'type': 'array'}, 'operations': {'type': 'array', 'items': task_edit}}}
+        edit_props = {
+            'changes': {'type': 'array', 'minItems': 1, 'items': task_edit,
+                        'description': 'Ordered batch of add_task/build_plan/change_task edits applied atomically. Mutually exclusive with action.'},
+            'action': {'type': 'string', 'enum': ['add_task', 'build_plan', 'change_task'],
+                       'description': 'Single task edit operation with its fields supplied directly at top level. Mutually exclusive with changes.'},
+            'preview': {**boolean, 'description': 'When true, validate and return before/after task diffs and omitted steps without persisting.'},
+        }
+        for schema in TASK_EDIT_SCHEMAS.values():
+            edit_props.update(schema['properties'])
+        edit_props['inputs'] = TASK_EDIT_SCHEMAS['add_task']['properties']['inputs']
+        control_props = {
+            'action': {'type': 'string', 'enum': ['pause', 'resume', 'terminate', 'release_gate', 'retry_notification', 'change_settings', 'register_session'],
+                       'description': 'pause/resume/terminate/release_gate/retry_notification control Run lifecycle; change_settings patches authorized Run settings (revision, change); register_session manually binds this execution’s native CLI session (execution_id, provider, session_id, cwd?).'},
+            'hook_firing': text, 'notification_id': text,
+            'revision': {**integer, 'description': 'Current settings.revision from dispatch or read_run(view=snapshot).'},
+            'change': {**obj, 'description': 'Patch Run settings: bindings, hooks, completion_rule, termination_signal, or notification_command.'},
+            'execution_id': text,
+            'provider': {'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+            'session_id': text, 'cwd': text,
+        }
         defs = [
-            ('read_capabilities', 'Read actual service version/build, capability-to-tool map and supported contract keywords. Optional capability selects one guide; read-only and requires no operation scope.', {'capability':text}, [], True),
-            ('register_agent_session', 'Manually record your execution’s native CLI session if the host cannot capture it from CLI output. Obtain the actual ID from your CLI, never guess or use the most recent session. This is not the platform execution ID.', {'execution_id':text,'provider':{'type':'string','enum':['codex','claude','custom']},'session_id':text,'cwd':text}, ['execution_id','provider','session_id'], False),
-            ('next_tasks', 'Read current work and waiting reasons without acquiring rights. With a token, restrict the work view to that operation scope. Other active Agents are waiting, not tasks to take over.', {}, [], True),
-            ('read_timeline', 'Read shared business progress, intent, results and entries; execution state belongs to read_run(view=snapshot). Reading does not acquire rights. read_only=true grants no write permission; scope_task=null means global rights only when read_only=false. Reads do not change runtime state.', {}, [], True),
-            ('read_run', 'Read current Run execution state. The snapshot includes task statuses, settings, and handbook. The plans view returns only this Run’s batch templates and input mappings. The default full view includes history.', {'view':{'enum':['full','snapshot','plans']}}, [], True),
-            ('read_record', 'Read a committed output by its record ID and optional record revision. Timeline entry keys identify progress notes in read_timeline.', {'id': {**text, 'description':'Committed output record ID'}, 'revision': {'type': 'integer', 'description':'Revision of this output record'}}, ['id'], True),
+            ('read_capabilities', 'Read actual service version/build, capability-to-tool map and supported contract keywords. Optional capability selects one guide; read-only and requires no operation scope.', {'capability': text}, [], True),
+            ('read_run', 'Read current Run execution state. view=snapshot (default) returns task statuses, counts, settings and handbook; full returns the complete Run with history; plans returns batch templates; next returns actionable work and waiting reasons; refs resolves authored Task refs.', {'view': {'enum': ['snapshot', 'full', 'plans', 'next', 'refs']}, 'refs': {'type': 'array', 'items': text}}, [], True),
+            ('read_timeline', 'Read shared business progress, intent, results and entries; execution state belongs to read_run(view=snapshot). Reading does not acquire rights. Reads do not change runtime state.', {}, [], True),
+            ('read_timeline_data', 'Read a committed output record by id (and optional revision), or page business state / formal results on this Run’s Timeline.', {'collection': {'enum': ['state', 'results']}, 'type': {'type': 'string', 'minLength': 1}, 'id': {'type': 'string', 'minLength': 1}, 'revision': {'type': 'integer', 'minimum': 1}, 'offset': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}}, [], True),
             ('read_task', 'Returns one Task’s input sources and values (the dispatched snapshot once executing), output contract, node Skill and declared event routes. Accepted reports can arrange plan Tasks automatically and return them in receipt.routes.', {'task_id': text}, ['task_id'], True),
-            ('resolve_refs', 'Resolve Run-unique authored Task refs to Task IDs and output record references. Read-only. Missing refs fail; omitted refs lists all authored references. Use task_ref/task_refs input sources and after_refs in plans to resolve automatically.', {'refs': {'type':'array','items':text}}, [], True),
-            ('build_plan', 'Create tasks from a named Run plan template. Templates support each list expansion, per-item inputs/parameters and collect aggregation. Omit steps with steps.<key>.skip=true or a false template when condition over values. No Task or output placeholder is created. Return omitted reasons; explicitly bind reused inputs. Reusing a key cannot change the arrangement. Stable key deduplicates. Optional round is a display label only; it never serializes execution. An edit_tasks preview returns generated IDs and parameters without committing.', {'name': text, 'key': text, 'work_key':text, 'values': obj, 'steps': {'type': 'object', 'description': 'Map template step IDs to overrides. parameters merge at the top level; implementation selects a registered candidate; empty string inherits the Run default.', 'additionalProperties': object_schema({'skip': {'type':'boolean'}, 'inputs': {**create_inputs, 'description': create_inputs['description'] + ' A plan step may also use from and port, with optional collect.'}, 'parameters': obj, 'implementation': text}, [])}, 'round': text, 'parent_id': text}, ['name', 'key', 'values'], False),
-            ('edit_tasks', 'Preview or atomically apply an ordered group of existing add_task/build_plan/change_task operations. preview=true returns generated task IDs, before/after task specs and omitted steps without persisting or dispatching. Commit the reviewed changes with preview=false; any failure rolls back the entire group. Uses the same scope, dependency and parameter checks as individual tools and the UI. Results/settings/completion reports are outside this transaction. An Agent needs a valid scoped identity, which does not exclude other Agents.', {'changes': {'type':'array', 'minItems':1, 'items':task_edit}, 'preview': {'type':'boolean'}}, ['changes'], False),
-            ('add_task', 'Add one task from a declared node. Stable key deduplicates; outputs get record identities automatically. The engine dispatches eligible work on a later tick after dependencies and enabled before hooks are evaluated. A pending before/pause hook holds its target until release; a once hook fires only once per Run. ref/after_refs bind authored identities and task output refs pin producer revisions. after names predecessor task IDs.', {'key': text, 'node_id': text, 'inputs': create_inputs, 'parameters': obj, 'after': {'type': 'array', 'items': text}, 'after_refs': {'type':'array','items':text}, 'after_work':{'type':'array','items':object_schema({'key':text,'step':text},['key','step'])}, 'ref':text, 'implementation': text, 'round': text, 'parent_id': text}, ['key', 'node_id', 'inputs'], False),
-            ('notify', 'Queue one notification or question. Stable key deduplicates. Uses the Run default outlet unless route is supplied. Scripts need current execution_id/token and task_id; Agents need scope; runtime callers use their supplied execution identity; other thinking Agents do not block it. reply needs event/key/schema, and does not pause the Run.', {'key':text,'message':text,'route':text,'reply':obj,'task_id':text,'execution_id':text}, ['key','message'], False),
-            ('send_event', 'Submit an external event or reply, independently of the notification channel. Stable event_id deduplicates; name/key identify the wait. Optional notification_id validates the question schema. Agents must own the target wait Task or global scope; user input without token is allowed.', {'event_id':text,'name':text,'payload':obj,'key':text,'notification_id':text,'task_id':text}, ['event_id','name','payload'], False),
+            ('edit_tasks', 'Preview or atomically apply task edits. Supply changes=[{tool,arguments},...] for an atomic batch, or action=add_task|build_plan|change_task with its fields directly (for change_task pass operation=update|cancel|retry and reason). preview=true returns diffs without persisting. Requires a valid scoped execution identity.', edit_props, [], False),
+            ('notify', 'Queue one notification or question. Stable key deduplicates. Uses the Run default outlet unless route is supplied. Scripts need current execution_id/token and task_id; Agents need scope; runtime callers use their supplied execution identity; other thinking Agents do not block it. reply needs event/key/schema, and does not pause the Run.', {'key': text, 'message': text, 'route': text, 'reply': obj, 'task_id': text, 'execution_id': text}, ['key', 'message'], False),
+            ('send_event', 'Submit an external event or reply, independently of the notification channel. Stable event_id deduplicates; name/key identify the wait. Optional notification_id validates the question schema. Agents must own the target wait Task or global scope; user input without token is allowed.', {'event_id': text, 'name': text, 'payload': obj, 'key': text, 'notification_id': text, 'task_id': text}, ['event_id', 'name', 'payload'], False),
             ('report_task', 'Report an explicit lifecycle event. Scripts/monitors use their execution_id and token; Agents use their current execution identity. Use a stable report_id for retries. For completed, put every declared port under envelope.outputs, for example {"outputs":{"result":"..."}}. Inspect accepted=true; stale=true is a recorded late monitor report, not a new failure. Uncovered transitions are recorded as issues. finish separately releases Agent scope.', {'task_id': text, 'execution_id': text, 'report_id': text, 'event': text, 'envelope': envelope, 'detail': obj, 'external_id': text, 'poll_after': {'type': 'number'}}, ['task_id', 'report_id', 'event'], False),
-            ('change_settings', 'Change authorized settings for this Run. The engine evaluates completion_rule and termination_signal. Already dispatched work retains its execution.',
-             {'revision': {'type':'integer','description':'Current settings.revision from dispatch or read_run(view=snapshot).'},
-              'change': {**obj, 'description':'Patch Run settings. bindings replaces the node-to-candidate map. hooks configures gates, signals and notices. completion_rule takes an expression; termination_signal takes a reason. A global operator can set notification_command.'}}, ['revision', 'change'], False),
-            ('command', 'Pause, resume or terminate a Run, release a gate, or retry a notification. Pausing leaves dispatched external work in place.', {'action': {'type': 'string', 'enum': ['pause', 'resume', 'terminate', 'release_gate', 'retry_notification']}, 'hook_firing': text, 'notification_id': text}, ['action'], False),
-            ('change_task', 'Update, cancel or retry an existing task. Update before dispatch. A retry can replace inputs, parameters, predecessors or implementation for the next attempt. Check prior side effects. An empty implementation inherits the Run default.', {'task_id': text, 'operation': {'type': 'string', 'enum': ['update', 'cancel', 'retry']}, 'inputs': inputs, 'parameters': obj, 'implementation': text, 'after': {'type': 'array', 'items': text}, 'reason': text}, ['task_id', 'operation', 'reason'], False),
+            ('control_run', 'Control Run lifecycle (pause, resume, terminate, release_gate, retry_notification), patch authorized Run settings (change_settings), or register your execution’s native CLI session (register_session).', control_props, ['action'], False),
             ('defer_task', 'Record why an item must wait for user authorization/input. This is not successful execution and must not hide tasks you can do.', {'task_id': text, 'reason': text}, ['task_id', 'reason'], False),
-            ('resolve_request', 'Mark a user request fulfilled only after its changes are applied.', {'task_id': text}, ['task_id'], False),
-            ('finish', 'Finish after your wake-up task is completed/deferred and in-scope issues are handled. Ready descendant tasks may remain for Engine dispatch. Releases only this token and scope.', {}, [], False)]
+            ('finish', 'Finish after your wake-up task is completed/deferred and in-scope issues are handled, releasing this token and scope. Pass action=resolve_request with resolve_request_id to mark a user request fulfilled without releasing scope, or pass resolve_request_id with default action=finish to resolve and finish together.', {'action': {'type': 'string', 'enum': ['finish', 'resolve_request']}, 'resolve_request_id': text}, [], False)]
         return [{'name': n, 'description': d, 'inputSchema': object_schema(p, required),
                  'annotations': {'readOnlyHint': readonly}} for n, d, p, required, readonly in defs]
 
@@ -486,50 +521,79 @@ class RunTools:
             from loop_anything.capabilities import discover
             return discover(arguments.get('capability'))
         if name == 'edit_tasks':
-            if not self.token:
-                raise Conflict('Use the execution identity supplied by the platform to edit or preview tasks')
-            result = edit_tasks(self.store, self.run_id, arguments['changes'], self.token, arguments.get('preview', False))
+            has_changes, has_action = 'changes' in arguments, 'action' in arguments
+            if has_changes == has_action:
+                raise Invalid('Supply either changes or action (add_task, build_plan, change_task), not both')
+            if has_changes:
+                extra = set(arguments) - {'changes', 'preview'}
+                if extra:
+                    raise Invalid('Unexpected fields alongside changes: ' + ', '.join(sorted(extra)))
+                if not self.token:
+                    raise Conflict('Use the execution identity supplied by the platform to edit or preview tasks')
+                result = edit_tasks(self.store, self.run_id, arguments['changes'], self.token, arguments.get('preview', False))
+                if arguments.get('preview', False):
+                    return dict(result, run_id=self.run_id, revision=self.store.get(self.run_id)['revision'], preview=True)
+                # The internal UI writer returns a full Run, which includes operation credentials.
+                return {'run_id': self.run_id, 'revision': result['revision'], 'applied': True}
+            action = arguments['action']
+            sub = copy.deepcopy({k: v for k, v in arguments.items() if k not in ('action', 'preview')})
+            contract(sub, TASK_EDIT_SCHEMAS[action], 'arguments')
             if arguments.get('preview', False):
+                if not self.token:
+                    raise Conflict('Use the execution identity supplied by the platform to edit or preview tasks')
+                result = edit_tasks(self.store, self.run_id, [{'tool': action, 'arguments': sub}], self.token, True)
                 return dict(result, run_id=self.run_id, revision=self.store.get(self.run_id)['revision'], preview=True)
-            # The internal UI writer returns a full Run, which includes operation credentials.
-            return {'run_id': self.run_id, 'revision': result['revision'], 'applied': True}
+            with self.store.edit(self.run_id) as run:
+                owner = require_owner(run, self.token)
+                if run['status'] in ('terminated', 'completed'):
+                    raise Conflict('Run ended')
+                return apply_task_edit(run, action, sub, {'agent': owner.get('execution_id') or 'interactive'}, owner)
         if definitions[name]['annotations']['readOnlyHint']:
             run = self.store.get(self.run_id)
             owner = require_owner(run, self.token) if self.token else None
             return self._read(run, name, arguments, owner)
         arguments = copy.deepcopy(arguments)
         with self.store.edit(self.run_id) as run:
-            owner = require_owner(run, self.token) if owner_for(run,self.token) else None
-            if name in ('notify','send_event'):
-                from loop_anything.runtime.notifications import enqueue,receive_event
-                task_id=arguments.get('task_id')
-                if task_id is not None and task_id not in run['tasks']:raise Invalid('Unknown Task')
-                if name=='notify':
-                    if run['status'] in ('completed','terminated'):raise Conflict('Run ended')
-                    e=next((e for e in run['executions'] if e['id']==arguments.get('execution_id') and e['task_id']==task_id),None)
-                    if e and e['implementation']['kind'] in ('command','external') and self.token and self.token==e.get('token'):
-                        self.runtime.check_owner(run,e,self.token)
-                        if arguments.get('route','default') not in ('default','workspace',run['settings'].get('notification_route')):raise Invalid('Script notifications use the Run outlet')
-                    else:guard_write(run,self.token,task_id)
-                    notice={k:arguments[k] for k in ('message','route','reply') if k in arguments}
-                    row=enqueue(self.store,run,'notice:'+arguments['key'],notice,task_id,e['id'] if e else None)
-                    return {'notification_id':row['id'],'status':row['status']}
+            owner = require_owner(run, self.token) if owner_for(run, self.token) else None
+            if name in ('notify', 'send_event'):
+                from loop_anything.runtime.notifications import enqueue, receive_event
+                task_id = arguments.get('task_id')
+                if task_id is not None and task_id not in run['tasks']:
+                    raise Invalid('Unknown Task')
+                if name == 'notify':
+                    if run['status'] in ('completed', 'terminated'):
+                        raise Conflict('Run ended')
+                    e = next((e for e in run['executions'] if e['id'] == arguments.get('execution_id') and e['task_id'] == task_id), None)
+                    if e and e['implementation']['kind'] in ('command', 'external') and self.token and self.token == e.get('token'):
+                        self.runtime.check_owner(run, e, self.token)
+                        if arguments.get('route', 'default') not in ('default', 'workspace', run['settings'].get('notification_route')):
+                            raise Invalid('Script notifications use the Run outlet')
+                    else:
+                        if self.token is not None and not self.token:
+                            raise Conflict('Use the execution identity supplied by the platform to send notifications')
+                        guard_write(run, self.token, task_id)
+                    notice = {k: arguments[k] for k in ('message', 'route', 'reply') if k in arguments}
+                    row = enqueue(self.store, run, 'notice:' + arguments['key'], notice, task_id, e['id'] if e else None)
+                    return {'notification_id': row['id'], 'status': row['status']}
                 if self.token:
-                    require_scope(run,require_owner(run,self.token),task_id)
+                    require_scope(run, require_owner(run, self.token), task_id)
                     if task_id:
-                        task=run['tasks'][task_id];config=selected(run,task)[1] or {}
-                        if config.get('kind')!='event' or config.get('event')!=arguments['name']:raise Invalid('Event does not address the owned wait')
-                        values,sources,missing=self.runtime.resolve_inputs(run,task)
+                        task = run['tasks'][task_id]; config = selected(run, task)[1] or {}
+                        if config.get('kind') != 'event' or config.get('event') != arguments['name']:
+                            raise Invalid('Event does not address the owned wait')
+                        values, sources, missing = self.runtime.resolve_inputs(run, task)
                         from loop_anything.runtime.lifecycle import wait_values
-                        expected=wait_values(config,{'inputs':values,'parameters':task['spec'].get('parameters',{}),'settings':run['settings']})['key']
-                        if expected!=arguments.get('key'):raise Invalid('Event key does not address the owned wait')
+                        expected = wait_values(config, {'inputs': values, 'parameters': task['spec'].get('parameters', {}), 'settings': run['settings']})['key']
+                        if expected != arguments.get('key'):
+                            raise Invalid('Event key does not address the owned wait')
                 if arguments.get('notification_id'):
-                    notice=next((n for n in run['notifications'] if n['id']==arguments['notification_id']),None)
-                    reply=(notice or {}).get('reply')
-                    if not reply or (reply['event'],reply['key'])!=(arguments['name'],arguments.get('key')):raise Invalid('Reply does not match this question')
-                    contract(arguments['payload'],reply['schema'],'reply')
-                event=receive_event(run,arguments['event_id'],arguments['name'],arguments['payload'],arguments.get('key'),task_id)
-                return {'event_id':event['id'],'recorded':True}
+                    notice = next((n for n in run['notifications'] if n['id'] == arguments['notification_id']), None)
+                    reply = (notice or {}).get('reply')
+                    if not reply or (reply['event'], reply['key']) != (arguments['name'], arguments.get('key')):
+                        raise Invalid('Reply does not match this question')
+                    contract(arguments['payload'], reply['schema'], 'reply')
+                event = receive_event(run, arguments['event_id'], arguments['name'], arguments['payload'], arguments.get('key'), task_id)
+                return {'event_id': event['id'], 'recorded': True}
             if name == 'report_task':
                 tasks = run['tasks'].get(arguments['task_id'])
                 if not tasks:
@@ -552,24 +616,26 @@ class RunTools:
                         require_scope(run, owner, tasks['id'])
                         return self.runtime.report_in_run(run, current, report, 'agent')
             owner = require_owner(run, self.token)
-            if name == 'register_agent_session':
-                target=execution(run,arguments['execution_id'])
-                if target['implementation']['kind']!='agent' or target.get('token')!=self.token or (owner.get('execution_id') is not None and owner['execution_id']!=target['id']):
+            if name == 'control_run' and arguments['action'] == 'register_session':
+                sub = {k: v for k, v in arguments.items() if k != 'action'}
+                contract(sub, object_schema({'execution_id': {'type': 'string'}, 'provider': {'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+                                             'session_id': {'type': 'string'}, 'cwd': {'type': 'string'}}, ['execution_id', 'provider', 'session_id']), 'arguments')
+                target = execution(run, sub['execution_id'])
+                if target['implementation']['kind'] != 'agent' or target.get('token') != self.token or (owner.get('execution_id') is not None and owner['execution_id'] != target['id']):
                     raise Conflict('Register only your own active Agent execution')
-                require_scope(run,owner,target['task_id'])
+                require_scope(run, owner, target['task_id'])
                 from loop_anything.runtime.native_sessions import bind
-                return {'native_session':bind(run,target,arguments['provider'],arguments['session_id'],'agent_report',arguments.get('cwd'))}
-            if name in ('report_task', 'change_task'):
+                return {'native_session': bind(run, target, sub['provider'], sub['session_id'], 'agent_report', sub.get('cwd'))}
+            if name == 'report_task':
                 tasks = run['tasks'].get(arguments['task_id'])
                 if not tasks:
                     raise Invalid('Unknown business Task')
-            if run['status'] in ('terminated', 'completed') and name != 'finish':
+            if run['status'] in ('terminated', 'completed') and not (name == 'finish' and arguments.get('action', 'finish') == 'finish' and 'resolve_request_id' not in arguments):
                 raise Conflict('Run ended')
-            if name in ('build_plan', 'add_task', 'change_task'):
-                return apply_task_edit(run, name, arguments, {'agent': owner.get('execution_id') or 'interactive'}, owner)
             if name == 'report_task':
                 require_scope(run, owner, tasks['id'])
-                if not scope_available(run, tasks['id'], self.token):raise Conflict('Another Agent is executing this Task')
+                if not scope_available(run, tasks['id'], self.token):
+                    raise Conflict('Another Agent is executing this Task')
                 current = execution(run, tasks['execution_id']) if tasks.get('execution_id') else None
                 if current and current.get('token') != self.token and owner_for(run, current.get('token')):
                     raise Conflict('Another Agent owns this execution')
@@ -581,11 +647,13 @@ class RunTools:
                 self.runtime.apply_hooks(run, tasks, 'before')
                 if tasks.get('execution_id'):
                     e = execution(run, tasks['execution_id'])
-                    if owner['kind']=='interactive' and not owner.get('execution_id'):e['token']=self.token
-                    self.runtime.check_owner(run,e,self.token)
+                    if owner['kind'] == 'interactive' and not owner.get('execution_id'):
+                        e['token'] = self.token
+                    self.runtime.check_owner(run, e, self.token)
                 else:
                     values, sources, missing = self.runtime.resolve_inputs(run, tasks)
-                    if missing or gated(run,tasks):raise Conflict('Task inputs or gate are not ready')
+                    if missing or gated(run, tasks):
+                        raise Conflict('Task inputs or gate are not ready')
                     if run['status'] != 'running':
                         raise Conflict('Run is paused; edit its plan without starting another Task')
                     self.runtime.check_budget(run, tasks)
@@ -596,13 +664,22 @@ class RunTools:
                 if e.get('started_at') is None:
                     e['started_at'] = time.time()
                 receipt = self.runtime.report_in_run(run, e, report, 'agent')
-                return dict(receipt, next='next_tasks')
-            if name == 'change_settings':
-                # Use the same transaction through the runtime's pure update helper.
-                self.runtime.change_settings_in_run(run, arguments['revision'], arguments['change'], self.token)
-            elif name == 'command':
-                self.runtime.command_in_run(run, arguments['action'], hook_firing=arguments.get('hook_firing'),
-                                            notification_id=arguments.get('notification_id'), operator_token=self.token)
+                return dict(receipt, next='read_run(view=next)')
+            if name == 'control_run':
+                action = arguments['action']
+                sub = {k: v for k, v in arguments.items() if k != 'action'}
+                if action == 'change_settings':
+                    contract(sub, object_schema({'revision': {'type': 'integer'}, 'change': {'type': 'object'}}, ['revision', 'change']), 'arguments')
+                    self.runtime.change_settings_in_run(run, sub['revision'], sub['change'], self.token)
+                else:
+                    sub_schema = (
+                        object_schema({'hook_firing': {'type': 'string', 'minLength': 1}}, ['hook_firing']) if action == 'release_gate'
+                        else object_schema({'notification_id': {'type': 'string', 'minLength': 1}}, ['notification_id']) if action == 'retry_notification'
+                        else object_schema({}, [])
+                    )
+                    contract(sub, sub_schema, 'arguments')
+                    self.runtime.command_in_run(run, action, hook_firing=sub.get('hook_firing'),
+                                                notification_id=sub.get('notification_id'), operator_token=self.token)
             elif name == 'defer_task':
                 tasks = task_list(run, self.runtime, owner)
                 item = next((t for t in tasks['items'] if t['id'] == arguments['task_id']), None)
@@ -615,16 +692,22 @@ class RunTools:
                     if tasks.get('execution_id'):
                         execution(run, tasks['execution_id'])['status'] = 'waiting_user'
                 Store.log(run, 'waiting_user', arguments['reason'], detail={'task': arguments['task_id'], 'task_id': item.get('task_id')})
-            elif name == 'resolve_request':
-                require_scope(run, owner)
-                request = next((r for r in run.get('user_requests', []) if r['id'] == arguments['task_id']), None)
-                if not request:
-                    raise Invalid('Unknown user request')
-                request['status'] = 'completed'
             elif name == 'finish':
+                action = arguments.get('action', 'finish')
+                req_id = arguments.get('resolve_request_id')
+                if action == 'resolve_request' and not req_id:
+                    raise Invalid('resolve_request_id is required for action=resolve_request')
+                if req_id:
+                    require_scope(run, owner)
+                    request = next((r for r in run.get('user_requests', []) if r['id'] == req_id), None)
+                    if not request:
+                        raise Invalid('Unknown user request')
+                    request['status'] = 'completed'
+                if action == 'resolve_request':
+                    return {'updated': True, 'next': 'read_run(view=next)'}
                 if owner.get('resume_session'):
-                    release_in_run(run,self.token)
-                    return {'finished':True,'continuation':True}
+                    release_in_run(run, self.token)
+                    return {'finished': True, 'continuation': True}
                 tasks = task_list(run, self.runtime, owner)
                 primary = run['tasks'].get(owner.get('task_id'), {})
                 attempt = execution(run, primary['execution_id']) if primary.get('execution_id') else {}
@@ -636,45 +719,54 @@ class RunTools:
                     raise Conflict('Run still has actionable tasks: ' + ', '.join(t['id'] for t in unresolved))
                 release_in_run(run, self.token)
                 return {'finished': True}
-            return {'updated': True, 'next': 'next_tasks'}
+            return {'updated': True, 'next': 'read_run(view=next)'}
 
     def _read(self, run, name, arguments, owner):
         from loop_anything.packaging.packages import resolve_skill
         if name == 'read_run':
-            if arguments.get('view') == 'plans':
+            view = arguments.get('view', 'snapshot')
+            if 'refs' in arguments and view != 'refs':
+                raise Invalid('refs is only used with view=refs')
+            if view == 'next':
+                return task_list(run, self.runtime, owner)
+            if view == 'refs':
+                from loop_anything.runtime.task_refs import describe_references
+                return {'references': describe_references([t['spec'] for t in run['tasks'].values()], arguments.get('refs'))}
+            if view == 'plans':
                 return {'plans': run['loop_definition'].get('plans', {})}
-            if arguments.get('view')=='snapshot':return run_snapshot(self.store,run,owner)
+            if view == 'snapshot':
+                return run_snapshot(self.store, run, owner)
             result = copy.deepcopy(run)
             from loop_anything.runtime.timelines import public_status
-            result['status']=public_status(run)
+            result['status'] = public_status(run)
             for item in result.get('agent_sessions', []) + result.get('executions', []) + result.get('notifications', []):
                 item.pop('token', None)
             return {'run': result}
-        if name == 'next_tasks':
-            return task_list(run, self.runtime, owner)
         if name == 'read_timeline':
             from loop_anything.runtime.work_goals import for_timeline, need_summaries
             from loop_anything.runtime.business_state import overview
             with self.store.connection() as db:
                 db.execute('BEGIN')
-                goals=for_timeline(db,run['timeline_id'])
-                dependencies=need_summaries(db,consumer_timeline_id=run['timeline_id'])
-                rows=db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence DESC LIMIT 51',(run['timeline_id'],)).fetchall()
-            entries=[json.loads(row[0]) for row in reversed(rows[:50])]
-            return {'goals':goals,'dependencies':dependencies,'entries':entries,'entries_complete':len(rows)<=50,
-                    'business_state':overview(run['business_state'],run['loop_definition'].get('state') or run.get('timeline',{}).get('state_definition')),
-                    'timeline_id':run['timeline_id'],'timeline':run['timeline'],
-                    'records':[{'id':rid,'type':versions[-1]['type'],'revision':versions[-1]['revision']} for rid,versions in run['records'].items() if versions],
-                    'run_id':run['id'],'read_only':owner is None,'scope_task':owner.get('scope_task') if owner else None}
-        if name == 'resolve_refs':
-            from loop_anything.runtime.task_refs import describe_references
-            return {'references': describe_references([t['spec'] for t in run['tasks'].values()], arguments.get('refs'))}
-        if name == 'read_record':
-            from loop_anything.runtime.timeline_runtime import record_version
-            record = record_version(run, arguments['id'], arguments.get('revision'))
-            if record is None:
-                raise Invalid('Record not found')
-            return {'record': record}
+                goals = for_timeline(db, run['timeline_id'])
+                dependencies = need_summaries(db, consumer_timeline_id=run['timeline_id'])
+                rows = db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence DESC LIMIT 51', (run['timeline_id'],)).fetchall()
+            entries = [json.loads(row[0]) for row in reversed(rows[:50])]
+            return {'goals': goals, 'dependencies': dependencies, 'entries': entries, 'entries_complete': len(rows) <= 50,
+                    'business_state': overview(run['business_state'], run['loop_definition'].get('state') or run.get('timeline', {}).get('state_definition')),
+                    'timeline_id': run['timeline_id'], 'timeline': run['timeline'],
+                    'records': [{'id': rid, 'type': versions[-1]['type'], 'revision': versions[-1]['revision']} for rid, versions in run['records'].items() if versions],
+                    'run_id': run['id'], 'read_only': owner is None, 'scope_task': owner.get('scope_task') if owner else None}
+        if name == 'read_timeline_data':
+            coll = arguments.get('collection', 'results')
+            if coll == 'results' and 'id' in arguments and not any(k in arguments for k in ('type', 'offset', 'limit')):
+                from loop_anything.runtime.timeline_runtime import record_version
+                record = record_version(run, arguments['id'], arguments.get('revision'))
+                if record is None:
+                    raise Invalid('Record not found')
+                return {'timeline_id': run['timeline_id'], 'record': record}
+            from loop_anything.runtime.business_state import read
+            return read(self.store, timeline_id=run['timeline_id'], collection=coll,
+                        **{k: arguments[k] for k in ('type', 'id', 'revision', 'offset', 'limit') if k in arguments})
         if name == 'read_task':
             from loop_anything.runtime.flow_agent import decisions, route_receipts
             tasks = run['tasks'].get(arguments['task_id'])
@@ -683,13 +775,14 @@ class RunTools:
             node = node_for(run, tasks['spec']['node'])
             from loop_anything.runtime.timelines import task_resources
             from loop_anything.runtime.shared_resources import resolve as resolve_resources
-            resource_key,_=task_resources(run,tasks['spec']['node'])
+            resource_key, _ = task_resources(run, tasks['spec']['node'])
             values, sources, missing = self.runtime.resolve_inputs(run, tasks)
             from loop_anything.runtime.lifecycle import definition
             config = selected(run, tasks)[1]
             lifecycle = definition(config) if config else None
             attempt = execution(run, tasks['execution_id']) if tasks.get('execution_id') else {}
-            if attempt:values,sources,missing=copy.deepcopy(attempt['inputs']),copy.deepcopy(attempt['sources']),[]
+            if attempt:
+                values, sources, missing = copy.deepcopy(attempt['inputs']), copy.deepcopy(attempt['sources']), []
             execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active', 'communication_id', 'communication_state') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
@@ -698,7 +791,7 @@ class RunTools:
                     'parameter_schema': node.get('parameter_schema'),
                     'implementation_id': selected(run, tasks)[0], 'implementation': selected(run, tasks)[1],
                     'implementation_options': options(run['implementations'].get(tasks['spec']['node'])),
-                    'node_id':run['retained_nodes'][tasks['spec']['node']]['node_id'] if tasks['spec']['node'] in run.get('retained_nodes',{}) else tasks['spec']['node'],
+                    'node_id': run['retained_nodes'][tasks['spec']['node']]['node_id'] if tasks['spec']['node'] in run.get('retained_nodes', {}) else tasks['spec']['node'],
                     'instructions': node.get('instructions', ''), 'routes': node.get('routes', []),
                     'skills': [resolve_skill(self.store.filename, resource_key, skill) for skill in node.get('skills', [])],
                     'resources': resolve_resources(self.store, node),
@@ -714,7 +807,7 @@ def main():
     parser.add_argument('run_id')
     parser.add_argument('--token')
     parser.add_argument('--release-stopped', action='store_true', help='Recovery only: confirm the previous Agent process has stopped')
-    parser.add_argument('--tool', default='next_tasks')
+    parser.add_argument('--tool', default='read_run')
     parser.add_argument('--arguments', default='{}')
     args = parser.parse_args()
     store = Store(args.db)

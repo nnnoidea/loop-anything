@@ -36,7 +36,7 @@ def validate_implementation(implementation):
         if implementation['kind'] not in ('agent','command','external') or 'dispatch' in implementation:
             raise Invalid('executor belongs to a command/Agent/external implementation without group dispatch')
         if not isinstance(implementation['executor'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',implementation['executor']):
-            raise Invalid('executor must be an ID returned by list_executors')
+            raise Invalid('executor must be an ID returned by executors(action=list)')
     if 'dispatch' in implementation:
         value = implementation['dispatch']
         if implementation['kind'] != 'agent' or not isinstance(value, dict) or set(value) - {'location','agent_id','instance_id','capability'} or value.get('location') != 'group' or not (value.get('agent_id') or value.get('capability')):

@@ -1,6 +1,13 @@
 'use strict';
 let runOffset=0,runNext=null,runTotal=0,runQuerySerial=0;
-const knownPeople=new Set(), knownRunLoops=new Map();
+const knownPeople=new Set(), knownRunLoops=new Map(), selectedCompareRuns=new Map();
+function syncRunCompareBar(){
+  const bar=typeof $==='function'?$('run-compare-bar'):null;
+  if(!bar)return;
+  const timelines=[...new Set(selectedCompareRuns.values())];
+  bar.hidden=!timelines.length;
+  bar.innerHTML=timelines.length?`<span>已选 <strong>${timelines.length}</strong> 条任务</span><div><button type="button" class="primary" id="run-compare-go">横向对比 →</button><button type="button" id="run-compare-clear">清空</button></div>`:'';
+}
 const runDate=value=>value?new Date(value*1000).toLocaleString('zh-CN',{hour12:false}):'—';
 function dateBound(value,end=false){
   if(!value)return null;
@@ -25,7 +32,8 @@ function timelineRunLabel(status,isCurrent=true){
 function runSummaryHTML(row){
   const counts=row.task_counts || {};
   const countText=Object.entries(counts).map(([status,n])=>n+' '+(labels[status]||status)).join(' · ');
-  return `<button class="run-item" data-run="${esc(row.id)}"><span class="run-row-main"><strong>${esc(row.title)}</strong><small>${esc(row.loop_name||'Loop')}${row.timeline_id?' · 所属 Timeline：'+esc(row.timeline_title||row.objective||row.timeline_id):''}${row.parent_run_id?' · 子 Run':''}${row.archived_at?' · 已归档':''}</small>${row.user_action?`<span class="work-action-note">等待你处理 · ${esc(row.user_action.label)}</span>`:''}${countText?`<span class="run-count-summary">${esc(countText)}</span>`:''}</span><span class="run-row-status">${row.timeline_id?esc(timelineRunLabel(row.status,row.active_run_id===row.id)):''} ${badge(row.status)}</span><span class="run-row-time"><small>最近活跃</small>${esc(runDate(row.last_activity_at))}</span><span class="row-arrow" aria-hidden="true">›</span></button>${row.child_count?`<details class="run-children" data-run-children="${esc(row.id)}"><summary>子 Run · ${row.child_count}</summary><div class="run-child-list"></div></details>`:''}`;
+  const check=row.timeline_id?`<input type="checkbox" class="compare-check" data-select-run="${esc(row.id)}" data-select-run-timeline="${esc(row.timeline_id)}" aria-label="选择对比 ${esc(row.title)}" ${selectedCompareRuns.has(row.id)?'checked':''}>`:'';
+  return `<div class="run-item-wrap">${check}<button class="run-item" data-run="${esc(row.id)}"><span class="run-row-main"><strong>${esc(row.title)}</strong><small>${esc(row.loop_name||'Loop')}${row.timeline_id?' · 所属 Timeline：'+esc(row.timeline_title||row.objective||row.timeline_id):''}${row.parent_run_id?' · 子 Run':''}${row.archived_at?' · 已归档':''}</small>${row.user_action?`<span class="work-action-note">等待你处理 · ${esc(row.user_action.label)}</span>`:''}${countText?`<span class="run-count-summary">${esc(countText)}</span>`:''}</span><span class="run-row-status">${row.timeline_id?esc(timelineRunLabel(row.status,row.active_run_id===row.id)):''} ${badge(row.status)}</span><span class="run-row-time"><small>最近活跃</small>${esc(runDate(row.last_activity_at))}</span><span class="row-arrow" aria-hidden="true">›</span></button></div>${row.child_count?`<details class="run-children" data-run-children="${esc(row.id)}"><summary>子 Run · ${row.child_count}</summary><div class="run-child-list"></div></details>`:''}`;
 }
 function runHistoryCards(items,fold){
   if(!fold)return items.map(runSummaryHTML).join('');
@@ -43,7 +51,7 @@ function runHistoryCards(items,fold){
 }
 function groupedRunsHTML(rows,groups=[],fold=true){
   const people=new Map();for(const row of rows){const name=row.created_by||'';if(!people.has(name))people.set(name,[]);people.get(name).push(row);}
-  return [...people].map(([name,items])=>`<details class="run-person" data-run-person="${esc(name)}" open><summary>${esc(name||'未署名')} <span>本页 ${items.length} / 共 ${groups.find(g=>g.created_by===name)?.count??items.length}</span></summary>${runHistoryCards(items,fold)}</details>`).join('')||'<p class="small muted">没有匹配的运行。</p>';
+  return [...people].map(([name,items])=>`<details class="run-person" data-run-person="${esc(name)}" open><summary>${esc(name||'未署名')} <span>本页 ${items.length} / 共 ${groups.find(g=>g.created_by===name)?.count??items.length}</span></summary>${runHistoryCards(items,fold)}</details>`).join('')||'<p class="small muted">没有符合条件的 Run。</p>';
 }
 async function refreshRunLibrary(){
   const serial=++runQuerySerial,args=runFilters(),key=JSON.stringify(args);
@@ -102,15 +110,31 @@ document.addEventListener('input',event=>{
 document.addEventListener('toggle',event=>{
   if(event.target.matches?.('[data-run-children]')&&event.target.open)safely(()=>showRunChildren(event.target));
 },true);
-document.addEventListener('change',event=>{if(event.target.id==='show-archived-loops')safely(loadCatalog);});
+document.addEventListener('change',event=>{
+  if(event.target.id==='show-archived-loops')safely(loadCatalog);
+  if(event.target.dataset?.selectRun){
+    const id=event.target.dataset.selectRun,tid=event.target.dataset.selectRunTimeline;
+    if(event.target.checked&&tid)selectedCompareRuns.set(id,tid);else selectedCompareRuns.delete(id);
+    syncRunCompareBar();
+  }
+});
 document.addEventListener('click',event=>safely(async()=>{
   const target=event.target.closest('button');if(!target)return;
+  if(target.id==='run-compare-go'&&selectedCompareRuns.size){
+    const ids=[...new Set(selectedCompareRuns.values())].slice(0,12);
+    await navigateTo({type:'compare',timelines:ids});return;
+  }
+  if(target.id==='run-compare-clear'){
+    selectedCompareRuns.clear();
+    document.querySelectorAll('[data-select-run]').forEach(el=>el.checked=false);
+    syncRunCompareBar();return;
+  }
   if(target.id==='runs-prev'||target.id==='runs-next'){runOffset=target.id==='runs-prev'?Math.max(0,runOffset-30):runNext??runOffset;await refreshRunLibrary();}
   if(target.dataset.childPage!==undefined)await showRunChildren(target.closest('[data-run-children]'),Number(target.dataset.childPage));
-  if(target.id==='archive-run'&&run){await platformCall('submit_run_request',{request_id:randomKey(),run_id:run.id,operation:'update_run',arguments:{metadata_revision:run.metadata_revision||0,archived:!run.archived_at}});runOffset=0;await refresh();}
-  if(target.id==='delete-run'&&run&&confirm('删除这次 Run 的执行详情？Timeline 的目标、进度和正式结果会保留。外部任务和原生 Agent 会话可继续运行。')){
-    await platformCall('submit_run_request',{request_id:randomKey(),run_id:run.id,operation:'delete_run',arguments:{metadata_revision:run.metadata_revision||0}});run=null;selected=null;runOffset=0;await navigateTo({type:'run-list'});await refresh();
+  if(target.id==='archive-run'&&run){await platformCall('control_run',{action:'submit_request',request_id:randomKey(),run_id:run.id,operation:'update_run',arguments:{metadata_revision:run.metadata_revision||0,archived:!run.archived_at}});runOffset=0;await refresh();}
+  if(target.id==='delete-run'&&run&&confirm('确定删除这次 Run 的执行记录吗？所属 Timeline 的目标、进展和正式结果都会保留，正在跑的外部任务不受影响。')){
+    await platformCall('control_run',{action:'submit_request',request_id:randomKey(),run_id:run.id,operation:'delete_run',arguments:{metadata_revision:run.metadata_revision||0}});run=null;selected=null;runOffset=0;await navigateTo({type:'run-list'});await refresh();
   }
-  if(target.dataset.loopArchive){await platformCall('archive_loop',{key:target.dataset.loopArchive,archived:target.dataset.archived!=='true'});await loadCatalog();}
-  if(target.dataset.loopDelete&&confirm('删除这个 Loop 版本？已有运行仍依赖它时，请使用归档。')){await platformCall('delete_loop',{key:target.dataset.loopDelete});await loadCatalog();}
+  if(target.dataset.loopArchive){await platformCall('manage_loop',{action:'archive',key:target.dataset.loopArchive,archived:target.dataset.archived!=='true'});await loadCatalog();}
+  if(target.dataset.loopDelete&&confirm('确定删除这个 Loop 版本吗？如果还有历史 Run 依赖它，建议先“归档”。')){await platformCall('manage_loop',{action:'delete',key:target.dataset.loopDelete});await loadCatalog();}
 }));

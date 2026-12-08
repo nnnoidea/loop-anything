@@ -11,13 +11,15 @@ vm.runInContext(fs.readFileSync('loop_anything/web/loop_graph.js','utf8'),contex
 vm.runInContext(fs.readFileSync('loop_anything/web/navigation.js','utf8'),context);
 function run(code){return vm.runInContext(code,context);}
 test('routes round-trip versions, tabs, draft and Run identities with escaped keys',()=>{
-  for(const route of [{type:'needs'},{type:'needs',id:'项目/一'},{type:'goals',id:'项目/一',need:'need-A'},{type:'timelines'},{type:'timeline',id:'工作/一'},{type:'run-list'},{type:'monitors'},{type:'schedules'},{type:'communication',tab:'requests'},{type:'catalog'},{type:'loop',key:'版本@1/a <b>',tab:'prepare'},{type:'editor',id:'draft-1'},{type:'editor',id:'draft-1',node:'训练/一'},{type:'editor',id:'draft-1',node:'训练/一',implementation:'远端/a'},{type:'run',id:'run-1'}]){
+  for(const route of [{type:'needs'},{type:'needs',id:'项目/一'},{type:'goals',id:'项目/一',need:'need-A'},{type:'timelines'},{type:'timelines',tag:'基线对比'},{type:'timeline',id:'工作/一'},{type:'compare'},{type:'compare',tag:'基线对比'},{type:'compare',loopId:'iter-opt'},{type:'compare',timelines:['t1','t2']},{type:'run-list'},{type:'monitors'},{type:'schedules'},{type:'communication',tab:'requests'},{type:'catalog'},{type:'loop',key:'版本@1/a <b>',tab:'prepare'},{type:'editor',id:'draft-1'},{type:'editor',id:'draft-1',tab:'review'},{type:'editor',id:'draft-1',tab:'review',tag:'核心决策'},{type:'editor',id:'draft-1',node:'训练/一'},{type:'editor',id:'draft-1',node:'训练/一',implementation:'远端/a'},{type:'run',id:'run-1'}]){
     assert.deepEqual(JSON.parse(run(`JSON.stringify(parseRoute(routeHash(${JSON.stringify(route)})))`)),route);
   }
   assert.equal(run("parseRoute('#run-legacy').type"),'home');
+  assert.equal(run("parseRoute('#settings/schedules').type"),'schedules');
   assert.equal(run("parseRoute('#loop/a').tab"),'overview');
 });
 test('implementations and local readiness are separate; prose is never inferred',()=>{
+  assert.match(run("libraryCard({key:'x',loop_definition:{id:'x',version:'1',nodes:{a:{},b:{}}},implementations:{a:{options:{default:{kind:'agent'}},default:'default'}}},{caseCount:2,lastRun:{summary:{passed:2,total:2}}})"),/2 条回归用例 · 最近评测 2\/2 通过/);
   assert.match(run("libraryCard({key:'x',loop_definition:{id:'x',version:'1',nodes:{a:{},b:{}}},implementations:{a:{options:{default:{kind:'agent'}},default:'default'}}})"),/部分实现/);
   assert.match(run("checkHTML({checks:[{kind:'runtime',status:'unknown'}]})"),/未验证/);
   assert.doesNotMatch(run("checkHTML({checks:[{kind:'runtime',status:'unknown'}]})"),/保证运行成功。<\/strong>/);

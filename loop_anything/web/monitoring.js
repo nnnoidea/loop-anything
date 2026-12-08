@@ -3,7 +3,7 @@ let monitoringData=null,monitoringBusy=false,monitoringLast=0,monitoringOffset=0
 let metricGroup='active',metricOffset=0,metricRequest=null,metricLast=0;
 const metricPages=new Map();
 const metricPageSize=12;
-const monitorNames={running:'采集中',stopped:'已停止采集',completed:'采集结束',unknown:'执行待核实'};
+const monitorNames={running:'采集中',stopped:'已停止采集',completed:'采集结束',unknown:'状态待确认'};
 const collectionNames={fresh:'有效',error:'采集失败',empty:'尚无数据',stale:'数据过期',unknown:'状态未知',stopped:'已停止'};
 function monitorAge(at){if(!at)return '尚未采集';const n=Math.max(0,Math.floor(Date.now()/1000-at));return n<60?n+' 秒前':n<3600?Math.floor(n/60)+' 分钟前':new Date(at*1000).toLocaleString('zh-CN');}
 function monitorValue(data,key){return key.split('.').reduce((v,k)=>v!=null&&Object.hasOwn(v,k)?v[k]:undefined,data);}
@@ -269,7 +269,7 @@ async function refreshMetricPage(force){
   const controller=new AbortController();
   metricRequest=controller;metricLast=Date.now();
   try{
-    const data=await platformCall('read_monitor_dashboard',
+    const data=await api('monitoring/dashboard',
       {offset,limit:metricPageSize,run_group:group,charts_only:true,dashboard_only:true},{signal:controller.signal,timeout:runViewTimeout});
     if(page!=='monitors'||controller.signal.aborted)return;
     metricPages.set(group,data);
@@ -303,11 +303,11 @@ function renderMonitoring(){
   $('monitoring-page-number').textContent=d.total_runs?`${d.offset+1}–${d.offset+d.runs.length} / ${d.total_runs}`:'0 条';
   $('monitoring-prev').disabled=d.offset===0;$('monitoring-next').disabled=d.offset+d.runs.length>=d.total_runs;
   $('monitoring-pagination').hidden=d.total_runs<=d.limit;
-  $('monitoring-standing').innerHTML=d.monitors.filter(m=>!m.run_id).map(monitorCard).join('')||'<p class="monitor-empty">暂无展示中的常态监控。</p>';
+  $('monitoring-standing').innerHTML=d.monitors.filter(m=>!m.run_id).map(monitorCard).join('')||'<p class="monitor-empty">暂无运行中的常态监控。</p>';
   const runMonitors=d.monitors.filter(m=>m.run_id);
   $('monitoring-run-monitors').innerHTML=runMonitors.map(monitorCard).join('');
   $('monitoring-run-monitor-section').hidden=!runMonitors.length;
-  $('monitoring-script-list').innerHTML=d.scripts.length?`<div class="monitor-table-wrap"><table class="monitor-table"><thead><tr><th>脚本定义</th><th>版本</th><th>展示实例</th></tr></thead><tbody>${d.scripts.map(s=>`<tr><td>${esc(s.description||s.id)}<small>${esc(s.id)}</small></td><td>${s.revision}</td><td>${s.instances}</td></tr>`).join('')}</tbody></table></div>`:'<p class="monitor-empty">暂无用于面板展示的已注册脚本。</p>';
+  $('monitoring-script-list').innerHTML=d.scripts.length?`<div class="monitor-table-wrap"><table class="monitor-table"><thead><tr><th>脚本定义</th><th>版本</th><th>展示实例</th></tr></thead><tbody>${d.scripts.map(s=>`<tr><td>${esc(s.description||s.id)}<small>${esc(s.id)}</small></td><td>${s.revision}</td><td>${s.instances}</td></tr>`).join('')}</tbody></table></div>`:'<p class="monitor-empty">还没有已注册的监控脚本。</p>';
   refreshMonitorTrends();
 }
 async function refreshMonitoring(force=false){
@@ -317,7 +317,7 @@ async function refreshMonitoring(force=false){
   monitoringBusy=true;monitoringLast=Date.now();
   const requestedOffset=monitoringOffset;
   try{
-    const data=await platformCall('read_monitor_dashboard',
+    const data=await api('monitoring/dashboard',
       {offset:requestedOffset,limit:20,include_charts:false,dashboard_only:true},{signal:AbortSignal.timeout(runViewTimeout)});
     if(page!=='monitors'||requestedOffset!==monitoringOffset)return;
     monitoringOffset=data.offset;monitoringData=data;$('monitoring-error').hidden=true;renderMonitoring();
@@ -348,10 +348,10 @@ async function openMonitorDetail(id){
   const m=value.monitor,script=m.script.script,metrics=monitorMetrics({metrics:script.metrics||[],sample:m.sample})
     .map(metric=>metric.group?{...metric,label:metric.group+' · '+metric.label}:metric);
   $('detail-title').textContent=script.description||m.script.id||'监控详情';
-  $('detail-content').innerHTML=`<p>${m.run_id?'关联 '+monitoringRunLink(m.run_id):'常态监控'} · ${esc(monitorNames[m.status]||m.status)}</p><p class="small muted">来源：${esc(m.script.id?'平台注册 · '+m.script.id+' v'+m.script.revision:'自带脚本')} · 最近成功采集：${esc(monitorAge(m.sample?.at))}</p>${m.error?`<p class="monitor-warning">采集错误：${esc(m.error)}。这不代表实验失败。</p>`:''}${history.samples.length?metrics.map(metric=>monitorTrend(history.samples,metric)).join(''):'<p class="monitor-empty">尚无采样历史，接入脚本后开始记录。</p>'}<p class="small muted">最多保留最近 ${history.retention} 次采集；缺失与失败不会补成零。</p>${readerJSON('最近有效结果',m.sample)}${readerJSON('实例参数',m.parameters)}<button id="monitor-detail-stop" class="danger-quiet" ${m.status==='stopped'?'disabled':''}>停止后续采集</button><p class="small muted">只停止此监控实例，不终止实验，也不停止其他实例。</p>`;
-  $('monitor-detail-stop').onclick=()=>safely(async()=>{await platformCall('stop_monitor',{monitor_id:id});await openMonitorDetail(id);await refreshMonitoring(true);});
+  $('detail-content').innerHTML=`<p>${m.run_id?'关联 '+monitoringRunLink(m.run_id):'常态监控'} · ${esc(monitorNames[m.status]||m.status)}</p><p class="small muted">来源：${esc(m.script.id?'平台注册 · '+m.script.id+' v'+m.script.revision:'自带脚本')} · 最近成功采集：${esc(monitorAge(m.sample?.at))}</p>${m.error?`<p class="monitor-warning">采集出错：${esc(m.error)}（不影响任务本身运行）。</p>`:''}${history.samples.length?metrics.map(metric=>monitorTrend(history.samples,metric)).join(''):'<p class="monitor-empty">还没有采样历史，接入脚本后会自动记录。</p>'}<p class="small muted">最多保留最近 ${history.retention} 次采样，缺失或失败的点会留空而不补零。</p>${readerJSON('最近有效结果',m.sample)}${readerJSON('实例参数',m.parameters)}<button id="monitor-detail-stop" class="danger-quiet" ${m.status==='stopped'?'disabled':''}>停止采集</button><p class="small muted">只会停止当前监控采集，不会影响正在运行的任务。</p>`;
+  $('monitor-detail-stop').onclick=()=>safely(async()=>{await platformCall('manage_monitor',{action:'stop',monitor_id:id});await openMonitorDetail(id);await refreshMonitoring(true);});
   $('detail-content').querySelectorAll('[data-route-link]').forEach(link=>link.addEventListener('click',event=>{if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&event.button===0)$('detail-dialog').close();}));
-  $('detail-dialog').showModal();
+  if(!$('detail-dialog').open)$('detail-dialog').showModal();
 }
 document.addEventListener('click',event=>safely(async()=>{
   const b=event.target.closest('button');if(!b)return;

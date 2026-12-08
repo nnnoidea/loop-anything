@@ -130,6 +130,8 @@ def start_run(store, a):
             value=timelines.get(db,run['timeline_id'])
             timelines.update(db,value['id'],value['revision'],{'objective':a['objective']})
             timelines.project(run,timelines.get(db,value['id']))
+        if not timeline_id and a.get('tags'):
+            timelines.set_tags(db,run['timeline_id'],a['tags'])
         current_timeline=timelines.get(db,run['timeline_id'])
         current_timeline['active_run_id']=run['id'];timelines.save(db,current_timeline)
         timelines.project(run,current_timeline)
@@ -149,6 +151,99 @@ def start_run(store, a):
         store._save(db,run)
         db.execute('INSERT INTO run_requests VALUES (?,?,?,?)',(a['request_id'],run['id'],fingerprint,json.dumps(result)))
         return result
+
+
+def format_http_host(host, port):
+    rendered = '127.0.0.1' if host in ('0.0.0.0', 'localhost', '::') else host
+    if ':' in rendered and not rendered.startswith('['):
+        rendered = f'[{rendered}]'
+    return f'http://{rendered}:{port}'
+
+
+def is_local_host(hostname):
+    if not hostname:
+        return True
+    h = hostname.strip().lower().rstrip('.')
+    if h == 'localhost':
+        return True
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        return False
+
+
+def normalize_http_base(url):
+    if not isinstance(url, str):
+        return ''
+    raw = url.strip().rstrip('/')
+    if not raw or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
+        return ''
+    from urllib.parse import urlsplit
+    try:
+        p = urlsplit(raw)
+        _ = p.port
+    except ValueError:
+        return ''
+    if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or p.query or p.fragment:
+        return ''
+    return raw
+
+
+def preferred_http_base(*candidates, shareable_only=False):
+    from urllib.parse import urlsplit
+    fallback = ''
+    for cand in candidates:
+        base = normalize_http_base(cand)
+        if not base:
+            continue
+        if not is_local_host(urlsplit(base).hostname):
+            return base
+        if not fallback:
+            fallback = base
+    return '' if shareable_only else fallback
+
+
+def validate_host_header(raw, scheme='http'):
+    if not isinstance(raw, str):
+        return ''
+    host = raw.strip()
+    if not host or any(ord(c) <= 32 or ord(c) == 127 for c in host) or '/' in host or '@' in host:
+        return ''
+    proto = 'https' if scheme == 'https' else 'http'
+    candidate = f'{proto}://{host}'
+    from urllib.parse import urlsplit
+    try:
+        p = urlsplit(candidate)
+        _ = p.port
+    except ValueError:
+        return ''
+    if not p.hostname or p.path or p.query or p.fragment or p.username is not None or p.password is not None:
+        return ''
+    return candidate
+
+
+def attach_run_urls(store, result, base_url):
+    base = normalize_http_base(base_url)
+    tid = result.get('timeline_id') if isinstance(result, dict) else None
+    if not result.get('ok') or not isinstance(tid, str) or not tid or not base:
+        return result
+    from urllib.parse import quote
+    result['web_url'] = f"{base}/#work/timelines/{quote(tid, safe='')}"
+    if isinstance(result.get('run_id'), str) and result['run_id']:
+        result['run_url'] = f"{base}/#run/{quote(result['run_id'], safe='')}"
+    tags = []
+    try:
+        with store.connection() as db:
+            tags = timelines.get(db, tid).get('tags') or []
+    except Invalid:
+        tags = []
+    if isinstance(tags, list) and tags and isinstance(tags[0], str) and tags[0].strip():
+        result['compare_url'] = f"{base}/#work/compare?tag={quote(tags[0].strip(), safe='')}"
+    return result
 
 
 def validate_script(script):
@@ -307,7 +402,7 @@ def observe_in_db(store,db,source,retained=None,registry=None):
         if task is None:raise Invalid('Unknown observed Task')
         return dict(status=task['status'],revision=task['revision'],
                     outputs={port:record['value'] for port,record in timelines.output_records(run,task).items()})
-    raise Invalid('Wait source must be run, task, monitor, schedule or need')
+    raise Invalid('Wait source must be run, task, monitor or schedule')
 
 
 def register_wait(store,a):
@@ -518,7 +613,7 @@ class WorkRuntime:
                 config['cwd']=str(directory)
             else:
                 prompt = ('等待条件已满足。根据 waits 中的条件和证据继续原会话，先核对关联 Timeline 的目标、限制与已有工作。'
-                          '目标或限制有变化时向用户汇报，再按其决定调整。处理后用 acknowledge_wait 确认。\n'
+                          '目标或限制有变化时向用户汇报，再按其决定调整。处理后用 manage_wait(action=acknowledge) 确认。\n'
                           + json.dumps(context, ensure_ascii=False))
                 config=resume_config(session['implementation'],session['native_session'])
                 config['native_session']=session['native_session']

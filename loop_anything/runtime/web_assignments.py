@@ -316,16 +316,16 @@ def launch(store,session,context):
         detailed = set(CAPABILITIES['run_facts'][1]) | {'read_timeline'}
         instructions = (directory / 'references/loop-review.md').read_text(encoding='utf-8')
     elif native or session.get('reply') or context.get('waits'):
-        instructions = ('Use saved_steps and read_work_timeline(newest_first=true) to continue existing work. '
+        instructions = ('Use saved_steps and read_timeline(timeline_id=..., newest_first=true) to continue existing work. '
                         'Check ready evidence before starting more work. ' + PLAN_REPORT)
         if session.get('reply'):
-            instructions += (' Keep applicable waits, cancel obsolete ones with cancel_wait and use a new key for replacements. '
+            instructions += (' Keep applicable waits, cancel obsolete ones with manage_wait(action=cancel) and use a new key for replacements. '
                              'After a stop restart a stopped step only when requested. Record how you handled this reply.')
     else:
         instructions = 'Read the Timeline objective and constraints. Record the initial steps and start the work. ' + PLAN_REPORT
 
     if a['kind'] == 'plan':
-        detailed = set(CAPABILITIES['work_waits'][1]) | {'read_work_timeline', 'append_timeline', 'start_run'}
+        detailed = set(CAPABILITIES['work_waits'][1]) | {'read_timeline', 'append_timeline', 'start_run'}
         context['reference'] = str(directory / 'references/work.md')
         instructions += ' Use the current session credentials for waits and acknowledge handled ready waits before exit.'
     context.update(tool_context(PlatformTools(store).definitions(), {}, detailed))

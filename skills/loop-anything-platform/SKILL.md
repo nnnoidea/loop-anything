@@ -1,6 +1,6 @@
 ---
 name: loop-anything-platform
-description: Skip this Skill when executing an assigned Run task or routing decision—work directly from your dispatch. Use in user conversations to build, edit, or validate a Loop on Loop Anything, export thin Loop launcher Skills, start or continue Runs and Timelines, manage collaborative goals and needs, dispatch requests to named Agents, or configure local scheduled and conditional tasks.
+description: Skip this Skill when executing an assigned Run task or routing decision—work directly from your dispatch. Use in user conversations to build, edit, or validate a Loop on Loop Anything, export thin Loop launcher Skills, start or continue Runs and Timelines, dispatch requests to named Agents, or configure local scheduled and conditional tasks.
 metadata:
   provider: loop-anything-platform
 ---
@@ -13,8 +13,8 @@ Call platform tools from this Skill directory (or via absolute path) with `pytho
 
 ## Operate Runs, Timelines, Collaboration, and Schedules
 
-- **Start, continue, or inspect Runs and Timelines:** Discover installed Loops (`list_loops`), inspect existing progress (`list_timelines`, `list_runs`), start or resume work (`start_run`), manage one-off conditional plans (`wait_for`), or track shared team goals and needs (`create_goal`, `open_goal_need`). Read [Timeline, startup, goals, and waits](references/work.md) and [Run operations](references/run.md).
-- **Observations and Loop reviews:** Attach live metric/summary observers or hot-update a running method with [observations](references/observations.md); review execution trajectories across Runs with [Loop review](references/loop-review.md).
+- **Start, continue, search, or compare Runs and Timelines:** Discover installed Loops (`list_loops`), search prior related explorations and compare metrics/decisions across Timelines (`list_timelines` with `view="search"`, `compare_timelines`, `manage_timeline` with `action="set_tags"`), inspect existing progress (`list_timelines`, `list_runs`), start or resume work (`start_run`), or manage one-off conditional plans and monitors (`wait_for`, `manage_monitor`, `read_monitor`). Read [Timeline, startup, monitors, and waits](references/work.md) and [Run operations](references/run.md).
+- **Observations, Loop reviews, and offline regression evals:** Attach live metric/summary observers or hot-update a running method with [observations](references/observations.md); review execution trajectories across Runs with [Loop review](references/loop-review.md); capture historical Agent decision points into reusable regression eval suites and replay Loop drafts offline with `check_loop(mode="eval_cases"|"replay")` ([testing](references/testing.md#offline-decision-replay-and-regression-eval-suites)).
 - **Named-agent dispatch and local timers:** Send requests or follow-ups to local/remote named Agents via [dispatch](references/dispatch.md) and [named-agent setup](references/communication.md); manage personal timers, conditional polls, and lightweight receivers via [local scheduling](references/local-scheduling.md).
 
 ## Build, Verify, and Expose a Loop

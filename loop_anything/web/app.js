@@ -20,7 +20,7 @@ function nodePurposeHTML(node){
 }
 // getRandomValues also works on ordinary HTTP inside the team network.
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-const labels = {planned:'已安排',waiting_user:'等待用户',stale:'待核实',continued:'已接续',waiting_configuration:'等待配置',skipped:'已跳过',running:'运行中',ready:'待执行',executing:'执行中',waiting:'等待中',completed:'已完成',paused:'已暂停',terminated:'已终止',cancelled:'已取消',fault:'执行失败',retrying:'等待重试',blocked:'输入未就绪',decision:'等待 Agent',approval:'等待确认',unresolved:'转移待决策'};
+const labels = {planned:'已安排',waiting_user:'等你处理',stale:'状态待确认',continued:'已接续',waiting_configuration:'待配置',skipped:'已跳过',running:'运行中',ready:'待执行',executing:'执行中',waiting:'等待中',completed:'已完成',paused:'已暂停',terminated:'已终止',cancelled:'已取消',fault:'执行失败',retrying:'等待重试',blocked:'等待前置',decision:'等待 Agent',approval:'等你确认',unresolved:'路由待决策'};
 const badge = status => `<span class="badge ${esc(status)}">${esc(labels[status] || status)}</span>`;
 let catalog = [], runs = [], run = null, selected = null, filterNode = null, activeTab = 'task-history', page = 'runs', loading = false;
 let powerPending=false,lastPower=null;
@@ -109,7 +109,14 @@ function refreshRunWorkspace(){
 function showPage() {
   if(page!=='runs')runMetricsRequest?.abort();
   if(page!=='monitors')metricRequest?.abort();
-  $('settings-page').hidden=page!=='settings';
+  $('settings-page').hidden=!['settings','schedules'].includes(page);
+  if($('settings-body'))$('settings-body').hidden=page!=='settings';
+  const settingsTab=page==='schedules'?'schedules':activeRoute.tab||'general';
+  document.querySelectorAll('[data-settings-tab]').forEach(el=>{
+    const active=['settings','schedules'].includes(page)&&el.dataset.settingsTab===settingsTab;
+    el.classList.toggle('active',active);
+    if(active)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
+  });
   $('monitoring-page').hidden=page!=='monitors';
   $('schedules-page').hidden=page!=='schedules';
   $('resources-page').hidden=page!=='resources';
@@ -117,32 +124,39 @@ function showPage() {
   $('workspace').hidden = page !== 'runs' || !run;
   $('runs-page').hidden=page!=='run-list';
   $('work-overview-page').hidden=page!=='overview';
-  $('goals-section').hidden=page!=='goals'&&page!=='needs';
-  $('goals-page').hidden=page!=='goals';
-  $('needs-page').hidden=page!=='needs';
+  if($('goals-section'))$('goals-section').hidden=page!=='goals'&&page!=='needs';
+  if($('goals-page'))$('goals-page').hidden=page!=='goals';
+  if($('needs-page'))$('needs-page').hidden=page!=='needs';
   $('timelines-page').hidden=page!=='timelines';
   $('timeline-page').hidden=page!=='timeline';
-  const inWork=['overview','timelines','timeline','run-list','runs','monitors','schedules'].includes(page);
+  if($('compare-page'))$('compare-page').hidden=page!=='compare';
+  const inWork=['overview','timelines','timeline','compare','run-list','runs','monitors'].includes(page);
   $('workbench-header').hidden=!inWork;
   $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='runs');
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=page==='timeline'?'timelines':['runs','run-list'].includes(page)?'runs':page;
+  const tab=['timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
   document.querySelectorAll('[data-work-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.workTab===tab);if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
-  $('plans-page').hidden=page!=='plans';$('plans-nav').classList.toggle('active',page==='plans');
-  $('rsi-page').hidden=page!=='rsi';$('loop-parent').hidden=!['catalog','rsi'].includes(page);
-  document.querySelectorAll('[data-loop-tab]').forEach(el=>el.classList.toggle('active',el.dataset.loopTab===page));
+  $('plans-page').hidden=page!=='plans';$('plans-nav')?.classList.toggle('active',page==='plans');
+  $('rsi-page').hidden=page!=='rsi';
+  if($('evals-page'))$('evals-page').hidden=page!=='evals';
+  $('loop-parent').hidden=!['catalog','resources'].includes(page);
+  document.querySelectorAll('[data-loop-tab]').forEach(el=>{
+    const active=el.dataset.loopTab===page;
+    el.classList.toggle('active',active);
+    if(active)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
+  });
   $('catalog-page').hidden = page !== 'catalog';
   if($('loop_definition-editor'))$('loop_definition-editor').hidden=page!=='editor';
-  $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','rsi'].includes(page));
+  $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','rsi','evals','resources'].includes(page));
   if(typeof updateNavigationUI==='function')updateNavigationUI();
 
 }
 async function refresh() {
   if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
+  if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
   if(page==='timeline')safely(refreshObservations);
   if(page==='timelines')safely(()=>showWorkLibrary(true));
-  if(page==='goals')safely(()=>refreshGoals());
-  if(page==='needs')safely(()=>showNeedsBoard(activeRoute,true));
+  if(page==='compare')safely(()=>showComparePage(activeRoute,true));
   if(page==='overview')refreshWorkOverview();
   if(page==='monitors')refreshMonitoring();
   if(page==='schedules')refreshSchedules();
@@ -151,15 +165,17 @@ async function refresh() {
   loading = true;
   try {
     if(page==='run-list'||page==='communication')await refreshRunLibrary();
-    $('engine-status').textContent = '平台已连接';
+    $('engine-status').textContent = '服务在线';
     if(selected&&page==='runs')await refreshRunWorkspace();
     const platform=await api('platform'),power=platform.keep_awake;
     if(!$('platform-version'))document.querySelector('.topbar').insertAdjacentHTML('beforeend','<small id="platform-version" class="muted"></small>');
     document.querySelector('.brand .version').textContent=platform.service?platform.service.version:'';
-    $('platform-version').textContent=platform.service?`v${platform.service.version} · ${platform.service.build}${platform.service.restart_required?' · 源码已更新，服务需重启':''}`:'服务未提供版本信息';
+    const verEl = $('platform-version');
+    verEl.textContent = platform.service ? `v${platform.service.version}${platform.service.restart_required ? ' · 需重启' : ''}` : '';
+    verEl.title = platform.service ? `v${platform.service.version} · build ${platform.service.build}${platform.service.restart_required ? '（源码已更新，服务需重启）' : ''}` : '';
     renderPower(power);
     showPage();
-  } catch (error) { $('engine-status').textContent = '连接中断 · 自动重连';$('platform-power').className='platform-power unprotected';$('platform-power-status').textContent='与平台连接中断 · 无法确认运行及防休眠状态';$('platform-power-switch').disabled=true; }
+  } catch (error) { $('engine-status').textContent = '连接断开，重连中…';$('platform-power').className='platform-power unprotected';$('platform-power-status').textContent='暂时连不上后台服务，正在重连…';$('platform-power-switch').disabled=true; }
   finally { loading = false; }
 }
 async function selectRun(id) {
@@ -198,7 +214,7 @@ function renderRun({preserveSelection=false}={}) {
   loadSettings(preserveSelection);
 }
 function loadSettings(preserveSelection){
-  const markup=`${['running','paused'].includes(run.status)&&!run.superseded_by?'<label><input type="checkbox" id="follow-loop-updates" '+(run.follow_loop_updates?'checked':'')+'> 跟随此 Loop 后续发布的版本</label>':''}<p>目标和限制属于独立 Timeline；修改后由 Agent 检查并向用户汇报。</p>${run.timeline_id?'<button data-work-timeline="'+esc(run.timeline_id)+'">查看 Timeline 与进度</button>':''}${run.settings.objective?`<h3>目标</h3><p>${esc(run.settings.objective)}</p>`:''}${run.settings.constraints?`<h3>限制</h3><p>${esc(run.settings.constraints)}</p>`:''}`;
+  const markup=`${['running','paused'].includes(run.status)&&!run.superseded_by?'<label><input type="checkbox" id="follow-loop-updates" '+(run.follow_loop_updates?'checked':'')+'> 自动应用此 Loop 的新版本</label>':''}<p>目标和约束保存在所属 Timeline 中，可在对话中让 Agent 调整。</p>${run.timeline_id?'<button data-work-timeline="'+esc(run.timeline_id)+'">查看所属 Timeline</button>':''}${run.settings.objective?`<h3>目标</h3><p>${esc(run.settings.objective)}</p>`:''}${run.settings.constraints?`<h3>约束</h3><p>${esc(run.settings.constraints)}</p>`:''}`;
   updateMarkup($('run-settings-readonly'),markup,preserveSelection);
 }
 function runViewErrorHTML(message){
@@ -250,14 +266,31 @@ document.addEventListener('click',event=>safely(async()=>{
     case 'clear-filter':filterNode=null;renderInspect();break;
     case 'node-contract':$('detail-title').textContent=nodeLabel(filterNode)+' · Contract';$('detail-content').innerHTML=`<pre>${esc(pretty(run.loop_definition.nodes[filterNode]))}</pre>`;$('detail-dialog').showModal();break;
     case 'pause-run':await api(`runs/${runId}/command`,{action:run.status==='paused'?'resume':'pause'});await refresh();break;
-    case 'stop-run':if(confirm('终止后不会再推进。外部已发生的操作不会被撤销。是否终止？')){await api(`runs/${runId}/command`,{action:'terminate'});await refresh();}break;
+    case 'stop-run':if(confirm('确定要终止这次 Run 吗？终止后将停止后续推进，但已触发的外部任务不会被撤销。')){await api(`runs/${runId}/command`,{action:'terminate'});await refresh();}break;
 
   }
 }));
 
 async function loadCatalog(){
-  [catalog,promptDefaults,lifecycleTemplates]=await Promise.all([api('catalog?include_archived='+String(!!$('show-archived-loops')?.checked)),api('agent-prompts'),api('lifecycles')]);
-  $('catalog-cards').innerHTML=catalog.map(libraryCard).join('') || '<p class="empty-inline">还没有 Loop。可以导入 .loop.zip，或通过构建 Agent 添加。</p>';
+  const [cat,prompts,lifecycles,evalCases,evalRuns]=await Promise.all([
+    api('catalog?include_archived='+String(!!$('show-archived-loops')?.checked)),
+    api('agent-prompts'),
+    api('lifecycles'),
+    typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list',limit:200}).catch(()=>null):null,
+    typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list_runs',limit:50}).catch(()=>null):null,
+  ]);
+  catalog=cat;promptDefaults=prompts;lifecycleTemplates=lifecycles;
+  const statsByLoop=new Map();
+  for(const c of (evalCases?.cases||[])){
+    const s=statsByLoop.get(c.loop_id)||{caseCount:0,lastRun:null};
+    s.caseCount+=1;statsByLoop.set(c.loop_id,s);
+  }
+  for(const r of (evalRuns?.eval_runs||[])){
+    const s=statsByLoop.get(r.loop_id)||{caseCount:0,lastRun:null};
+    if(!s.lastRun)s.lastRun=r;
+    statsByLoop.set(r.loop_id,s);
+  }
+  $('catalog-cards').innerHTML=catalog.map(item=>libraryCard(item,statsByLoop.get(item.loop_definition.id))).join('') || '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>';
   if(typeof loadDraftCards==='function')await loadDraftCards();
 }
 window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
@@ -273,7 +306,7 @@ document.addEventListener('change',event=>{
   const checkbox=event.target,follow=checkbox.checked,id=run.id;
   checkbox.disabled=true;
   safely(async()=>{
-    try{await platformCall('submit_run_request',{operation:'follow_loop_updates',request_id:randomKey(),run_id:id,arguments:{follow}});}
+    try{await platformCall('control_run',{action:'submit_request',operation:'follow_loop_updates',request_id:randomKey(),run_id:id,arguments:{follow}});}
     catch(error){checkbox.checked=!follow;throw error;}
     finally{checkbox.disabled=false;await refresh();}
   });

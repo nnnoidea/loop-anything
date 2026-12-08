@@ -16,7 +16,8 @@ def update_work(store, run_id, change, revision=None):
     """User semantic edits now use the independent Timeline, not Run settings."""
     from loop_anything.interfaces.platform_tools import PlatformTools
     run=store.get(run_id)
-    return PlatformTools(store).call('update_timeline',{
+    return PlatformTools(store).call('manage_timeline',{
+        'action':'update',
         'timeline_id':run['timeline_id'],
         'revision':run['timeline']['revision'] if revision is None else revision,
         'change':change})
@@ -42,7 +43,7 @@ def client_work(url, refs=()):
 
 def seeded_draft(tools, arguments):
     """Explicit ordinary entry for tests of ports, routing and standalone execution."""
-    result=tools.call('create_loop',arguments)
+    result=tools.call('edit_loop',dict(action='create',**arguments))
     draft=tools._draft(result['draft_id'])
     bp=draft['loop_definition'];bp.update(entry='initialize',seed={'id':'initialize','node':'initialize','inputs':{},'outputs':{}})
     bp['nodes']['initialize']={'instructions':'Read current progress and arrange the specified work.','inputs':{},'outputs':{}}

@@ -39,7 +39,7 @@ def export_timeline(store, timeline_id):
         current=db.execute("SELECT l.document FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key') WHERE r.id=?",(timeline.get('active_run_id'),)).fetchone()
         definition=(json.loads(current[0]).get('state') if current else None) or timeline.get('state_definition')
         document={'format':FORMAT,'source':source,
-                  'timeline':pick(timeline,('title','objective','constraints','revision','created_at')),
+                  'timeline':pick(timeline,('title','objective','constraints','tags','revision','created_at')),
                   'entries':entries,'state':state,'results':results,'state_definition':definition}
         if timeline.get('import_source'):document['source']['previous']=copy.deepcopy(timeline['import_source'])
     encode(document)
@@ -88,7 +88,7 @@ def import_timeline(store, document, request_id):
             value=json.loads(prior[0])
             if value.get('import_digest')!=fingerprint:raise Conflict('导入请求已用于另一个文件')
             return {'timeline':value,'duplicate':True,'notice':NOTICE}
-        value=timelines.create(db,intent['objective'],intent['constraints'],intent['title'])
+        value=timelines.create(db,intent['objective'],intent['constraints'],intent['title'],tags=intent.get('tags'))
         ident=value['id']
         value.update(revision=revision,import_source=copy.deepcopy(source),import_digest=fingerprint,import_request=request_id,
                      state_definition=definition)

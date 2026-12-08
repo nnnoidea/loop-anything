@@ -18,7 +18,7 @@ class RunFactsTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.store=Store(Path(tmp.name)/'runs.db')
         self.tools=PlatformTools(self.store)
-        self.timeline=self.tools.call('create_timeline',{'objective':'Reduce evaluation failures'})['timeline']['id']
+        self.timeline=self.tools.call('manage_timeline',{'action':'create','objective':'Reduce evaluation failures'})['timeline']['id']
 
     def method(self,version):
         bp=dict(schema_version=2,id='evaluation',version=version,handbook={'instructions':'Evaluate inputs'},
@@ -47,7 +47,7 @@ class RunFactsTests(unittest.TestCase):
         return run['id']
 
     def facts(self,ids,source,**opts):
-        return self.tools.call('query_run_facts',dict(run_ids=ids,source=source,**opts))
+        return self.tools.call('read_run',dict(view='facts',run_ids=ids,source=source,**opts))
 
     def test_compare_versions_then_drill_down_without_loading_snapshots(self):
         old=self.measured_run(self.method('1'),2)
@@ -64,7 +64,7 @@ class RunFactsTests(unittest.TestCase):
             result=self.facts(ids,'attempts',filters={'version':'1','status':'fault'},limit=1)
             self.assertEqual(result['next_offset'],1)
             row=result['items'][0]
-            exact=self.tools.call('read_execution_attempt',dict(run_id=row['run_id'],execution_id=row['execution_id']))
+            exact=self.tools.call('read_run',dict(view='attempt',run_id=row['run_id'],execution_id=row['execution_id']))
             self.assertIn('score.json',exact['error'])
             self.assertEqual(self.facts(ids,'attempts',group_by=[],filters={'status':'fault'})['items'][0]['count'],2)
             self.assertEqual(self.facts([new,'deleted'],'runs')['missing_run_ids'],['deleted'])
@@ -98,7 +98,7 @@ class RunFactsTests(unittest.TestCase):
         self.assertEqual(entry,tools.call('append_timeline',args)['entry'])
         self.assertEqual(entry['source_timeline_id'],self.timeline)
         self.assertEqual(stamp(),after)
-        self.assertEqual(tools.call('read_work_timeline',{'timeline_id':self.timeline})['runs'],[])
+        self.assertEqual(tools.call('read_timeline',{'timeline_id':self.timeline})['runs'],[])
 
     def test_period_longer_than_a_page_and_changed_runs(self):
         key=self.method('1')

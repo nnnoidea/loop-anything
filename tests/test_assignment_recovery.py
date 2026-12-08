@@ -44,13 +44,13 @@ class AssignmentRecoveryTests(unittest.TestCase):
                     payload = json.loads(prompt.split('\n', 1)[1])
                     self.assertEqual(set(payload['tools']), {t['name'] for t in self.c.tools.definitions()})
                     if kind == 'review':
-                        self.assertEqual(payload['tools']['query_run_facts']['required'], ['run_ids', 'source'])
-                        self.assertEqual(payload['tools']['read_observations']['required'], ['timeline_id'])
+                        self.assertIn('run_ids', payload['tools']['read_run']['arguments'])
+                        self.assertEqual(payload['tools']['observations']['required'], ['action'])
                         self.assertIn(marker, payload['instructions'])
                         self.assertNotIn('reference', payload)
                     else:
                         self.assertIn('arguments',payload['tools']['wait_for'])
-                        self.assertNotIn('arguments',payload['tools']['query_run_facts'])
+                        self.assertNotIn('arguments',payload['tools']['read_run'])
                         self.assertEqual(payload['reference'], str(reference))
                         self.assertNotIn(marker, prompt)
                     self.assertEqual('resume' in command['command'], bool(native))
@@ -101,7 +101,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
     def test_monitor_failure_and_recovery_reach_waiting_plan(self):
         plan,s=self.plan()
         tid=plan['timeline_id']
-        monitor=self.call('start_monitor',dict(request_id='watch',interval=60,
+        monitor=self.call('manage_monitor',dict(action='start',request_id='watch',interval=60,
             script={'command':[sys.executable,'-c','raise SystemExit("采集失败")']}))['monitor']
         def sample(command):
             with work.transaction(self.store) as db:
@@ -153,7 +153,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
         self.assertEqual(web.stop_plan(self.store,s['id']),{'id':s['id'],'state':'stopped'})
         self.assertEqual(web.stop_plan(self.store,s['id'])['state'],'stopped')
         self.c.engine.work.wake(s['id'],queued=True)
-        read=self.call('read_work_session',auth)
+        read=self.call('work_session',dict(action='read',**auth))
         self.assertEqual(read['session']['state'],'stopped')
         self.assertEqual({(w['id'],w['state']) for w in read['waits']},
                          {(wait['id'],'cancelled'),(other['id'],'cancelled')})
@@ -220,7 +220,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
     def test_external_reports_use_the_same_loop_and_timeline_as_web(self):
         run=self.c.start()
         loop=self.store.get(run['run_id'])['loop_definition']['id']
-        tid=self.call('create_timeline',{'title':'持续优化'})['timeline']['id']
+        tid=self.call('manage_timeline',{'action':'create','title':'持续优化'})['timeline']['id']
         meta=dict(loop_id=loop,run_count=1)
         html='<!DOCTYPE html><html lang="zh-CN"><title>回顾报告</title><p>面向用户的图文版</p></html>'
         def publish(key,text,**args):
@@ -245,7 +245,7 @@ class AssignmentRecoveryTests(unittest.TestCase):
         self.assertEqual({i['timeline_id'] for i in items},{tid})
         self.assertNotIn('定时回顾发现新问题',str(items))
         self.assertEqual(web.read_report_html(self.store,tid,'scheduled/最新'),html.encode())
-        entries=self.call('read_work_timeline',dict(timeline_id=tid))['entries']
+        entries=self.call('read_timeline',dict(timeline_id=tid))['entries']
         self.assertNotIn('invalid',{e['key'] for e in entries})
         entry=next(e for e in entries if e['key']=='scheduled/最新')
         self.assertEqual(entry['text'],'定时回顾发现新问题')

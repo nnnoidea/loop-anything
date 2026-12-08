@@ -62,14 +62,15 @@ class RuntimeRegressionTests(unittest.TestCase):
         base=fixture.RuntimeTests();base.setUp();self.addCleanup(base.tearDown)
         engine=base.engine;receiver=Receiver({'server':'http://unused'},self.root/'receiver');self.addCleanup(receiver.close)
         effect=self.root/'effects';lost=[False]
-        def request(url,name,arguments):
-            if name=='executor_poll':return dict(ok=True,**engine.executors.poll(arguments['worker']))
-            if arguments['update'].get('state')=='completed' and not lost[0]:
+        def post(url,path,payload):
+            if path=='/api/executors/poll':return dict(ok=True,**engine.executors.poll(payload['worker']))
+            self.assertEqual(path,'/api/executors/report')
+            if payload['update'].get('state')=='completed' and not lost[0]:
                 lost[0]=True;raise OSError('Lost report acknowledgement')
-            answer=engine.executors.report(arguments['id'],arguments['token'],arguments['update'])
+            answer=engine.executors.report(payload['id'],payload['token'],payload['update'])
             return dict(ok=True,**answer)
         size=2100000
-        with patch('loop_anything.runtime.executor_client.request',side_effect=request):
+        with patch('loop_anything.runtime.executor_client.http_post',side_effect=post):
             receiver.tick();matrix=template('command')
             for rule in matrix['transitions']:
                 if rule['event']=='process_error':rule['to']='retry'
@@ -138,7 +139,7 @@ class RuntimeRegressionTests(unittest.TestCase):
         from loop_anything.runtime.agent_prompt import process_prompt
         store,engine,box,client=self.setup_service();alias=self.root/'client';alias.symlink_to(box.root,target_is_directory=True)
         name=str(alias/'literal-name');url='nas://'+str(alias)
-        client.invoke(url,'create_loop',{'name':name},'literal-name',0);box.tick()
+        client.invoke(url,'edit_loop',{'action':'create','name':name},'literal-name',0);box.tick()
         self.assertEqual(store.drafts()[0]['loop_definition']['name'],name)
         client.invoke(url,'arbitrary',{},'literal-result',0)
         payload={'result':{'cwd':str(box.root/'not-a-path-field'),'text':str(box.root/'literal-result')}}

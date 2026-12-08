@@ -236,7 +236,7 @@ document.addEventListener('click',e=>safely(async()=>{
   const button=e.target.closest('[data-need-report]');
   if(button){
     const ref=JSON.parse(button.dataset.needReport),serial=navigationSerial;
-    const {record}=await platformCall('read_work_result',ref);
+    const {record}=await platformCall('read_timeline_data',{collection:'results',...ref});
     if(serial!==navigationSerial)return;
     goalDialog(ref.id+' · v'+ref.revision,typeof record.value==='string'?artifactHTML(record.value):resultView(record.value));
   }
@@ -385,7 +385,7 @@ async function publishGoalResult(){
     select.innerHTML=goalOption('','无');
     select.onchange();
     if(!id)return;
-    const data=await platformCall('read_work_timeline',{timeline_id:id,limit:1});
+    const data=await platformCall('read_timeline',{timeline_id:id,limit:1});
     if(!form.isConnected||form.elements.timeline.value!==id)return;
     for(const {id:record,revision} of data.results.records){
       select.add(new Option(`${record} · v${revision}`,JSON.stringify({id:record,revision})));
@@ -453,7 +453,7 @@ document.addEventListener('click',event=>{
         });
         return;
       }
-      const data=await platformCall('read_work_result',result.record);
+      const data=await platformCall('read_timeline_data',{collection:'results',...result.record});
       goalDialog(result.title,`<pre>${esc(JSON.stringify(data.record,null,2))}</pre>`);
       return;
     }

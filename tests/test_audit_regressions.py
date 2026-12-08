@@ -34,7 +34,7 @@ class AuditRegressions(unittest.TestCase):
         route=copy.deepcopy(self.base.routes[0]);route['steps']={'work':{'parameters':{'source':{'$':'outputs.jobs.0.params.source'}}}}
         self.base.edit('put_node',node_id='initialize',routes=[route,self.base.routes[1]])
         case=self.base.scenario();case['steps'][0]['report']['envelope']['outputs']['jobs'][0]['params']['source']='literal {user.name}'
-        result=self.base.tools.call('test_loop',self.base.target(scenarios=[case]))
+        result=self.base.tools.call('check_loop',self.base.target(mode='test',scenarios=[case]))
         self.assertTrue(result['passed'],[(r['error'],r['failed_step']) for r in result['scenarios']])
         self.assertEqual(result['scenarios'][0]['state']['by_ref']['work:A']['parameters']['source'],'literal {user.name}')
 
@@ -42,7 +42,7 @@ class AuditRegressions(unittest.TestCase):
         document=self.base.tools.call('read_loop',self.base.target())['loop']
         package={k:document[k] for k in ('loop_definition','implementations')};package['requires']=['notifications']
         key=install(self.base.store,make_archive(package))['key']
-        copied=self.base.tools.call('copy_loop',{'key':key,'new_version':True})
+        copied=self.base.tools.call('edit_loop',{'action':'copy','key':key,'new_version':True})
         loop=self.base.tools.call('read_loop',{'draft_id':copied['draft_id']})['loop']
         restored={k:loop[k] for k in ('loop_definition','implementations')}
         self.assertIn('notifications',read_archive(make_archive(restored))[0]['requires'])

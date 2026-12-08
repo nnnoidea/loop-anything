@@ -16,7 +16,7 @@ class AuthoringGuidanceTests(unittest.TestCase):
 
     def test_build_entry_and_exported_skill_share_mechanism_contract(self):
         tools=self.base.tools
-        created=tools.call('create_loop',{'name':'Use platform mechanisms'})
+        created=tools.call('edit_loop',{'action':'create','name':'Use platform mechanisms'})
         self.assertIn('authoring_context',created)
         context=created['authoring_context']
         read=tools.call('read_loop',{'draft_id':created['draft_id']})
@@ -51,7 +51,7 @@ class AuthoringGuidanceTests(unittest.TestCase):
             'assertions':[{'message':'Automatically arranged batch','test':fixture.equal('task_count',4)},
                           {'message':'Collected the supplied facts','test':fixture.equal(['by_ref','review:batch','resolved_inputs','results'],[10,20])},
                           {'message':'Run ended using platform rule','test':fixture.equal('status','completed')}]}
-        b.edit('set_loop',scenarios=[case]);self.assertTrue(b.tools.call('test_loop',b.target())['passed'])
-        key=b.tools.call('publish_loop',b.target(revision=b.draft['revision']))['key']
-        copied=b.tools.call('copy_loop',{'key':key,'new_version':True})
+        b.edit('set_loop',scenarios=[case]);self.assertTrue(b.tools.call('check_loop',b.target(mode='test'))['passed'])
+        key=b.tools.call('manage_loop',b.target(action='publish',revision=b.draft['revision']))['key']
+        copied=b.tools.call('edit_loop',{'action':'copy','key':key,'new_version':True})
         self.assertEqual(copied['authoring_context'],b.tools.call('read_capabilities',{})['authoring_context'])

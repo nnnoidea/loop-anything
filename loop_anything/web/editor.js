@@ -3,6 +3,12 @@
 let editor=null, savedDrafts=[], editSelection=null;
 const editorPage=document.createElement('section');editorPage.id='loop_definition-editor';editorPage.hidden=true;
 editorPage.innerHTML=`
+<div id="loop-detail-header" class="loop-detail-header">
+  <nav class="section-tabs loop-detail-tabs" aria-label="Loop 详情页面">
+    <a id="loop-tab-definition" href="#" data-route-link>定义与流程</a>
+    <a id="loop-tab-review" href="#" data-route-link>复盘与评测 <span id="loop-tab-review-count" class="tab-count" hidden></span></a>
+  </nav>
+</div>
 <div class="editor-layout">
   <div class="editor-left">
     <section class="panel">
@@ -57,7 +63,8 @@ editorPage.innerHTML=`
     <div class="editor-properties" id="editor-properties"></div>
     <div id="editor-node-states" class="editor-properties" hidden></div>
   </aside>
-</div>`;
+</div>
+<section id="loop-review-panel" class="loop-review-panel work-content" hidden aria-live="polite"></section>`;
 const editorHome=document.querySelector('main');
 editorHome.append(editorPage);
 const readerFlowDialog=document.createElement('dialog');
@@ -84,7 +91,7 @@ async function loadReader(id){
   const item=result.loop,packageKey=item.package_key||installed?.package_key;
   const [content,models]=packageKey?await Promise.all([
     api('packages/read',{key:packageKey}),
-    platformCall('read_loop_models',{key:id}).catch(error=>({error:error.message}))
+    platformCall('loop_config',{action:'read_models',key:id}).catch(error=>({error:error.message}))
   ]):[null,null];
   return {...item,...(content?{assets:content.assets,checks:content.document.checks}:{}),models,installedKey:isDraft?undefined:id,routeId:id,returnTo:{type:'catalog'}};
 }
@@ -99,6 +106,35 @@ function populateMeta(){
   $('reader-runs').hidden=$('reader-check').hidden=!editor.installedKey;
   if(editor.installedKey)$('reader-runs').href=routeHash({type:'run-list',loopId:editor.loop_definition.id});
   $('loop-config-template').textContent=editor.installedKey?'运行配置文件':'运行配置模板';
+}
+let lastReviewBadgeLoopId='';
+function renderEditorTabs(){
+  if(!editor)return;
+  const inReview=activeRoute.tab==='review';
+  const loopId=editor.loop_definition?.id||'';
+  const defLink=$('loop-tab-definition'),revLink=$('loop-tab-review');
+  if(defLink){
+    defLink.href=routeHash({type:'editor',id:editor.routeId});
+    defLink.classList.toggle('active',!inReview);
+    if(!inReview)defLink.setAttribute('aria-current','page');else defLink.removeAttribute('aria-current');
+  }
+  if(revLink){
+    revLink.href=routeHash({type:'editor',id:editor.routeId,tab:'review'});
+    revLink.classList.toggle('active',inReview);
+    if(inReview)revLink.setAttribute('aria-current','page');else revLink.removeAttribute('aria-current');
+  }
+  const layout=editorPage.querySelector('.editor-layout');
+  const reviewPanel=$('loop-review-panel');
+  if(layout)layout.hidden=inReview;
+  if(reviewPanel)reviewPanel.hidden=!inReview;
+  const switchedLoop=lastReviewBadgeLoopId!==loopId;
+  if(switchedLoop){
+    lastReviewBadgeLoopId=loopId;
+    const badgeEl=$('loop-tab-review-count');
+    if(badgeEl){badgeEl.textContent='';badgeEl.hidden=true;}
+  }
+  if(inReview&&typeof showLoopReviewPanel==='function')safely(()=>showLoopReviewPanel(editor,activeRoute));
+  else if(switchedLoop&&typeof loadLoopReviewBadge==='function')safely(()=>loadLoopReviewBadge(editor));
 }
 function renderReaderSummary(){
   const b=editor.loop_definition;

@@ -21,8 +21,8 @@ class RunLibraryTests(unittest.TestCase):
         self.env=patch.dict(os.environ,LOOP_ANYTHING_IDENTITY_DIR=self.tmp.name+'/identity');self.env.start();self.addCleanup(self.env.stop)
         self.store=Store(Path(self.tmp.name)/'runs.db');self.tools=PlatformTools(self.store)
         self.draft=seeded_draft(self.tools,{'name':'Research'})
-        self.draft=self.tools.call('set_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision'],'handbook':'Run the agreed task.'})
-        self.key=self.tools.call('publish_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        self.draft=self.tools.call('edit_loop',{'action':'set_loop','draft_id':self.draft['draft_id'],'revision':self.draft['revision'],'handbook':'Run the agreed task.'})
+        self.key=self.tools.call('manage_loop',{'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
 
     def create(self, name='tdh', title='Run', created=10, active=20):
         run=self.store.create(self.key,title,created_by=name)
@@ -155,18 +155,18 @@ class RunLibraryTests(unittest.TestCase):
 
     def test_loop_deletion_checks_actual_calls_not_parameter_examples(self):
         draft=seeded_draft(self.tools,{'name':'Caller'})
-        draft=self.tools.call('set_implementation',{'draft_id':draft['draft_id'],'revision':draft['revision'],
+        draft=self.tools.call('edit_loop',{'action':'set_implementation','draft_id':draft['draft_id'],'revision':draft['revision'],
             'node_id':'initialize','kind':'command','command':['unused'],'clear':['lifecycle'],
             'parameter_schema':{'type':'object','properties':{'example':{'type':'object',
                 'default':{'kind':'loop','loop':'ordinary business data'}}}}})
         manage_loop(self.store,key=self.key,delete=True)
         # Real references remain protected, both in drafts and published candidates.
-        self.key=self.tools.call('publish_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
-        draft=self.tools.call('set_implementation',{'draft_id':draft['draft_id'],'revision':draft['revision'],
+        self.key=self.tools.call('manage_loop',{'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        draft=self.tools.call('edit_loop',{'action':'set_implementation','draft_id':draft['draft_id'],'revision':draft['revision'],
             'node_id':'initialize','kind':'loop','loop':{'key':self.key},'clear':['command','lifecycle']})
         with self.assertRaises(Conflict):manage_loop(self.store,key=self.key,delete=True)
-        draft=self.tools.call('set_loop',{'draft_id':draft['draft_id'],'revision':draft['revision'],'handbook':'Call the child Loop.'})
-        caller=self.tools.call('publish_loop',{'draft_id':draft['draft_id'],'revision':draft['revision']})['key']
+        draft=self.tools.call('edit_loop',{'action':'set_loop','draft_id':draft['draft_id'],'revision':draft['revision'],'handbook':'Call the child Loop.'})
+        caller=self.tools.call('manage_loop',{'action':'publish','draft_id':draft['draft_id'],'revision':draft['revision']})['key']
         manage_loop(self.store,draft_id=draft['draft_id'],revision=draft['revision'],delete=True)
         with self.assertRaises(Conflict):manage_loop(self.store,key=self.key,delete=True)
         manage_loop(self.store,key=caller,delete=True)

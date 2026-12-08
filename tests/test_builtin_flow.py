@@ -12,10 +12,10 @@ class BuiltinFlowTests(unittest.TestCase):
         c.setUp()
         self.addCleanup(c.doCleanups)
         self.c=c
-        self.draft=c.tools.call('copy_loop',{'key':c.key,'new_version':True})
+        self.draft=c.tools.call('edit_loop',{'action':'copy','key':c.key,'new_version':True})
 
     def edit(self,tool,**args):
-        self.draft=self.c.tools.call(tool,dict(draft_id=self.draft['draft_id'],revision=self.draft['revision'],**args))
+        self.draft=self.c.tools.call('edit_loop',dict(action=tool,draft_id=self.draft['draft_id'],revision=self.draft['revision'],**args))
 
     def run_route(self,implementation,when=None,skill_path=None,hooks=None,instructions=None):
         c=self.c
@@ -25,7 +25,7 @@ class BuiltinFlowTests(unittest.TestCase):
         if skill_path:route['skill_path']=skill_path
         if instructions:route['instructions']=instructions
         self.edit('put_node',node_id='work',routes=[route])
-        key=c.tools.call('publish_loop',{'draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
+        key=c.tools.call('manage_loop',{'action':'publish','draft_id':self.draft['draft_id'],'revision':self.draft['revision']})['key']
         start=c.tools.call('start_run',{'key':key,'title':'Route evidence','request_id':'start'})
         self.assertNotIn('starter_session_id',c.store.get(start['run_id']))
         c.initialize(start)
@@ -50,23 +50,23 @@ class BuiltinFlowTests(unittest.TestCase):
     def test_invalid_route_requires_configured_agent(self):
         self.edit('put_node',node_id='work',routes=[{'id':'review','event':'completed','flow_agent':True}])
         with self.assertRaises(Invalid):
-            self.c.tools.call('publish_loop',dict(draft_id=self.draft['draft_id'],revision=self.draft['revision']))
+            self.c.tools.call('manage_loop',dict(action='publish',draft_id=self.draft['draft_id'],revision=self.draft['revision']))
 
     def test_hot_update_preserves_route_on_inflight_task(self):
         c=self.c
         self.edit('set_loop',flow_agent={'kind':'agent'})
         self.edit('put_node',node_id='work',routes=[{'id':'review','event':'completed','flow_agent':True}])
-        key=c.tools.call('publish_loop',dict(draft_id=self.draft['draft_id'],revision=self.draft['revision']))['key']
+        key=c.tools.call('manage_loop',dict(action='publish',draft_id=self.draft['draft_id'],revision=self.draft['revision']))['key']
         start=c.tools.call('start_run',dict(key=key,title='Pending decision',request_id='v1'))
         c.initialize(start)
         rid=start['run_id']
         c.engine.tick(rid)
-        self.draft=c.tools.call('copy_loop',dict(key=key,new_version=True))
+        self.draft=c.tools.call('edit_loop',dict(action='copy',key=key,new_version=True))
         self.edit('put_node',node_id='work',routes=[])
         self.edit('set_loop',flow_agent=None)
-        new=c.tools.call('publish_loop',dict(draft_id=self.draft['draft_id'],revision=self.draft['revision']))['key']
+        new=c.tools.call('manage_loop',dict(action='publish',draft_id=self.draft['draft_id'],revision=self.draft['revision']))['key']
         owner=c.tools.call('acquire_run',dict(run_id=rid))
-        c.tools.call('update_run_method',dict(run_id=rid,key=new,token=owner['token']))
+        c.tools.call('control_run',dict(action='update_method',run_id=rid,key=new,token=owner['token']))
         from loop_anything.interfaces.agent_tasks import RunTools
         RunTools(c.store,rid,owner['token']).call('finish',{})
         c.engine.event(rid,'score','result',{'value':'ready'})
@@ -102,7 +102,7 @@ catalog = PlatformTools(None).definitions()
 assert set(c['tools']) == {t['name'] for t in catalog}
 assert 'list --name TOOL' in c['tool_help']
 assert set(k for k,v in c['tools'].items() if 'arguments' in v) == {
-    'report_task','finish','add_task'}
+    'report_task','finish','edit_tasks'}
 for t in catalog:
     desc = c['tools'][t['name']]
     assert desc['description'] and t['description'].startswith(desc['description'])
@@ -110,8 +110,8 @@ for t in catalog:
         assert set(desc['arguments']) == set(t['inputSchema']['properties'])
         assert set(desc['required']) == set(t['inputSchema']['required']) - set(desc['bound'])
 assert 'bound' not in c['tools']['start_run']
-assert 'token' in c['tools']['change_settings']['bound']
-assert c['tools']['add_task']['arguments']['inputs']['examples'][0]['objective'] == {'settings':'objective'}
+assert 'token' in c['tools']['control_run']['bound']
+assert c['tools']['edit_tasks']['arguments']['inputs']['examples'][0]['objective'] == {'settings':'objective'}
 assert c['settings']['hooks'][0]['id'] == 'hold-next'
 assert c['settings']['hooks'][1]['id'] == c['hook_firings'][0]['hook'] == 'scored'
 assert c['hook_firings'][0]['status'] == 'published'

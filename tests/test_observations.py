@@ -20,7 +20,7 @@ def read(tool, **args):
 
 
 def chart(title):
-    code=READ+"""scores=[r['value'] for r in read('read_work_results') if r['value'] in ('measured','old','new')]
+    code=READ+"""scores=[r['value'] for r in read('read_timeline_data', collection='results') if r['value'] in ('measured','old','new')]
 print(json.dumps({'summary':sys.argv[1]+str(len(scores)), 'series':[{'label':'score','points':[[i,len(v)] for i,v in enumerate(scores)]}]}))
 """
     return {'description':title,'steps':[{'kind':'command','command':[sys.executable,'-c',code,title]}],
@@ -64,10 +64,10 @@ class ObservationTests(unittest.TestCase):
         self.claim()
 
     def update(self,**options):
-        return self.tools.call('update_run_method',dict(run_id=self.run_id,token=self.turn['token'],**options))
+        return self.tools.call('control_run',dict(action='update_method',run_id=self.run_id,token=self.turn['token'],**options))
 
     def views(self):
-        return self.tools.call('read_observations',{'timeline_id':self.tid})
+        return self.tools.call('observations',{'action':'read','timeline_id':self.tid})
 
     def finish(self):
         self.rt.call('finish',{})
@@ -87,7 +87,7 @@ class ObservationTests(unittest.TestCase):
         self.update(observations={'a':chart('A'),'b':chart('B')})
         initial=observations.collect(self.store)
         self.assertEqual(len(initial),2)
-        task=self.rt.call('add_task',{'key':'job','node_id':'work','inputs':{}})['tasks'][0]['id']
+        task=self.rt.call('edit_tasks',{'action':'add_task','key':'job','node_id':'work','inputs':{}})['tasks'][0]['id']
         self.finish()
         self.engine.tick(self.run_id)
         self.engine.event(self.run_id,'e','result',{'value':'measured'})
@@ -99,7 +99,7 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual({v['view']['summary'] for v in self.views()['views']},{'A1','B1'})
         self.claim()
         self.assertFalse(any(n['id'].startswith('observation:') for n in self.store.get(self.run_id)['notifications']))
-        self.tools.call('refresh_observation',{'run_id':self.run_id,'name':'a','token':self.turn['token']})
+        self.tools.call('observations',{'action':'refresh','run_id':self.run_id,'name':'a','token':self.turn['token']})
         old=observations.collect(self.store)[0]
         self.update(observations={'a':chart('new'),'b':None})
         self.drain()
@@ -114,7 +114,7 @@ class ObservationTests(unittest.TestCase):
         self.update(observations={'metrics':config})
         self.drain()
         def facts(source,**opts):
-            return self.tools.call('query_run_facts',dict(run_ids=[self.run_id],source=source,**opts))['items']
+            return self.tools.call('read_run',dict(view='facts',run_ids=[self.run_id],source=source,**opts))['items']
         failed=facts('observations',filters={'status':'failed'})
         self.assertIn('metrics unavailable',failed[0]['reason'])
         self.assertEqual(failed[0]['subject'],'metrics')
@@ -145,7 +145,7 @@ class ObservationTests(unittest.TestCase):
 
     def test_published_follow_preserves_local_overrides_inflight_and_run_id(self):
         self.update(follow=True,observations={'local':chart('local')})
-        task=self.rt.call('add_task',{'key':'one','node_id':'work','inputs':{}})['tasks'][0]['id']
+        task=self.rt.call('edit_tasks',{'action':'add_task','key':'one','node_id':'work','inputs':{}})['tasks'][0]['id']
         self.finish()
         self.engine.tick(self.run_id)
         old=self.store.get(self.run_id)
@@ -170,7 +170,7 @@ class ObservationTests(unittest.TestCase):
         self.engine.tick(self.run_id)
         self.assertEqual(self.store.get(self.run_id)['tasks'][task]['status'],'completed')
         self.claim()
-        new=self.rt.call('add_task',{'key':'two','node_id':'work','inputs':{}})['tasks'][0]['id']
+        new=self.rt.call('edit_tasks',{'action':'add_task','key':'two','node_id':'work','inputs':{}})['tasks'][0]['id']
         self.finish()
         self.engine.tick(self.run_id)
         self.engine.event(self.run_id,'new-finish','new-event',{'value':'new'})
@@ -204,7 +204,7 @@ class ObservationTests(unittest.TestCase):
         self.drain()
         self.assertTrue(self.engine.executors.get(packet['id'])['applied'])
         self.assertEqual(self.views()['views'][0]['view']['summary'], 'Remote result')
-        self.tools.call('refresh_observation', {'run_id':self.run_id, 'token':self.turn['token'], 'name':'remote'})
+        self.tools.call('observations', {'action':'refresh', 'run_id':self.run_id, 'token':self.turn['token'], 'name':'remote'})
         self.drain()
         late, = self.engine.executors.poll(worker)['jobs']
         self.update(observations={'remote':None})
@@ -223,10 +223,10 @@ class ObservationTests(unittest.TestCase):
         run = self.store.get(self.run_id)
         hook = {'id':'scored','action':'signal','name':'score-ready','target':{'node':'work'},
                 'frequency':'always','phase':'after'}
-        self.rt.call('change_settings', {'revision':run['settings']['revision'], 'change':{'hooks':[hook]}})
+        self.rt.call('control_run', {'action':'change_settings', 'revision':run['settings']['revision'], 'change':{'hooks':[hook]}})
         self.drain()
         self.assertEqual(self.views()['views'][0]['view']['summary'], 'initial Chart0')
-        self.rt.call('add_task', {'key':'score', 'node_id':'work','inputs':{}})
+        self.rt.call('edit_tasks', {'action':'add_task', 'key':'score', 'node_id':'work','inputs':{}})
         self.finish()
         self.engine.tick(self.run_id)
         self.engine.event(self.run_id,'scored','result',{'value':'measured'})
@@ -270,7 +270,7 @@ class ObservationTests(unittest.TestCase):
     def test_each_state_event_reads_its_committed_revision(self):
         from loop_anything.runtime.business_state import apply
         program = READ+"""e=d['trigger']
-r=read('read_business_state', type=e['type'],id=e['subject'],revision=e['revision'])[0] if e else None
+r=read('read_timeline_data', collection='state', type=e['type'],id=e['subject'],revision=e['revision'])[0] if e else None
 print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
 """
         self.update(observations={'revisions':{
@@ -357,14 +357,14 @@ print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
         entry = case.start()
         tools = PlatformTools(case.store)
         run_tools = RunTools(case.store,case.id,entry['token'])
-        run_tools.call('change_settings',{'revision':case.read()['settings']['revision'],
+        run_tools.call('control_run',{'action':'change_settings','revision':case.read()['settings']['revision'],
                        'change':{'global_agent_node':'','fallback_node':None}})
-        tools.call('update_run_method',{'run_id':case.id,'token':entry['token'],'follow':True})
+        tools.call('control_run',{'action':'update_method','run_id':case.id,'token':entry['token'],'follow':True})
         case.store.publish(dict(case.bp,version='metadata'),case.implementations)
         self.assertFalse(case.read()['settings']['fallback_node'])
         self.assertFalse(case.read()['settings']['global_agent_node'])
 
-        run_tools.call('change_settings',{'revision':case.read()['settings']['revision'],
+        run_tools.call('control_run',{'action':'change_settings','revision':case.read()['settings']['revision'],
                        'change':{'global_agent_node':'repair'}})
         updated = copy.deepcopy(case.bp)
         updated.update(version='remove-repair', fallback_node=None)
@@ -436,7 +436,7 @@ print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
             history.append({'type':'trial','id':'candidate','value':{'latency':37,'notes':private}})
             apply(run,run['executions'][0],history)
         extract = READ+"""assert 'state' not in d and 'results' not in d
-points=[[i,r['value']['latency']] for i,r in enumerate(read('read_business_state',type='trial'))]
+points=[[i,r['value']['latency']] for i,r in enumerate(read('read_timeline_data',collection='state',type='trial'))]
 print(json.dumps({'points':points}))
 """
         render = """import json,subprocess,sys

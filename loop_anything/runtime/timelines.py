@@ -34,13 +34,44 @@ def save(db, value):
                (value['id'], json.dumps(value, ensure_ascii=False)))
 
 
-def create(db, objective='', constraints='', title='', ident=None):
+def normalize_tags(tags):
+    if tags is None:
+        return []
+    if not isinstance(tags, list) or len(tags) > 20:
+        raise Invalid('tags must be a list of up to 20 short labels')
+    result = []
+    seen = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            raise Invalid('Each tag must be text')
+        tag = raw.strip()
+        if not tag:
+            continue
+        if len(tag) > 60:
+            raise Invalid('Each tag must be at most 60 characters')
+        if tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+    return result
+
+
+def create(db, objective='', constraints='', title='', ident=None, tags=None):
     if not all(isinstance(s, str) for s in (objective, constraints, title)):
         raise Invalid('Timeline objective and constraints must be natural-language text')
     value = dict(id=ident or uid('timeline'), title=title, objective=objective, constraints=constraints,
-                 revision=1, created_at=time.time(), active_run_id=None)
+                 tags=normalize_tags(tags), revision=1, created_at=time.time(), active_run_id=None)
     save(db, value)
     return value
+
+
+def set_tags(db, ident, tags):
+    value = get(db, ident)
+    cleaned = normalize_tags(tags)
+    if value.get('tags', []) == cleaned:
+        return dict(timeline=value, changed=False)
+    value['tags'] = cleaned
+    save(db, value)
+    return dict(timeline=value, changed=True)
 
 
 def append(db, ident, key, text, kind='note', refs=None, actor='agent', review=None):
@@ -137,13 +168,19 @@ def mark_duplicate_titles(db, items):
         item['duplicate_title'] = item.get('title') in duplicates
 
 
-def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
+def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit=20, offset=0):
     """Classify by the current method, retaining its label after the Run is deleted."""
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
         raise Invalid('limit must be 1..100 and offset must be nonnegative')
     if type(unbound) is not bool or loop_id is not None and (not isinstance(loop_id,str) or not loop_id):
         raise Invalid('Supply a Loop ID or unbound=true')
     if unbound and loop_id is not None:raise Invalid('Loop and temporary-work filters are mutually exclusive')
+    if tag is not None and (not isinstance(tag,str) or not tag.strip()):
+        raise Invalid('tag must be non-empty text')
+    if not isinstance(query,str):
+        raise Invalid('query must be text')
+    tag_filter = tag.strip() if tag is not None else None
+    needle = query.strip().lower()
     catalog = """WITH classified AS (
         SELECT w.id,w.document,json_extract(w.document,'$.created_at') AS created_at,
             coalesce(json_extract(l.document,'$.id'),json_extract(w.document,'$.loop_id')) AS loop_id,
@@ -153,8 +190,23 @@ def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
         FROM work_timelines w LEFT JOIN runs r ON r.id=json_extract(w.document,'$.active_run_id')
         LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
     ) """
-    where=' WHERE loop_id IS NULL' if unbound else ' WHERE loop_id=?' if loop_id is not None else ''
-    args=[loop_id] if loop_id is not None else []
+    filters, args = [], []
+    if unbound:
+        filters.append('loop_id IS NULL')
+    elif loop_id is not None:
+        filters.append('loop_id=?')
+        args.append(loop_id)
+    if tag_filter is not None:
+        filters.append("EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(document,'$.tags'),'[]')) WHERE value=?)")
+        args.append(tag_filter)
+    if needle:
+        filters.append("""(instr(lower(coalesce(json_extract(document,'$.title'),'')), ?) > 0
+            OR instr(lower(coalesce(json_extract(document,'$.objective'),'')), ?) > 0
+            OR instr(lower(coalesce(json_extract(document,'$.constraints'),'')), ?) > 0
+            OR instr(lower(coalesce(loop_name,'')), ?) > 0
+            OR EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(document,'$.tags'),'[]')) WHERE instr(lower(value), ?) > 0))""")
+        args.extend([needle] * 5)
+    where = ' WHERE ' + ' AND '.join(filters) if filters else ''
     with store.connection() as db:
         db.execute('BEGIN')
         groups=[dict(r) for r in db.execute(catalog+"""SELECT loop_id,
@@ -163,6 +215,10 @@ def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
             FROM classified c GROUP BY loop_id ORDER BY loop_id IS NULL,name,loop_id""")]
         for group in groups:
             if group['loop_id'] is None:group['name']='临时工作'
+        tag_counts=[dict(r) for r in db.execute("""SELECT t.value AS tag,count(DISTINCT w.id) AS count
+            FROM work_timelines w,json_each(coalesce(json_extract(w.document,'$.tags'),'[]')) t
+            WHERE typeof(t.value)='text' AND t.value!=''
+            GROUP BY t.value ORDER BY count DESC,t.value""")]
         total=db.execute(catalog+'SELECT count(*) FROM classified'+where,args).fetchone()[0]
         ranked = catalog + ", targets AS (SELECT id FROM classified"+where+"), progress AS (" + _PROGRESS + f"""), latest AS (
             SELECT *,row_number() OVER(PARTITION BY timeline_id ORDER BY {_PROGRESS_ORDER}) AS pos
@@ -177,10 +233,12 @@ def list_timelines(store, loop_id=None, unbound=False, limit=20, offset=0):
                 preview['at']=row['at']
                 preview.pop('refs',None)
                 preview.pop('evidence',None)
-                preview['text']=preview['text'][:300]
-            items.append(dict(json.loads(row['document']),loop_id=row['loop_id'],loop_name=row['loop_name'],progress=preview))
+                preview['text']=str(preview.get('text') or '')[:300]
+            doc = json.loads(row['document'])
+            doc.setdefault('tags', [])
+            items.append(dict(doc,loop_id=row['loop_id'],loop_name=row['loop_name'],progress=preview))
         mark_duplicate_titles(db,items)
-        return dict(timelines=items,groups=groups,total=total,offset=offset,limit=limit,
+        return dict(timelines=items,groups=groups,tags=tag_counts,total=total,offset=offset,limit=limit,
                     next_offset=offset+len(items) if offset+len(items)<total else None)
 
 
@@ -189,6 +247,7 @@ def read(store, ident, after=0, limit=100, newest_first=False):
     with store.connection() as db:
         db.execute('BEGIN')
         value=get(db,ident)
+        value.setdefault('tags',[])
         condition = ('AND sequence < ?' if after else '') if newest_first else 'AND sequence > ?'
         direction = 'DESC' if newest_first else 'ASC'
         rows=db.execute(f'SELECT document FROM work_entries WHERE timeline_id=? {condition} ORDER BY sequence {direction} LIMIT ?',

@@ -61,18 +61,29 @@ def main():
         from cc_connect_context import prepare_delivery
         prepared=prepare_delivery(session,conversation)
         session,checked=prepared['session'],prepared['conversation']
-        title=str(notice.get('title') or '协作通知')
-        if notice.get('run_id') and not notice.get('request_id'):title+=' · '+str(notice['run_id'])
-        lines = [title, str(notice['message'])]
+        title=str(notice.get('title') or '任务通知')
+        body_text=str(notice['message'])
+        lines = [title, body_text]
         if notice.get('task_label') and not notice.get('request_id'):
-            labels = {'completed': '已完成', 'executing': '执行中', 'fault': '失败', 'ready': '就绪', 'held': '暂停等待'}
-            lines.append('任务：' + notice['task_label'] + ' · ' + labels.get(notice.get('task_status'), notice.get('task_status', '')))
+            labels = {'completed': '已完成', 'executing': '执行中', 'fault': '失败', 'ready': '就绪', 'held': '等待放行', 'waiting_user': '等你处理'}
+            lines.append('当前节点：' + notice['task_label'] + '（' + labels.get(notice.get('task_status'), notice.get('task_status', '')) + '）')
         if notice.get('reason'):
             lines.append(str(notice['reason']))
-        if notice.get('reply'):lines.append('需要回复：可以在平台回答，或让当前会话的 Agent 提交回复。')
-        if notice.get('request_id'):
-            if str(notice['request_id']) not in str(notice['message']):lines.append('请求：' + str(notice['request_id']))
-        else:lines.append('通知：' + str(notice['id']))
+        if notice.get('reply'):
+            if notice.get('web_url'):
+                lines.append('需要你确认：可直接回复本对话，或打开下方链接在网页中处理。')
+            else:
+                lines.append('需要你确认：请直接回复本对话。')
+        if notice.get('web_url') and str(notice['web_url']) not in body_text:
+            lines.append('查看进展：' + str(notice['web_url']))
+        if notice.get('compare_url') and str(notice['compare_url']) not in body_text:
+            lines.append('专题对比：' + str(notice['compare_url']))
+        if notice.get('reply'):
+            refs = [f"{k}={notice[k]}" for k in ('run_id', 'id') if notice.get(k)]
+            if refs:
+                lines.append('回复索引：' + ' · '.join(refs))
+        if notice.get('request_id') and str(notice['request_id']) not in body_text:
+            lines.append('请求：' + str(notice['request_id']))
         send_attempted=True
         try:
             result = subprocess.run([executable, 'send', '--project', project, '--session', session,

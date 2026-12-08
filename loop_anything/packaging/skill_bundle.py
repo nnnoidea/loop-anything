@@ -106,9 +106,9 @@ def render_loop_launcher(loop, platform_url=None):
         '',
         '## Locate and start or continue a Run',
         '',
-        f'1. **Check existing progress and versions:** Query `list_timelines` with `{json.dumps({"loop_id": loop_id}, ensure_ascii=False)}` (and `list_loops` if checking for a newer published version or related variant). Ask whether to continue an existing Timeline or start fresh when prior work matches the user’s topic.',
-        f'2. **Confirm goal and constraints:** Call `read_loop` with `{json.dumps({"key": key}, ensure_ascii=False)}` if you need startup `input_schema` or the Loop handbook. Align `objective` and `constraints` (plus any Loop `inputs`) with the user.',
-        '3. **Launch on the platform:** Call `start_run` with a stable `request_id`, `key`, `title`, and either `timeline_id` or `objective` / `constraints`. If `start_run` returns `next` (no automatic entry task), read the Loop `handbook` (via `resolved_path` or `read_loop` `asset_path`), call `acquire_run`, schedule the initial business tasks per the handbook, and call `finish`. Report the `run_id` and `timeline_id` rather than running long stages inline.',
+        f'1. **Review prior work & history:** Call `list_timelines` with `view="search"` (by topic/benchmark `query` or `tag`, or `{json.dumps({"view": "search", "loop_id": loop_id}, ensure_ascii=False)}`) — and `compare_timelines` when related explorations exist — to check prior top metrics, decisions, and approaches that already succeeded or failed. Ask whether to continue an existing Timeline or start a new one when prior work matches.',
+        f'2. **Confirm goal, constraints, and tags:** Call `read_loop` with `{json.dumps({"key": key}, ensure_ascii=False)}` if you need startup `input_schema` or the Loop handbook. Align `objective`, `constraints` (such as budget/benchmark), and 1–2 concise `tags` so related attempts group automatically on the comparison board.',
+        '3. **Launch on the platform:** Call `start_run` with a stable `request_id`, `key`, `title`, and either `timeline_id` or `objective` / `constraints` / `tags`. If `start_run` returns `next` (no automatic entry task), read the Loop `handbook` (via `resolved_path` or `read_loop` `asset_path`), call `acquire_run`, schedule the initial business tasks per the handbook, and call `finish`. Reply to the user with the returned `web_url` (and `compare_url` when present) plus a brief summary rather than running long stages inline.',
         '',
     ])
     return '\n'.join(lines)

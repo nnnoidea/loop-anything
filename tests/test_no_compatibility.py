@@ -31,12 +31,22 @@ class NoCompatibilityTests(unittest.TestCase):
 
     def test_tools_have_only_current_reporting_edit_and_chat_contracts(self):
         definitions={d['name']:d['inputSchema']['properties'] for d in PlatformTools(self.store).definitions()}
-        self.assertNotIn('complete_task',definitions)
+        self.assertEqual(len(definitions),36)
+        for retired in ('complete_task','create_loop','read_monitor_dashboard','executor_poll','executor_report',
+                        'communication_execute','list_work_goals','read_work_goal','create_work_goal',
+                        'update_work_goal','publish_goal_result','list_goal_needs','open_goal_need',
+                        'retry_goal_notice','list_timeline_outputs','search_timelines','read_work_timeline',
+                        'read_business_state','read_work_result','read_work_results','read_record',
+                        'next_tasks','resolve_refs','add_task','build_plan','change_task','command',
+                        'change_settings','submit_run_request','request_assistance','read_assistance'):
+            self.assertNotIn(retired,definitions)
         self.assertNotIn('revision',definitions['edit_tasks'])
-        self.assertNotIn('token',definitions['read_assistance'])
         self.assertNotIn('conversation_id',definitions['start_run'])
         self.assertNotIn('message',definitions['start_run'])
-        self.assertNotIn('conversation_id',definitions['request_assistance'])
+        self.assertNotIn('conversation_id',definitions['collaborate'])
+        tools=PlatformTools(self.store)
+        with self.assertRaises(Invalid):tools.call('collaborate',{'action':'read','request_id':'r','token':'t'})
+        with self.assertRaises(Invalid):tools.call('collaborate',{'action':'request','conversation_id':'c','location':'local','agent_id':'a','message':'hi'})
         comm=Communication(self.store)
         with self.assertRaises(Invalid):comm.config('conversation',conversation={})
 

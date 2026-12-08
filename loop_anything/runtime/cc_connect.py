@@ -68,13 +68,13 @@ def configure(revision, connection):
 
 def validate_bot(bot):
     if not isinstance(bot, dict) or set(bot) != {'project', 'platform'} or not all(isinstance(v,str) and v for v in bot.values()):
-        raise Invalid('Bot reference must be {project, platform} from read_cc_connect.bots')
+        raise Invalid('Bot reference must be {project, platform} from notifications_config(action=read_cc_connect).bots')
 
 
 def sender(bot, destination=''):
     """Freeze the selected connection in the existing durable notification record."""
     value = configuration()['connection']
-    if not value:return {'configuration_error': 'Configure this machine with configure_cc_connect first'}
+    if not value:return {'configuration_error': 'Configure this machine with notifications_config(action=configure_cc_connect) first'}
     command = [sys.executable, str(platform_skill_directory() / 'scripts/notify_cc_connect.py'),
                '--executable', value['executable']]
     if value.get('data_dir'):command += ['--data-dir', value['data_dir']]

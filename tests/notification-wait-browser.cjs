@@ -30,13 +30,13 @@ for(let i=0;i<80;i++){recorded=await (await page.request.get(base+'/api/runs/'+r
 await page.goto(base+'/#run/'+runs[1].id);await page.locator('[data-tab="task-history"]').click();await page.locator('[data-task-row="waiting"]').click();assert(await page.locator('.wait-description').isVisible());await page.locator('[data-task-cancel="waiting"]').click();await page.locator('#task-edit-reason').fill('取消等待验收');await page.locator('#task-edit-submit').click();await page.locator('#task-edit-submit').filter({hasText:'应用修改'}).click();await page.locator('#task-edit-dialog').waitFor({state:'hidden'});assert.equal((await (await page.request.get(base+'/api/runs/'+runs[1].id)).json()).tasks.waiting.status,'cancelled');
 // Agent tools author the wait rules; the browser reads their exact matrix.
 const rpc=async(tool,args)=>{const result=await (await page.request.post(base+'/api/tools',{headers:{'X-Loop-Anything':'workspace'},data:{tool,arguments:args}})).json();assert(result.ok,JSON.stringify(result));return result;};
-let edit=await rpc('copy_loop',{key:runs[0].key,new_version:true});
-edit=await rpc('put_node',{draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',label:'等待时间',inputs:[],outputs:[]});
-edit=await rpc('set_implementation',{draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',kind:'timer',wait:{seconds:120}});
+let edit=await rpc('edit_loop',{action:'copy',key:runs[0].key,new_version:true});
+edit=await rpc('edit_loop',{action:'put_node',draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',label:'等待时间',inputs:[],outputs:[]});
+edit=await rpc('edit_loop',{action:'set_implementation',draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',kind:'timer',wait:{seconds:120}});
 let draft=(await rpc('read_loop',{draft_id:edit.draft_id})).loop;
 const lifecycle=structuredClone(draft.implementations.wait_1.options.default.lifecycle);
 lifecycle.transitions[1].notify=[{message:'等待结束，可以继续',route:'demo'}];
-edit=await rpc('set_implementation',{draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',lifecycle});
+edit=await rpc('edit_loop',{action:'set_implementation',draft_id:edit.draft_id,revision:edit.revision,node_id:'wait_1',lifecycle});
 draft=(await rpc('read_loop',{draft_id:edit.draft_id})).loop;
 await page.goto(base+'/#edit/'+draft.id+'/node/wait_1/implementation/default');
 assert((await page.locator('.reader-candidate').innerText()).includes('120'));

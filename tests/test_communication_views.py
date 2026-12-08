@@ -28,12 +28,12 @@ class CommunicationViewTests(unittest.TestCase):
 
     def test_default_view_retains_results_without_context_or_diagnostic_archives(self):
         ident=self.request();self.noisy(ident)
-        result=call(self.a.store,'read_assistance',{'request_id':ident})['request']
+        result=call(self.a.store,'collaborate',{'action':'read','request_id':ident})['request']
         for field in ('context','history','last_sent','logs','terminal'):self.assertNotIn(field,result)
         self.assertEqual(result['result'],{'answer':42,'token':'business-value'})
         self.assertLess(len(json.dumps(result)),4000)
         self.assertEqual(result['notifications'][0]['status'],'delivered')
-        detail=call(self.a.store,'read_assistance',{'request_id':ident,'include_details':True})['request']
+        detail=call(self.a.store,'collaborate',{'action':'read','request_id':ident,'include_details':True})['request']
         self.assertIn('history-noise',json.dumps(detail['history']))
         self.assertNotIn('last_sent',detail);self.assertNotIn('logs',detail)
         self.assertGreater(len(json.dumps(self.a.get(ident))),200000)
@@ -53,7 +53,7 @@ class CommunicationViewTests(unittest.TestCase):
                                    [(owner,i,text) for i,text in enumerate(expected,1)])
                 after=offset=0;received=[]
                 for _ in range(100):
-                    page=call(self.a.store,'read_assistance',{'request_id':ident,'include_logs':True,'after':after,'offset':offset,'max_chars':997})['request']
+                    page=call(self.a.store,'collaborate',{'action':'read','request_id':ident,'include_logs':True,'after':after,'offset':offset,'max_chars':997})['request']
                     text=''.join(x['text'] for x in page['logs']);self.assertLessEqual(len(text),997)
                     received.append(text);after,offset=page['log_cursor'],page['log_offset']
                     if not page['log_more']:break
@@ -86,7 +86,7 @@ class CommunicationViewTests(unittest.TestCase):
         with self.a.transaction() as db:
             row=self.a.get(child,db);row['executor']=self.b.settings()['instance_id'];self.a.save(db,row)
             db.execute('INSERT INTO communication_logs VALUES (?,?,?)',(child,1,'worker-output'))
-        default=self.a.worker_call(parent,'test-worker','read_assistance',{'request_id':child})['request']
+        default=self.a.worker_call(parent,'test-worker','collaborate',{'action':'read','request_id':child})['request']
         self.assertNotIn('logs',default)
-        page=self.a.worker_call(parent,'test-worker','read_assistance',{'request_id':child,'include_logs':True,'max_chars':6})['request']
+        page=self.a.worker_call(parent,'test-worker','collaborate',{'action':'read','request_id':child,'include_logs':True,'max_chars':6})['request']
         self.assertEqual(page['logs'][0]['text'],'worker');self.assertTrue(page['log_more'])

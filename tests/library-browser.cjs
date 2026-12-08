@@ -75,7 +75,7 @@ withPlatform(async ({url, page, key, api, startRun}) => {
   await page.locator('#package-dialog .close-dialog').click();
   assert.equal((await api('runs')).total, 0);
 
-  await page.locator('#breadcrumbs').getByRole('link',{name:'Loop 库',exact:true}).click();
+  await page.locator('#breadcrumbs').getByRole('link',{name:'Loop',exact:true}).click();
   await page.locator('.catalog-card').first().waitFor();
   await page.setViewportSize({width: 390, height: 740});
   await page.locator('[data-loop="' + key + '"]').first().click();

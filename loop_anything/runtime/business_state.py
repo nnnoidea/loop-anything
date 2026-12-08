@@ -95,8 +95,8 @@ def read(store,timeline_id,type=None,id=None,revision=None,offset=0,limit=50,*,c
     from loop_anything.runtime import timelines
     if offset.__class__ is not int or offset<0 or limit.__class__ is not int or not 1<=limit<=200:
         raise Invalid('Invalid record page')
-    if revision is not None and (not type or not id or revision.__class__ is not int or revision<1):
-        raise Invalid('A historical state read needs type, id and positive revision')
+    if revision is not None and (not id or revision.__class__ is not int or revision < 1 or (collection == 'state' and not type)):
+        raise Invalid('A historical state read needs type, id and positive revision' if collection == 'state' else 'A historical result read needs id and positive revision')
     with store.connection() as db:
         db.execute('BEGIN')
         timelines.get(db,timeline_id)

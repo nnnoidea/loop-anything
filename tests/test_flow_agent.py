@@ -46,10 +46,10 @@ class FlowAgentTests(unittest.TestCase):
         self.engine.close(); self.tmp.cleanup()
 
     def edit(self, name, **arguments):
-        self.draft = self.platform.call(name, dict(draft_id=self.draft['draft_id'], revision=self.draft['revision'], **arguments))
+        self.draft = self.platform.call('edit_loop', dict(action=name, draft_id=self.draft['draft_id'], revision=self.draft['revision'], **arguments))
 
     def start(self, completion=None):
-        key = self.platform.call('publish_loop', {'draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['key']
+        key = self.platform.call('manage_loop', {'action': 'publish', 'draft_id': self.draft['draft_id'], 'revision': self.draft['revision']})['key']
         started = runtime_run(self.platform.store, {'key': key, 'title': 'Existing Skill', 'authorization': 'Isolated test'})
         self.run_id = started['run_id']
         tools = RunTools(self.store, self.run_id, started['token'])
@@ -83,8 +83,8 @@ class FlowAgentTests(unittest.TestCase):
         self.assertIsNone(timeline['scope_task'])
         self.assertEqual(timeline['handbook']['instructions'], self.store.get(self.run_id)['loop_definition']['handbook']['instructions'])
         self.assertFalse(info['skills'])
-        planned = agent.call('add_task', {'key': 'external-work', 'node_id': 'wait', 'inputs': {}})
-        self.assertEqual(planned, agent.call('add_task', {'key': 'external-work', 'node_id': 'wait', 'inputs': {}}))
+        planned = agent.call('edit_tasks', {'action': 'add_task', 'key': 'external-work', 'node_id': 'wait', 'inputs': {}})
+        self.assertEqual(planned, agent.call('edit_tasks', {'action': 'add_task', 'key': 'external-work', 'node_id': 'wait', 'inputs': {}}))
         wait_id = planned['tasks'][0]['id']
         decision = {'action': 'wait for result', 'reason': 'Need the external measurement', 'evidence': info['sources']}
         self.complete(agent, task, {'decision': decision}); agent.call('finish', {})
@@ -102,18 +102,18 @@ class FlowAgentTests(unittest.TestCase):
         self.assertEqual(info2['inputs']['result'], {'score': 42})
         self.assertEqual(info2['inputs']['trigger']['task_id'], wait_id)
         self.complete(agent2, task2, {'decision': {'action': 'stop', 'reason': 'Goal satisfied'}})
-        agent2.call('change_settings', {'revision': agent2.call('read_run', {'view':'snapshot'})['settings']['revision'], 'change': {'termination_signal': 'Goal satisfied'}})
+        agent2.call('control_run', {'action': 'change_settings', 'revision': agent2.call('read_run', {'view':'snapshot'})['settings']['revision'], 'change': {'termination_signal': 'Goal satisfied'}})
         agent2.call('finish', {}); self.engine.tick(self.run_id)
         run = self.store.get(self.run_id)
         self.assertEqual(run['status'], 'completed')
         self.assertEqual(sum(t['spec']['node'] == 'flow_agent' for t in run['tasks'].values()), 2)
         self.engine.close()
         before = self.store.get(self.run_id)
-        saved = self.platform.call('read_run', {'run_id': self.run_id})['run']
+        saved = self.platform.call('read_run', {'run_id': self.run_id, 'view': 'full'})['run']
         execution_id = saved['tasks'][task]['execution_id']
         committed = next(h for h in saved['history'] if h['kind'] == 'committed' and h['execution'] == execution_id)
         ref = committed['detail']['decision']
-        value = self.platform.call('read_record', {'run_id': self.run_id, 'id': ref['record'], 'revision': ref['revision']})['record']['value']
+        value = self.platform.call('read_timeline_data', {'collection': 'results', 'run_id': self.run_id, 'id': ref['record'], 'revision': ref['revision']})['record']['value']
         self.assertEqual(value, decision)
         execution = next(e for e in saved['executions'] if e['id'] == execution_id)
         self.assertEqual(execution['inputs'], info['inputs'])

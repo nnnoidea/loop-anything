@@ -44,7 +44,7 @@ function taskSummary(item){
   if(t.status==='cancelled')return t.cancellation_reason||'未记录具体原因';
   const request=run.task_dispositions?.[t.id]?.reason;
   if(request)return request;
-  if(e?.observation_error)return '采集异常，外部任务状态待确认';
+  if(e?.observation_error)return '监控采集失败，外部任务可能仍在运行';
   if(['fault','stale'].includes(t.status))return taskFailureText(t,e);
   const facts=taskReadout(item);
   if(facts[0]?.source==='outputs')return readingText(facts[0]);
@@ -55,7 +55,7 @@ function taskSummary(item){
   return '';
 }
 function taskFailureText(task,attempt){
-  return attempt?.failure_summary||task?.failure_summary||(task?.status==='stale'?'执行状态需要核实。':'本次执行失败，可请 Agent 核对。');
+  return attempt?.failure_summary||task?.failure_summary||(task?.status==='stale'?'状态待确认，请核对后台进程是否仍在运行。':'本次执行失败，可重试或在对话中让 Agent 排查。');
 }
 function runningNodesHTML(value){
   if(value.identity_read_only||value.superseded_by||!['running','paused'].includes(value.status))return '';
@@ -532,7 +532,7 @@ function taskResultHTML(attempt,current,pending,details){
     ${pending?'<p class="muted small" role="status">正在读取结果…</p>':''}</section>`;
 }
 function waitReasonText(r){
-  return r.reason==='order_dependency'?`等待前置任务 ${(run.tasks[r.action]?taskLabel(run.tasks[r.action]):r.action)} 完成`:r.reason==='missing_record'?`输入 ${r.input} 等待结果 ${r.record}`:r.reason==='missing_implementation'?'尚未选用可执行的实现；请由运行 Agent 选择已有方案；补充 Loop 实现使用构建 Agent':r.reason==='invalid_parameters'?'参数不满足所选实现的要求；由运行 Agent 核对任务参数，完整契约可在节点详情查看':r.reason==='invalid_input'?`输入 ${r.input} 尚不可用`:r.reason==='retry_pending'?'等待同一任务的旧进程确认结束，再重试原任务':'等待所需输入或执行条件';
+  return r.reason==='order_dependency'?`等待前置任务 ${(run.tasks[r.action]?taskLabel(run.tasks[r.action]):r.action)} 完成`:r.reason==='missing_record'?`输入 ${r.input} 正在等待上游结果 ${r.record}`:r.reason==='missing_implementation'?'尚未选定执行方式，可由 Agent 从已有方案中选择或补充实现':r.reason==='invalid_parameters'?'任务参数不符合节点要求，可让 Agent 核对参数契约':r.reason==='invalid_input'?`输入 ${r.input} 尚不可用`:r.reason==='retry_pending'?'正在确认上一次进程已退出，随后自动重试':'等待所需输入或前置条件';
 }
 function taskWaitReasons(task){
   if(['skipped','cancelled'].includes(task.status)||!task.wait_reasons?.length)return '';
@@ -578,6 +578,7 @@ function taskDetails(item,pending,detailError){
     !ended&&canRetry?`<button data-task-retry="${esc(t.id)}">${attempt?.observation_error?'恢复监控':'重试任务'}</button>`:'',
     agent&&attempt.implementation.terminal?`<button data-open-terminal="${esc(attempt.id)}">打开交互终端</button>`:'',
     agent&&!ended?`<button data-agent-session="${esc(attempt.id)}">${attempt.worker_active?'打开会话':'恢复会话'}</button>`:'',
+    agent&&attempt?`<button data-capture-eval-run="${esc(run.id)}" data-capture-eval-task="${esc(t.id)}" data-capture-eval-label="${esc(taskLabel(t))}">存为回归用例</button>`:'',
     `<button data-task-assistance="${esc(t.id)}">查看外援请求</button>`
   ].filter(Boolean);
   return `<div class="task-detail-heading"><h2>${esc(taskLabel(t))}</h2>${taskBadge(item)}</div>
@@ -645,12 +646,12 @@ function renderTaskHistory(detailError){
 }
 const editDialog=document.createElement('dialog');editDialog.id='task-edit-dialog';editDialog.innerHTML='<div class="dialog-heading"><h2 id="task-edit-title"></h2><button class="close-dialog" aria-label="关闭">×</button></div><div id="task-edit-error" role="alert"></div><form id="task-edit-form"><div id="task-edit-fields"></div><div class="dialog-tasks"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary" id="task-edit-submit">确认操作</button></div></form>';document.body.append(editDialog);
 function openTaskEdit(kind,id=null){
-  if(['completed','terminated','continued'].includes(run.status)){toast('这次运行仅供查看');return;}
+  if(['completed','terminated','continued'].includes(run.status)){toast('这个 Run 已结束，无法修改任务');return;}
   const monitorRetry=kind==='retry'&&run.executions.some(e=>e.id===run.tasks[id]?.execution_id&&e.observation_error);
-  taskEdit={monitorRetry,kind,id,runId:run.id,key:randomKey()};$('task-edit-error').textContent=(run.agent_sessions||[]).length?'Agent 正在处理工作；提交时检查版本，同一任务仍受重复执行保护。':'';
+  taskEdit={monitorRetry,kind,id,runId:run.id,key:randomKey()};$('task-edit-error').textContent=(run.agent_sessions||[]).length?'提示：Agent 当前正在推进此 Run，提交时会自动防冲突。':'';
   $('task-edit-title').textContent=kind==='cancel'?'取消任务':monitorRetry?'恢复监控':'重试任务';
   $('task-edit-submit').textContent='确认操作';
-  $('task-edit-fields').innerHTML=`<p>${esc(taskLabel(run.tasks[id]))}</p><p>${kind==='retry'?(monitorRetry?'继续查询原来的外部任务，不会再次提交工作。':'按当前任务的实现和参数重试。'):'取消此任务，已发生的外部操作不会撤销。'}</p><label>备注（可选）<input id="task-edit-reason"></label>`;
+  $('task-edit-fields').innerHTML=`<p>${esc(taskLabel(run.tasks[id]))}</p><p>${kind==='retry'?(monitorRetry?'将继续跟踪原来的外部任务，不会重复提交。':'按当前配置和参数重新执行一次。'):'取消此任务，已经发生的外部操作不会被撤销。'}</p><label>备注（可选）<input id="task-edit-reason"></label>`;
   editDialog.showModal();
 }
 function collectTaskEdit(){return [{tool:'change_task',arguments:{task_id:taskEdit.id,operation:taskEdit.kind,reason:$('task-edit-reason').value.trim()||$('task-edit-title').textContent}}];}
@@ -729,7 +730,7 @@ document.addEventListener('submit',event=>{
   if(event.target.id!=='task-edit-form')return;event.preventDefault();
   (async()=>{try{
     $('task-edit-error').textContent='';
-    await platformCall('submit_run_request',{request_id:taskEdit.key,run_id:taskEdit.runId,operation:'edit_tasks',message:$('task-edit-reason').value,arguments:{changes:collectTaskEdit()}});
+    await platformCall('control_run',{action:'submit_request',request_id:taskEdit.key,run_id:taskEdit.runId,operation:'edit_tasks',message:$('task-edit-reason').value,arguments:{changes:collectTaskEdit()}});
     editDialog.close();await refresh();toast('任务已更新');
   }catch(e){$('task-edit-error').textContent=e.message;}})();
 });

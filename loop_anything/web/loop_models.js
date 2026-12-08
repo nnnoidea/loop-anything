@@ -6,7 +6,7 @@ loopModelDialog.setAttribute('aria-labelledby','loop-model-title');
 document.body.append(loopModelDialog);
 
 function agentModelModeLabel(mode){
-  return {manual:'使用接手会话的模型',delegated:'由接单 Agent 决定',executor:'由执行命令决定'}[mode]||'';
+  return {manual:'使用接手会话的模型',delegated:'由协作 Agent 决定',executor:'由执行命令决定'}[mode]||'';
 }
 
 function renderLoopModelSummary(item){
@@ -35,7 +35,7 @@ async function openLoopModelSettings(focusNode){
   const item=editor;
   if(!item?.installedKey)return;
   const key=item.installedKey;
-  const models=await platformCall('read_loop_models',{key});
+  const models=await platformCall('loop_config',{action:'read_models',key});
   if(editor!==item||page!=='editor'||loopModelDialog.open)return;
   const rows=Object.entries(models.nodes);
   const suggestions=[...new Set(['gpt-6.1-sol','gpt-6.2-sol',models.default,...rows.map(([,node])=>node.override)].filter(Boolean))];
@@ -81,7 +81,7 @@ async function openLoopModelSettings(focusNode){
         const value=select?select.value==='override'&&row.querySelector('input').value.trim():models.nodes[id].override;
         if(value)nodes[id]=value;
       }
-      const saved=await platformCall('set_loop_models',{key,revision:models.revision,models:{...(defaultModel.value.trim()?{default:defaultModel.value.trim()}:{}),nodes}});
+      const saved=await platformCall('loop_config',{action:'set_models',key,revision:models.revision,models:{...(defaultModel.value.trim()?{default:defaultModel.value.trim()}:{}),nodes}});
       item.models=saved;
       loopModelDialog.close();
       if(editor===item&&page==='editor'){

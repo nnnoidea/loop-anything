@@ -1,5 +1,5 @@
 'use strict';
-const settingsLabels={general:'常规',connections:'团队连接',agents:'接单 Agent',notifications:'通知'};
+const settingsLabels={general:'常规',notifications:'通知',schedules:'定时任务',connections:'团队连接',agents:'协作 Agent'};
 
 async function readSpaces(){
   const spaceSettings=await api('spaces');
@@ -64,8 +64,28 @@ async function renderSettings(tab){
   }else if(tab==='notifications'){
     const outlets=await loadNotificationChannels();
     if(activeRoute!==route)return;
-    const names=Object.entries(outlets.channels).map(([id,c])=>c.label||id);
-    content.innerHTML=`<section class="settings-card"><div class="settings-row"><h2>通知出口</h2><button id="notification-outlets">管理通知出口</button></div><p class="muted">当前出口：${esc(['平台通知区',...names].join('、'))}</p></section>`;
+    const cc=outlets.cc_connect||{};
+    const ccBots=cc.bots||[];
+    const ccState=cc.configured?(cc.error?{cls:'fault',text:'连接异常'}:{cls:'completed',text:'已连接'}):{cls:'waiting',text:'尚未连接'};
+    const names=Object.entries(outlets.channels||{}).map(([id,c])=>c.label||id);
+    content.innerHTML=`
+      <section class="settings-card">
+        <div class="settings-row">
+          <div class="settings-title-group"><h2>飞书 / 聊天接入（cc-connect）</h2><span class="badge ${ccState.cls}">${ccState.text}</span></div>
+          <button type="button" class="${cc.configured?'':'primary'}" data-open-cc-connect>${cc.configured?'调整接入':'连接 cc-connect'}</button>
+        </div>
+        <p class="small muted">配好本机 cc-connect 后，在飞书等聊天里发起的任务会自动把进展、待确认事项和网页链接发回原对话，无需额外配置固定出口。</p>
+        ${cc.error?`<p class="settings-error" role="alert">${esc(cc.error)}</p>`:''}
+        ${cc.configured?`<dl class="cc-summary">
+          <div><dt>配置文件</dt><dd><code>${esc(cc.connection?.config_path||'')}</code></dd></div>
+          <div><dt>已发现 Bot</dt><dd>${ccBots.length?ccBots.map(b=>`<span class="tag-chip tag-chip-sm">${esc(b.label)}${b.selectable?'':'（重复）'}</span>`).join(' '):'<span class="muted">未在配置中发现 Bot</span>'}</dd></div>
+        </dl>`:''}
+      </section>
+      <section class="settings-card">
+        <div class="settings-row"><h2>固定通知出口（可选）</h2><button id="notification-outlets">管理固定出口</button></div>
+        <p class="small muted">仅当需要把通知固定推到指定群聊或自定义通知脚本时才需配置。</p>
+        <p class="muted">当前可用：${esc(['平台通知区',...names].join('、'))}</p>
+      </section>`;
   }else{
     if(tab==='connections')await refreshRunLibrary();
     if(activeRoute===route)await renderCommunication();

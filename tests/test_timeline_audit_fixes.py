@@ -150,8 +150,8 @@ class TimelineAuditTests(unittest.TestCase):
                     request=comm.get(request_id,db);request.update(state='running',worker_token='test-token');comm.save(db,request)
                 self.assertEqual(Path(comm.get(request_id)['context']['handbook']['resolved_path']).read_text(),'Original manual')
                 for call_id,tool,args in [('asset','read_asset',{'path':'skills/worker.md'}),
-                    ('state','read_business_state',{'timeline_id':new['timeline_id']}),
-                    ('wrong','read_business_state',{'timeline_id':'another-timeline'})]:
+                    ('state','read_timeline_data',{'collection':'state','timeline_id':new['timeline_id']}),
+                    ('wrong','read_timeline_data',{'collection':'state','timeline_id':'another-timeline'})]:
                     comm.queue_rpc(request_id,{'id':call_id,'tool':tool,'arguments':args})
                     comm.process_rpcs()
                 replies=comm.get(request_id)['rpc']
@@ -187,7 +187,7 @@ class TimelineAuditTests(unittest.TestCase):
         c.base.submit(root,{'settings':{'objective':'Compare methods','constraints':'Keep evaluation fixed','termination_signal':'Done'},'outputs':{'a':'A','b':'B'}})
         c.engine.tick(new['id'])
         self.assertEqual(work.poll_wait(c.store,'wait')['state'],'ready')
-        self.assertEqual(RunTools(c.store,old['id']).call('read_run',{})['run']['status'],'continued')
+        self.assertEqual(RunTools(c.store,old['id']).call('read_run',{'view':'full'})['run']['status'],'continued')
         self.assertEqual(RunTools(c.store,old['id']).call('read_run', {'view':'snapshot'})['status'],'continued')
         self.assertEqual(list_runs(c.store,status='continued')['runs'][0]['id'],old['id'])
         self.assertNotIn(old['id'],[r['id'] for r in list_runs(c.store,status='running')['runs']])

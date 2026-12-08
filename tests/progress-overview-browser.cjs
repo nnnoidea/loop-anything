@@ -26,7 +26,7 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   const run=await tool('start_run',{key,timeline_id:old.timeline_id,request_id:randomUUID(),title:'多轮实验 · 结果核对'});
   const runOwner=await tool('acquire_run',{run_id:run.run_id});
   try{
-    await tool('update_run_method',{run_id:run.run_id,token:runOwner.token,observations:{'运行指标样例':{on:null,steps:[{kind:'command',
+    await tool('control_run',{action:'update_method',run_id:run.run_id,token:runOwner.token,observations:{'运行指标样例':{on:null,steps:[{kind:'command',
       command:report({series:[{label:'准确率',points:[[1,82],[2,87.5]]}]})}]}}});
   }finally{await tool('finish',{run_id:run.run_id,token:runOwner.token});}
   const changes=[];
@@ -39,12 +39,12 @@ withPlatform(async({url,page,tool,api,startRun})=>{
     if(round===6 && batch==='B' && node==='score')args.implementation='missing';
     changes.push({tool:'add_task',arguments:args});
   }
-  await tool('submit_run_request',{run_id:run.run_id,request_id:randomUUID(),operation:'edit_tasks',arguments:{changes}});
+  await tool('control_run',{action:'submit_request',run_id:run.run_id,request_id:randomUUID(),operation:'edit_tasks',arguments:{changes}});
   let state, externalRows;
   const deadline=Date.now()+60000;
   do {
     state=await api('runs/'+run.run_id);
-    externalRows=(await tool('read_monitor_dashboard',{})).external;
+    externalRows=(await api('monitoring/dashboard',{})).external;
     if(Object.values(state.tasks).some(t=>t.status==='fault') && externalRows.length===2 && externalRows.every(e=>e.sampled_at))break;
     await new Promise(resolve=>setTimeout(resolve,250));
   }while(Date.now()<deadline);
@@ -75,9 +75,9 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   assert(activity.history.some(h=>h.kind==='pause'));
   assert(activity.history.some(h=>h.kind==='resume'));
   assert(activity.history.every(h=>!Object.hasOwn(h,'detail')&&!['observation','dispatched','committed'].includes(h.kind)));
-  const portable=(await tool('export_timeline',{timeline_id:run.timeline_id})).document;
-  const copied=(await tool('import_timeline',{document:portable,request_id:randomUUID()})).timeline;
-  const copy=await tool('read_work_timeline',{timeline_id:copied.id});
+  const portable=(await tool('manage_timeline',{action:'export',timeline_id:run.timeline_id})).document;
+  const copied=(await tool('manage_timeline',{action:'import',document:portable,request_id:randomUUID()})).timeline;
+  const copy=await tool('read_timeline',{timeline_id:copied.id});
   assert(copy.results.records.some(r=>r.summary?.includes('验证准确率 87.5 %')));
   await page.goto(url+'/#work/timelines/'+run.timeline_id);
   await page.locator('#work-focus').getByText(/验证准确率 87.5 %.*较基线提高 2.5 个百分点/).waitFor();
@@ -215,13 +215,13 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   const scored=await tool('start_run',{key,request_id:randomUUID(),title:'已保存评分',objective:'从监控读取已保存的曲线。'});
   const {token}=await tool('acquire_run',{run_id:scored.run_id});
   try{
-    await tool('update_run_method',{run_id:scored.run_id,token,observations:{'评测结果':{on:null,steps:[{kind:'command',
+    await tool('control_run',{action:'update_method',run_id:scored.run_id,token,observations:{'评测结果':{on:null,steps:[{kind:'command',
       command:report({summary:'两次评测',series:[{label:'准确率',points:[[1,82],[2,87.5]]}]})}]}}});
   }finally{await tool('finish',{run_id:scored.run_id,token});}
-  await tool('register_monitor',{script_id:'test-standing',revision:0,script:{description:'可用资源',command:report({count:8})}});
-  await tool('start_monitor',{request_id:randomUUID(),script_id:'test-standing',interval:60,show_on_dashboard:true});
-  await tool('start_monitor',{request_id:randomUUID(),script:{description:'内部巡检',command:report({count:4})},interval:60});
-  await tool('start_monitor',{request_id:randomUUID(),run_id:run.run_id,script:{description:'试验资源用量',command:report({count:1})},
+  await tool('manage_monitor',{action:'register',script_id:'test-standing',revision:0,script:{description:'可用资源',command:report({count:8})}});
+  await tool('manage_monitor',{action:'start',request_id:randomUUID(),script_id:'test-standing',interval:60,show_on_dashboard:true});
+  await tool('manage_monitor',{action:'start',request_id:randomUUID(),script:{description:'内部巡检',command:report({count:4})},interval:60});
+  await tool('manage_monitor',{action:'start',request_id:randomUUID(),run_id:run.run_id,script:{description:'试验资源用量',command:report({count:1})},
     interval:60,show_on_dashboard:true});
   for(const [name,width] of [['desktop',1280],['mobile',390]]){
     await page.setViewportSize({width,height:850});
@@ -312,7 +312,7 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   const cancelledRound='第 3 轮',singleRound='证据判读';
   const cancelNote='由绑定同一数据集与 checkpoint 的 32768 token 预测、官方评分及后续判读任务接替。';
   const cancelledTasks=[['old-score',cancelledRound,cancelNote],['old-review',singleRound,'取消任务']];
-  const requestEdit=changes=>tool('submit_run_request',{run_id:run.run_id,request_id:randomUUID(),operation:'edit_tasks',arguments:{changes}});
+  const requestEdit=changes=>tool('control_run',{action:'submit_request',run_id:run.run_id,request_id:randomUUID(),operation:'edit_tasks',arguments:{changes}});
   await requestEdit(cancelledTasks.map(([ref,round])=>({tool:'add_task',arguments:{ref,key:ref,node_id:'prepare',
     inputs:{},round,after_refs:['score-B-6']}})));
   const latest=await api('runs/'+run.run_id);
@@ -360,7 +360,7 @@ withPlatform(async({url,page,tool,api,startRun})=>{
   await page.keyboard.press('Escape');
 
   const {token:repairToken}=await tool('acquire_run',{run_id:run.run_id});
-  const pending=await tool('next_tasks',{run_id:run.run_id,token:repairToken});
+  const pending=await tool('read_run',{view:'next',run_id:run.run_id,token:repairToken});
   const failure=pending.items.find(item=>item.task_id===failedId);
   const reason='请确认本轮预算上限，再重试评分。';
   await tool('defer_task',{run_id:run.run_id,token:repairToken,task_id:failure.id,reason});

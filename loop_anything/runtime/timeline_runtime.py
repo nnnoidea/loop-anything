@@ -502,7 +502,7 @@ class TimelineRuntime:
                 raise Invalid('Report settings cannot change Engine runtime fields')
             for field in SEMANTIC_FIELDS:
                 if run.get('timeline',{}).get(field) and field in envelope['settings'] and envelope['settings'][field]!=run['timeline'][field]:
-                    raise Invalid('Existing Timeline '+field+' cannot be overwritten by a work report; use update_timeline')
+                    raise Invalid('Existing Timeline '+field+' cannot be overwritten by a work report; use manage_timeline(action=update)')
             candidate = dict(run['settings'], **envelope['settings'])
             validate_settings(candidate)
             if node.get('agent_settings_schema'):
@@ -537,13 +537,12 @@ class TimelineRuntime:
         operations=envelope.get('operations',[])
         if not isinstance(operations,list):raise Invalid('operations must be task edits')
         if operations:
-            from loop_anything.interfaces.agent_tasks import apply_task_edit, RunTools
-            schemas={d['name']:d['inputSchema'] for d in RunTools(self.store,run['id'],e['token']).definitions()}
+            from loop_anything.interfaces.agent_tasks import apply_task_edit, TASK_EDIT_SCHEMAS
             for operation in operations:
-                if not isinstance(operation,dict) or set(operation)!={'tool','arguments'} or operation['tool'] not in ('build_plan','add_task','change_task'):
+                if not isinstance(operation,dict) or set(operation)!={'tool','arguments'} or operation['tool'] not in TASK_EDIT_SCHEMAS:
                     raise Invalid('Unknown task operation in completed report')
                 if actor is None:raise Invalid('Task operations require a current Agent execution')
-                contract(operation['arguments'],schemas[operation['tool']],'Task operation')
+                contract(operation['arguments'],TASK_EDIT_SCHEMAS[operation['tool']],'Task operation')
                 apply_task_edit(run,operation['tool'],operation['arguments'],{'execution':e['id']},actor)
         refs = {}
         for name, value in outputs.items():
@@ -934,9 +933,29 @@ class TimelineRuntime:
                     raise NotificationConfigurationError('No notification transport configured')
                 task = snapshot['tasks'].get(notification.get('tasks'), {})
                 payload = {k: v for k, v in notification.items() if k not in ('sender', 'token')}
-                payload.update(run_id=run_id, title=snapshot['title'], run_status=snapshot['status'],
+                timeline_id = snapshot.get('timeline_id', '')
+                payload.update(run_id=run_id, timeline_id=timeline_id, title=snapshot['title'], run_status=snapshot['status'],
                                task_label=snapshot['loop_definition']['nodes'].get(task.get('spec', {}).get('node'), {}).get('label', ''),
                                task_status=task.get('status', ''))
+                from urllib.parse import quote
+                from loop_anything.runtime import work as work_runtime
+                base = work_runtime.preferred_http_base(getattr(self.engine, 'platform_url', ''), getattr(self.engine, 'web_url', ''), shareable_only=True)
+                if base:
+                    msg_text = str(notification.get('message') or '')
+                    task_id = notification.get('tasks')
+                    if task_id:
+                        candidate_web = f"{base}/#run/{quote(run_id, safe='')}/task/{quote(task_id, safe='')}"
+                    elif timeline_id:
+                        candidate_web = f"{base}/#work/timelines/{quote(timeline_id, safe='')}"
+                    else:
+                        candidate_web = f"{base}/#run/{quote(run_id, safe='')}"
+                    if candidate_web not in msg_text and f"/#work/timelines/{quote(timeline_id, safe='')}" not in msg_text and f"/#run/{quote(run_id, safe='')}" not in msg_text:
+                        payload['web_url'] = candidate_web
+                    tags = (snapshot.get('timeline') or {}).get('tags') or []
+                    if isinstance(tags, list) and tags and isinstance(tags[0], str) and tags[0].strip():
+                        candidate_cmp = f"{base}/#work/compare?tag={quote(tags[0].strip(), safe='')}"
+                        if candidate_cmp not in msg_text and '/#work/compare' not in msg_text:
+                            payload['compare_url'] = candidate_cmp
                 payload['outlet']={k:adapter[k] for k in ('channel','identity','destination') if k in adapter}
                 from loop_anything.runtime.notifications import deliver_command
                 receipt = deliver_command(adapter,payload,run_command)
@@ -959,7 +978,7 @@ class TimelineRuntime:
     def change_settings_in_run(self, run, revision, change, operator_token=None):
         guard_write(run, operator_token)
         if set(change) & SEMANTIC_FIELDS:
-            raise Invalid('Use update_timeline for objective/constraints and follow its check notice')
+            raise Invalid('Use manage_timeline(action=update) for objective/constraints and follow its check notice')
         allowed = SEMANTIC_FIELDS | ENDING_FIELDS | {'hooks', 'bindings', 'fallback_node', 'global_agent_node', 'notification_command', 'notification_route'}
         if set(change) - allowed:
             raise Invalid('Unknown Programmable Timeline field')
@@ -1013,7 +1032,9 @@ class TimelineRuntime:
     def command_in_run(self, run, action, execution_id=None, hook_firing=None, notification_id=None, operator_token=None):
         guard_write(run, operator_token)
         if action == 'retry_notification':
-            row = next(n for n in run['notifications'] if n['id'] == notification_id)
+            row = next((n for n in run['notifications'] if n['id'] == notification_id), None)
+            if row is None:
+                raise Invalid('Unknown notification_id')
             if row['status'] != 'fault' and not waiting_configuration(row):
                 raise Conflict('Notification is not failed')
             if not row.get('sender',{}).get('command') and row['route']!='workspace':row.pop('sender',None)
@@ -1038,7 +1059,9 @@ class TimelineRuntime:
                             self.engine.execution(run, tasks['execution_id']).update(status='cancelled')
                             revoke_execution_token(self.engine.execution(run, tasks['execution_id']))
         elif action == 'release_gate':
-            firing = next(f for f in run['hook_firings'] if f['id'] == hook_firing)
+            firing = next((f for f in run['hook_firings'] if f['id'] == hook_firing), None)
+            if firing is None:
+                raise Invalid('Unknown hook_firing')
             if firing['status'] != 'held':
                 raise Conflict('Gate is not held')
             firing['status'] = 'released'

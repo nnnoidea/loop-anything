@@ -222,7 +222,7 @@ class Executors:
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE');row=db.execute('SELECT document FROM executor_calls WHERE id=?',(ident,)).fetchone()
             if not row:
-                if not db.execute('SELECT 1 FROM executors WHERE id=?',(executor,)).fetchone():raise Invalid('Select an executor from list_executors before dispatch')
+                if not db.execute('SELECT 1 FROM executors WHERE id=?',(executor,)).fetchone():raise Invalid('Select an executor from executors(action=list) before dispatch')
                 payload={'command':command,'prompt':prompt,'timeout':timeout,'cwd':cwd,
                     'terminal':session.doc['interactive'] if session else bool(config.get('terminal')),'agent_cli':config.get('agent_cli'),
                     'kind':config['kind'],'skill_root':str(__import__('loop_anything.paths',fromlist=['platform_skill_directory']).platform_skill_directory())}

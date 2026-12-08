@@ -59,7 +59,7 @@ from loop_anything.interfaces.agent_tasks import RunTools
 assert sys.argv[1]=='native-exact-123';assert os.isatty(0)
 r=json.loads(Path(sys.argv[2]).read_text().split('Run context:'+chr(10),1)[1]);assert r['token']!=sys.argv[4]
 assert r['user_message']=='Explain the saved result' and r['task_status']=='completed'
-assert 'arguments' in r['tools']['report_task'] and 'arguments' not in r['tools']['put_node']
+assert 'arguments' in r['tools']['report_task'] and 'arguments' not in r['tools']['edit_loop']
 assert 'list --name TOOL' in r['tool_help']
 t=RunTools(Store(sys.argv[3]),r['run_id'],r['token'])
 i=t.call('read_task',{'task_id':'init'});assert i['task']['status']=='completed'
@@ -126,10 +126,10 @@ print('RESUMED-EXACT',flush=True);input();t.call('finish',{});time.sleep(60)
     def test_own_native_registration_and_historical_log_discovery(self):
         key=self.store.publish(self.bp,self.impl)['key'];rid=self.store.create(key,'Register')['id'];self.engine.tick(rid)
         run=self.store.get(rid);e=run['executions'][0];tools=RunTools(self.store,rid,e['token'])
-        value=tools.call('register_agent_session',{'execution_id':e['id'],'provider':'codex','session_id':'real-cli-id'})
+        value=tools.call('control_run',{'action':'register_session','execution_id':e['id'],'provider':'codex','session_id':'real-cli-id'})
         self.assertEqual('real-cli-id',value['native_session']['id'])
-        with self.assertRaises(Conflict):tools.call('register_agent_session',{'execution_id':e['id'],'provider':'codex','session_id':'different'})
-        self.assertFalse(RunTools(self.store,rid).respond('register_agent_session',{'execution_id':e['id'],'provider':'codex','session_id':'real-cli-id'})['ok'])
+        with self.assertRaises(Conflict):tools.call('control_run',{'action':'register_session','execution_id':e['id'],'provider':'codex','session_id':'different'})
+        self.assertFalse(RunTools(self.store,rid).respond('control_run',{'action':'register_session','execution_id':e['id'],'provider':'codex','session_id':'real-cli-id'})['ok'])
         # Older task output may already contain the exact startup identity; inspect only its own rows.
         self.initial()
         with self.store.edit(self.rid) as current:current['executions'][0].pop('native_session')

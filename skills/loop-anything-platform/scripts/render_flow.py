@@ -23,8 +23,8 @@ def render(source, output):
 def upload(source, output, draft_id, revision, url):
     # Use ordinary revision-protected package writes; never publish or start a Run.
     for path, file in [('docs/flow.md', source), ('docs/flow.html', output)]:
-        response = fetch(url.rstrip('/') + '/api/tools', json.dumps({'tool': 'put_asset', 'arguments': {
-            'draft_id': draft_id, 'revision': revision, 'path': path,
+        response = fetch(url.rstrip('/') + '/api/tools', json.dumps({'tool': 'edit_loop', 'arguments': {
+            'action': 'put_asset', 'draft_id': draft_id, 'revision': revision, 'path': path,
             'content': file.read_text(encoding='utf-8'), 'executable': False,
         }}, ensure_ascii=False).encode('utf-8'))
         if not response.get('ok'):
@@ -53,9 +53,13 @@ def main():
         if warnings:
             result['warnings'] = warnings
         if args.draft_id:
-            from call import space_config
-            url=space_config().resolve(args.url,arguments={'draft_id':args.draft_id})
-            result['revision'] = upload(source, output, args.draft_id, args.revision, url)
+            from call import space_config_module
+            ledger = space_config_module('routing').Ledger()
+            try:
+                work = ledger.choose('edit_loop', {'action': 'put_asset', 'draft_id': args.draft_id}, args.url)
+                result['revision'] = upload(source, output, args.draft_id, args.revision, work['url'])
+            finally:
+                ledger.close()
             result['draft_id'] = args.draft_id
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (OSError, ValueError) as exc:

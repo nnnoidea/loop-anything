@@ -22,8 +22,9 @@ Configure through public tools:
 
 ```json
 {
-  "tool":"set_implementation",
+  "tool":"edit_loop",
   "arguments":{
+    "action":"set_implementation",
     "draft_id":"ACTUAL_DRAFT_ID","revision":1,"node_id":"ACTUAL_NODE_ID",
     "kind":"agent","terminal":true,"command":["codex","{{prompt}}"],
     "cwd":"/user-selected/workdir"
@@ -50,11 +51,11 @@ Interactive commands require at least one prompt placeholder. Long prompts are n
 
 Logs can contain working directories/business data. Input checks the actual terminal session and execution state. Runtime tokens are masked in persisted output; this is not general business-data redaction. Retained output is local SQLite data read by cursor, not shared with Loop packages. The original machine's CLI manages native session files.
 
-`smoke_runtime` starts the configured interactive command and closes its probe after observing a marker. Because an interactive UI may echo the prompt, the check explicitly leaves model response unverified; echo is not model success. It cannot prove all interaction, login, or business tools work. `test_loop` remains simulated acceptance.
+`check_loop(mode="smoke")` starts the configured interactive command and closes its probe after observing a marker. Because an interactive UI may echo the prompt, the check explicitly leaves model response unverified; echo is not model success. It cannot prove all interaction, login, or business tools work. `check_loop(mode="test")` remains simulated acceptance.
 
 ## Task results and native-session recovery
 
-Use read_task/read_record/read_run for results/history; reading neither starts a CLI nor changes results. Existing capabilities inspect by execution identity, connect to live processes, and resume native sessions. Configure accurate identity/resume commands rather than creating another recovery service.
+Use `read_task`/`read_timeline_data`/`read_run` for results/history; reading neither starts a CLI nor changes results. Existing capabilities inspect by execution identity, connect to live processes, and resume native sessions. Configure accurate identity/resume commands rather than creating another recovery service.
 
 ### Store the real native ID
 
@@ -62,7 +63,7 @@ Platform execution IDs and CLI session IDs are stored separately. Sources includ
 
 - Codex: recognize thread.started.thread_id from `codex exec --json` or an explicit `session id:` output line. The platform does not add --json itself.
 - Claude Code: recognize session_id in JSON/stream-json. Interactive startup can explicitly use `["claude","--session-id","{{session_id}}","{{prompt}}"]`; each execution receives a fresh UUID.
-- A currently executing managed agent can call `register_agent_session(execution_id, provider, session_id, cwd)` with its actual CLI identity. A Codex tool process can read CODEX_THREAD_ID. Do not guess an unavailable ID, register another execution, or overwrite a different existing association. External entry without its own execution_id follows [entry/session guidance](communication.md#entry-agents-and-session-registration), not another Run's execution.
+- A currently executing managed agent can call `control_run(action="register_session", execution_id=..., provider=..., session_id=..., cwd=...)` with its actual CLI identity. A Codex tool process can read CODEX_THREAD_ID. Do not guess an unavailable ID, register another execution, or overwrite a different existing association. External entry without its own execution_id follows [entry/session guidance](communication.md#entry-agents-and-session-registration), not another Run's execution.
 - Older executions may recover an ID from their own saved startup output. Otherwise the user supplies it explicitly. The platform does not scan unrelated CLI history or use --last.
 
 Direct codex/claude commands can be recognized. Wrappers declare `agent_cli:"codex"|"claude"|"custom"` explicitly.
@@ -100,4 +101,4 @@ An interactive CLI's own exit cleans children still in its process group. Detach
 
 ## Terminal clients and lightweight executors
 
-Without the web UI, use `read_execution_session(run_id,execution_id,session_id?,after?)` for paginated output. `prepare:true` returns the saved native session and exact resume command. User-requested input uses `control_execution_session(action=input,data=...,session_id=...)`; continuation uses `action=resume,continuation={provider,native_session_id,command,cwd,message}` with preparation's identity/command. Execution stays on the original implementation.executor over HTTP/NAS. Verify unknown processes before confirm_executor_stopped or session confirm_stopped; neither automatically reexecutes work.
+Without the web UI, use `executors(action="read_session", run_id=..., execution_id=..., session_id?, after?)` for paginated output. `prepare:true` returns the saved native session and exact resume command. User-requested input uses `executors(action="control_session", operation="input", data=..., session_id=...)`; continuation uses `operation="resume", continuation={provider,native_session_id,command,cwd,message}` with preparation's identity/command. Execution stays on the original implementation.executor over HTTP/NAS. Verify unknown processes before `executors(action="confirm_stopped")` or `executors(action="control_session", operation="confirm_stopped")`; neither automatically reexecutes work.

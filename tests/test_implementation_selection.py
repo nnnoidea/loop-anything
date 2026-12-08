@@ -41,7 +41,7 @@ class SelectionTests(unittest.TestCase):
     def settings(self, **change):
         r = self.store.get(self.id)
         self.tools.call('read_timeline', {})
-        self.tools.call('change_settings', {'revision': r['settings']['revision'], 'change': change})
+        self.tools.call('control_run', {'action': 'change_settings', 'revision': r['settings']['revision'], 'change': change})
 
     def add(self, spec):
         from loop_anything.runtime.timeline_plan import add_task
@@ -66,12 +66,12 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(run['tasks']['work']['revision'],1)
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':'work'})
-        self.tools.call('change_task',{'task_id':'work','operation':'retry','reason':'Transient failure'})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':'work','operation':'retry','reason':'Transient failure'})
         run=self.until(lambda r:r['tasks']['work']['status']=='fault' and not any(e.get('worker_active') for e in r['executions'] if e['task_id']=='work'))
         self.assertEqual(run['tasks']['work']['revision'],1)
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':'work'})
-        result=self.tools.call('change_task',{'task_id':'work','operation':'retry','reason':'Correct the parameters','parameters':{'fail':False}})
+        result=self.tools.call('edit_tasks',{'action':'change_task','task_id':'work','operation':'retry','reason':'Correct the parameters','parameters':{'fail':False}})
         self.assertEqual(result['task_revision'],2)
         run=self.until(lambda r:r['tasks']['work']['status']=='completed')
         attempts=[e for e in run['executions'] if e['task_id']=='work']
@@ -90,9 +90,9 @@ class SelectionTests(unittest.TestCase):
         info=self.tools.call('read_task',{'task_id':'decision'})
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':'decision'})
-        self.tools.call('change_task',{'task_id':'decision','operation':'update','reason':'No change','parameters':{}})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':'decision','operation':'update','reason':'No change','parameters':{}})
         self.assertEqual(self.tools.call('read_task',{'task_id':'decision'})['task_revision'],1)
-        for params in ({'value':1},{}):self.tools.call('change_task',{'task_id':'decision','operation':'update','reason':'Reconsider','parameters':params})
+        for params in ({'value':1},{}):self.tools.call('edit_tasks',{'action':'change_task','task_id':'decision','operation':'update','reason':'Reconsider','parameters':params})
         self.complete('decision')
         self.assertEqual(self.tools.call('read_task',{'task_id':'decision'})['task_revision'],3)
 
@@ -107,7 +107,7 @@ class SelectionTests(unittest.TestCase):
         self.assertIsNone(self.tools.call('read_task',{'task_id':'old'})['task_revision'])
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':'old'})
-        self.tools.call('change_task',{'task_id':'old','operation':'retry','reason':'Retry same legacy task'})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':'old','operation':'retry','reason':'Retry same legacy task'})
         run=self.until(lambda r:r['tasks']['old']['status']=='fault' and not any(e.get('worker_active') for e in r['executions'] if e['task_id']=='old'))
         self.assertEqual(run['tasks']['old']['revision'],1)
         self.assertNotIn('task_revision',next(e for e in run['executions'] if e['id']==old_id))
@@ -123,10 +123,10 @@ class SelectionTests(unittest.TestCase):
         self.bp['plans']={'pair':{'steps':{k:{'node':'script','inputs':{}} for k in ('a','b')}}}
         self.start()
         before=self.store.get(self.id)
-        with self.assertRaises(Invalid):self.tools.call('add_task',{'node_id':'script','key':'bad','inputs':{},'parameters':{'count':1}})
-        with self.assertRaises(Invalid):self.tools.call('build_plan',{'name':'pair','key':'bad','values':{},'steps':{'a':{'parameters':{'count':1,'file':'data'}},'b':{'parameters':{'count':1}}}})
+        with self.assertRaises(Invalid):self.tools.call('edit_tasks',{'action':'add_task','node_id':'script','key':'bad','inputs':{},'parameters':{'count':1}})
+        with self.assertRaises(Invalid):self.tools.call('edit_tasks',{'action':'build_plan','name':'pair','key':'bad','values':{},'steps':{'a':{'parameters':{'count':1,'file':'data'}},'b':{'parameters':{'count':1}}}})
         self.assertEqual(before,self.store.get(self.id))
-        task=self.tools.call('add_task',{'node_id':'script','key':'work','inputs':{},'parameters':{'count':1,'file':'data'}})['tasks'][0]
+        task=self.tools.call('edit_tasks',{'action':'add_task','node_id':'script','key':'work','inputs':{},'parameters':{'count':1,'file':'data'}})['tasks'][0]
         self.settings(bindings={'script':'remote'})
         self.engine.tick(self.id)
         run=self.store.get(self.id);self.assertEqual(run['tasks'][task['id']]['status'],'blocked')
@@ -136,19 +136,19 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(info['parameter_schema'],common)
         self.assertTrue(any(m['reason']=='invalid_parameters' for m in info['missing']))
         for params in ({'count':0,'queue':'gpu'},{'count':1,'queue':'cpu'}):
-            with self.assertRaises(Invalid):self.tools.call('change_task',{'task_id':task['id'],'operation':'update','reason':'Choose remote','parameters':params})
+            with self.assertRaises(Invalid):self.tools.call('edit_tasks',{'action':'change_task','task_id':task['id'],'operation':'update','reason':'Choose remote','parameters':params})
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':task['id']})
-        self.tools.call('change_task',{'task_id':task['id'],'operation':'update','reason':'Choose remote','parameters':{'count':1,'queue':'gpu','fail':True}})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':task['id'],'operation':'update','reason':'Choose remote','parameters':{'count':1,'queue':'gpu','fail':True}})
         run=self.until(lambda r:r['tasks'][task['id']]['status']=='fault')
         for future in list(self.engine.futures):future.result(timeout=5)
         run=self.store.get(self.id)
         attempt=copy.deepcopy(next(e for e in run['executions'] if e['task_id']==task['id']))
-        with self.assertRaises(Invalid):self.tools.call('change_task',{'task_id':task['id'],'operation':'retry','reason':'Use local','implementation':'local','parameters':{'count':1}})
+        with self.assertRaises(Invalid):self.tools.call('edit_tasks',{'action':'change_task','task_id':task['id'],'operation':'retry','reason':'Use local','implementation':'local','parameters':{'count':1}})
         self.assertEqual(run,self.store.get(self.id))
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':task['id']})
-        self.tools.call('change_task',{'task_id':task['id'],'operation':'retry','reason':'Use local','implementation':'local','parameters':{'count':1,'file':'data'}})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':task['id'],'operation':'retry','reason':'Use local','implementation':'local','parameters':{'count':1,'file':'data'}})
         done=self.until(lambda r:r['tasks'][task['id']]['status']=='completed')
         latest=next(e for e in done['executions'] if e['id']==done['tasks'][task['id']]['execution_id'])
         self.assertEqual(latest['implementation_id'],'local');self.assertEqual(latest['implementation']['parameter_schema'],local)
@@ -170,7 +170,7 @@ class SelectionTests(unittest.TestCase):
         self.impl = {'init': {'options': {'default': {'kind': 'agent'}}, 'default': 'default'}, 'script': {'default': 'local', 'options': {'local': command('local'), 'remote': command('remote')}}}
         self.bp['plans']={'pair':{'steps':{'a':{'node':'script','inputs':{}},'b':{'node':'script','inputs':{}}}}}
         self.start({'script': 'remote'})
-        specs=self.tools.call('build_plan',{'name':'pair','key':'choose','values':{},'steps':{'b':{'implementation':'local'}}})['tasks']
+        specs=self.tools.call('edit_tasks',{'action':'build_plan','name':'pair','key':'choose','values':{},'steps':{'b':{'implementation':'local'}}})['tasks']
         ids=[spec['id'] for spec in specs]
         r = self.until(lambda r: all(r['tasks'][k]['status']=='completed' for k in ids))
         self.assertEqual(['remote','local'],[r['records'][k+'.result'][0]['value'] for k in ids])
@@ -193,7 +193,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(first['implementation'],next(e for e in r['executions'] if e['id']==first['id'])['implementation'])
         self.engine.event(self.id,'evt-second','second',{'result':'new'})
         self.until(lambda r:r['tasks']['b']['status']=='completed')
-        with self.assertRaises(Conflict):self.tools.call('change_task',{'task_id':'a','operation':'update','implementation':'second','reason':'Already executed'})
+        with self.assertRaises(Conflict):self.tools.call('edit_tasks',{'action':'change_task','task_id':'a','operation':'update','implementation':'second','reason':'Already executed'})
 
     def test_missing_selection_is_reported_and_manual_execution_uses_current_selection(self):
         self.impl['reason']={'options':{'a':{'kind':'agent'},'b':{'kind':'agent'}}}
@@ -213,14 +213,14 @@ class SelectionTests(unittest.TestCase):
     def test_author_candidates_roundtrip_package_and_task_retry_selects_alternative(self):
         tools=PlatformTools(self.store)
         draft=seeded_draft(tools,{'id':'variants','name':'Variants'})
-        draft=tools.call('set_loop',{'draft_id':draft['draft_id'],'revision':draft['revision'],'handbook':'Initialize from the agreed request.'})
-        draft=tools.call('set_implementation',dict(draft_id=draft['draft_id'],revision=draft['revision'],node_id='initialize',unbind=True))
+        draft=tools.call('edit_loop',{'action':'set_loop','draft_id':draft['draft_id'],'revision':draft['revision'],'handbook':'Initialize from the agreed request.'})
+        draft=tools.call('edit_loop',dict(action='set_implementation',draft_id=draft['draft_id'],revision=draft['revision'],node_id='initialize',unbind=True))
         for ident,default in [('one',True),('two',False)]:
-            draft=tools.call('set_implementation',dict(draft_id=draft['draft_id'],revision=draft['revision'],node_id='initialize',implementation_id=ident,kind='agent',default=default))
+            draft=tools.call('edit_loop',dict(action='set_implementation',draft_id=draft['draft_id'],revision=draft['revision'],node_id='initialize',implementation_id=ident,kind='agent',default=default))
         document=tools.call('read_loop',{'draft_id':draft['draft_id']})['loop']
         entry=document['implementations']['initialize']
         self.assertEqual({'one','two'},set(entry['options']));self.assertEqual('one',entry['default'])
-        key=tools.call('publish_loop',{'draft_id':draft['draft_id'],'revision':draft['revision']})['key']
+        key=tools.call('manage_loop',{'action':'publish','draft_id':draft['draft_id'],'revision':draft['revision']})['key']
         packed,root=load_installed(self.store.filename,key)
         self.assertEqual(entry,packed['implementations']['initialize']);self.assertTrue(smoke(packed,root)['startable'])
         self.impl['script']={'default':'broken','options':{'broken':{'kind':'command','command':[sys.executable,'-c','raise SystemExit(2)']},'fixed':{'kind':'command','command':[sys.executable,'-c','print(\'{"event": "completed", "envelope": {"outputs": {"result": "recovered"}}}\')']}}}
@@ -229,7 +229,7 @@ class SelectionTests(unittest.TestCase):
         old=copy.deepcopy(r['executions'][-1])
         self.tools.call('read_timeline', {})
         self.tools.call('read_task', {'task_id':'retry'})
-        self.tools.call('change_task',{'task_id':'retry','operation':'retry','implementation':'fixed','reason':'No side effect; use working candidate'})
+        self.tools.call('edit_tasks',{'action':'change_task','task_id':'retry','operation':'retry','implementation':'fixed','reason':'No side effect; use working candidate'})
         r=self.until(lambda r:r['tasks']['retry']['status']=='completed')
         self.assertEqual('recovered',r['records']['retry.result'][0]['value'])
         self.assertEqual(old['implementation'],next(e for e in r['executions'] if e['id']==old['id'])['implementation'])
