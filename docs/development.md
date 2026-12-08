@@ -42,7 +42,7 @@ Agent 读取不修改 Run，也不记录读取版本。写入复用 `Store.edit`
 
 ```sh
 LOOP_ANYTHING_IDENTITY_DIR="$(mktemp -d)" python3 -m unittest discover -s tests
-node --test tests/library.test.js tests/task-history.test.js
+node --test tests/*.test.js
 ```
 
 浏览器验收需要本机已有 Chrome，以及 Node 可找到的 Playwright：
