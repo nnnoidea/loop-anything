@@ -60,6 +60,20 @@ _MONITOR_MANAGE_SCHEMAS = {
     'stop': object_schema({'monitor_id': T}, ['monitor_id']),
     'restart': object_schema({'monitor_id': T, 'confirmed_stopped': B}, ['monitor_id']),
     'set_visibility': object_schema({'monitor_id': T, 'show_on_dashboard': B}, ['monitor_id', 'show_on_dashboard']),
+    'watch_dir': object_schema({
+        'path': T, 'title': TEXT, 'owner': TEXT,
+        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
+        'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
+        'notify': O, 'preview_only': B,
+        'tags': {'type': 'array', 'items': LABEL},
+    }, ['path']),
+    'sync_dir': object_schema({'companion_id': T}, ['companion_id']),
+    'analyze_dir': object_schema({
+        'companion_id': T, 'force': B,
+        'semantic_summary': TEXT, 'bottleneck_diagnosis': TEXT,
+        'next_action': TEXT, 'lane_notes': O,
+    }, ['companion_id']),
+    'unwatch_dir': object_schema({'companion_id': T}, ['companion_id']),
 }
 
 _WORK_SESSION_SCHEMAS = {
@@ -150,14 +164,17 @@ def definitions():
          _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
         ('manage_monitor',
-         'Register reusable monitor scripts, start/stop/restart monitor instances, or change web dashboard visibility (show_on_dashboard).',
+         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), or watch/sync/analyze/unwatch external read-only NAS/local experiment directories (action=watch_dir|sync_dir|analyze_dir|unwatch_dir).',
          _merge_props({'type': 'string', 'enum': list(_MONITOR_MANAGE_SCHEMAS),
-                       'description': 'register, start, stop, restart, or set_visibility.'},
+                       'description': 'register, start, stop, restart, set_visibility, watch_dir, sync_dir, analyze_dir, or unwatch_dir.'},
                       _MONITOR_MANAGE_SCHEMAS),
          ['action'], False),
         ('read_monitor',
-         'Read one monitor’s latest status or historical samples (view=latest|history with monitor_id), list monitor instances (view=list, optional run_id), or list registered monitor scripts (view=scripts).',
-         {'view': {'enum': ['latest', 'history', 'list', 'scripts']}, 'monitor_id': T, 'run_id': T,
+         'Read one monitor’s latest status or historical samples (view=latest|history with monitor_id), list monitor instances (view=list, optional run_id), list registered monitor scripts (view=scripts), or query external watched experiment directories, health, newly completed tasks, data volumes, deliverable paths, and sanitized file-content evidence (view=companions, optional companion_id, query, status, refresh, include_evidence).',
+         {'view': {'enum': ['latest', 'history', 'list', 'scripts', 'companions']}, 'monitor_id': T, 'run_id': T,
+          'companion_id': T, 'query': TEXT,
+          'status': {'enum': ['completed', 'latest', 'running', 'attention', 'failed', 'stalled', 'incomplete', 'waiting_primary', 'prepared', 'configured', 'pending']},
+          'refresh': B, 'include_evidence': B,
           'metric': T, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 240}},
          [], True),
         ('work_session',
@@ -338,6 +355,16 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _MONITOR_MANAGE_SCHEMAS[action], 'arguments')
+        if action in ('watch_dir', 'sync_dir', 'analyze_dir', 'unwatch_dir'):
+            from loop_anything.runtime import companion_watch
+            if action == 'watch_dir':
+                return companion_watch.register_watch(store, sub)
+            if action == 'sync_dir':
+                return companion_watch.sync_watch(store, sub['companion_id'])
+            if action == 'analyze_dir':
+                cid = sub.pop('companion_id')
+                return companion_watch.analyze_watch_with_agent(store, cid, sub)
+            return companion_watch.delete_watch(store, sub['companion_id'])
         if action == 'register':
             return {'script': work.register_monitor(store, sub)}
         if action == 'start':
@@ -353,7 +380,24 @@ def call(store, name, a):
             work.put(db, 'monitor', value)
             return {'monitor': value}
     if name == 'read_monitor':
-        view = a.get('view') or ('latest' if 'monitor_id' in a else 'list')
+        view = a.get('view') or ('companions' if any(k in a for k in ('companion_id', 'query', 'status', 'refresh', 'include_evidence')) else ('latest' if 'monitor_id' in a else 'list'))
+        if view == 'companions':
+            extra = set(a) - {'view', 'companion_id', 'query', 'status', 'limit', 'refresh', 'include_evidence'}
+            if extra:
+                raise Invalid('Unexpected fields for view=companions: ' + ', '.join(sorted(extra)))
+            from loop_anything.runtime import companion_watch
+            return companion_watch.query_companions(
+                store,
+                companion_id=a.get('companion_id'),
+                query=a.get('query', ''),
+                status=a.get('status', ''),
+                limit=a.get('limit', 60),
+                refresh=a.get('refresh', True),
+                include_evidence=bool(a.get('include_evidence', False)),
+            )
+        companion_only = {'companion_id', 'query', 'status', 'refresh', 'include_evidence'} & set(a)
+        if companion_only:
+            raise Invalid('Use view=companions with ' + ', '.join(sorted(companion_only)))
         if view == 'history':
             if 'run_id' in a:
                 raise Invalid('run_id is only used with view=list')

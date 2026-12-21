@@ -482,6 +482,10 @@ class WorkRuntime:
                 if value.get('call_id'):
                     value.update(call_id=None,error=None)
                     put(db,'monitor',value)
+            for value in rows(db,'companion'):
+                if value.get('syncing'):
+                    value['syncing']=False
+                    put(db,'companion',value)
             for value in rows(db,'session'):
                 if value.get('wake'):
                     value['state']='unknown'
@@ -510,6 +514,8 @@ class WorkRuntime:
             self.engine.futures.add(self.engine.pool.submit(observations.execute,self.engine,job))
         for session in sessions:
             self.wake(session['id'],queued=session['state']=='queued')
+        from loop_anything.runtime import companion_watch
+        companion_watch.tick(self.engine)
 
     def monitor(self,value):
         from loop_anything.runtime.host_runtime import run_command,CommandNotStopped

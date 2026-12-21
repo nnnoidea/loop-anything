@@ -108,6 +108,26 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime.monitoring import workbench_runs
                 self.send(workbench_runs(store))
                 return
+            if parts == ['api', 'companions']:
+                from loop_anything.runtime import companion_watch
+                if any(k in query for k in ('query', 'status')):
+                    self.send(companion_watch.query_companions(
+                        store,
+                        companion_id=query.get('companion_id'),
+                        query=query.get('query', ''),
+                        status=query.get('status', ''),
+                        refresh=False,
+                        include_evidence=False,
+                    ))
+                    return
+                self.send({'companions': companion_watch.list_watches(store, compact=True),
+                           'outlets': companion_watch.available_outlets(store)})
+                return
+            if len(parts) == 3 and parts[:2] == ['api', 'companions']:
+                from loop_anything.runtime import companion_watch
+                self.send({'companion': companion_watch.read_watch(store, parts[2]),
+                           'outlets': companion_watch.available_outlets(store)})
+                return
             if parts == ['api', 'monitoring']:
                 from loop_anything.runtime import monitoring
                 opts = {}
@@ -351,6 +371,29 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.communication.settings()['instance_id']:
                 raise Conflict('Request belongs to another platform workspace')
+            if parts == ['api', 'companions']:
+                if not self.personal_settings_allowed() and not os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip():
+                    self.send({'error': '非本机访问接入实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
+                    return
+                from loop_anything.runtime import companion_watch, work as work_runtime
+                base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
+                self.send(companion_watch.register_watch(store, body, base_url=base), 200 if body.get('preview_only') else 201)
+                return
+            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'notify-test', 'analyze', 'delete'):
+                from loop_anything.runtime import companion_watch, work as work_runtime
+                cid, act = parts[2], parts[3]
+                base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
+                if act == 'sync':
+                    self.send(companion_watch.sync_watch(store, cid, base_url=base))
+                elif act == 'subscribe':
+                    self.send(companion_watch.update_subscription(store, cid, body))
+                elif act == 'notify-test':
+                    self.send(companion_watch.send_test_digest(store, cid, base_url=base))
+                elif act == 'analyze':
+                    self.send(companion_watch.analyze_watch_with_agent(store, cid, body))
+                else:
+                    self.send(companion_watch.delete_watch(store, cid))
+                return
             if parts==['api','spaces']:
                 if not self.personal_settings_allowed():
                     self.send({'error':'Personal spaces can only be configured on the local service'},403);return

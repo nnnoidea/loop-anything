@@ -11,6 +11,7 @@ class Engine:
     def __init__(self, store):
         self.store = store
         self.pool = ThreadPoolExecutor(max_workers=8)
+        self.companion_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='companion-watch')
         self.futures = set()
         self.stopping = Event()
         self.timeline_runtime = TimelineRuntime(self)
@@ -28,6 +29,7 @@ class Engine:
     def close(self):
         self.stopping.set()
         self.pool.shutdown(wait=True)
+        self.companion_pool.shutdown(wait=True)
 
     def mounted_path(self, value):
         if not getattr(self,'team_root',None):return value

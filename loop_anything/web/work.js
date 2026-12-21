@@ -48,6 +48,7 @@ function workOverviewHTML(runs,schedules){
         <header><h2>进行中的任务 <span>${runs.active_total}</span></h2>${navLink({type:'timelines'},'全部任务 →')}</header>
         ${runs.active.length?`<ul class="overview-run-list">${runs.active.map(row=>overviewRun(row)).join('')}</ul>`:'<p class="muted">当前没有进行中的任务。可以直接在飞书或终端里向 Agent 发起。</p>'}
       </section>
+      ${typeof companionOverviewPanelHTML==='function'?companionOverviewPanelHTML(runs.companions):''}
       ${overviewChartsHTML(runs.active_charts)}
       <section class="overview-panel">
         <header><h2>最近结束</h2>${navLink({type:'monitors',group:'finished'},'历史指标 →')}</header>

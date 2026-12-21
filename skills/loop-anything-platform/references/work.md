@@ -123,7 +123,7 @@ progress or smu; the platform does not define their business units. done=true
 ends that instance. A thin wrapper can adapt an existing script; Loop-owned
 observe scripts keep their existing lifecycle envelope unchanged.
 
-`read_monitor` returns timestamped samples and errors (`view="latest"` or `view="history"`), lists active instances (`view="list"`), or lists registered script definitions (`view="scripts"`). Waiting on a sample
+`read_monitor` returns timestamped samples and errors (`view="latest"` or `view="history"`), lists active instances (`view="list"`), lists registered script definitions (`view="scripts"`), or queries external read-only watched experiment directories (`view="companions"`, with optional `companion_id`, `query`, `status="latest"|"completed"|"running"|"attention"|"failed"|"stalled"|"incomplete"|"waiting_primary"|"prepared"|"configured"|"pending"`, `refresh=true`, and `include_evidence=true` for sanitized file-content & recipe digests) to answer progress/health questions, fetch newly completed deliverable paths, or summarize deduplicated data volumes across matched tasks. Use `manage_monitor(action="watch_dir"|"sync_dir"|"analyze_dir"|"unwatch_dir")` (polling `interval` 5–3600 seconds) to attach, refresh, or save read-only semantic causal analysis on an external NAS/local experiment directory without modifying its files or auto-invoking external model CLIs. Waiting on a sample
 requires freshness (default two intervals plus check timeout); errors never
 silently reuse a successful sample. `manage_monitor(action="stop")` stops future checks, not the
 observed experiment. It does not stop other instances. A running check may

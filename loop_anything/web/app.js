@@ -129,12 +129,13 @@ function showPage() {
   if($('needs-page'))$('needs-page').hidden=page!=='needs';
   $('timelines-page').hidden=page!=='timelines';
   $('timeline-page').hidden=page!=='timeline';
+  if($('companion-page'))$('companion-page').hidden=page!=='companion';
   if($('compare-page'))$('compare-page').hidden=page!=='compare';
-  const inWork=['overview','timelines','timeline','compare','run-list','runs','monitors'].includes(page);
+  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs','monitors'].includes(page);
   $('workbench-header').hidden=!inWork;
-  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='runs');
+  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs');
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=['timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
+  const tab=page==='companion'?'overview':['timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
   document.querySelectorAll('[data-work-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.workTab===tab);if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
   $('plans-page').hidden=page!=='plans';$('plans-nav')?.classList.toggle('active',page==='plans');
   $('rsi-page').hidden=page!=='rsi';
@@ -155,6 +156,7 @@ async function refresh() {
   if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
   if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
   if(page==='timeline')safely(refreshObservations);
+  if(page==='companion'&&typeof refreshCompanionPage==='function')safely(refreshCompanionPage);
   if(page==='timelines')safely(()=>showWorkLibrary(true));
   if(page==='compare')safely(()=>showComparePage(activeRoute,true));
   if(page==='overview')refreshWorkOverview();

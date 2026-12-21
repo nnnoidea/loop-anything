@@ -32,3 +32,6 @@ htmlcov/
 
 # Local-only command path retained for already-published historical examples
 examples/simulated_tasks.py
+
+# Local scratch draft folders
+/draft_*_folder/
