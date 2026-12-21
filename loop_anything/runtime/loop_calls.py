@@ -70,7 +70,8 @@ def advance(runtime, run_id):
                             child=store.create(config['key'],run['title']+' / '+task['id'],values,
                                 authorization=run['settings'].get('constraints',''),acquire=False,_db=db,created_by=run.get('created_by',''),
                                 notification_command=run['settings'].get('notification_command'),
-                                notification_route=run['settings'].get('notification_route'))
+                                notification_route=run['settings'].get('notification_route'),
+                                agent_executor=(run.get('run_overlay') or {}).get('agent_executor'))
                             seed_child(child,config)
                             child['parent_call']={'run_id':run_id,'task_id':task['id'],'execution_id':attempt['id']}
                             if run.get('notification_conversation_id'):child['notification_conversation_id']=run['notification_conversation_id']

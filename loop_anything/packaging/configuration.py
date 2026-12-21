@@ -115,14 +115,57 @@ def apply(document, config):
     return result
 
 
-def effective(document, root, config, *, agent_model_default=None):
+def apply_agent_executor(document, agent_executor, run_config=None):
+    if agent_executor in (None, ''):
+        return document
+    if not isinstance(agent_executor, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', agent_executor):
+        raise Invalid('executor must be an ID returned by executors(action=list)')
+    result = copy.deepcopy(document)
+    impl_overrides = (run_config or {}).get('implementations') if isinstance(run_config, dict) else None
+    for node, entry in result.get('implementations', {}).items():
+        node_overrides = impl_overrides.get(node) if isinstance(impl_overrides, dict) else None
+        for ident, cand in options(entry).items():
+            cand_override = node_overrides.get(ident) if isinstance(node_overrides, dict) else None
+            cleared = isinstance(cand_override, dict) and 'executor' in (cand_override.get('clear') or [])
+            if (cand.get('kind') == 'agent' and cand.get('command')
+                    and not cand.get('executor') and not cand.get('dispatch') and not cleared):
+                cand['executor'] = agent_executor
+    flow = result['loop_definition'].get('flow_agent')
+    flow_override = (run_config or {}).get('flow_agent') if isinstance(run_config, dict) else None
+    flow_cleared = isinstance(flow_override, dict) and 'executor' in (flow_override.get('clear') or [])
+    if (isinstance(flow, dict) and flow.get('kind') == 'agent' and flow.get('command')
+            and not flow.get('executor') and not flow.get('dispatch') and not flow_cleared):
+        flow['executor'] = agent_executor
+    return result
+
+
+def effective(document, root, config, *, agent_model_default=None, run_config=None, agent_executor=None):
     from loop_anything.packaging.packages import effective_implementations, effective_definition
+    if agent_executor is not None and not isinstance(agent_executor, str):
+        raise Invalid('executor must be an ID returned by executors(action=list)')
+    if agent_executor:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', agent_executor):
+            raise Invalid('executor must be an ID returned by executors(action=list)')
     result = apply(document, config)
+    bindings = copy.deepcopy(config.get('bindings', {}))
+    models = copy.deepcopy(config.get('agent_models', {}))
+    if run_config is not None:
+        result = apply(result, run_config)
+        bindings.update(copy.deepcopy(run_config.get('bindings', {})))
+        validate_bindings(result['loop_definition'], result.get('implementations', {}), bindings)
+        if 'agent_models' in run_config:
+            rm = run_config['agent_models']
+            if 'default' in rm:
+                models['default'] = rm['default']
+            if 'nodes' in rm:
+                models.setdefault('nodes', {}).update(copy.deepcopy(rm['nodes']))
+    if agent_executor:
+        result = apply_agent_executor(result, agent_executor, run_config=run_config)
     if agent_model_default is not None:
-        agent_models.annotate(result, config.get('agent_models', {}), agent_model_default)
+        agent_models.annotate(result, models, agent_model_default)
     return {'loop_definition': effective_definition(result),
             'implementations': effective_implementations(result, root),
-            'bindings': copy.deepcopy(config.get('bindings', {}))}
+            'bindings': bindings}
 
 
 def read(store, key):

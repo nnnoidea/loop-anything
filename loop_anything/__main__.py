@@ -16,6 +16,156 @@ def read(filename):
     return json.loads(Path(filename).read_text(encoding='utf-8'))
 
 
+def _pid_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _detect_running_platform_service():
+    candidates = [Path(default_database()).expanduser().resolve()]
+    launchd_loaded = False
+    if sys.platform == 'darwin':
+        try:
+            from loop_anything.runtime.service import configuration, launchctl, option, target
+            svc_cfg = configuration()
+            if svc_cfg:
+                svc_db = option(svc_cfg, '--db', None)
+                if svc_db:
+                    candidates.append(Path(svc_db).expanduser().resolve())
+                launchd_loaded = launchctl('print', target(), check=False).returncode == 0
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if launchd_loaded:
+        return True
+    for db_path in dict.fromkeys(candidates):
+        lock_file = Path(str(db_path) + '.engine.lock')
+        if not lock_file.is_file():
+            continue
+        try:
+            handle = lock_database(db_path)
+            handle.close()
+        except Invalid:
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def upgrade_main(args):
+    import base64
+    import io
+    import re
+    import subprocess
+    import tempfile
+    import zipfile
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+    from loop_anything.runtime.local_tasks import TaskRegistry, registry_directory
+    from loop_anything.runtime.tool_client import module
+
+    reg_dir = Path(args.root).expanduser().resolve() if args.root else Path(registry_directory(default_database(), local=True))
+    if reg_dir.is_dir():
+        active_ids = []
+        for item in TaskRegistry(reg_dir).list():
+            status = item['runtime'].get('status')
+            exec_doc = item.get('execution') or {}
+            exec_active = exec_doc.get('state') in ('starting', 'running')
+            if status in ('waiting', 'checking', 'running') or (exec_active and (type(exec_doc.get('pid')) is not int or _pid_alive(exec_doc['pid']))):
+                active_ids.append(item['id'])
+        if active_ids:
+            raise Invalid('Active local receiver/job running (' + ', '.join(active_ids) + '); stop first with: loop-anything client local stop ' + ' '.join(active_ids))
+
+    spaces_mod = module('spaces')
+    call_mod = module('call')
+    routing_mod = module('routing')
+    if args.url is not None or args.space is not None:
+        target_url = spaces_mod.resolve(args.url, args.space)
+    else:
+        cfg = spaces_mod.read()
+        target_url = cfg.get('team_url') or spaces_mod.resolve()
+    target_url = target_url.rstrip('/')
+
+    ledger = routing_mod.Ledger()
+    try:
+        recorded = [
+            row[0] for row in ledger.db.execute(
+                "SELECT DISTINCT workspace FROM works WHERE url=? AND workspace IS NOT NULL AND workspace != ''",
+                (target_url,),
+            ).fetchall()
+        ]
+    finally:
+        ledger.close()
+
+    info = call_mod.fetch(target_url + '/api/platform', wait=args.wait)
+    if not isinstance(info, dict) or not isinstance(info.get('workspace_id'), str) or not info['workspace_id']:
+        detail = info.get('error') if isinstance(info, dict) else info
+        raise Invalid(f'Cannot verify target platform at {target_url}: {detail}')
+    if recorded and any(ws != info['workspace_id'] for ws in recorded):
+        raise Invalid('The address now belongs to a different platform workspace; upgrade aborted.')
+
+    if target_url.startswith('nas:'):
+        reply = call_mod.fetch(target_url + '/api/package', wait=args.wait)
+        if not isinstance(reply, dict) or not reply.get('ok') or not isinstance(reply.get('base64'), str):
+            detail = reply.get('error') if isinstance(reply, dict) else reply
+            raise Invalid(f'Failed to download package from {target_url}: {detail}')
+        wheel_bytes = base64.b64decode(reply['base64'])
+    else:
+        http_timeout = max(30.0, float(args.wait)) if args.wait is not None else 30.0
+        try:
+            with urlopen(Request(target_url + '/api/package'), timeout=http_timeout) as response:
+                wheel_bytes = response.read()
+        except (HTTPError, URLError, OSError) as exc:
+            raise Invalid(f'Failed to download package from {target_url}: {exc}') from exc
+
+    if not wheel_bytes:
+        raise Invalid('Downloaded wheel package is empty')
+    wheel_version = '0.0.0'
+    try:
+        with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as zf:
+            if zf.testzip() is not None:
+                raise Invalid('Downloaded wheel package failed ZIP integrity check')
+            names = zf.namelist()
+            metadata_name = next((n for n in names if n.endswith('.dist-info/METADATA')), None)
+            wheel_meta_name = next((n for n in names if n.endswith('.dist-info/WHEEL')), None)
+            if not metadata_name or not wheel_meta_name or 'loop_anything/__main__.py' not in names:
+                raise Invalid('Downloaded archive is not a valid loop-anything wheel')
+            meta_text = zf.read(metadata_name).decode('utf-8', errors='replace')
+            match = re.search(r'^Version:\s*([A-Za-z0-9_.+-]+)\s*$', meta_text, flags=re.MULTILINE)
+            if match:
+                wheel_version = match.group(1)
+    except zipfile.BadZipFile as exc:
+        raise Invalid('Downloaded package is not a valid ZIP wheel: ' + str(exc)) from exc
+
+    wheel_filename = f'loop_anything-{wheel_version}-py3-none-any.whl'
+    with tempfile.TemporaryDirectory() as tmpdir:
+        wheel_path = Path(tmpdir) / wheel_filename
+        wheel_path.write_bytes(wheel_bytes)
+        cmd = [sys.executable, '-m', 'pip', '--disable-pip-version-check', 'install',
+               '--upgrade', '--force-reinstall', '--no-deps', str(wheel_path)]
+        completed = subprocess.run(cmd, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise Invalid('pip upgrade failed: ' + (completed.stderr or completed.stdout).strip())
+
+    result = {'ok': True, 'upgraded': True, 'url': target_url, 'version': wheel_version, 'wheel': wheel_filename}
+    if _detect_running_platform_service():
+        notice = ('Notice: a local Loop Anything platform service is currently running; '
+                  'restart it (e.g. "loop-anything service start" or restart your running "serve" process) '
+                  'so the upgraded backend matches the new package.')
+        result['restart_required'] = True
+        result['notice'] = notice
+        print(notice, file=sys.stderr)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def client_main(argv):
     parser = argparse.ArgumentParser(prog='loop-anything client', description='Operate a team service and optionally execute work on this machine. No server or receiver starts automatically.')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -132,11 +282,20 @@ def main():
         cmd.add_argument('--open', action='store_true', help='Open the platform page in the default browser')
     register = commands.add_parser('register', help='Register this installation in your user PATH; safe to repeat after moving/upgrading it')
     register.add_argument('--launcher', type=Path, help='Optional installed launcher path')
+    upgrade = commands.add_parser('upgrade', help='Download the matching package wheel from the target platform and upgrade this installation')
+    upgrade.add_argument('--url', help='Explicit platform URL (defaults to configured team or active space)')
+    upgrade.add_argument('--space', choices=['local', 'team'], help='Configured space to upgrade from')
+    upgrade.add_argument('--root', help='Optional local schedule registry directory to inspect for active tasks')
+    upgrade.add_argument('--wait', type=float, default=30)
     args = parser.parse_args(sys.argv[1:] or ['serve', '--open'])
     if args.command == 'register':
         from loop_anything.packaging.launcher import register as register_launcher
         print(json.dumps(register_launcher(args.launcher), ensure_ascii=False, indent=2))
         return
+    if args.command == 'upgrade':
+        if args.db is not None:
+            parser.error('upgrade downloads from a remote or configured platform URL/space, not --db')
+        return upgrade_main(args)
     if args.command in ('client', 'local'):
         parser.error('Client commands use NAS/HTTP or a local registration directory, not --db. Put client/local directly after loop_anything.')
     if args.command == 'service':
@@ -175,7 +334,7 @@ def main():
             result = runtime_smoke(document, root, configuration=configuration['config'], timeout=args.timeout, node_id=args.node_id,
                                    implementation_id=args.implementation_id, cases=read(args.cases) if args.cases else None)
         else:
-            result = smoke(document, root, configuration=configuration['config'])
+            result = smoke(document, root, configuration=configuration['config'], database=args.db)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         raise SystemExit(0 if result['ready'] else 2)
     if args.command == 'validate':

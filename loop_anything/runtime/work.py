@@ -123,7 +123,21 @@ def start_run(store, a):
                 current=store._load(db,timeline['active_run_id'])
                 if current['status'] not in ('completed','terminated') and source!=current['id']:
                     raise Conflict('This Timeline already has a Run; explicitly continue that Run after interruption')
+        if a.get('goal_id'):
+            get(db, 'goal', a['goal_id'])
+        if a.get('agent_executor') not in (None, ''):
+            import re
+            agent_exec = a['agent_executor']
+            if not isinstance(agent_exec, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', agent_exec):
+                raise Invalid('executor must be an ID returned by executors(action=list)')
+            has_exec_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executors'").fetchone()
+            if not has_exec_table or not db.execute('SELECT 1 FROM executors WHERE id=? LIMIT 1', (agent_exec,)).fetchone():
+                raise Invalid(f'Unknown executor: {agent_exec}; register a receiver on this platform first (see executors(action=list))')
         fields={k:a[k] for k in ('inputs','bindings','created_by','notification_route','notification_command','chat_context') if k in a}
+        if 'config' in a:
+            fields['run_config'] = a['config']
+        if 'agent_executor' in a:
+            fields['agent_executor'] = a['agent_executor']
         run=store.create(a['key'],a['title'],authorization=a.get('constraints',''),timeline_id=timeline_id,
                          continue_run_id=source,_db=db,**fields)
         if not timeline_id and a.get('objective'):
@@ -135,6 +149,9 @@ def start_run(store, a):
         current_timeline=timelines.get(db,run['timeline_id'])
         current_timeline['active_run_id']=run['id'];timelines.save(db,current_timeline)
         timelines.project(run,current_timeline)
+        if a.get('goal_id'):
+            from loop_anything.runtime import work_goals
+            work_goals.link_timeline(db, a['goal_id'], run['timeline_id'])
         if session:run['starter_session_id']=session['id']
         result=dict(run_id=run['id'],timeline_id=run['timeline_id'],request_id=a['request_id'],status='started')
         if not run['tasks']:

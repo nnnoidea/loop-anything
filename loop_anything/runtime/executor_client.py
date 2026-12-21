@@ -14,6 +14,10 @@ from loop_anything.runtime.team_transport import core
 from loop_anything.runtime.tool_client import module
 
 
+RECEIVER_REVISION = 2
+ACCEPTABLE_KINDS = {'agent', 'command', 'external'}
+
+
 def http_post(url, path, payload):
     return module('call').fetch(url.rstrip('/') + path, json.dumps(payload).encode())
 
@@ -27,13 +31,24 @@ class Receiver:
         self.url=config['server'];self.nas=module('platform_transport').endpoint(self.url)[0] if self.url.startswith('nas:') else None
         self.capacity=config.get('capacity',1)
         if type(self.capacity) is not int or not 1<=self.capacity<=8:raise ValueError('receiver capacity must be 1–8')
+        self.accept_kinds=None
+        if 'accept_kinds' in config and config['accept_kinds'] is not None:
+            kinds=config['accept_kinds']
+            if not isinstance(kinds,list) or not kinds or any(not isinstance(k,str) or k not in ACCEPTABLE_KINDS for k in kinds):
+                raise ValueError('receiver accept_kinds must be a nonempty list of agent, command or external')
+            self.accept_kinds=list(dict.fromkeys(kinds))
         self.pool=ThreadPoolExecutor(max_workers=self.capacity)
         self.lock=threading.RLock();self.jobs={};self.last_heartbeat=0
+        self.upgrade_required=False;self.min_receiver_revision=None
         self.closed=False
 
     def metadata(self):
-        return {'id':self.ident,'owner':self.owner,'name':self.config.get('name') or self.ident,
-                'machine':socket.gethostname(),'capacity':self.capacity,'heartbeat':time.time()}
+        meta={'id':self.ident,'owner':self.owner,'name':self.config.get('name') or self.ident,
+              'machine':socket.gethostname(),'capacity':self.capacity,'heartbeat':time.time(),
+              'receiver_revision':RECEIVER_REVISION}
+        if self.accept_kinds is not None:
+            meta['accept_kinds']=list(self.accept_kinds)
+        return meta
 
     def file(self, ident):return self.root/'receipts'/(core.address(ident)+'.json')
 
@@ -92,6 +107,8 @@ class Receiver:
         else:
             response=http_post(self.url,'/api/executors/poll',{'worker':self.metadata()})
             if not response.get('ok'):raise ValueError(str(response))
+            self.upgrade_required=bool(response.get('upgrade_required'))
+            self.min_receiver_revision=response.get('min_receiver_revision')
             packets=response['jobs'];controls=response['controls']
         for packet in packets:
             ident=core.address(packet['id'])
@@ -129,21 +146,25 @@ class Receiver:
             spec=copy.deepcopy(job['packet']['payload'])
             team=spec.pop('team_root',None)
             resource_root=None
+            platform_skill_root=None
             if spec.get('resources'):
                 from loop_anything.runtime.executor_resources import materialize
-                with self.lock:resource_root=materialize(spec.pop('resources'),self.root/'resources')
-                bundle = job['packet']['payload']['resources']
-                spec['cwd']=module('platform_transport').mount_path(spec.get('cwd'),bundle['roots'],str(resource_root))
-                if bundle.get('workdir'):
-                    from loop_anything.packaging.packages import member_path
-                    directory = resource_root.resolve() / member_path(bundle['workdir'])
-                    if directory.resolve() != directory:
-                        raise ValueError('Invalid cached working directory')
-                    directory.mkdir(parents=True,exist_ok=True)
-                    spec['cwd']=str(directory)
-                paths = {str(Path(root) / f['path']):str(resource_root / f['path'])
-                         for root in bundle['roots'] for f in bundle['files']}
-                spec['command'] = [paths.get(arg,arg) for arg in spec['command']]
+                bundle=spec.pop('resources')
+                if isinstance(bundle,dict) and bundle.get('platform_skill'):
+                    with self.lock:platform_skill_root=materialize(bundle['platform_skill'],self.root/'platform_skills')
+                if isinstance(bundle,dict) and 'files' in bundle and 'digest' in bundle:
+                    with self.lock:resource_root=materialize(bundle,self.root/'resources')
+                    spec['cwd']=module('platform_transport').mount_path(spec.get('cwd'),bundle['roots'],str(resource_root))
+                    if bundle.get('workdir'):
+                        from loop_anything.packaging.packages import member_path
+                        directory = resource_root.resolve() / member_path(bundle['workdir'])
+                        if directory.resolve() != directory:
+                            raise ValueError('Invalid cached working directory')
+                        directory.mkdir(parents=True,exist_ok=True)
+                        spec['cwd']=str(directory)
+                    paths = {str(Path(root) / f['path']):str(resource_root / f['path'])
+                             for root in bundle['roots'] for f in bundle['files']}
+                    spec['command'] = [paths.get(arg,arg) for arg in spec['command']]
             if team and self.nas:
                 spec['cwd']=module('platform_transport').mount_path(spec.get('cwd'),[team],str(self.nas))
             if team:
@@ -151,7 +172,9 @@ class Receiver:
             context=None
             if 'prompt_context' in spec:
                 from loop_anything.runtime.agent_prompt import receiver_context
-                context=receiver_context(spec['prompt_context'],team,str(self.nas) if self.nas else None,resource_root)
+                context=receiver_context(spec['prompt_context'],team,str(self.nas) if self.nas else None,resource_root,
+                                         server_url=None if self.nas else self.url,
+                                         platform_skill_root=platform_skill_root)
                 encoded=json.dumps(context,ensure_ascii=False,indent=spec.get('prompt_indent'))
                 template=spec.get('prompt_template')
                 spec['prompt']=encoded if template is None else template.replace('{{context}}',encoded)

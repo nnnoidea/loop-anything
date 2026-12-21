@@ -13,6 +13,8 @@ from loop_anything.runtime.host_runtime import CommandNotStopped
 from loop_anything.runtime.team_transport import core
 
 FINAL={'completed','failed','unknown'}
+MIN_RECEIVER_REVISION = 2
+ACCEPTABLE_KINDS = {'agent', 'command', 'external'}
 
 
 class RemotePending(Exception):
@@ -32,21 +34,37 @@ class Executors:
 
     def list(self):
         with self.store.connection() as db:rows=[json.loads(r[0]) for r in db.execute('SELECT document FROM executors')]
-        return [dict(row,online=time.time()-row.get('heartbeat',0)<30) for row in rows]
+        return [dict(row,online=time.time()-row.get('heartbeat',0)<30,
+                     upgrade_required=bool(row.get('upgrade_required',False))) for row in rows]
 
     def register(self, worker):
         ident=core.address(worker['id'])
         if not isinstance(worker.get('name'),str) or not worker.get('owner'):raise Invalid('Executor needs name and process owner')
         capacity=worker.get('capacity',1)
         if type(capacity) is not int or not 1<=capacity<=8:raise Invalid('Executor capacity must be 1–8')
+        rev=worker.get('receiver_revision')
+        if rev is None:
+            rev=0
+        elif type(rev) is not int or rev<0:
+            raise Invalid('Executor receiver_revision must be a non-negative integer')
+        accept_kinds=None
+        if 'accept_kinds' in worker and worker['accept_kinds'] is not None:
+            kinds=worker['accept_kinds']
+            if not isinstance(kinds,list) or not kinds or any(not isinstance(k,str) or k not in ACCEPTABLE_KINDS for k in kinds):
+                raise Invalid('Executor accept_kinds must be a nonempty list of agent, command or external')
+            accept_kinds=list(dict.fromkeys(kinds))
+        upgrade_required=rev<MIN_RECEIVER_REVISION
         value={k:worker.get(k) for k in ('id','name','owner','machine')}
-        value.update(capacity=capacity,heartbeat=min(time.time(),worker.get('heartbeat',time.time())))
+        value.update(capacity=capacity,heartbeat=min(time.time(),worker.get('heartbeat',time.time())),
+                     receiver_revision=rev,upgrade_required=upgrade_required)
+        if accept_kinds is not None:
+            value['accept_kinds']=accept_kinds
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT document FROM executors WHERE id=?',(ident,)).fetchone()
-            if old and json.loads(old[0])==value:return {'registered':True,'executor_id':ident}
+            if old and json.loads(old[0])==value:return {'registered':True,'executor_id':ident,'upgrade_required':upgrade_required}
             db.execute('INSERT OR REPLACE INTO executors VALUES (?,?)',(ident,json.dumps(value)));db.commit()
-        return {'registered':True,'executor_id':ident}
+        return {'registered':True,'executor_id':ident,'upgrade_required':upgrade_required}
 
     def calls(self):
         with self.store.connection() as db:return [json.loads(r[0]) for r in db.execute('SELECT document FROM executor_calls')]
@@ -64,7 +82,9 @@ class Executors:
         return job.get('result')
 
     def poll(self, worker):
-        self.register(worker)
+        reg=self.register(worker)
+        if reg.get('upgrade_required'):
+            return {'jobs':[],'controls':{},'upgrade_required':True,'min_receiver_revision':MIN_RECEIVER_REVISION}
         with self.store.connection() as db:
             jobs=[json.loads(r[0]) for r in db.execute("SELECT document FROM executor_calls WHERE json_extract(document,'$.executor')=? AND json_extract(document,'$.state') NOT IN ('completed','failed','unknown')",(worker['id'],))]
         return {'jobs':[self.packet(j) for j in jobs],'controls':{j['id']:j.get('controls',[]) for j in jobs}}
@@ -206,6 +226,10 @@ class Executors:
             self.report(job['id'],value['token'],value['update'])
             job=self.get(job['id'])
         if job['state'] not in FINAL:
+            with self.store.connection() as db:
+                exec_row=db.execute('SELECT document FROM executors WHERE id=?',(job['executor'],)).fetchone()
+            if exec_row and json.loads(exec_row[0]).get('upgrade_required'):
+                return
             if not (folder/'inbox'/(job['id']+'.json')).exists():
                 files.put('inbox/'+job['id']+'.json',self.packet(job),immutable=True)
             seq=job.get('control_sequence',0)
@@ -222,7 +246,12 @@ class Executors:
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE');row=db.execute('SELECT document FROM executor_calls WHERE id=?',(ident,)).fetchone()
             if not row:
-                if not db.execute('SELECT 1 FROM executors WHERE id=?',(executor,)).fetchone():raise Invalid('Select an executor from executors(action=list) before dispatch')
+                exec_row=db.execute('SELECT document FROM executors WHERE id=?',(executor,)).fetchone()
+                if not exec_row:raise Invalid('Select an executor from executors(action=list) before dispatch')
+                exec_doc=json.loads(exec_row[0])
+                accept_kinds=exec_doc.get('accept_kinds')
+                if accept_kinds and config.get('kind') not in accept_kinds:
+                    raise Invalid(f"Executor {executor} only accepts {', '.join(accept_kinds)} tasks (got {config.get('kind')})")
                 payload={'command':command,'prompt':prompt,'timeout':timeout,'cwd':cwd,
                     'terminal':session.doc['interactive'] if session else bool(config.get('terminal')),'agent_cli':config.get('agent_cli'),
                     'kind':config['kind'],'skill_root':str(__import__('loop_anything.paths',fromlist=['platform_skill_directory']).platform_skill_directory())}
@@ -236,8 +265,10 @@ class Executors:
                     payload['native_session']=session.doc.get('native_session')
                     payload['native_id']=session.native_id
                     payload['native_history']=session.doc.get('native_history',False)
-                from loop_anything.runtime.executor_resources import snapshot
+                from loop_anything.runtime.executor_resources import snapshot, platform_skill_bundle
                 resources=snapshot(self.store,metadata,command=command,cwd=cwd,asset_manifest=config.get('asset_manifest',()))
+                if resources is None and '_prompt_context' in config:
+                    resources={'platform_skill':platform_skill_bundle()}
                 if resources is not None:payload['resources']=resources
                 job={'id':ident,'executor':executor,'token':secrets.token_urlsafe(32),'payload':payload,
                     'state':'queued','created_at':time.time(),'metadata':metadata}

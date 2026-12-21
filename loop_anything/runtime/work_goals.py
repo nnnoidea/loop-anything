@@ -30,9 +30,134 @@ def for_timeline(db, timeline_id):
     return goals
 
 
-def goal_list(store):
+def is_need_open(card):
+    return card.get('status') not in ('resolved', 'withdrawn') and card.get('report') is None
+
+
+def latest_composite_result(results, root_id):
+    composites = [r for r in results
+                  if r.get('goal_id') == root_id and r.get('kind', 'result') == 'result' and r.get('source_result_ids')]
+    if not composites:
+        return None
+    return max(enumerate(composites), key=lambda pair: (pair[1].get('at') or 0, pair[0]))[1]
+
+
+def _timeline_running_map(db, timeline_ids):
+    ids = list(dict.fromkeys(t for t in timeline_ids if t))
+    if not ids:
+        return {}
+    rows = db.execute("""SELECT w.id AS timeline_id,
+        json_extract(r.document,'$.status') AS run_status,
+        json_extract(r.document,'$.superseded_by') AS superseded_by
+        FROM work_timelines w
+        LEFT JOIN runs r ON r.id=json_extract(w.document,'$.active_run_id')
+        WHERE w.id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),)).fetchall()
+    return {row['timeline_id']: (row['run_status'] == 'running' and row['superseded_by'] is None) for row in rows}
+
+
+def derive_status(goal, *, needs_by_goal, results_by_goal, merged_result_ids, running_timelines):
+    gid = goal['id']
+    if any(is_need_open(n) for n in needs_by_goal.get(gid, ())):
+        return 'blocked'
+    goal_results = [r for r in results_by_goal.get(gid, ()) if r.get('kind', 'result') == 'result']
+    if any(r['id'] in merged_result_ids for r in goal_results):
+        return 'merged'
+    if goal_results:
+        return 'ready'
+    if any(running_timelines.get(tid, False) for tid in goal.get('timeline_ids', ())):
+        return 'running'
+    return 'todo'
+
+
+def summarize_counts(statuses):
+    counts = {'blocked': 0, 'running': 0, 'ready': 0, 'merged': 0, 'todo': 0, 'total': len(statuses)}
+    for st in statuses:
+        counts[st] = counts.get(st, 0) + 1
+    return counts
+
+
+def _tree_status_context(db, goals, results=None, needs=None):
+    if results is None:
+        results = work.rows(db, 'goal_result')
+    if needs is None:
+        needs = need_summaries(db)
+    needs_by_goal = {}
+    for n in needs:
+        needs_by_goal.setdefault(n['goal_id'], []).append(n)
+    results_by_goal = {}
+    results_by_root = {}
+    for r in results:
+        results_by_goal.setdefault(r['goal_id'], []).append(r)
+        results_by_root.setdefault(r['root_id'], []).append(r)
+    merged_by_root = {}
+    for root_id, items in results_by_root.items():
+        comp = latest_composite_result(items, root_id)
+        merged_by_root[root_id] = set(comp.get('source_result_ids', ())) if comp else set()
+    all_tids = [tid for g in goals for tid in g.get('timeline_ids', ())]
+    running_timelines = _timeline_running_map(db, all_tids)
+    return needs_by_goal, results_by_goal, merged_by_root, running_timelines
+
+
+def _annotate_goal_with_children(goal, children, ctx):
+    needs_by_goal, results_by_goal, merged_by_root, running_timelines = ctx
+    merged_ids = merged_by_root.get(goal['root_id'], set())
+    own_status = derive_status(goal, needs_by_goal=needs_by_goal, results_by_goal=results_by_goal,
+                               merged_result_ids=merged_ids, running_timelines=running_timelines)
+    for child in children:
+        child['derived_status'] = derive_status(
+            child, needs_by_goal=needs_by_goal, results_by_goal=results_by_goal,
+            merged_result_ids=merged_by_root.get(child['root_id'], set()), running_timelines=running_timelines)
+    goal['child_count'] = len(children)
+    if children:
+        counts = summarize_counts([c['derived_status'] for c in children])
+        goal['counts'] = counts
+        if own_status == 'blocked' or counts['blocked'] > 0:
+            goal['derived_status'] = 'blocked'
+        elif counts['running'] > 0 or own_status == 'running':
+            goal['derived_status'] = 'running'
+        elif counts['total'] > 0 and counts['merged'] == counts['total']:
+            goal['derived_status'] = 'merged'
+        elif counts['ready'] + counts['merged'] > 0 or own_status in ('ready', 'merged'):
+            goal['derived_status'] = 'ready'
+        else:
+            goal['derived_status'] = 'todo'
+    else:
+        goal['derived_status'] = own_status
+        goal['counts'] = summarize_counts([own_status])
+    return goal
+
+
+def hydrated_timelines(db, timeline_ids):
+    linked = [timelines.get(db, ident) for ident in timeline_ids]
+    timelines.mark_duplicate_titles(db, linked)
+    for timeline in linked:
+        timeline['activity'] = timeline_activity(db, timeline)
+        timeline['outputs'] = timeline_outputs_in_db(db, timeline['id'], timeline)
+    return linked
+
+
+def goal_list(store, include_needs=False):
     with store.connection() as db:
-        return {'goals': work.rows(db, 'goal')}
+        db.execute('BEGIN')
+        goals = work.rows(db, 'goal')
+        needs = need_summaries(db)
+        ctx = _tree_status_context(db, goals, needs=needs)
+        children_by_parent = {}
+        for g in goals:
+            if g.get('parent_goal_id'):
+                children_by_parent.setdefault(g['parent_goal_id'], []).append(g)
+        for g in goals:
+            if not g.get('parent_goal_id'):
+                _annotate_goal_with_children(g, children_by_parent.get(g['id'], []), ctx)
+            else:
+                g.setdefault('derived_status', derive_status(
+                    g, needs_by_goal=ctx[0], results_by_goal=ctx[1],
+                    merged_result_ids=ctx[2].get(g['root_id'], set()), running_timelines=ctx[3]))
+                g['child_count'] = len(children_by_parent.get(g['id'], []))
+        result = {'goals': goals}
+        if include_needs:
+            result['needs'] = needs
+        return result
 
 
 def read_goal(store, goal_id):
@@ -44,15 +169,21 @@ def read_goal(store, goal_id):
             json_extract(document,'$.parent_goal_id') AS parent_goal_id FROM work_objects
             WHERE kind='goal' AND json_extract(document,'$.root_id')=? ORDER BY rowid""", (goal['root_id'],))]
         results = related(db, 'goal_result', 'root_id', goal['root_id'])
-        notices = related(db, 'goal_notice', 'goal_id', goal_id)
-        linked = [timelines.get(db,ident) for ident in goal['timeline_ids']]
-        timelines.mark_duplicate_titles(db,linked)
-        for timeline in linked:
-            timeline['activity'] = timeline_activity(db,timeline)
-        return dict(goal=goal, ancestors=parents[:-1], tree_goals=tree_goals, goals=related(db, 'goal', 'parent_goal_id', goal_id),
+        needs = need_summaries(db, root_id=goal['root_id'])
+        notices = [json.loads(r[0]) for r in db.execute("""SELECT n.document FROM work_objects n
+            JOIN work_objects g ON g.kind='goal' AND g.id=json_extract(n.document,'$.goal_id')
+            WHERE n.kind='goal_notice' AND json_extract(g.document,'$.root_id')=? ORDER BY n.rowid""",
+            (goal['root_id'],))]
+        children = related(db, 'goal', 'parent_goal_id', goal_id)
+        ctx = _tree_status_context(db, [goal, *children], results=results, needs=needs)
+        _annotate_goal_with_children(goal, children, ctx)
+        linked = hydrated_timelines(db, goal['timeline_ids'])
+        for child in children:
+            child['timelines'] = hydrated_timelines(db, child.get('timeline_ids', []))
+        return dict(goal=goal, ancestors=parents[:-1], tree_goals=tree_goals, goals=children,
                     timelines=linked,
-                    results=results, needs=need_summaries(db, goal_id=goal_id),
-                    notices=[{k: n[k] for k in ('id','need_id','route','status','error','revision')}
+                    results=results, needs=needs,
+                    notices=[{k: n[k] for k in ('id', 'goal_id', 'need_id', 'route', 'status', 'error', 'revision') if k in n}
                              for n in notices])
 
 
@@ -152,7 +283,7 @@ def upstream_progress(db, target, producer):
     return source
 
 
-def need_summaries(db, *, goal_id=None, consumer_timeline_id=None, limit=None):
+def need_summaries(db, *, goal_id=None, root_id=None, consumer_timeline_id=None, limit=None):
     query = """SELECT n.document, json_extract(g.document,'$.title') AS goal_title FROM work_objects n
         JOIN work_objects g ON g.kind='goal' AND g.id=json_extract(n.document,'$.goal_id')
         WHERE n.kind='need'"""
@@ -160,6 +291,9 @@ def need_summaries(db, *, goal_id=None, consumer_timeline_id=None, limit=None):
     if goal_id:
         query += " AND g.id=?"
         args.append(goal_id)
+    if root_id:
+        query += " AND json_extract(g.document,'$.root_id')=?"
+        args.append(root_id)
     if consumer_timeline_id:
         query += " AND json_extract(n.document,'$.consumer_timeline_id')=?"
         args.append(consumer_timeline_id)
@@ -172,14 +306,18 @@ def need_summaries(db, *, goal_id=None, consumer_timeline_id=None, limit=None):
         need = json.loads(document)
         card = {k:need[k] for k in ('id','goal_id','requester','text','status','revision','updated_at')}
         card.update(goal_title=title, target=need.get('target'))
+        if need.get('resolution'):
+            card['resolution'] = need['resolution']
         if need.get('consumer_timeline_id'):
             card['consumer_timeline_id'] = need['consumer_timeline_id']
+        closed = need['status'] in ('resolved', 'withdrawn')
         if card['target']:
             card['report'] = output_report(db,card['target'])
-            card['status'] = 'reported' if card['report'] is not None else 'waiting'
-            if consumer_timeline_id or card['report'] is None:
+            if not closed:
+                card['status'] = 'reported' if card['report'] is not None else 'waiting'
+            if consumer_timeline_id or (card['report'] is None and not closed):
                 producer = current_producer(db,card['target'])
-                if card['report'] is None and producer:
+                if card['report'] is None and not closed and producer:
                     card['producer_stopped'] = (producer['run_status'] in ('completed','terminated') or
                                                 producer['task_status'] in ('cancelled','skipped'))
                 if consumer_timeline_id:
@@ -213,21 +351,34 @@ def set_fields(db, store, goal, fields):
 def save_goal(store, args, create):
     with work.transaction(store) as db:
         if create:
-            ident, old = new_key(db, 'goal', args, args.get('parent_goal_id', ''))
+            parent_id = args.get('parent_goal_id') or ''
+            ident, old = new_key(db, 'goal', args, parent_id)
             if old:
                 return {'goal': old}
-            parent = work.get(db, 'goal', args['parent_goal_id']) if args.get('parent_goal_id') else None
+            parent = work.get(db, 'goal', parent_id) if parent_id else None
             goal = dict(id=ident, root_id=parent['root_id'] if parent else ident, revision=0,
-                        parent_goal_id=parent['id'] if parent else None, constraints='', members=[],
+                        parent_goal_id=parent['id'] if parent else None, objective='', constraints='', members=[],
                         timeline_ids=[], group_route='', creation_digest=digest(args))
             fields = args
         else:
             goal = work.get(db, 'goal', args['goal_id'])
+            if args.get('revision') is not None and args['revision'] != goal['revision']:
+                raise Conflict('协作目标已更新，请刷新后再保存')
             fields = args['change']
         set_fields(db, store, goal, fields)
         goal['revision'] += 1
         work.put(db, 'goal', goal)
         return {'goal': goal}
+
+
+def link_timeline(db, goal_id, timeline_id):
+    goal = work.get(db, 'goal', goal_id)
+    timelines.get(db, timeline_id)
+    if timeline_id not in goal['timeline_ids']:
+        goal['timeline_ids'] = [*goal['timeline_ids'], timeline_id]
+        goal['revision'] += 1
+        work.put(db, 'goal', goal)
+    return goal
 
 
 def result_in_tree(db, goal, ident):
@@ -263,23 +414,28 @@ def publish_in(db, goal, args):
     return row
 
 
+def timeline_outputs_in_db(db, timeline_id, timeline=None):
+    if timeline is None:
+        timeline = timelines.get(db, timeline_id)
+    records = db.execute("""SELECT id,revision FROM work_results WHERE timeline_id=?
+        ORDER BY rowid DESC""", (timeline_id,))
+    outputs = {(r['id'],r['revision']):dict(r, ready=True) for r in records}
+    planned = db.execute("""SELECT json_extract(output.value,'$.id') AS id,
+        coalesce(json_extract(output.value,'$.expected_revision'),0)+1 AS revision,
+        json_extract(task.document,'$.spec.node') AS node, output.key AS port
+        FROM timeline_parts task, json_each(task.document,'$.spec.outputs') output
+        WHERE task.run_id=? AND task.section='tasks'
+          AND json_extract(task.document,'$.status') NOT IN ('completed','stale','cancelled')
+        ORDER BY task.position,port""", (timeline.get('active_run_id'),))
+    for row in planned:
+        outputs.setdefault((row['id'],row['revision']), dict(row, ready=False))
+    return sorted(outputs.values(), key=lambda r:r['ready'])
+
+
 def timeline_outputs(store, timeline_id):
     with store.connection() as db:
         db.execute('BEGIN')
-        timeline = timelines.get(db, timeline_id)
-        records = db.execute("""SELECT id,revision FROM work_results WHERE timeline_id=?
-            ORDER BY rowid DESC""", (timeline_id,))
-        outputs = {(r['id'],r['revision']):dict(r, ready=True) for r in records}
-        planned = db.execute("""SELECT json_extract(output.value,'$.id') AS id,
-            coalesce(json_extract(output.value,'$.expected_revision'),0)+1 AS revision,
-            json_extract(task.document,'$.spec.node') AS node, output.key AS port
-            FROM timeline_parts task, json_each(task.document,'$.spec.outputs') output
-            WHERE task.run_id=? AND task.section='tasks'
-              AND json_extract(task.document,'$.status') NOT IN ('completed','stale','cancelled')
-            ORDER BY task.position,port""", (timeline.get('active_run_id'),))
-        for row in planned:
-            outputs.setdefault((row['id'],row['revision']), dict(row, ready=False))
-        return dict(timeline_id=timeline_id, outputs=sorted(outputs.values(), key=lambda r:r['ready']))
+        return dict(timeline_id=timeline_id, outputs=timeline_outputs_in_db(db, timeline_id))
 
 
 def mark_reported(db, store, need, report):
@@ -316,8 +472,11 @@ def open_need(store, args):
         if old:
             if old.get('target'):
                 old['report'] = output_report(db,old['target'])
-                old['status'] = 'reported' if old['report'] is not None else 'waiting'
+                if old.get('status') not in ('resolved', 'withdrawn'):
+                    old['status'] = 'reported' if old['report'] is not None else 'waiting'
             return {'need':old}
+        if args.get('result_id'):
+            result_in_tree(db, goal, args['result_id'])
         target = args.get('target')
         if args.get('consumer_timeline_id'):
             if not target:
@@ -337,9 +496,40 @@ def open_need(store, args):
         return {'need':dict(need,report=None) if target else need}
 
 
+def close_need(store, args):
+    status = args.get('status') or 'resolved'
+    if status not in ('resolved', 'withdrawn'):
+        raise Invalid('需求关闭状态须为 resolved 或 withdrawn')
+    with work.transaction(store) as db:
+        need = work.get(db, 'need', args['need_id'])
+        goal = work.get(db, 'goal', need['goal_id'])
+        if args.get('result_id'):
+            result_in_tree(db, goal, args['result_id'])
+            need['result_id'] = args['result_id']
+        need['status'] = status
+        need['resolution'] = args.get('resolution', '')
+        need['revision'] = need.get('revision', 1) + 1
+        need['updated_at'] = time.time()
+        work.put(db, 'need', need)
+        events.emit(db, 'need', None, None, need['id'], {'status': status})
+        out = dict(need)
+        if out.get('target'):
+            out['report'] = output_report(db, out['target'])
+        return {'need': out}
+
+
+def retry_notice(store, notice_id, goal_id=None):
+    from loop_anything.runtime import goal_notices
+    if not goal_id:
+        with store.connection() as db:
+            goal_id = work.get(db, 'goal_notice', notice_id)['goal_id']
+    return goal_notices.retry(store, goal_id, notice_id)
+
+
 def observe(db, ident):
     need = work.get(db, 'need', ident)
     target = need.get('target')
     report = output_report(db,target) if target else None
-    return dict(id=ident, goal_id=need['goal_id'], status='reported' if report is not None else need['status'],
+    status = 'reported' if (report is not None and need['status'] not in ('resolved', 'withdrawn')) else need['status']
+    return dict(id=ident, goal_id=need['goal_id'], status=status,
                 ready=report is not None, target=target, report=report)

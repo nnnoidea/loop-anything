@@ -70,6 +70,8 @@ def invoke(url, tool, arguments=None, request_id=None, wait=30, expected_workspa
 
 def fetch(url, data=None, request_id=None, wait=30):
     if url.endswith('/api/platform'):return invoke(url[:-13],'_platform',request_id=request_id,wait=wait)
+    if url.endswith('/api/skills'):return invoke(url[:-11],'_skills',request_id=request_id,wait=wait)
+    if url.endswith('/api/package'):return invoke(url[:-12],'_package',request_id=request_id,wait=wait)
     if not url.endswith('/api/tools'):raise ValueError('Unknown NAS API endpoint')
     base=url[:-10]
     if data is None:return invoke(base,'_list',request_id=request_id,wait=wait)

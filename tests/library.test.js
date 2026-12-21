@@ -109,3 +109,22 @@ test('read-only node navigation keeps the overview and never calls an authoring 
   assert.equal(await run("navigateTo({type:'editor',id:'draft-side'})"),true);
   assert.equal(run('editSelection'),null);assert.equal(JSON.stringify(context.editor),before);
 });
+
+test('goals and needs routes navigate directly without redirecting to overview',async()=>{
+  const visited=[];
+  context.history={pushState(){},replaceState(){}};
+  context.structuredClone=structuredClone;
+  context.showPage=()=>{};
+  context.updateNavigationUI=()=>{};
+  context.window.scrollTo=()=>{};
+  context.showGoals=async r=>visited.push(['goals',r]);
+  context.showNeedsBoard=async r=>visited.push(['needs',r]);
+  assert.equal(await run("navigateTo({type:'goals',id:'rel-12'})"),true);
+  assert.equal(run('page'),'goals');
+  assert.equal(run('activeRoute.id'),'rel-12');
+  assert.equal(await run("navigateTo({type:'needs',id:'rel-12'})"),true);
+  assert.equal(run('page'),'needs');
+  assert.equal(visited.length,2);
+  assert.equal(visited[0][0],'goals');
+  assert.equal(visited[1][0],'needs');
+});

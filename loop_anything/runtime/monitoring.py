@@ -94,8 +94,9 @@ def workbench_runs(store):
                 break
         from loop_anything.runtime.work_goals import need_summaries
         from loop_anything.runtime import companion_watch
+        goal_count=db.execute("SELECT count(*) FROM work_objects WHERE kind='goal'").fetchone()[0]
         return dict(active=current,active_total=total,attention=attention,recent=recent,
-                    active_charts=active_charts,goal_needs=need_summaries(db,limit=5),
+                    active_charts=active_charts,goal_count=goal_count,goal_needs=need_summaries(db,limit=5),
                     companions=companion_watch.list_watches(store,compact=True,db=db))
 
 

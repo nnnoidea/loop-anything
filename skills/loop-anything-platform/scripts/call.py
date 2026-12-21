@@ -1,11 +1,14 @@
 """Portable client included in exported Skills; calls the platform's real tools."""
 import argparse
 import base64
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -14,7 +17,7 @@ from urllib.request import Request, urlopen
 def fetch(url, data=None, request_id=None, wait=30):
     if url.startswith('nas:'):
         try:
-            from platform_transport import fetch as nas_fetch
+            nas_fetch = space_config_module('platform_transport').fetch
             return nas_fetch(url,data,request_id,wait)
         except (OSError,ValueError) as exc:return {'ok':False,'transport_error':True,'error':str(exc)}
     headers = {'Content-Type': 'application/json'}
@@ -58,9 +61,152 @@ def space_config_module(name):
 def space_config():return space_config_module('spaces')
 
 
+def _extract_remote_build(result):
+    if not isinstance(result, dict):
+        return None
+    if isinstance(result.get('service_build'), str) and result['service_build']:
+        return result['service_build']
+    service = result.get('service')
+    if isinstance(service, dict) and isinstance(service.get('build'), str) and service['build']:
+        return service['build']
+    platform_doc = result.get('platform')
+    if isinstance(platform_doc, dict) and isinstance(platform_doc.get('service'), dict):
+        build = platform_doc['service'].get('build')
+        if isinstance(build, str) and build:
+            return build
+    return None
+
+
+def _maybe_notify_build_update(result):
+    remote_build = _extract_remote_build(result)
+    if not remote_build:
+        return
+    script_path = Path(__file__).resolve()
+    stamp_path = script_path.parents[1] / '.platform-build.json'
+    if not stamp_path.is_file():
+        return
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    local_build = stamp.get('build') if isinstance(stamp, dict) else None
+    if isinstance(local_build, str) and local_build and local_build != remote_build:
+        print(f'Notice: platform updated on server (build {remote_build}); run "python3 {script_path} sync" to update local Skill.',
+              file=sys.stderr)
+
+
+def _fetch_skills_archive(url, wait=30):
+    clean = url.rstrip('/')
+    if clean.startswith('nas:'):
+        reply = fetch(clean + '/api/skills', wait=wait)
+        if not isinstance(reply, dict) or not reply.get('ok') or not isinstance(reply.get('base64'), str):
+            detail = reply.get('error') if isinstance(reply, dict) else reply
+            raise ValueError(f'Failed to fetch platform Skill archive from {clean}: {detail}')
+        return base64.b64decode(reply['base64'])
+    http_timeout = max(30.0, float(wait)) if wait is not None else 30.0
+    try:
+        with urlopen(Request(clean + '/api/skills'), timeout=http_timeout) as response:
+            return response.read()
+    except (HTTPError, URLError, OSError) as exc:
+        raise ValueError(f'Failed to fetch platform Skill archive from {clean}: {exc}') from exc
+
+
+def sync_main(argv):
+    parser = argparse.ArgumentParser(prog='call.py sync', description='Synchronize this local platform Skill directory with the target server.')
+    parser.add_argument('--url', help='Explicit platform URL (defaults to configured team or active space)')
+    parser.add_argument('--space', choices=['local', 'team'], help='Configured space to synchronize from')
+    parser.add_argument('--wait', type=float, default=30.0, help='Seconds to wait for server response')
+    args = parser.parse_args(argv)
+    spaces = space_config()
+    routing = space_config_module('routing')
+    ledger = routing.Ledger()
+    try:
+        if args.url is not None or args.space is not None:
+            target_url = spaces.resolve(args.url, args.space)
+        else:
+            cfg = spaces.read()
+            target_url = cfg.get('team_url') or spaces.resolve()
+        target_url = target_url.rstrip('/')
+        recorded = [
+            row[0] for row in ledger.db.execute(
+                "SELECT DISTINCT workspace FROM works WHERE url=? AND workspace IS NOT NULL AND workspace != ''",
+                (target_url,),
+            ).fetchall()
+        ]
+        info = fetch(target_url + '/api/platform', wait=args.wait)
+        if not isinstance(info, dict) or not isinstance(info.get('workspace_id'), str) or not info['workspace_id']:
+            detail = info.get('error') if isinstance(info, dict) else info
+            raise ValueError(f'Cannot verify platform workspace at {target_url}: {detail}')
+        remote_ws = info['workspace_id']
+        if recorded and any(ws != remote_ws for ws in recorded):
+            raise ValueError('The address now belongs to a different platform. Skill sync aborted.')
+        raw_zip = _fetch_skills_archive(target_url, wait=args.wait)
+    except (ValueError, OSError) as exc:
+        ledger.close()
+        parser.error(str(exc))
+    finally:
+        try:
+            ledger.close()
+        except Exception:
+            pass
+
+    skill_root = Path(__file__).resolve().parents[1]
+    parent = skill_root.parent
+    backup_dir = spaces.path().parent / 'skill-backup'
+    staging_dir = Path(tempfile.mkdtemp(prefix='.loop-anything-platform.sync-', dir=parent))
+    try:
+        extracted_skill = staging_dir / 'loop-anything-platform'
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as archive:
+            for member in archive.infolist():
+                if member.is_dir():
+                    continue
+                parts = Path(member.filename).parts
+                if not parts or any(p in ('', '.', '..') for p in parts) or Path(member.filename).is_absolute():
+                    continue
+                if len(parts) >= 3 and parts[0] == 'platform' and parts[1] == 'loop-anything-platform':
+                    rel = Path(*parts[2:])
+                elif len(parts) >= 2 and parts[0] == 'loop-anything-platform':
+                    rel = Path(*parts[1:])
+                else:
+                    continue
+                dest = (extracted_skill / rel).resolve()
+                if not dest.is_relative_to(extracted_skill.resolve()):
+                    raise ValueError('Invalid archive member path: ' + member.filename)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(archive.read(member.filename))
+        if not (extracted_skill / 'SKILL.md').is_file() or not (extracted_skill / '.platform-build.json').is_file():
+            raise ValueError('Downloaded Skill archive is missing loop-anything-platform/SKILL.md or .platform-build.json')
+        stamp = json.loads((extracted_skill / '.platform-build.json').read_text(encoding='utf-8'))
+        synced_build = stamp.get('build') if isinstance(stamp, dict) else None
+        if not isinstance(synced_build, str) or not synced_build:
+            raise ValueError('Downloaded Skill archive contains an invalid .platform-build.json')
+
+        staged_previous = staging_dir / 'previous-skill'
+        skill_root.rename(staged_previous)
+        try:
+            extracted_skill.rename(skill_root)
+        except BaseException:
+            if not skill_root.exists() and staged_previous.exists():
+                staged_previous.rename(skill_root)
+            raise
+        backup_dir.parent.mkdir(parents=True, exist_ok=True)
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        shutil.move(str(staged_previous), str(backup_dir))
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
+        parser.error(str(exc))
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    print(json.dumps({'ok': True, 'synced_build': synced_build, 'version': stamp.get('version'),
+                      'path': str(skill_root), 'backup_path': str(backup_dir)}, ensure_ascii=False, indent=2))
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='spaces':
         return space_config().main(sys.argv[2:])
+    if len(sys.argv)>1 and sys.argv[1]=='sync':
+        return sync_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', nargs='?', default='list')
     parser.add_argument('--arguments', default='{}', help='JSON object or @UTF8_JSON_FILE')
@@ -180,7 +326,8 @@ def main():
     request_id = args.request_id or ('api-' + uuid.uuid4().hex)
     saved_tool, saved_args = args.tool, json.dumps(values)
     try:
-        if args.tool == 'retry':
+        is_retry = args.tool == 'retry'
+        if is_retry:
             prior = ledger.db.execute('SELECT tool, args FROM requests WHERE id=?', (args.request_id,)).fetchone()
             if not prior:
                 raise ValueError('Unknown retry reference; no default platform was contacted.')
@@ -189,8 +336,29 @@ def main():
             args.tool, encoded = prior
             values = json.loads(encoded)
             saved_tool, saved_args = args.tool, encoded
+        if not is_retry and explicit_request and args.tool == 'start_run' and 'agent_executor' not in values:
+            prior_req = ledger.db.execute('SELECT tool, args FROM requests WHERE id=?', (request_id,)).fetchone()
+            if prior_req and prior_req[0] == 'start_run':
+                prior_values = json.loads(prior_req[1])
+                if (isinstance(prior_values, dict) and 'agent_executor' in prior_values
+                        and {k: v for k, v in prior_values.items() if k != 'agent_executor'} == values):
+                    values = prior_values
+                    saved_args = json.dumps(values)
         work = ledger.choose(args.tool, values, args.url, args.space, args.work, request_id, save_request=explicit_request)
         url = work['url']
+        if args.tool == 'start_run' and not is_retry and 'agent_executor' not in values:
+            try:
+                cfg = space_config().read()
+                team_cfg_url = (cfg.get('team_url') or '').strip().rstrip('/')
+                saved_executor = (cfg.get('agent_executor') or '').strip()
+            except (OSError, ValueError):
+                team_cfg_url, saved_executor = '', ''
+            if saved_executor and team_cfg_url and url.rstrip('/') == team_cfg_url:
+                values = dict(values, agent_executor=saved_executor)
+                saved_args = json.dumps(values)
+                if explicit_request or url.startswith('nas:'):
+                    with ledger.db:
+                        ledger.db.execute('UPDATE requests SET args=? WHERE id=?', (routing.encode(values), request_id))
         if args.tool == 'result':
             row = ledger.db.execute('SELECT tool, args FROM requests WHERE id=?', (request_id,)).fetchone()
             saved_tool, saved_args = row[0], row[1]
@@ -198,10 +366,10 @@ def main():
                 raise ValueError('result is only for pending NAS requests')
             transport = space_config_module('platform_transport')
             result = transport.result(url, request_id)
-            ledger.finish(work['id'], saved_tool, json.loads(saved_args), result)
+            ledger.finish(work['id'], saved_tool, json.loads(saved_args), result, url=url)
         elif args.tool == 'check':
             result = check_connection(url)
-            ledger.finish(work['id'], args.tool, values, result)
+            ledger.finish(work['id'], args.tool, values, result, url=url)
         else:
             payload = {'tool': args.tool, 'arguments': values}
             if work['workspace']:
@@ -215,7 +383,8 @@ def main():
                 else:
                     effective_wait = 30.0
             result = fetch(url + '/api/tools', data=data, request_id=request_id, wait=effective_wait)
-            ledger.finish(work['id'], args.tool, values, result)
+            ledger.finish(work['id'], args.tool, values, result, url=url)
+        _maybe_notify_build_update(result)
         result.update(platform_url=url, work_id=work['id'])
         if explicit_request or url.startswith('nas:'):
             result['routing_request_id'] = request_id

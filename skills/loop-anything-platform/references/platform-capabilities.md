@@ -44,11 +44,11 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## persistent_work
 
 - Activation: operator
-- Platform handles: Persists independent goals, constraints, topic tags, Loop-defined business state, shared results and execution references; Run/Loop changes preserve work without an Agent handoff workflow.
-- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_timeline_data; completed report envelopes can atomically commit state and task operations. Use stable work_key for experiments. Keep startup request IDs and follow edit notices.
-- Configuration: `manage_timeline(action=create/update/set_tags)`, `start_run.timeline_id/continue_run_id`, `list_timelines`, `compare_timelines`
+- Platform handles: Persists independent goals, constraints, topic tags, Loop-defined business state, shared results, execution references, and collaborative goals/subgoals with derived status, composite candidates and blocking needs; Run/Loop changes preserve work without an Agent handoff workflow.
+- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_timeline_data; completed report envelopes can atomically commit state and task operations. Use goals for shared milestones/subgoals, progress/result publishing, composite candidates and blocking needs, and start_run.goal_id to link new work in one transaction. Use stable work_key for experiments. Keep startup request IDs and follow edit notices.
+- Configuration: `manage_timeline(action=create/update/set_tags)`, `start_run.timeline_id/continue_run_id/goal_id`, `goals(action=list/read/save/publish/need)`, `list_timelines`, `compare_timelines`
 - Limits: No automatic task freeze or rearrangement. Routine multi-Run sharing is outside the current scope.
-- Tools: manage_timeline, list_timelines, compare_timelines, read_timeline, read_timeline_data, append_timeline, control_run, work_session, start_run
+- Tools: manage_timeline, list_timelines, compare_timelines, read_timeline, read_timeline_data, append_timeline, goals, control_run, work_session, start_run
 - Reference: [references/work.md](work.md)
 
 ## work_waits
@@ -174,9 +174,9 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## loop_configuration
 
 - Activation: configured
-- Platform handles: Ships config.example.json; recipient overrides persist separately, are snapshotted for new Runs, and survive retry/restart. Sharing excludes personal overrides.
-- Author provides: Expose paths/services as startup inputs with documented templates. Recipients use loop_config(action=read_config/set_config) and explicit bindings after adding local candidates.
-- Configuration: `config.example.json`, `loop_config(action=read_config/set_config/read_models/set_models)`
+- Platform handles: Ships config.example.json; recipient overrides persist separately, are snapshotted for new Runs, and survive retry/restart; start_run.config and start_run.agent_executor layer per-Run snapshot overrides (routing unbound Agent nodes/flow_agent and propagating agent_executor to child Loop Runs) without mutating shared disk configuration. Sharing excludes personal overrides.
+- Author provides: Expose paths/services as startup inputs with documented templates. Recipients use loop_config(action=read_config/set_config) and explicit bindings after adding local candidates, or start_run(config=..., agent_executor=...) for per-Run isolation.
+- Configuration: `config.example.json`, `loop_config(action=read_config/set_config/read_models/set_models)`, `start_run.config/agent_executor`
 - Limits: Does not change nodes/routes/lifecycles/Skills, probe availability, or rewrite hardcoded paths. Existing Runs ignore later configuration changes.
 - Tools: loop_config, read_loop, edit_loop, start_run
 - Reference: [references/loop-config.md](loop-config.md)

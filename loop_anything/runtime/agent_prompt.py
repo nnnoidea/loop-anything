@@ -37,17 +37,65 @@ def process_prompt(config, context, template=None, indent=None):
     return encoded if template is None else template.replace('{{context}}',encoded)
 
 
-def receiver_context(value, team_root=None, mounted_root=None, resource_root=None):
+def _rewrite_http_callback_url(raw_url, base):
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return raw_url
+    clean = raw_url.strip()
+    if clean.startswith('nas:'):
+        _, sep, fragment = clean.partition('#')
+        if sep:
+            fparts = [p for p in fragment.split('/') if p]
+            if len(fparts) == 3 and fparts[0] == 'communication':
+                return f'{base}/communication/{fparts[1]}/{fparts[2]}'
+        return base
+    from urllib.parse import urlsplit
+    parsed = urlsplit(clean)
+    if parsed.fragment:
+        fparts = [p for p in parsed.fragment.split('/') if p]
+        if len(fparts) == 3 and fparts[0] == 'communication':
+            return f'{base}/communication/{fparts[1]}/{fparts[2]}'
+    parts = [p for p in parsed.path.split('/') if p]
+    if len(parts) >= 3 and parts[-3] == 'communication':
+        return f'{base}/communication/{parts[-2]}/{parts[-1]}'
+    if clean.startswith(('http://', 'https://', '/')):
+        return base
+    return raw_url
+
+
+def receiver_context(value, team_root=None, mounted_root=None, resource_root=None, *, server_url=None, platform_skill_root=None):
     import copy
     from loop_anything.runtime.tool_client import module
-    value=copy.deepcopy(value);root=platform_skill_directory()
+    value=copy.deepcopy(value)
+    root=Path(platform_skill_root) if platform_skill_root else platform_skill_directory()
     helpers={'platform_client':root/'scripts/call.py','report_client':root/'scripts/report.py',
              'client':root/'scripts/communication.py','dispatch_script':root/'scripts/dispatch.py'}
-    for key,path in helpers.items():
-        if key in value:value[key]=str(path)
-    if 'platform_guide' in value:
-        old=Path(value['platform_guide'])
-        value['platform_guide']=str(root/'references'/old.name)
+    for scope in (value, value.get('context')):
+        if not isinstance(scope, dict):
+            continue
+        for key,path in helpers.items():
+            if key in scope:scope[key]=str(path)
+        if 'platform_guide' in scope and isinstance(scope['platform_guide'], str):
+            old = Path(scope['platform_guide'])
+            candidate = root / 'references' / old.name
+            if candidate.is_file():
+                scope['platform_guide'] = str(candidate)
+            else:
+                fallback = platform_skill_directory() / 'references' / old.name
+                if fallback.is_file():
+                    scope['platform_guide'] = str(fallback)
+    if isinstance(server_url, str) and server_url.strip():
+        base = server_url.strip().rstrip('/')
+        nested_ctx = value.get('context') if isinstance(value.get('context'), dict) else None
+        nested_task = nested_ctx.get('task') if nested_ctx and isinstance(nested_ctx.get('task'), dict) else None
+        for scope in (value, nested_ctx, nested_task):
+            if not isinstance(scope, dict):
+                continue
+            for key in ('platform_url', 'execution_url'):
+                if key in scope:
+                    if isinstance(scope[key], str) and scope[key].strip():
+                        scope[key] = _rewrite_http_callback_url(scope[key], base)
+                    elif scope[key] is None and key == 'execution_url':
+                        scope[key] = base
     if team_root and mounted_root:
         mount=lambda path:module('platform_transport').mount_path(path,[team_root],mounted_root)
         if 'resource_root' in value:value['resource_root']=mount(value['resource_root'])

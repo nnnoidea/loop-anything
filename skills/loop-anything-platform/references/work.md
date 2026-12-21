@@ -10,7 +10,11 @@ messages; keep effective user requirements in objective and constraints. Do not 
 For existing work, first read its Run/Timeline/Loop using its known resource ID. The script resolves the original platform. Pass the returned `--work WORK_ID` when registering a new session or creating associated work, so a changed default cannot split one workflow across platforms. For brand-new independent work, the first discovery/creation selects the default and returns its work_id. Managed wake-ups already carry this binding. No address copying is needed.
 
 1. Before starting a new exploration on a recurring topic or benchmark, call `list_timelines` (with `view="search"`, `tag`, `loop_id`, `status`, or `query`) or `compare_timelines` to review prior scores, decisions, and approaches that already succeeded or failed.
-2. Call `start_run` with a stable request ID, Loop key and title. Supply objective, constraints, and optional `tags` (topic/benchmark labels for future lookup and side-by-side comparison), or pass an existing timeline_id. The receipt identifies the Run and Timeline. If a declared entry needs the starting Agent to supply its result, the receipt also gives entry_task_id and its temporary token. Report the entry result and finish. A registered session may include its session_id and session_token to associate the conversation. Use `manage_timeline(action="set_tags")` at any time to tag or regroup an existing Timeline.
+2. Call `start_run` with a stable request ID, Loop key and title. Supply objective, constraints, and optional `tags` (topic/benchmark labels for future lookup and side-by-side comparison), or pass an existing `timeline_id`. Optional `start_run` fields for team collaboration and per-Run execution routing:
+   - `goal_id`: links the new or resumed Run's `timeline_id` to an existing collaborative goal or sub-item in the same transaction.
+   - `config`: single-Run configuration override (`inputs`, `bindings`, `implementations`, `flow_agent`, `agent_models`), applied only to this Run's snapshot via `configuration.apply` without modifying the installed package's shared `loop-configs/<key>.json` (explicit top-level `bindings` take precedence if both are provided).
+   - `agent_executor`: executor ID (automatically populated from personal `spaces --agent-executor` when omitted; pass `""` or `null` to skip the saved default for one Run). Assigns `executor` only to `kind="agent"` candidates and `flow_agent` that lack explicit `executor` or `dispatch` (explicit settings in `config` take precedence; `command` and `external` scripts are never redirected to a personal laptop), and automatically propagates to child Loop Runs created by `kind="loop"` nodes. Package `smoke` checks against a platform database also verify that `kind="loop"` candidate `loop.key` targets are installed.
+   The receipt identifies the Run and Timeline. If a declared entry needs the starting Agent to supply its result, the receipt also gives `entry_task_id` and its temporary token. Report the entry result and finish. A registered session may include its `session_id` and `session_token` to associate the conversation. Use `manage_timeline(action="set_tags")` at any time to tag or regroup an existing Timeline.
 2. The engine runs the declared entry and arranged tasks. For a method without a seed, read the Timeline and handbook, then arrange initial work using `control_run(action="submit_request", operation="edit_tasks")` or `acquire_run` for a temporary editing scope. Finish the scope when done.
 3. Read existing runs directly. Pause/resume controls operate on the same Run. A new Run can continue an existing Timeline and observe in-flight tasks at their original identities. Explicit waits notify the session that requested them.
 4. For a conditional wake, register the actual session with `work_session(action="register")`, including native_session, the current Agent PID and a resumable implementation. Use wait_for with its session credentials.
@@ -22,6 +26,19 @@ Record useful work progress and decisions, not raw chat transcripts.
 the whole Timeline, especially ongoing tasks, and report findings to the user.
 Do that inspection. Do not pause, cancel, invalidate or rearrange work just
 because objectives changed; the user decides additional modifications.
+
+## Collaborative goals and composite candidates
+
+Multi-person or multi-Run initiatives (such as monthly release integration or shared research milestones) use a lightweight two-level hierarchy (`root goal -> sub-items`) managed through the single `goals` tool (`action` in `"list"|"read"|"save"|"publish"|"need"`):
+
+- **`goals(action="list", include_needs?)`**: lists goals (and optionally open/recent `needs`). Each root goal (`parent_goal_id == null`) includes `child_count` and derived `counts` (`{blocked, running, ready, merged, todo, total}`).
+- **`goals(action="read", goal_id=...)`**: returns `{goal, ancestors, tree_goals, goals, timelines, results, needs, notices}`. `goals` lists direct sub-items with automatically computed `derived_status` (`"blocked"` when an unclosed/unreported need or stopped producer exists; `"merged"` when referenced by the root goal's latest composite candidate; `"ready"` when a `kind="result"` deliverable exists; `"running"` when an attached Timeline has an active running Run; otherwise `"todo"`) plus attached `timelines` (each including `activity` and `outputs` for direct result selection). `results`, `needs`, and `notices` span the `root_id` tree.
+- **`goals(action="save", ...)`**: creates a root goal or sub-item when `goal_id` is omitted (`key`, `title`, optional `objective`, `constraints`, `parent_goal_id`, `group_route`, `timeline_ids`, `members`), or updates an existing goal when `goal_id`, `revision`, and `change` are supplied. Keep structure to two levels (`root goal -> sub-items`): set notification `group_route` on the root goal and simple assignee attribution (`members: [{"name": "..."}]`) plus `timeline_ids` on sub-items (or pass `goal_id` directly to `start_run`).
+- **`goals(action="publish", goal_id=..., key=..., title=..., author=..., summary=..., kind?="result"|"progress"|"decision", timeline_id?, record?, artifact?, source_result_ids?)`**: unifies progress updates and deliverables across automated child Loops, manual Timelines (`record={timeline_id, id, revision}`), and external companion artifacts (`artifact`). On the root goal, passing `kind="result"` with `source_result_ids=[...]` (referencing selected sub-item result IDs) publishes a lineage-tracked composite release candidate and updates version-over-version inclusion/removal diffs.
+- **`goals(action="need", op?="open"|"close"|"retry_notice", ...)`**:
+  - `op="open"`: requires `goal_id`, `key`, `requester`, `text`; optional `target` (waiting on an upstream item's deliverable), `consumer_timeline_id`, `result_id`.
+  - `op="close"`: requires `need_id`; optional `resolution`, `result_id`, `status` (`"resolved"|"withdrawn"`, default `"resolved"`). Closes an open blocker so it no longer marks the item `"blocked"`.
+  - `op="retry_notice"`: requires `notice_id` to retry a failed group notification.
 
 ## Loop-defined business state
 
@@ -131,8 +148,10 @@ finish; `manage_monitor(action="restart")` rejects active/unconfirmed processes.
 
 Standing monitoring keeps its explicit enabled state across service restarts.
 Interrupted checks retain unknown process state and require confirming stopped;
-they are not replayed blindly. Existing personal/local schedules retain their
-original explicit-start behavior.
+they are not replayed blindly. Non-receiver schedules started on a team server
+(`--space team`) likewise persist their enabled state and auto-resume across
+team service restarts, whereas personal/local schedules (`--space local` and
+standalone `client local`) retain their explicit-start behavior.
 
 
 ## Monitoring overview

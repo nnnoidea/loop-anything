@@ -128,7 +128,6 @@ async function openRun(route){
 }
 async function navigateTo(route,{replace=false,external=false,capture=true}={}){
   if(route.type==='loop')route={type:'editor',id:route.key};
-  if(route.type==='goals'||route.type==='needs'){route={type:'overview'};replace=true;}
   if(pendingRunNavigation?.target===routeHash(route))return false;
   pendingRunNavigation?.controller.abort();
   pendingRunNavigation=null;
@@ -248,14 +247,14 @@ function updateNavigationUI(){
   const inGoals=page==='goals'||page==='needs';
   $('goals-nav')?.classList.toggle('active',inGoals);
   if(inGoals){
-    for(const link of document.querySelectorAll('[data-goal-tab]')){
+    for(const link of document.querySelectorAll?.('[data-goal-tab]')||[]){
       const type=link.dataset.goalTab;
       link.href=routeHash({type,id:activeRoute.id});
       link.classList.toggle('active',type===page);
       if(type===page)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
     }
   }
-  const workPage=['overview','companion','timelines','timeline','compare','run-list','runs','monitors'].includes(page);
+  const workPage=['overview','companion','timelines','timeline','compare','run-list','runs','monitors','goals','needs'].includes(page);
   const crumbs=workPage?[navLink({type:'overview'},'工作台')]:page==='settings'||page==='schedules'?[navLink({type:'settings',tab:'general'},'设置')]:page==='communication'?['Agent 协作']:page==='resources'?[navLink({type:'catalog'},'Loop'),...(activeRoute.id?[navLink({type:'resources'},'共享资源'),esc($('shared-resource-title')?.textContent||activeRoute.id)]:['共享资源'])]:[navLink({type:'catalog'},'Loop')];
   if(page==='plans')crumbs.splice(0,crumbs.length,'异步计划');
   else if(page==='rsi')crumbs.splice(0,crumbs.length,navLink({type:'catalog'},'Loop'),'运行复盘');
@@ -264,11 +263,14 @@ function updateNavigationUI(){
   else if(page==='schedules')crumbs.push('定时任务');
   else if(page==='communication'){crumbs.push({agents:'协作 Agent',requests:'协作请求'}[activeRoute.tab||'agents']);}
   else if(page==='needs'){
-    crumbs.splice(0,crumbs.length,navLink({type:'goals'},'协作目标'));
-    if(activeRoute.id)crumbs.push(navLink({type:'goals',id:activeRoute.id},$('board-goal').selectedOptions[0]?.text||activeRoute.id));
+    crumbs.push(navLink({type:'goals'},'目标'));
+    if(activeRoute.id)crumbs.push(navLink({type:'goals',id:activeRoute.id},$('goals-title')?.textContent||$('board-goal')?.selectedOptions?.[0]?.text||activeRoute.id));
     crumbs.push('需求看板');
   }
-  else if(page==='goals'){crumbs.splice(0,crumbs.length,activeRoute.id?navLink({type:'goals'},'协作目标'):'协作目标');if(activeRoute.id)crumbs.push(esc($('goals-title').textContent));}
+  else if(page==='goals'){
+    crumbs.push(activeRoute.id?navLink({type:'goals'},'目标'):'目标');
+    if(activeRoute.id)crumbs.push(esc($('goals-title')?.textContent||activeRoute.id));
+  }
   else if(page==='timelines'){crumbs.push(activeRoute.tag?'任务 · #'+esc(activeRoute.tag):'任务');}
   else if(page==='compare'){crumbs.push(activeRoute.tag?'对比 · #'+esc(activeRoute.tag):'横向对比');}
   else if(page==='overview'){crumbs.push('总览');}

@@ -1,4 +1,5 @@
 """Workspace web controls for registrations executed on the server host."""
+import json
 from pathlib import Path
 import socket
 import threading
@@ -6,9 +7,11 @@ import traceback
 
 from loop_anything.runtime.local_tasks import LocalRuntime, TaskRegistry, registry_directory, schedule_summary
 from loop_anything.runtime.model import Conflict, Invalid
+from loop_anything.runtime.team_transport import core
 
 
 ACTIVE_STATES = ('waiting', 'checking', 'running')
+TERMINAL_SINGLE_STATES = ('completed', 'failed', 'expired')
 
 
 class ScheduleControls:
@@ -19,6 +22,66 @@ class ScheduleControls:
         self.active = {}
         self.lock = threading.Lock()
         self.closed = False
+        if not self.local:
+            self._recover_team_schedules()
+
+    def _team_marker_path(self, registry, ident):
+        return registry.path(ident) / 'team_enabled.json'
+
+    def _set_team_enabled(self, registry, ident, revision):
+        if not self.local:
+            core.atomic_json(self._team_marker_path(registry, ident), {'enabled': True, 'revision': revision})
+
+    def _clear_team_enabled(self, registry, ident):
+        if not self.local:
+            self._team_marker_path(registry, ident).unlink(missing_ok=True)
+
+    def _recover_team_schedules(self):
+        registry = self.registry
+        if not registry.root.is_dir():
+            return
+        for item in registry.list():
+            ident = item['id']
+            marker_path = self._team_marker_path(registry, ident)
+            if not marker_path.is_file():
+                continue
+            try:
+                marker = json.loads(marker_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(marker, dict) or not marker.get('enabled'):
+                continue
+            definition = item['definition']
+            if definition.get('receiver'):
+                marker_path.unlink(missing_ok=True)
+                continue
+            state = item['runtime']
+            if state.get('status') in TERMINAL_SINGLE_STATES:
+                marker_path.unlink(missing_ok=True)
+                continue
+            execution = item.get('execution')
+            if execution and execution.get('state') not in ('exited', 'error', 'stopped'):
+                # Never auto-confirm an interrupted execution; leave offline until an operator confirms it stopped.
+                continue
+            with self.lock:
+                if self.closed:
+                    return
+                key = (registry.root, ident)
+                if key in self.active:
+                    continue
+                try:
+                    runtime = LocalRuntime(registry, [ident], jobs=1)
+                except Exception:
+                    traceback.print_exc()
+                    continue
+                thread = threading.Thread(target=self.run, args=(key, runtime), name='web-schedule-' + ident, daemon=True)
+                self.active[key] = (runtime, thread)
+                try:
+                    thread.start()
+                except BaseException:
+                    self.active.pop(key, None)
+                    runtime.close()
+                    raise
 
     @property
     def registry(self):
@@ -84,14 +147,16 @@ class ScheduleControls:
             if action == 'stop':
                 if not owner or state['status'] not in ACTIVE_STATES:
                     raise Conflict('This schedule has no active execution to stop')
-                return registry.stop(ident, expected_owner=owner)
+                result = registry.stop(ident, expected_owner=owner)
+                self._clear_team_enabled(registry, ident)
+                return result
             if type(body.get('revision')) is not int or body['revision'] != item['revision']:
                 raise Conflict('Schedule definition changed; refresh the page')
             key = (registry.root, ident)
             if key in self.active:
                 raise Conflict('This schedule is still active')
             runtime = LocalRuntime(registry, [ident], jobs=1, expected={ident: (item['revision'], owner)})
-            thread = threading.Thread(target=self.run, args=(key, runtime), name='web-schedule-' + ident)
+            thread = threading.Thread(target=self.run, args=(key, runtime), name='web-schedule-' + ident, daemon=True)
             self.active[key] = (runtime, thread)
             try:
                 thread.start()
@@ -99,6 +164,7 @@ class ScheduleControls:
                 self.active.pop(key)
                 runtime.close()
                 raise
+            self._set_team_enabled(registry, ident, item['revision'])
         return {'id': ident, 'started': True}
 
     def run(self, key, runtime):
@@ -107,6 +173,14 @@ class ScheduleControls:
         except Exception:
             traceback.print_exc()
         finally:
+            if not self.local:
+                try:
+                    reg = TaskRegistry(key[0])
+                    status = reg.show(key[1])['runtime'].get('status')
+                    if status in TERMINAL_SINGLE_STATES or (status == 'stopped' and not self.closed):
+                        (reg.path(key[1]) / 'team_enabled.json').unlink(missing_ok=True)
+                except Exception:
+                    traceback.print_exc()
             with self.lock:
                 self.active.pop(key, None)
 

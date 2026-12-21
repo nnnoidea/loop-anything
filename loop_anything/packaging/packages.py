@@ -239,6 +239,8 @@ def collect_assets(root, includes):
 def effective_implementations(document, root):
     """Resolve ONLY the package-defined cwd base. Never rewrite command arguments."""
     implementations = copy.deepcopy(document.get('implementations', {}))
+    if root is None:
+        return implementations
     for implementation in (v for entry in implementations.values() for v in options(entry).values()):
         if 'command' in implementation or 'observe' in implementation:
             directory = Path(implementation.get('cwd', '.'))
@@ -246,7 +248,26 @@ def effective_implementations(document, root):
     return implementations
 
 
-def smoke(document, root, configuration=None):
+def _child_loop_installed(database, child_key):
+    if not child_key or not isinstance(child_key, str):
+        return False
+    db_path = Path(database).resolve()
+    if not db_path.is_file():
+        return False
+    uri = db_path.as_uri() + '?mode=ro'
+    try:
+        with sqlite3.connect(uri, uri=True) as db:
+            tables = {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('loop_packages','loop_definitions')")}
+            for table in ('loop_packages', 'loop_definitions'):
+                if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE key=? LIMIT 1', (child_key,)).fetchone():
+                    return True
+    except sqlite3.Error:
+        return False
+    return False
+
+
+def smoke(document, root, configuration=None, *, database=None):
     """No subprocess, imports, network, writes, dependency installation or repairs."""
     report = validate_document(document)
     from loop_anything.packaging.configuration import apply
@@ -303,9 +324,26 @@ def smoke(document, root, configuration=None):
                 add('script', str(script), script.is_file() and os.access(script, os.R_OK), 'Script existence/readability only.', name, ident)
         if implementation.get('terminal'):
             add('terminal_host', name, os.name == 'posix', 'Interactive PTY requires macOS/Linux; ordinary command output works without a PTY.', name, ident)
+        if implementation.get('kind') == 'loop':
+            child_key = (implementation.get('loop') or {}).get('key', '')
+            if database is not None:
+                found = _child_loop_installed(database, child_key)
+                add('child_loop', child_key, found,
+                    'Referenced child Loop is installed.' if found else 'Referenced child Loop key is not installed on this platform.',
+                    name, ident)
+            else:
+                checks.append({'kind': 'child_loop', 'target': child_key, 'status': 'unknown', 'node': name, 'implementation': ident,
+                               'detail': 'Child Loop presence requires checking against the target platform database.'})
         if implementation.get('kind') == 'agent' and implementation.get('command') and not implementation.get('dispatch'):
+            host_note = (' Executes on the platform service machine unless an executor or start_run(agent_executor=...) is configured.'
+                         if not implementation.get('executor') else '')
             checks.append({'kind': 'agent_access', 'target': str(directory), 'status': 'unknown', 'node': name, 'implementation': ident,
-                           'detail': 'Agent trust, login and model access are controlled by the user. Check this exact cwd with the configured Agent; the platform never changes trust settings or cwd.'})
+                           'detail': 'Agent trust, login and model access are controlled by the user. Check this exact cwd with the configured Agent; the platform never changes trust settings or cwd.' + host_note})
+        if (implementation.get('kind') in ('agent', 'command', 'external')
+                and (implementation.get('kind') != 'agent' or implementation.get('command'))
+                and not implementation.get('executor') and not implementation.get('dispatch')):
+            checks.append({'kind': 'execution_host', 'target': 'service_machine', 'status': 'unknown', 'node': name, 'implementation': ident,
+                           'detail': 'No executor or dispatch configured; executes directly on the platform service machine unless overridden by loop_config or start_run.'})
         if implementation.get('kind') in ('event', 'approval') or implementation.get('kind') == 'agent' and not implementation.get('command'):
             checks.append({'kind': 'manual_or_event', 'target': name, 'status': 'unknown',
                            'detail': 'Explicit implementation waits for external input; no automatic executor is configured.'})

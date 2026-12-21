@@ -15,11 +15,12 @@ Scripts use only the Python standard library and work with compatible local Pyth
 
 See [team runtime](team-runtime.md) for NAS/HTTP and lightweight executors. Team tool addresses can use `nas:///locally-mounted-team-directory`. A timed-out NAS call returns `pending` plus an ID; use `call.py result --request-id ID` for the same receipt. Timeout does not cancel or redispatch.
 
-Personal addresses live in `~/.config/loop-anything/spaces.json` (override with `LOOP_ANYTHING_SPACES` for isolation). New profiles use `default_space:auto` and contain no inferred addresses. The default installer records its actual local URL. Automatic selection uses the one recorded address, or team when both are recorded. `--default local|team` pins a preference; `--default auto` restores automatic selection. No recorded address produces a configuration error. Source, installed clients, and exported Skills share this configuration; `platform-source.json` only identifies an export's origin.
+Personal addresses live in `~/.config/loop-anything/spaces.json` (override with `LOOP_ANYTHING_SPACES` for isolation). New profiles use `default_space:auto` and contain no inferred addresses. When no team URL is configured, the installer registers the local background service and records its actual local URL; when a team URL is already configured (and no prior local launchd service exists), `install.py` skips registering a local background service and omits `local_url` until enabled on demand via `loop-anything service install`. Automatic selection uses the one recorded address, or team when both are recorded. `--default local|team` pins a preference; `--default auto` restores automatic selection. `--agent-executor <ID>` sets an optional personal default executor ID (pass `""` to clear) automatically injected into `start_run` calls that omit `agent_executor` (pass `agent_executor: ""` or `null` in `start_run` to skip the saved default for one Run). No recorded address produces a configuration error. Source, installed clients, and exported Skills share this configuration; `platform-source.json` only identifies an export's origin.
 
 ```sh
 python3 scripts/call.py spaces
 python3 scripts/call.py spaces --team-url nas:///local-mount/team --team-web-url https://team.example
+python3 scripts/call.py spaces --agent-executor <EXECUTOR_ID>
 python3 scripts/call.py spaces --default local
 python3 scripts/call.py list --space team
 ```
@@ -28,7 +29,7 @@ The script records work and resource origins in `spaces.routing.sqlite3` beside 
 
 Managed Agent startup, native-session resume and wait wake-up inject the work binding (`LOOP_ANYTHING_WORK`) into the child process. Its calls need no `--url`, `--space` or manually constructed environment. Explicit `--work` must agree with the injected origin; it cannot override it with another platform. Receiver execution gets a fresh binding after explicit NAS mount adaptation.
 
-`--url` and `--space` select new work/discovery or explicitly target a platform for unseen resource IDs; they cannot override an already-recorded resource or request origin on another platform. Resource origins retain their verified platform identity (`workspace_id`), not just a URL, and HTTP/NAS tool calls verify `workspace_id` inline on the target platform. Unavailable, ambiguous or conflicting origins stop with an error without failing over to another platform.
+`--url` and `--space` select new work/discovery or explicitly target a platform for unseen resource IDs; they cannot move an already-recorded resource or request origin to a different platform. Platform identity is authoritative by `workspace_id` rather than raw URL string: when `spaces --team-url` (or `--local-url`) updates to a new address for the same platform (such as a rotated cloud devbox domain) or a client switches between HTTP(S) and `nas:///` entries of the same team server, the routing ledger verifies `workspace_id` on the target endpoint (on `spaces` update or inline via `expected_workspace` during the call) and automatically rebinds recorded work URLs sharing that `workspace_id`. If the target platform's `workspace_id` differs, or origins remain unavailable/ambiguous, the call stops with an error without failing over to another platform.
 
 For NAS mailbox calls or explicit `--request-id` calls, the request is saved before submission so `call.py retry --request-id ID` or `call.py result --request-id ID` reuses the original mailbox and receipt without creating duplicate work. Reusing a transport ID with different arguments or tool is rejected. New independent work must use a new request ID.
 
@@ -56,12 +57,15 @@ The platform's HTTP listener uses no TLS, certificate validation, or external ve
 
 ## Installation and update entry
 
-Export Skills with the current platform Python during installation or upgrade:
+Exported platform Skills include `.platform-build.json`. Whenever a server reply reports a different `build`, `call.py` prints a non-blocking one-line notice to `stderr` (never silently overwriting local files). Sync an existing portable Skill directory directly from the connected platform (over HTTP `/api/skills` or NAS `_skills`), or export from a local platform Python:
 
 ```sh
-"<PLATFORM_PYTHON>" -m loop_anything skills --install-dir "<AGENT_SKILL_DIRECTORY>" --url "<ACTUAL_PLATFORM_URL>"
-# Update generated Skill files, retaining the actual URL and other personal files.
+# Atomically update this local Skill directory after verifying workspace_id (keeps .loop-anything-platform.previous backup, never touches ~/.config/loop-anything/):
+python3 scripts/call.py sync
+# Full CLI/receiver clients can also pull a matching wheel from the server's /api/package (or NAS _package) once active local jobs are stopped:
+loop-anything upgrade
+# Export or overwrite Skills from a local platform Python:
 "<PLATFORM_PYTHON>" -m loop_anything skills --install-dir "<AGENT_SKILL_DIRECTORY>" --url "<ACTUAL_PLATFORM_URL>" --replace
 ```
 
-Platform and Skill updates are separate steps. Use the target agent's supported Skill directory, not a guessed location. Reload the Skill and run check afterward. New Skill instructions do not grant old services new capabilities; trust the live tool schema. Before platform installation, follow the source/distribution README. Installation and read-only discovery do not start models or create Runs.
+Platform and Skill updates remain explicit steps. Use the target agent's supported Skill directory, not a guessed location. Reload the Skill and run `check` afterward. New Skill instructions do not grant old services new capabilities; trust the live tool schema. Before platform installation, follow the source/distribution README. Installation and read-only discovery do not start models or create Runs.

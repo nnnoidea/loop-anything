@@ -61,11 +61,13 @@ def main():
     port = args.port if args.port is not None else int(option(previous, '--port',
             (local.port or 80) if local and local.scheme == 'http' and not local.path else DEFAULT_PORT))
     proposed = definition(python, database=database, port=port, previous=previous)
+    effective_team_url = (args.team_url if args.team_url is not None else (personal.get('team_url') or '')).strip()
+    skip_local_service = bool(effective_team_url) and args.port is None and previous is None
     changes = {key: value for key, value in (
         ('team_url', args.team_url), ('team_web_url', args.team_web_url),
         ('default_space', args.default_space)) if value is not None}
     if space == 'local':
-        if not personal['local_url'] or args.port is not None:
+        if not skip_local_service and (not personal['local_url'] or args.port is not None):
             changes['local_url'] = address(proposed)
         if not personal['local_registry']:
             changes['local_registry'] = database + '.schedules'
@@ -83,13 +85,14 @@ def main():
         script = '@echo off\nchcp 65001 >nul\n' + default + '"%~dp0venv\\Scripts\\python.exe" -I -m loop_anything %*\nif errorlevel 1 pause\n'
     else:
         command = shlex.quote(str(python)) + ' -I -m loop_anything'
-        default = 'service start --open' if background else shlex.join(serve_args)
+        default = 'service start --open' if (background and not skip_local_service) else shlex.join(serve_args)
         script = '#!/bin/sh\nif [ "$#" -eq 0 ]; then\n  exec ' + command + ' ' + default + '\nfi\nexec ' + command + ' "$@"\n'
     if background:
         if previous:
             from loop_anything.runtime.service import manage
             manage('stop')
-        available(proposed)
+        if not skip_local_service:
+            available(proposed)
     if not existing_environment:
         venv.EnvBuilder(with_pip=True).create(environment)
     subprocess.run([str(python), '-m', 'pip', '--disable-pip-version-check', 'install', '--upgrade', '--force-reinstall', '--no-deps', str(source)], check=True)
@@ -97,7 +100,7 @@ def main():
     if not windows:
         launcher.chmod(0o755)
     registration = register(launcher)
-    if background:
+    if background and not skip_local_service:
         stopper = prefix / 'Stop Loop Anything.command'
         stopper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(python)) + ' -I -m loop_anything service stop\n', encoding='utf-8')
         stopper.chmod(0o755)
@@ -109,7 +112,9 @@ def main():
     print('Registered CLI: ' + registration['command'])
     print('New terminals: loop-anything --help')
     print('For this terminal: ' + registration['current_terminal'])
-    if background:
+    if skip_local_service:
+        print('Team platform configured; local background service was skipped (enable anytime with: loop-anything service install).')
+    elif background:
         print('Background service installed. Codex and the terminal can close. Stop with: ' + str(stopper))
     else:
         print('Foreground launcher: keep its terminal running. Ctrl+C exits.')

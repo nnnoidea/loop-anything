@@ -50,12 +50,17 @@ class TaskRegistry:
         if 'until' in definition:parse_time(definition['until'],'until')
         receiver=definition.get('receiver')
         if receiver:
-            if not isinstance(receiver,dict) or set(receiver)-{'server','name','capacity'} or not receiver.get('server'):
-                raise ValueError('receiver needs server, optional name and capacity')
+            if not isinstance(receiver,dict) or set(receiver)-{'server','name','capacity','accept_kinds'} or not receiver.get('server'):
+                raise ValueError('receiver needs server, optional name, capacity and accept_kinds')
             if not isinstance(receiver['server'],str) or not receiver['server'].startswith(('nas://','http://','https://')):
                 raise ValueError('receiver.server must be a NAS or HTTP endpoint')
             if type(receiver.get('capacity',1)) is not int or not 1<=receiver.get('capacity',1)<=8:
                 raise ValueError('receiver capacity must be 1–8')
+            if 'accept_kinds' in receiver:
+                kinds=receiver['accept_kinds']
+                if not isinstance(kinds,list) or not kinds or any(not isinstance(k,str) or k not in {'agent','command','external'} for k in kinds):
+                    raise ValueError('receiver accept_kinds must be a nonempty list of agent, command or external')
+                definition=dict(definition,receiver=dict(receiver,accept_kinds=list(dict.fromkeys(kinds))))
             if {'command','check','at','until'} & definition.keys():raise ValueError('A receiver uses an every schedule; action triggers and deadlines apply to scheduled commands')
         for field in ('command','check'):
             if field=='command' and not receiver or field in definition:
@@ -199,6 +204,10 @@ class LocalRuntime:
                 if 'receiver' not in item:item['receiver']=Receiver(definition['receiver'],self.registry.path(ident))
                 state['executor_id']=item['receiver'].ident
                 item['receiver'].tick()
+                if getattr(item['receiver'],'upgrade_required',False):
+                    state['upgrade_required']=True
+                else:
+                    state.pop('upgrade_required',None)
                 state.pop('error',None)
                 self.move(item,'not_ready')
             else:

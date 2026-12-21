@@ -131,12 +131,13 @@ function showPage() {
   $('timeline-page').hidden=page!=='timeline';
   if($('companion-page'))$('companion-page').hidden=page!=='companion';
   if($('compare-page'))$('compare-page').hidden=page!=='compare';
-  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs','monitors'].includes(page);
+  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs','monitors','goals','needs'].includes(page);
   $('workbench-header').hidden=!inWork;
-  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs');
+  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs'||((page==='goals'||page==='needs')&&Boolean(activeRoute.id)));
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=page==='companion'?'overview':['timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
+  const tab=page==='companion'?'overview':['timelines','timeline','runs','run-list'].includes(page)?'tasks':page==='needs'?'goals':page;
   document.querySelectorAll('[data-work-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.workTab===tab);if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
+  if(typeof syncGoalsWorkTab==='function')syncGoalsWorkTab();
   $('plans-page').hidden=page!=='plans';$('plans-nav')?.classList.toggle('active',page==='plans');
   $('rsi-page').hidden=page!=='rsi';
   if($('evals-page'))$('evals-page').hidden=page!=='evals';
@@ -160,6 +161,8 @@ async function refresh() {
   if(page==='timelines')safely(()=>showWorkLibrary(true));
   if(page==='compare')safely(()=>showComparePage(activeRoute,true));
   if(page==='overview')refreshWorkOverview();
+  if(page==='goals'&&typeof refreshGoals==='function')safely(refreshGoals);
+  if(page==='needs'&&typeof refreshNeedsBoard==='function')safely(refreshNeedsBoard);
   if(page==='monitors')refreshMonitoring();
   if(page==='schedules')refreshSchedules();
   if(page==='runs'&&selected)refreshRunMetrics(selected);

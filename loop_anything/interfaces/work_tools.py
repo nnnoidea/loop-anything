@@ -89,6 +89,55 @@ _WAIT_MANAGE_SCHEMAS = {
     'acknowledge': object_schema(dict(SESSION, wait_id=T), [*SESSION, 'wait_id']),
 }
 
+_GOAL_MEMBER_SCHEMA = object_schema({'name': T, 'route': TEXT}, ['name'])
+_GOAL_RECORD_REF_SCHEMA = object_schema({'timeline_id': T, 'id': T, 'revision': {'type': 'integer', 'minimum': 1}},
+                                        ['timeline_id', 'id', 'revision'])
+_GOAL_CHANGE_SCHEMA = object_schema({
+    'title': T, 'objective': TEXT, 'constraints': TEXT, 'group_route': TEXT,
+    'timeline_ids': {'type': 'array', 'items': T},
+    'members': {'type': 'array', 'items': _GOAL_MEMBER_SCHEMA},
+}, [])
+_GOAL_SAVE_CREATE_SCHEMA = object_schema({
+    'key': T, 'title': T, 'objective': TEXT, 'constraints': TEXT,
+    'parent_goal_id': {'type': ['string', 'null']}, 'group_route': TEXT,
+    'timeline_ids': {'type': 'array', 'items': T},
+    'members': {'type': 'array', 'items': _GOAL_MEMBER_SCHEMA},
+}, ['key', 'title'])
+_GOAL_SAVE_UPDATE_SCHEMA = object_schema({
+    'goal_id': T, 'revision': {'type': 'integer', 'minimum': 1}, 'change': _GOAL_CHANGE_SCHEMA,
+}, ['goal_id', 'revision', 'change'])
+_GOAL_NEED_OP_SCHEMAS = {
+    'open': object_schema({
+        'goal_id': T, 'key': T, 'requester': T, 'text': T,
+        'target': {'type': ['object', 'null']},
+        'consumer_timeline_id': {'type': ['string', 'null']},
+        'result_id': {'type': ['string', 'null']},
+    }, ['goal_id', 'key', 'requester', 'text']),
+    'close': object_schema({
+        'need_id': T, 'resolution': TEXT,
+        'result_id': {'type': ['string', 'null']},
+        'status': {'type': 'string', 'enum': ['resolved', 'withdrawn']},
+    }, ['need_id']),
+    'retry_notice': object_schema({'notice_id': T, 'goal_id': T}, ['notice_id']),
+}
+_GOALS_SCHEMAS = {
+    'list': object_schema({'include_needs': B}, []),
+    'read': object_schema({'goal_id': T}, ['goal_id']),
+    'save_create': _GOAL_SAVE_CREATE_SCHEMA,
+    'save_update': _GOAL_SAVE_UPDATE_SCHEMA,
+    'publish': object_schema({
+        'goal_id': T, 'key': T, 'title': T, 'author': T, 'summary': T,
+        'kind': {'type': 'string', 'enum': ['result', 'progress', 'decision']},
+        'timeline_id': {'type': ['string', 'null']},
+        'record': {'type': ['object', 'null']},
+        'artifact': {'type': ['string', 'object', 'null']},
+        'source_result_ids': {'type': 'array', 'items': T},
+    }, ['goal_id', 'key', 'title', 'author', 'summary']),
+    'need_open': _GOAL_NEED_OP_SCHEMAS['open'],
+    'need_close': _GOAL_NEED_OP_SCHEMAS['close'],
+    'need_retry': _GOAL_NEED_OP_SCHEMAS['retry_notice'],
+}
+
 
 def _merge_props(action_prop, schemas):
     props = {'action': action_prop}
@@ -188,6 +237,14 @@ def definitions():
         ('manage_wait',
          'Inspect wait state/evidence/error (action=read), cancel a wait without cancelling observed Runs or monitors (action=cancel), or acknowledge a handled ready wait (action=acknowledge).',
          _merge_props({'type': 'string', 'enum': list(_WAIT_MANAGE_SCHEMAS)}, _WAIT_MANAGE_SCHEMAS),
+         ['action'], False),
+        ('goals',
+         'Collaborative goals, subgoals, progress/result contributions, composite release candidates and blocking needs. action=list lists goals (with derived subgoal counts; optional include_needs=true); action=read reads one goal tree with subgoals, linked Timelines/outputs, results, needs and notices; action=save creates (key, title, optional objective/constraints/parent_goal_id/group_route/timeline_ids/members) or updates (goal_id, revision, change); action=publish records a result or progress update (optional record/artifact/source_result_ids); action=need manages blocking requests (op=open|close|retry_notice).',
+         {**_merge_props({'type': 'string', 'enum': ['list', 'read', 'save', 'publish', 'need'],
+                          'description': 'list, read, save (create or update), publish (result/progress/composite), or need (op=open|close|retry_notice).'},
+                         _GOALS_SCHEMAS),
+          'op': {'type': 'string', 'enum': ['open', 'close', 'retry_notice'],
+                 'description': 'Operation for action=need (default open).'}},
          ['action'], False),
     ]
     return [dict(name=n, description=d, inputSchema=object_schema(p, r), annotations={'readOnlyHint': ro})
@@ -458,4 +515,44 @@ def call(store, name, a):
             value['state'] = 'cancelled' if action == 'cancel' else 'handled'
             work.put(db, 'wait', value)
             return {'wait': value}
+    if name == 'goals':
+        from loop_anything.runtime import work_goals
+        action = a['action']
+        sub = {k: v for k, v in a.items() if k != 'action'}
+        if action == 'list':
+            contract(sub, _GOALS_SCHEMAS['list'], 'arguments')
+            return work_goals.goal_list(store, include_needs=sub.get('include_needs', False))
+        if action == 'read':
+            contract(sub, _GOALS_SCHEMAS['read'], 'arguments')
+            return work_goals.read_goal(store, sub['goal_id'])
+        if action == 'save':
+            if 'goal_id' in sub:
+                contract(sub, _GOAL_SAVE_UPDATE_SCHEMA, 'arguments')
+                return work_goals.save_goal(store, sub, False)
+            contract(sub, _GOAL_SAVE_CREATE_SCHEMA, 'arguments')
+            cleaned = {k: v for k, v in sub.items() if not (k == 'parent_goal_id' and not v)}
+            return work_goals.save_goal(store, cleaned, True)
+        if action == 'publish':
+            contract(sub, _GOALS_SCHEMAS['publish'], 'arguments')
+            cleaned = {k: v for k, v in sub.items()
+                       if not (k in ('timeline_id', 'record', 'artifact') and (v is None or v == ''))}
+            if 'record' in cleaned:
+                contract(cleaned['record'], _GOAL_RECORD_REF_SCHEMA, 'record')
+            return work_goals.publish(store, cleaned)
+        if action == 'need':
+            op = sub.pop('op', 'open')
+            if op not in _GOAL_NEED_OP_SCHEMAS:
+                raise Invalid('Unknown goals need op')
+            contract(sub, _GOAL_NEED_OP_SCHEMAS[op], 'arguments')
+            if op == 'open':
+                cleaned = {k: v for k, v in sub.items()
+                           if not (k in ('target', 'consumer_timeline_id', 'result_id') and (v is None or v == ''))}
+                if 'target' in cleaned:
+                    contract(cleaned['target'], _GOAL_RECORD_REF_SCHEMA, 'target')
+                return work_goals.open_need(store, cleaned)
+            if op == 'close':
+                cleaned = {k: v for k, v in sub.items() if not (k == 'result_id' and (v is None or v == ''))}
+                return work_goals.close_need(store, cleaned)
+            return work_goals.retry_notice(store, sub['notice_id'], sub.get('goal_id'))
+        raise Invalid('Unknown goals action')
     raise Invalid('Unknown work tool')

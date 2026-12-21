@@ -2,11 +2,13 @@
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import tempfile
 from urllib.parse import urlsplit
 
 
-DEFAULTS = {'revision': 0, 'default_space': 'auto', 'local_url': None, 'team_url': None, 'team_web_url': None, 'local_registry': None}
+DEFAULTS = {'revision': 0, 'default_space': 'auto', 'local_url': None, 'team_url': None, 'team_web_url': None, 'local_registry': None, 'agent_executor': ''}
 
 
 def path():
@@ -45,6 +47,12 @@ def validate(config):
         raise ValueError('Record the ' + merged['default_space'] + ' address before selecting it')
     if merged['local_registry'] is not None and (not isinstance(merged['local_registry'], str) or not Path(merged['local_registry']).is_absolute()):
         raise ValueError('local_registry must be an absolute path')
+    if merged['agent_executor'] is None:
+        merged['agent_executor'] = ''
+    if not isinstance(merged['agent_executor'], str):
+        raise ValueError('agent_executor must be an executor ID or empty string')
+    if merged['agent_executor'] != '' and not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', merged['agent_executor']):
+        raise ValueError('agent_executor must contain 1–100 letters, digits, underscores or hyphens')
     return merged
 
 
@@ -55,15 +63,38 @@ def read():
     return validate(json.loads(location.read_text(encoding='utf-8')))
 
 
+def _rebind_ledger_urls(location, urls):
+    ledger_path = location.with_suffix('.routing.sqlite3')
+    if not ledger_path.exists():
+        return
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_spaces_routing', Path(__file__).with_name('routing.py'))
+        routing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(routing)
+        ledger = routing.Ledger(ledger_path)
+        try:
+            for url in urls:
+                if url:
+                    ledger.rebind(url)
+        finally:
+            ledger.close()
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+
+
 def configure(change, revision=None):
     config = read()
-    if not isinstance(change, dict) or not change or set(change) - {'default_space', 'local_url', 'team_url', 'team_web_url', 'local_registry'}:
-        raise ValueError('Supply default_space, local_url, team_url, team_web_url or local_registry')
+    if not isinstance(change, dict) or not change or set(change) - {'default_space', 'local_url', 'team_url', 'team_web_url', 'local_registry', 'agent_executor'}:
+        raise ValueError('Supply default_space, local_url, team_url, team_web_url, local_registry or agent_executor')
     updated = validate(dict(config, **change))
+    location = path()
+    rebind_targets = [updated[field] for field in ('team_url', 'local_url') if field in change and updated.get(field)]
     if updated == config:
+        if rebind_targets:
+            _rebind_ledger_urls(location, rebind_targets)
         return config
     updated['revision'] += 1
-    location = path()
     location.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=location.parent, delete=False) as stream:
         temporary = Path(stream.name)
@@ -72,6 +103,8 @@ def configure(change, revision=None):
         temporary.replace(location)
     finally:
         temporary.unlink(missing_ok=True)
+    if rebind_targets:
+        _rebind_ledger_urls(location, rebind_targets)
     return updated
 
 
@@ -110,9 +143,10 @@ def main(argv=None):
     parser.add_argument('--local-url');parser.add_argument('--team-url');parser.add_argument('--team-web-url')
     parser.add_argument('--default',dest='default_space',choices=['auto','local','team'])
     parser.add_argument('--local-registry');parser.add_argument('--clear-team',action='store_true')
+    parser.add_argument('--agent-executor',help='Default personal executor ID for start_run (pass "" to clear)')
     parser.add_argument('--revision',type=int)
     args=parser.parse_args(argv)
-    change={k:getattr(args,k) for k in ('local_url','team_url','team_web_url','default_space','local_registry') if getattr(args,k) is not None}
+    change={k:getattr(args,k) for k in ('local_url','team_url','team_web_url','default_space','local_registry','agent_executor') if getattr(args,k) is not None}
     if args.clear_team:
         if args.team_url or args.team_web_url or args.default_space=='team':parser.error('--clear-team conflicts with a team address/default')
         change.update(team_url=None,team_web_url=None)

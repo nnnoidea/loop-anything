@@ -178,10 +178,20 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if parts == ['api', 'skills']:
                 from loop_anything.packaging.skill_bundle import bundle
-                data = bundle(engine.platform_url if mailbox else 'http://' + self.headers.get('Host', '127.0.0.1:%s' % server.server_port))
+                data = bundle(None)
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/zip')
                 self.send_header('Content-Disposition', 'attachment; filename=loop-anything-skills.zip')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if parts == ['api', 'package']:
+                from loop_anything.packaging.skill_bundle import build_wheel
+                filename, data = build_wheel()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/zip')
+                self.send_header('Content-Disposition', 'attachment; filename=' + filename)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -446,8 +456,24 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send(dict(ok=True, **engine.executors.report(body['id'], body['token'], body['update'])))
                 return
             if parts == ['api', 'tools']:
+                from loop_anything.capabilities import LOADED_BUILD, service_info
+                if body.get('tool') == '_skills':
+                    from loop_anything.packaging.skill_bundle import bundle
+                    data = bundle(None)
+                    self.send({'ok': True, 'workspace_id': engine.communication.settings()['instance_id'],
+                               'service': service_info(), 'service_build': LOADED_BUILD,
+                               'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
+                    return
+                if body.get('tool') == '_package':
+                    from loop_anything.packaging.skill_bundle import build_wheel
+                    filename, data = build_wheel()
+                    self.send({'ok': True, 'workspace_id': engine.communication.settings()['instance_id'],
+                               'service': service_info(), 'service_build': LOADED_BUILD,
+                               'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
+                    return
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
                 result['workspace_id'] = engine.communication.settings()['instance_id']
+                result['service_build'] = LOADED_BUILD
                 if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
                     from loop_anything.runtime import work as work_runtime
                     base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), shareable_only=True)

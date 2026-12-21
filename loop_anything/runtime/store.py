@@ -148,8 +148,18 @@ class Store:
             db.commit()
         return {'id': draft_id, 'revision': revision, 'updated_at': now, 'loop_definition': loop_definition, 'implementations': implementations, **extra}
 
-    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, conversation_id=None, chat_context=None, created_by=None, timeline_id=None, continue_run_id=None):
+    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, conversation_id=None, chat_context=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None):
+        import re
         from loop_anything.runtime.run_library import user_name
+        if agent_executor is not None and not isinstance(agent_executor, str):
+            raise Invalid('executor must be an ID returned by executors(action=list)')
+        if agent_executor:
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', agent_executor):
+                raise Invalid('executor must be an ID returned by executors(action=list)')
+            with (self.connection() if _db is None else nullcontext(_db)) as check_db:
+                has_exec_table = check_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executors'").fetchone()
+                if not has_exec_table or not check_db.execute('SELECT 1 FROM executors WHERE id=? LIMIT 1', (agent_executor,)).fetchone():
+                    raise Invalid(f'Unknown executor: {agent_executor}; register a receiver on this platform first (see executors(action=list))')
         created_by = user_name(created_by or '')
         if chat_context and not conversation_id and notification_route is None and notification_command is None:
             from loop_anything.runtime.communication import service
@@ -171,16 +181,29 @@ class Store:
         if item.get('package_key'):
             from loop_anything.packaging.packages import load_installed, smoke
             document, root = load_installed(self.filename, key)
-            readiness = smoke(document, root)
+            readiness = smoke(document, root, database=self.filename)
             if not readiness['startable']:
                 failures = [c['target'] for c in readiness['checks'] if c['status'] == 'fail' and c['kind'] in ('manifest', 'asset')]
                 raise Invalid('Package is installed but not ready; run smoke and resolve: ' + ', '.join(failures))
             from loop_anything.packaging.configuration import read_file, path_for, effective
             from loop_anything.runtime.agent_models import DEFAULT_MODEL
             configuration = read_file(document, root, path_for(self.filename, key))
-            configured = effective(document, root, configuration['config'], agent_model_default=DEFAULT_MODEL)
+            if configuration.get('error'):
+                raise Invalid(configuration['error'])
+            configured = effective(document, root, configuration['config'], agent_model_default=DEFAULT_MODEL,
+                                   run_config=run_config, agent_executor=agent_executor)
             item = dict(item, **{k: configured[k] for k in ('loop_definition', 'implementations')})
             if bindings is None:
+                bindings = configured['bindings']
+        elif run_config is not None or agent_executor:
+            from loop_anything.packaging.configuration import effective
+            from loop_anything.runtime.agent_models import DEFAULT_MODEL
+            raw_doc = {'loop_definition': item['loop_definition'], 'implementations': item['implementations']}
+            configured = effective(raw_doc, None, {},
+                                   agent_model_default=DEFAULT_MODEL if run_config and 'agent_models' in run_config else None,
+                                   run_config=run_config, agent_executor=agent_executor)
+            item = dict(item, **{k: configured[k] for k in ('loop_definition', 'implementations')})
+            if bindings is None and configured['bindings']:
                 bindings = configured['bindings']
         loop_definition = item['loop_definition']
         report = validate(loop_definition, item['implementations'])
@@ -198,6 +221,14 @@ class Store:
         if configuration is not None:
             run['configuration'] = dict({k: copy.deepcopy(configuration[k]) for k in ('path', 'revision', 'config')},
                                         package_root=str(root), agent_model_default=DEFAULT_MODEL)
+            if run_config:
+                run['configuration']['run_overlay'] = copy.deepcopy(run_config)
+        if agent_executor:
+            run['run_overlay'] = {'agent_executor': agent_executor}
+            if run_config and configuration is None:
+                run['run_overlay']['config'] = copy.deepcopy(run_config)
+        elif run_config and configuration is None:
+            run['run_overlay'] = {'config': copy.deepcopy(run_config)}
         if inherit_conversation:run['notification_conversation_id']=conversation_id
         from loop_anything.runtime.timeline_runtime import initialize_run
         from loop_anything.runtime.flow_agent import materialize
@@ -237,11 +268,16 @@ class Store:
             from loop_anything.runtime import timelines
             timelines.attach(db, run, timeline_id)
             if continue_run_id:
+                explicit_bindings = requested_bindings if requested_bindings is not None else (
+                    (run_config or {}).get('bindings') if isinstance(run_config, dict) and 'bindings' in run_config else None
+                )
                 explicit={name:copy.deepcopy(run['settings'][name]) for name,value in (
-                    ('bindings',requested_bindings),('fallback_node',fallback_node),('global_agent_node',global_agent_node),
+                    ('bindings',explicit_bindings),('fallback_node',fallback_node),('global_agent_node',global_agent_node),
                     ('notification_command',notification_command),('notification_route',notification_route)) if value is not None}
                 timelines.continue_from(self, db, run, continue_run_id)
                 run['settings'].update(explicit)
+                if isinstance(run_config, dict) and run_config.get('inputs'):
+                    run['inputs'].update(copy.deepcopy(run_config['inputs']))
                 run['inputs'].update(inputs or {})
             if run['loop_definition'].get('observations'):
                 from loop_anything.runtime.observations import sync
@@ -293,12 +329,25 @@ class Store:
     def load_method(db,run):
         loop_definition = db.execute('SELECT document, implementations FROM loop_definitions WHERE key=?', (run['loop_key'],)).fetchone()
         run.update(loop_definition=copy.deepcopy(json.loads(loop_definition[0])), implementations=json.loads(loop_definition[1]))
+        overlay_config = (run.get('configuration') or {}).get('run_overlay')
+        if overlay_config is None:
+            overlay_config = (run.get('run_overlay') or {}).get('config')
+        overlay_executor = (run.get('run_overlay') or {}).get('agent_executor')
         if run.get('configuration'):
             from loop_anything.packaging.configuration import effective
             package = db.execute('SELECT document FROM loop_packages WHERE key=?', (run['loop_key'],)).fetchone()
             snapshot = run['configuration']
             configured = effective(json.loads(package[0]), snapshot['package_root'], snapshot['config'],
-                                   agent_model_default=snapshot.get('agent_model_default'))
+                                   agent_model_default=snapshot.get('agent_model_default'),
+                                   run_config=overlay_config, agent_executor=overlay_executor)
+            run.update({k: configured[k] for k in ('loop_definition', 'implementations')})
+        elif overlay_config is not None or overlay_executor:
+            from loop_anything.packaging.configuration import effective
+            from loop_anything.runtime.agent_models import DEFAULT_MODEL
+            raw_doc = {'loop_definition': run['loop_definition'], 'implementations': run['implementations']}
+            configured = effective(raw_doc, None, {},
+                                   agent_model_default=DEFAULT_MODEL if overlay_config and 'agent_models' in overlay_config else None,
+                                   run_config=overlay_config, agent_executor=overlay_executor)
             run.update({k: configured[k] for k in ('loop_definition', 'implementations')})
         from loop_anything.runtime.collaboration import materialize as materialize_collaboration
         materialize_collaboration(run)

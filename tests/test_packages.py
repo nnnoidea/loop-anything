@@ -333,6 +333,61 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(Invalid):
                 make_archive(bad, assets())
 
+    def test_smoke_checks_child_loop_presence_and_service_machine_execution_notice(self):
+        parent_missing = document()
+        parent_missing['implementations']['finish'] = {
+            'options': {
+                'default': {
+                    'kind': 'loop',
+                    'loop': {'key': 'pkg-not-installed', 'result': {'outputs': {'done': True}}},
+                },
+            },
+            'default': 'default',
+        }
+        installed_missing = install(self.store, make_archive(parent_missing, assets()))
+        loaded_missing, root_missing = load_installed(self.store.filename, installed_missing['key'])
+
+        without_db = smoke(loaded_missing, root_missing)
+        child_unknown = next(c for c in without_db['checks'] if c['kind'] == 'child_loop')
+        self.assertEqual(child_unknown['status'], 'unknown')
+        self.assertEqual(child_unknown['target'], 'pkg-not-installed')
+        self.assertTrue(without_db['ready'])
+        self.assertTrue(without_db['startable'])
+        host_hint = next(c for c in without_db['checks'] if c['kind'] == 'execution_host' and c['node'] == 'initialize')
+        self.assertEqual(host_hint['status'], 'unknown')
+
+        absent_db = self.root / 'uncreated-dir' / 'absent.sqlite3'
+        with_absent_db = smoke(loaded_missing, root_missing, database=absent_db)
+        self.assertFalse(with_absent_db['ready'])
+        self.assertFalse(absent_db.parent.exists())
+
+        with_db_missing = smoke(loaded_missing, root_missing, database=self.store.filename)
+        child_fail = next(c for c in with_db_missing['checks'] if c['kind'] == 'child_loop')
+        self.assertEqual(child_fail['status'], 'fail')
+        self.assertFalse(with_db_missing['ready'])
+        self.assertTrue(with_db_missing['startable'])
+        # startable remains True (manifest/assets are intact), so Store.create is not blocked by smoke.
+        self.assertEqual(self.store.create(installed_missing['key'], 'Startable despite missing child')['status'], 'running')
+
+        child_info = install(self.store, make_archive(document(), assets()))
+        parent_ok = document()
+        parent_ok['implementations']['finish'] = {
+            'options': {
+                'default': {
+                    'kind': 'loop',
+                    'loop': {'key': child_info['key'], 'result': {'outputs': {'done': True}}},
+                },
+            },
+            'default': 'default',
+        }
+        installed_ok = install(self.store, make_archive(parent_ok, assets()))
+        loaded_ok, root_ok = load_installed(self.store.filename, installed_ok['key'])
+        with_db_ok = smoke(loaded_ok, root_ok, database=self.store.filename)
+        child_pass = next(c for c in with_db_ok['checks'] if c['kind'] == 'child_loop')
+        self.assertEqual(child_pass['status'], 'pass')
+        self.assertEqual(child_pass['target'], child_info['key'])
+        self.assertTrue(with_db_ok['ready'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -65,7 +65,7 @@ def probe_transition(engine, config, case):
     return detail
 
 
-def runtime_smoke(document, root, *, timeout=30, node_id=None, implementation_id=None, cases=None, configuration=None):
+def runtime_smoke(document, root, *, timeout=30, node_id=None, implementation_id=None, cases=None, configuration=None, database=None):
     """Opt-in: may call configured Agents/models. Never submit external business jobs."""
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise Invalid('Probe timeout must be positive and finite')
@@ -102,7 +102,7 @@ def runtime_smoke(document, root, *, timeout=30, node_id=None, implementation_id
             raise Invalid('Case context fields must be objects')
         if 'expected' in case and not isinstance(case['expected'], str):
             raise Invalid('Case expected state must be text')
-    preflight = smoke(document, root, configuration=configuration)
+    preflight = smoke(document, root, configuration=configuration, database=database)
     checks = [c for c in preflight['checks'] if c['status'] == 'fail' and
               (not c.get('node') or (c['node'], c.get('implementation')) in selected)]
     def add(node, ident, kind, status, detail, **fields):

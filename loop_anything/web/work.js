@@ -84,6 +84,7 @@ async function refreshWorkOverview(force=false){
       api('workbench',undefined,{signal:AbortSignal.timeout(runViewTimeout)}),
       api('schedules',undefined,{signal:AbortSignal.timeout(runViewTimeout)}).catch(()=>null)
     ]);
+    if(typeof updateGoalsTabState==='function')updateGoalsTabState(runs);
     if(page!=='overview')return;
     const html=workOverviewHTML(runs,schedules?[...(schedules.observed||[]),...schedules.tasks]:null);
     if(html!==workOverviewSignature){
@@ -431,6 +432,7 @@ async function refreshObservations(force=false){
     const data=await platformCall('read_timeline',{timeline_id:id,newest_first:true,limit:15});
     if(root!==$('work-focus')||page!=='timeline'||activeRoute.id!==id||serial!==workReadSerial)return;
     $('timeline-title').textContent=data.timeline.title||'任务详情';
+    renderTimelineGoals(data.goals);
     renderTimelineModeSwitch(data,id);
     const archive=$('work-entries');
     if(archive && data.entries.length){
@@ -465,6 +467,20 @@ function renderTimelineModeSwitch(data,id){
     :`<span class="task-view-disabled">执行过程（尚未启动 Run）</span>`;
   el.innerHTML=`<nav class="task-view-tabs" aria-label="任务视图"><a class="active" aria-current="page" href="${esc(routeHash({type:'timeline',id}))}" data-route-link>进展与结论</a>${execTab}</nav>`;
 }
+function timelineGoalsHTML(goals){
+  if(!Array.isArray(goals)||!goals.length)return '';
+  return goals.map(g=>{
+    const path=[...(g.ancestors||[]),g].map(x=>x?.title).filter(Boolean).join(' / ')||g.title||g.id;
+    return `<a class="tag-chip timeline-goal-chip" href="${esc(routeHash({type:'goals',id:g.id}))}" data-route-link>所属目标：${esc(path)}</a>`;
+  }).join('');
+}
+function renderTimelineGoals(goals){
+  const el=$('timeline-goals');
+  if(!el)return;
+  const html=timelineGoalsHTML(goals);
+  el.innerHTML=html;
+  el.hidden=!html;
+}
 function renderTimelineTagsBar(id,tags,editing=false){
   const el=$('timeline-tags');
   if(!el)return;
@@ -478,11 +494,11 @@ function renderTimelineTagsBar(id,tags,editing=false){
 }
 async function showWorkTimeline(id,after=0){
   const serial=++workReadSerial;
-  if(!after){$('timeline-title').textContent='任务详情';if($('timeline-tags'))$('timeline-tags').innerHTML='';if($('timeline-mode-switch'))$('timeline-mode-switch').innerHTML='';$('timeline-content').innerHTML='<p class="empty-inline">正在读取工作进度…</p>';}
+  if(!after){$('timeline-title').textContent='任务详情';if($('timeline-goals')){$('timeline-goals').innerHTML='';$('timeline-goals').hidden=true;}if($('timeline-tags'))$('timeline-tags').innerHTML='';if($('timeline-mode-switch'))$('timeline-mode-switch').innerHTML='';$('timeline-content').innerHTML='<p class="empty-inline">正在读取工作进度…</p>';}
   const data=await platformCall('read_timeline',{timeline_id:id,after,newest_first:true,limit:15});
   if(serial!==workReadSerial||page!=='timeline'||activeRoute.id!==id)return;
   $('timeline-title').textContent=data.timeline.title||'任务详情';
-  if(!after){renderTimelineTagsBar(id,data.timeline.tags||[]);renderTimelineModeSwitch(data,id);}
+  if(!after){renderTimelineGoals(data.goals);renderTimelineTagsBar(id,data.timeline.tags||[]);renderTimelineModeSwitch(data,id);}
   const entries=data.entries.map(e=>workEntryHTML(e,id,data)).join('');
   if(!after){
     const sections=timelineSections(data,id);

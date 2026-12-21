@@ -193,7 +193,8 @@ def install_skills(data, directory, replace=False):
             'check': [sys.executable, str(client), 'check']}
 
 
-def bundle(url, installation_url=None):
+def bundle(url=None, installation_url=None):
+    from loop_anything.capabilities import VERSION, LOADED_BUILD
     source = platform_skill_directory()
     files = {}
     name = 'loop-anything-platform'
@@ -204,7 +205,9 @@ def bundle(url, installation_url=None):
         files[prefix + path.relative_to(source).as_posix()] = path.read_bytes()
     from loop_anything.authoring_guidance import render_guide
     files[prefix + 'references/platform-capabilities.md'] = render_guide().encode('utf-8')
-    files[prefix + 'platform-source.json'] = json.dumps({'platform_url':url},ensure_ascii=False,indent=2).encode('utf-8')
+    files[prefix + '.platform-build.json'] = json.dumps({'version': VERSION, 'build': LOADED_BUILD}, ensure_ascii=False, indent=2).encode('utf-8')
+    if url:
+        files[prefix + 'platform-source.json'] = json.dumps({'platform_url':url},ensure_ascii=False,indent=2).encode('utf-8')
     entry = ('# Loop Anything · Platform Skill\n\n'
              '**English** | [简体中文](README.zh-CN.md)\n\n'
              '[Operate and build Loops](platform/loop-anything-platform/SKILL.md). '
@@ -226,13 +229,15 @@ def bundle(url, installation_url=None):
     else:
         entry += 'For first-time installation, start with README.md in the source repository.\n'
         entry_zh += '首次安装平台请阅读源码仓库的 README.zh-CN.md。\n'
+    provenance_en = (' This bundle was exported by ' + url + '.\n') if url else '\n'
+    provenance_zh = ('本包导出来源：' + url + '。\n') if url else '\n'
     entry += ('\n**Installation:** install Loop Anything with `python3 install.py` for a local workspace, task tools, and team connections. New profiles select automatically from recorded addresses, preferring team when both exist. '
               'Installation has one path; do not ask for a role or deployment mode. Configure a team with `loop-anything spaces --team-url URL`; '
               'override the preference with `--default local|team` or restore `--default auto`. Installing Skills never changes that personal choice or uploads local work. '
-              'Receiving and schedules require an explicit start. This bundle was exported by '+url+'.\n')
+              'Receiving and schedules require an explicit start.' + provenance_en)
     entry_zh += ('\n**给安装 Agent：** 运行 `python3 install.py` 安装 Loop Anything，一次具备本地工作台、任务工具和团队连接能力，未指定偏好时按已记录地址自动选择，两个都有时优先团队；无需再询问安装角色。'
                  '团队地址由 `loop-anything spaces --team-url URL` 配置，`--default local|team` 指定默认，`--default auto` 恢复自动选择。'
-                 '更新 Skill 不修改个人空间选择，不上传本地工作；接单和定时任务须明确启动。本包导出来源：'+url+'。\n')
+                 '更新 Skill 不修改个人空间选择，不上传本地工作；接单和定时任务须明确启动。' + provenance_zh)
     files['README.md'] = entry.encode('utf-8')
     files['README.zh-CN.md'] = entry_zh.encode('utf-8')
     raw = io.BytesIO()
@@ -240,3 +245,80 @@ def bundle(url, installation_url=None):
         for name, content in sorted(files.items()):
             archive.writestr(name, content)
     return raw.getvalue()
+
+
+def build_wheel():
+    """Dynamically build a PEP 427 wheel from the running server's package and platform Skill."""
+    import base64
+    import csv
+    import hashlib
+    import loop_anything
+    from loop_anything.capabilities import VERSION, LOADED_BUILD
+    from loop_anything.authoring_guidance import render_guide
+
+    dist_name = 'loop_anything'
+    version = VERSION
+    filename = f'{dist_name}-{version}-py3-none-any.whl'
+    dist_info = f'{dist_name}-{version}.dist-info'
+    data_skill_prefix = f'{dist_name}-{version}.data/data/share/loop-anything/skills/loop-anything-platform/'
+
+    pkg_root = Path(loop_anything.__file__).resolve().parent
+    skill_root = platform_skill_directory()
+    files = {}
+
+    pkg_exts = {'.py', '.html', '.js', '.css', '.txt', '.json', '.md'}
+    for path in sorted(pkg_root.rglob('*')):
+        if not path.is_file() or '__pycache__' in path.parts or path.name == '.DS_Store':
+            continue
+        if path.suffix not in pkg_exts:
+            continue
+        rel = path.relative_to(pkg_root).as_posix()
+        files['loop_anything/' + rel] = path.read_bytes()
+
+    skill_exts = {'.md', '.py', '.json', '.mjs', '.txt'}
+    for path in sorted(skill_root.rglob('*')):
+        if not path.is_file() or '__pycache__' in path.parts or path.name == '.DS_Store':
+            continue
+        if path.suffix not in skill_exts:
+            continue
+        rel = path.relative_to(skill_root).as_posix()
+        files[data_skill_prefix + rel] = path.read_bytes()
+    files[data_skill_prefix + 'references/platform-capabilities.md'] = render_guide().encode('utf-8')
+    files[data_skill_prefix + '.platform-build.json'] = json.dumps(
+        {'version': version, 'build': LOADED_BUILD}, ensure_ascii=False, indent=2
+    ).encode('utf-8')
+
+    files[f'{dist_info}/METADATA'] = (
+        'Metadata-Version: 2.1\n'
+        'Name: loop-anything\n'
+        f'Version: {version}\n'
+        'Summary: Your agent builds it. The engine keeps it running.\n'
+        'Requires-Python: >=3.9\n\n'
+    ).encode('utf-8')
+    files[f'{dist_info}/WHEEL'] = (
+        'Wheel-Version: 1.0\n'
+        'Generator: loop-anything\n'
+        'Root-Is-Purelib: true\n'
+        'Tag: py3-none-any\n\n'
+    ).encode('utf-8')
+    files[f'{dist_info}/entry_points.txt'] = (
+        '[console_scripts]\n'
+        'loop-anything = loop_anything.__main__:main\n'
+    ).encode('utf-8')
+
+    record_buf = io.StringIO()
+    writer = csv.writer(record_buf, lineterminator='\n')
+    ordered_names = sorted(files)
+    for arcname in ordered_names:
+        content = files[arcname]
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b'=').decode('ascii')
+        writer.writerow([arcname, f'sha256={digest}', str(len(content))])
+    record_name = f'{dist_info}/RECORD'
+    writer.writerow([record_name, '', ''])
+    files[record_name] = record_buf.getvalue().encode('utf-8')
+
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for arcname in [*ordered_names, record_name]:
+            archive.writestr(arcname, files[arcname])
+    return filename, raw.getvalue()

@@ -49,7 +49,7 @@ class RuntimeRegressionTests(unittest.TestCase):
 
     def test_offline_calls_release_all_service_workers(self):
         store,engine,box,client=self.setup_service()
-        engine.executors.register({'id':'offline','name':'Offline','owner':'one','heartbeat':0})
+        engine.executors.register({'id':'offline','name':'Offline','owner':'one','heartbeat':0,'receiver_revision':2})
         futures=[engine.pool.submit(remote_run,engine,{'kind':'command','executor':'offline'},
             ['must-not-run'],'',None,None,engine.stopping,None,'pending-'+str(i),{}) for i in range(16)]
         for future in futures:

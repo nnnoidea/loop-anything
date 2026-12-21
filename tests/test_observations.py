@@ -180,7 +180,7 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual({v['view']['summary'] for v in self.views()['views']},{'team2','local2'})
 
     def test_remote_restart_uses_same_receipt_and_retires_removed_observer(self):
-        worker = {'id':'worker', 'name':'Observation worker', 'owner':'test'}
+        worker = {'id':'worker', 'name':'Observation worker', 'owner':'test', 'receiver_revision':2}
         self.engine.executors.register(worker)
         definition = {'steps':[{'kind':'command', 'executor':worker['id'],
                                 'command':[sys.executable,'-c','import json; print(json.dumps(dict(summary="Remote result")))']}]}
@@ -377,7 +377,7 @@ print(json.dumps({'summary':str(r['value']) if r else 'initial'}))
         from loop_anything.packaging.packages import load_installed
         from loop_anything.runtime.business_state import apply
 
-        worker = {'id':'worker','name':'Remote observer','owner':'test'}
+        worker = {'id':'worker','name':'Remote observer','owner':'test','receiver_revision':2}
         self.engine.executors.register(worker)
         old = dict(chart('old'), on={'kind':'state'}, each=True, notify_on=['event'], route='workspace')
         old['steps'].append({'kind':'command','executor':worker['id'],
@@ -486,7 +486,7 @@ print(json.dumps({'series':[{'label':'latency','points':d['previous']['points']}
     def test_restart_between_extraction_and_dispatch_keeps_original_event_and_delivery(self):
         from unittest.mock import patch
         from loop_anything.runtime.business_state import apply
-        worker={'id':'plotter','owner':'test','name':'Plotter'}
+        worker={'id':'plotter','owner':'test','name':'Plotter','receiver_revision':2}
         self.engine.executors.register(worker)
         self.update(observations={'plot':{'steps':[
             {'kind':'command','command':[sys.executable,'-c','print(\'{"x":2}\')']},
@@ -522,7 +522,7 @@ print(json.dumps({'series':[{'label':'latency','points':d['previous']['points']}
 
     def test_metadata_only_condition_never_queries_history_even_on_receipt(self):
         from unittest.mock import patch
-        worker={'id':'worker','name':'Worker','owner':'test'}
+        worker={'id':'worker','name':'Worker','owner':'test','receiver_revision':2}
         self.engine.executors.register(worker)
         self.update(observations={'clock':{'on':None,
             'condition':{'op':'eq','args':[{'path':'reason'},'initial']},

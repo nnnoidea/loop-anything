@@ -33,6 +33,7 @@ class WorkGoalTests(unittest.TestCase):
 
     def test_work_goals_tools_are_not_exposed_in_platform_tools(self):
         names = {d['name'] for d in PlatformTools(self.store).definitions()}
+        self.assertIn('goals', names)
         for retired in ('list_work_goals','read_work_goal','create_work_goal','update_work_goal',
                         'publish_goal_result','list_goal_needs','open_goal_need','retry_goal_notice',
                         'list_timeline_outputs'):
@@ -280,3 +281,182 @@ with open(capture,'a') as f:
             self.settle()
         self.assertEqual([x['outlet']['destination'] for x in seen],['group','buyer'])
         self.assertTrue(all(n['status']=='delivered' for n in work_goals.read_goal(self.store,self.goal['id'])['notices']))
+
+    def test_single_goals_tool_derived_statuses_composite_rollback_and_close_need(self):
+        empty_store = Store(self.root / 'empty-goals.db')
+        self.assertEqual(workbench_runs(empty_store)['goal_count'], 0)
+        self.assertEqual(workbench_runs(self.store)['goal_count'], 1)
+
+        self.store.notification_channels({'team-group': {'command': ['test-sender'], 'destination': 'team-group'}}, 0)
+        root = self.call('goals', {
+            'action': 'save', 'key': 'rel-2026-12', 'title': '2026-12 检索模型月度合版',
+            'objective': '月度自主发版', 'constraints': '全量 Benchmark 无回退', 'group_route': 'team-group',
+        })['goal']
+        self.assertEqual(workbench_runs(self.store)['goal_count'], 2)
+
+        listed_single = {g['id']: g for g in self.call('goals', {'action': 'list'})['goals']}[root['id']]
+        self.assertEqual(listed_single['child_count'], 0)
+        self.assertEqual(listed_single['derived_status'], 'todo')
+        self.assertEqual(listed_single['counts'],
+                         {'blocked': 0, 'running': 0, 'ready': 0, 'merged': 0, 'todo': 1, 'total': 1})
+
+        with self.assertRaises(Conflict):
+            self.call('goals', {'action': 'save', 'goal_id': root['id'], 'revision': 99, 'change': {'title': '过期修改'}})
+        root = self.call('goals', {
+            'action': 'save', 'goal_id': root['id'], 'revision': root['revision'],
+            'change': {'objective': '2026-12 检索模型月度合版目标'},
+        })['goal']
+        self.assertEqual(root['objective'], '2026-12 检索模型月度合版目标')
+
+        sub_a = self.call('goals', {
+            'action': 'save', 'key': 'rca-a', 'title': '切片 A', 'parent_goal_id': root['id'],
+            'members': [{'name': 'Alice'}],
+        })['goal']
+        sub_b = self.call('goals', {
+            'action': 'save', 'key': 'rca-b', 'title': '切片 B', 'parent_goal_id': root['id'],
+            'members': [{'name': 'Bob'}],
+        })['goal']
+        sub_c = self.call('goals', {
+            'action': 'save', 'key': 'rca-c', 'title': '切片 C', 'parent_goal_id': root['id'],
+        })['goal']
+
+        loop_key = self.store.publish(self.run.bp, self.run.implementations)['key']
+        with self.assertRaises(Invalid):
+            self.call('start_run', {
+                'request_id': 'bad-goal-start', 'key': loop_key, 'title': 'Invalid goal', 'goal_id': 'goal-missing',
+            })
+        self.assertEqual(self.store.list(), [])
+
+        started = self.call('start_run', {
+            'request_id': 'start-sub-a', 'key': loop_key, 'title': '切片 A 训练', 'goal_id': sub_a['id'],
+        })
+        tl_a = started['timeline_id']
+        view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals = {g['id']: g for g in view['goals']}
+        self.assertIn(tl_a, subgoals[sub_a['id']]['timeline_ids'])
+        self.assertEqual(subgoals[sub_a['id']]['derived_status'], 'running')
+        self.assertEqual(subgoals[sub_a['id']]['timelines'][0]['activity']['run_status'], 'running')
+        self.assertTrue(any(not o['ready'] and o['id'] == 'a' for o in subgoals[sub_a['id']]['timelines'][0]['outputs']))
+        self.assertEqual(view['goal']['counts'],
+                         {'blocked': 0, 'running': 1, 'ready': 0, 'merged': 0, 'todo': 2, 'total': 3})
+
+        from loop_anything.interfaces.agent_tasks import RunTools
+        worker = RunTools(self.store, started['run_id'], started['token'])
+        worker.call('report_task', {
+            'task_id': started['entry_task_id'], 'report_id': 'done-a', 'event': 'completed',
+            'envelope': {'settings': {'objective': '切片 A 训练', 'termination_signal': 'done'},
+                         'outputs': {'a': 'ckpt-a.pt', 'b': 'metrics-a'}},
+        })
+        worker.call('finish', {})
+        self.engine.tick(started['run_id'])
+
+        view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals = {g['id']: g for g in view['goals']}
+        self.assertTrue(any(o['ready'] and o['id'] == 'a' and o['revision'] == 1
+                            for o in subgoals[sub_a['id']]['timelines'][0]['outputs']))
+
+        self.call('goals', {
+            'action': 'publish', 'goal_id': sub_b['id'], 'key': 'prog-b1', 'title': '数据清洗中',
+            'author': 'Bob', 'summary': '已完成 60%', 'kind': 'progress',
+        })
+        res_a = self.call('goals', {
+            'action': 'publish', 'goal_id': sub_a['id'], 'key': 'res-a1', 'title': '切片 A 权重 v1',
+            'author': 'Alice', 'summary': 'F1 +1.8%', 'kind': 'result',
+            'timeline_id': tl_a, 'record': {'timeline_id': tl_a, 'id': 'a', 'revision': 1},
+        })['result']
+        res_b = self.call('goals', {
+            'action': 'publish', 'goal_id': sub_b['id'], 'key': 'res-b1', 'title': '切片 B 外部权重',
+            'author': 'Bob', 'summary': 'Recall +2.1%', 'kind': 'result', 'artifact': '/nas/retrieval/sub_b_v1.pt',
+        })['result']
+
+        view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals = {g['id']: g for g in view['goals']}
+        self.assertEqual(subgoals[sub_a['id']]['derived_status'], 'ready')
+        self.assertEqual(subgoals[sub_b['id']]['derived_status'], 'ready')
+        self.assertEqual(subgoals[sub_c['id']]['derived_status'], 'todo')
+
+        with patch('loop_anything.runtime.goal_notices.run_command',
+                   return_value=subprocess.CompletedProcess([], 1, '', 'send failed')):
+            need_a = self.call('goals', {
+                'action': 'need', 'op': 'open', 'goal_id': sub_a['id'], 'key': 'block-a',
+                'requester': 'Alice', 'text': '等待评测集切分口径确认',
+            })['need']
+            self.settle()
+        need_c = self.call('goals', {
+            'action': 'need', 'op': 'open', 'goal_id': sub_c['id'], 'key': 'wait-c',
+            'requester': 'Carol', 'text': '等待 v2 特征',
+            'target': {'timeline_id': tl_a, 'id': 'a', 'revision': 2},
+        })['need']
+
+        root_view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals = {g['id']: g for g in root_view['goals']}
+        self.assertEqual(subgoals[sub_a['id']]['derived_status'], 'blocked')
+        self.assertEqual(subgoals[sub_c['id']]['derived_status'], 'blocked')
+        self.assertEqual({n['id'] for n in root_view['needs']}, {need_a['id'], need_c['id']})
+        self.assertEqual({n['goal_title'] for n in root_view['needs']}, {'切片 A', '切片 C'})
+        failed_notice = next(n for n in root_view['notices'] if n['need_id'] == need_a['id'])
+        self.assertEqual(failed_notice['status'], 'failed')
+        self.call('goals', {'action': 'need', 'op': 'retry_notice', 'notice_id': failed_notice['id']})
+        with patch('loop_anything.runtime.goal_notices.run_command',
+                   return_value=subprocess.CompletedProcess([], 0, '{"delivered":true}', '')):
+            self.settle()
+        self.assertEqual(
+            next(n for n in self.call('goals', {'action': 'read', 'goal_id': root['id']})['notices']
+                 if n['id'] == failed_notice['id'])['status'],
+            'delivered',
+        )
+
+        other_res = self.result('unrelated-tree-result')
+        with self.assertRaises(Invalid):
+            self.call('goals', {
+                'action': 'need', 'op': 'close', 'need_id': need_a['id'], 'result_id': other_res['id'],
+            })
+        closed_a = self.call('goals', {
+            'action': 'need', 'op': 'close', 'need_id': need_a['id'],
+            'resolution': '口径已对齐', 'result_id': res_a['id'], 'status': 'resolved',
+        })['need']
+        self.assertEqual(closed_a['status'], 'resolved')
+        closed_c = self.call('goals', {
+            'action': 'need', 'op': 'close', 'need_id': need_c['id'],
+            'resolution': '不再需要 v2', 'status': 'withdrawn',
+        })['need']
+        self.assertEqual(closed_c['status'], 'withdrawn')
+
+        after_close = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        needs_by_id = {n['id']: n for n in after_close['needs']}
+        self.assertEqual(needs_by_id[need_a['id']]['status'], 'resolved')
+        self.assertEqual(needs_by_id[need_a['id']]['resolution'], '口径已对齐')
+        self.assertEqual(needs_by_id[need_a['id']]['result_id'], res_a['id'])
+        self.assertEqual(needs_by_id[need_c['id']]['status'], 'withdrawn')
+        subgoals = {g['id']: g for g in after_close['goals']}
+        self.assertEqual(subgoals[sub_a['id']]['derived_status'], 'ready')
+        self.assertEqual(subgoals[sub_c['id']]['derived_status'], 'todo')
+
+        self.call('goals', {
+            'action': 'publish', 'goal_id': root['id'], 'key': 'cand-v1', 'title': '合版候选 v1',
+            'author': 'Lead', 'summary': '纳入 A + B', 'kind': 'result',
+            'source_result_ids': [res_a['id'], res_b['id']],
+        })
+        v1_view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals_v1 = {g['id']: g for g in v1_view['goals']}
+        self.assertEqual(subgoals_v1[sub_a['id']]['derived_status'], 'merged')
+        self.assertEqual(subgoals_v1[sub_b['id']]['derived_status'], 'merged')
+        self.assertEqual(v1_view['goal']['counts']['merged'], 2)
+
+        # Seesaw rollback: v2 drops res_b -> sub_b returns to 'ready' while sub_a stays 'merged'.
+        self.call('goals', {
+            'action': 'publish', 'goal_id': root['id'], 'key': 'cand-v2', 'title': '合版候选 v2',
+            'author': 'Lead', 'summary': '剔除 B 跷跷板回退，仅保留 A', 'kind': 'result',
+            'source_result_ids': [res_a['id']],
+        })
+        v2_view = self.call('goals', {'action': 'read', 'goal_id': root['id']})
+        subgoals_v2 = {g['id']: g for g in v2_view['goals']}
+        self.assertEqual(subgoals_v2[sub_a['id']]['derived_status'], 'merged')
+        self.assertEqual(subgoals_v2[sub_b['id']]['derived_status'], 'ready')
+        self.assertEqual(v2_view['goal']['counts'],
+                         {'blocked': 0, 'running': 0, 'ready': 1, 'merged': 1, 'todo': 1, 'total': 3})
+        list_with_needs = self.call('goals', {'action': 'list', 'include_needs': True})
+        self.assertIn('needs', list_with_needs)
+        root_in_list = next(g for g in list_with_needs['goals'] if g['id'] == root['id'])
+        self.assertEqual(root_in_list['counts'], v2_view['goal']['counts'])
+        self.assertEqual(root_in_list['child_count'], 3)

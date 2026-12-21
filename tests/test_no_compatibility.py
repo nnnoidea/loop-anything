@@ -31,7 +31,8 @@ class NoCompatibilityTests(unittest.TestCase):
 
     def test_tools_have_only_current_reporting_edit_and_chat_contracts(self):
         definitions={d['name']:d['inputSchema']['properties'] for d in PlatformTools(self.store).definitions()}
-        self.assertEqual(len(definitions),36)
+        self.assertEqual(len(definitions),37)
+        self.assertIn('goals',definitions)
         for retired in ('complete_task','create_loop','read_monitor_dashboard','executor_poll','executor_report',
                         'communication_execute','list_work_goals','read_work_goal','create_work_goal',
                         'update_work_goal','publish_goal_result','list_goal_needs','open_goal_need',

@@ -209,3 +209,143 @@ class LoopConfigurationTests(unittest.TestCase):
         write(self.store,key,{'flow_agent':{'command':['recipient-cli']}},saved['revision'])
         run = self.store.create(key,'Verify local route settings')
         self.assertEqual(run['implementations']['$flow_agent']['options']['default']['command'],['recipient-cli'])
+
+    def test_start_run_config_overlay_and_agent_executor_do_not_mutate_disk_config(self):
+        doc = document()
+        doc['loop_definition']['defaults'] = {'dataset': '/author/default', 'lr': 1e-4}
+        doc['loop_definition']['flow_agent'] = {'kind': 'agent', 'command': ['codex', 'exec', '-']}
+        doc['loop_definition']['nodes']['train'] = {
+            'instructions': 'Train on cluster', 'inputs': {}, 'outputs': {'done': {'record_type': 'flag'}},
+        }
+        doc['implementations'] = {
+            'initialize': {
+                'options': {
+                    'default': {'kind': 'agent', 'command': ['codex', 'exec', '-']},
+                    'alt': {'kind': 'agent', 'command': ['codex', 'exec', '-']},
+                },
+                'default': 'default',
+            },
+            'finish': {
+                'options': {
+                    'default': {'kind': 'agent', 'command': ['codex', 'exec', '-'], 'executor': 'cluster-agent'},
+                    'delegated': {'kind': 'agent', 'dispatch': {'location': 'group', 'agent_id': 'specialist'}},
+                },
+                'default': 'default',
+            },
+            'train': {
+                'options': {
+                    'default': {'kind': 'command', 'command': [sys.executable, '-c', 'print(1)']},
+                },
+                'default': 'default',
+            },
+        }
+        key = install(self.store, make_archive(doc))['key']
+        saved = read(self.store, key)
+        disk_config = {'inputs': {'dataset': '/recipient/shared'}}
+        write(self.store, key, disk_config, saved['revision'])
+        config_file = Path(read(self.store, key)['path'])
+        disk_bytes_before = config_file.read_bytes()
+
+        tools = PlatformTools(self.store)
+        with self.assertRaises(Invalid):
+            tools.call('start_run', {
+                'request_id': 'bad-exec', 'key': key, 'title': 'Bad executor', 'agent_executor': 'bad id!',
+            })
+        # Syntactically valid but unregistered executor must fail immediately in start_run before creating a Run.
+        with self.assertRaisesRegex(Invalid, 'Unknown executor: unregistered-exec'):
+            tools.call('start_run', {
+                'request_id': 'missing-exec', 'key': key, 'title': 'Unregistered executor',
+                'agent_executor': 'unregistered-exec',
+            })
+        self.assertEqual(self.store.list(), [])
+
+        from loop_anything.runtime.executors import Executors
+        Executors(self.store).register({'id': 'alice-mac', 'name': 'Alice Mac', 'owner': 'alice'})
+
+        overlay = {
+            'inputs': {'dataset': '/alice/run-1'},
+            'bindings': {'initialize': 'alt'},
+            'implementations': {'initialize': {'alt': {'cwd': str(self.root)}}},
+            'agent_models': {'default': 'gpt-6.2-sol'},
+        }
+        started = tools.call('start_run', {
+            'request_id': 'run-overlay-1', 'key': key, 'title': 'Alice isolated run',
+            'config': overlay, 'agent_executor': 'alice-mac',
+        })
+        self.assertEqual(config_file.read_bytes(), disk_bytes_before)
+
+        reloaded = Store(self.store.filename).get(started['run_id'])
+        self.assertEqual(reloaded['inputs'], {'dataset': '/alice/run-1', 'lr': 1e-4})
+        self.assertEqual(reloaded['settings']['bindings']['initialize'], 'alt')
+        self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['cwd'], str(self.root))
+        self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['executor'], 'alice-mac')
+        self.assertEqual(reloaded['implementations']['initialize']['options']['default']['executor'], 'alice-mac')
+        self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['agent_model'], 'gpt-6.2-sol')
+        self.assertEqual(reloaded['implementations']['$flow_agent']['options']['default']['executor'], 'alice-mac')
+        self.assertEqual(reloaded['implementations']['finish']['options']['default']['executor'], 'cluster-agent')
+        self.assertNotIn('executor', reloaded['implementations']['finish']['options']['delegated'])
+        self.assertNotIn('executor', reloaded['implementations']['train']['options']['default'])
+        self.assertEqual(reloaded['run_overlay'], {'agent_executor': 'alice-mac'})
+        self.assertEqual(reloaded['configuration']['config'], disk_config)
+        self.assertEqual(reloaded['configuration']['run_overlay'], overlay)
+
+        # Explicit config candidate executor / clear and explicit start_run(bindings/inputs) win over defaults.
+        started_priority = tools.call('start_run', {
+            'request_id': 'run-overlay-2', 'key': key, 'title': 'Priority check',
+            'inputs': {'dataset': '/explicit/arg'},
+            'bindings': {'initialize': 'default'},
+            'config': {
+                'inputs': {'dataset': '/from/overlay'},
+                'bindings': {'initialize': 'alt'},
+                'implementations': {
+                    'initialize': {
+                        'default': {'executor': 'bob-devbox'},
+                        'alt': {'clear': ['executor']},
+                    },
+                },
+            },
+            'agent_executor': 'alice-mac',
+        })
+        prio_run = Store(self.store.filename).get(started_priority['run_id'])
+        self.assertEqual(prio_run['inputs']['dataset'], '/explicit/arg')
+        self.assertEqual(prio_run['settings']['bindings']['initialize'], 'default')
+        self.assertEqual(prio_run['implementations']['initialize']['options']['default']['executor'], 'bob-devbox')
+        self.assertNotIn('executor', prio_run['implementations']['initialize']['options']['alt'])
+        self.assertEqual(prio_run['implementations']['$flow_agent']['options']['default']['executor'], 'alice-mac')
+
+        # Empty string or null disables agent_executor without error; disk config still untouched.
+        for req_id, val in (('opt-out-empty', ''), ('opt-out-null', None)):
+            plain = tools.call('start_run', {
+                'request_id': req_id, 'key': key, 'title': 'No agent executor', 'agent_executor': val,
+            })
+            plain_run = self.store.get(plain['run_id'])
+            self.assertNotIn('executor', plain_run['implementations']['initialize']['options']['default'])
+            self.assertEqual(plain_run['inputs']['dataset'], '/recipient/shared')
+        self.assertEqual(config_file.read_bytes(), disk_bytes_before)
+
+        # Commandless interactive entry (and commandless flow_agent awaiting acquire_run) are skipped by
+        # apply_agent_executor, whereas an explicitly pinned executor without command is not converted to caller interactive ownership.
+        manual_doc = document()
+        manual_doc['loop_definition']['flow_agent'] = {'kind': 'agent'}
+        manual_doc['implementations'] = {'initialize': {'options': {'default': {'kind': 'agent'}}, 'default': 'default'}}
+        manual_key = install(self.store, make_archive(manual_doc))['key']
+        interactive = tools.call('start_run', {
+            'request_id': 'manual-entry-with-exec', 'key': manual_key, 'title': 'Interactive entry',
+            'agent_executor': 'alice-mac',
+        })
+        self.assertEqual(interactive['entry_task_id'], 'first')
+        self.assertTrue(interactive['token'])
+        manual_run = self.store.get(interactive['run_id'])
+        self.assertNotIn('executor', manual_run['implementations']['initialize']['options']['default'])
+        self.assertNotIn('executor', manual_run['implementations']['$flow_agent']['options']['default'])
+
+        explicit_exec_doc = document()
+        explicit_exec_doc['implementations'] = {
+            'initialize': {'options': {'default': {'kind': 'agent', 'executor': 'alice-mac'}}, 'default': 'default'},
+        }
+        explicit_exec_key = install(self.store, make_archive(explicit_exec_doc))['key']
+        not_interactive = tools.call('start_run', {
+            'request_id': 'pinned-exec-entry', 'key': explicit_exec_key, 'title': 'Pinned executor entry',
+        })
+        self.assertNotIn('entry_task_id', not_interactive)
+        self.assertNotIn('token', not_interactive)

@@ -13,6 +13,7 @@ from loop_anything.interfaces.agent_tasks import RunTools, acquire
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.model import Invalid,digest
+from loop_anything.runtime.store import Store
 
 
 class LoopCallTests(unittest.TestCase):
@@ -312,6 +313,44 @@ call('finish',{})
         self.assertEqual(self.base.read()['status'],'completed')
         self.assertNotIn('child_call',self.base.read()['tasks']['call'])
         self.assertEqual(len(self.store.list()),1)
+
+    def test_child_loop_inherits_parent_agent_executor_only_for_unbound_agents(self):
+        self.engine.executors.register({'id': 'laptop-exec', 'name': 'Laptop', 'owner': 'tester'})
+        child_bp = copy.deepcopy(self.child_bp)
+        child_bp['version'] = 'with-agents'
+        child_bp['flow_agent'] = {'kind': 'agent', 'command': ['codex', 'exec', '-']}
+        child_bp['nodes']['manual'] = fixture.node({'request': {'type': 'string'}}, {'answer': 'text'})
+        child_bp['nodes']['pinned'] = fixture.node({'request': {'type': 'string'}}, {'answer': 'text'})
+        child_bp['nodes']['script'] = fixture.node({'request': {'type': 'string'}}, {'answer': 'text'})
+        child_impl = {
+            'init': {'options': {'default': {'kind': 'agent', 'command': ['codex', 'exec', '-']}}, 'default': 'default'},
+            'manual': {'options': {'default': {'kind': 'agent'}}, 'default': 'default'},
+            'pinned': {'options': {'default': {'kind': 'agent', 'command': ['codex', 'exec', '-'], 'executor': 'cluster-agent'}}, 'default': 'default'},
+            'script': {'options': {'default': {'kind': 'command', 'command': [sys.executable, '-c', 'print(1)']}}, 'default': 'default'},
+        }
+        child_key = self.store.publish(child_bp, child_impl)['key']
+
+        parent_bp = copy.deepcopy(self.child_bp)
+        parent_bp['id'] = 'parent-with-overlay'
+        call_cfg = {'kind': 'loop', 'loop': {'key': child_key, 'inputs': {'request': {'$': 'inputs.request'}},
+                                             'result': {'outputs': {'answer': {'$': 'records.answer'}}}}}
+        parent_key = self.store.publish(parent_bp, {'init': {'options': {'default': call_cfg}, 'default': 'default'}})['key']
+
+        started = PlatformTools(self.store).call('start_run', {
+            'request_id': 'parent-exec-inherit', 'key': parent_key, 'title': 'Parent Run',
+            'inputs': {'request': 'hello'}, 'agent_executor': 'laptop-exec',
+        })
+        self.engine.tick(started['run_id'])
+        self.engine.tick(started['run_id'])
+        parent = self.store.get(started['run_id'])
+        child_id = parent['tasks']['init']['child_call']['run_id']
+        child = Store(self.store.filename).get(child_id)
+        self.assertEqual(child['run_overlay'], {'agent_executor': 'laptop-exec'})
+        self.assertEqual(child['implementations']['init']['options']['default']['executor'], 'laptop-exec')
+        self.assertEqual(child['implementations']['$flow_agent']['options']['default']['executor'], 'laptop-exec')
+        self.assertNotIn('executor', child['implementations']['manual']['options']['default'])
+        self.assertEqual(child['implementations']['pinned']['options']['default']['executor'], 'cluster-agent')
+        self.assertNotIn('executor', child['implementations']['script']['options']['default'])
 
 
 if __name__=='__main__':unittest.main()
