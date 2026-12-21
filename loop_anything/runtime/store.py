@@ -49,6 +49,8 @@ class Store:
             initialize(db)
             from loop_anything.packaging.replay import initialize as initialize_replay
             initialize_replay(db)
+            from loop_anything.packaging.file_snapshots import initialize as initialize_file_snapshots
+            initialize_file_snapshots(db)
             db.execute("INSERT OR REPLACE INTO platform_settings VALUES ('journal_mode',?)",(json.dumps(mode),));db.commit()
 
     @contextmanager

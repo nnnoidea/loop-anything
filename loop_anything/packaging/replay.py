@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from loop_anything.interfaces.agent_tasks import acquire_in_run
+from loop_anything.packaging import file_snapshots
 from loop_anything.packaging.packages import decode_assets, effective_implementations, load_installed
 from loop_anything.runtime.agent_models import DEFAULT_MODEL, annotate, launch_command
 from loop_anything.runtime.agent_prompt import DEFAULTS, mask_prompt, process_prompt, task_context
@@ -70,8 +71,18 @@ def _compact_task(task):
     return out
 
 
+def _validate_extra_paths(extra_paths):
+    if extra_paths is None:
+        return []
+    if not isinstance(extra_paths, list) or len(extra_paths) > 20 or any(not isinstance(p, str) or not p.strip() or '\0' in p for p in extra_paths):
+        raise Invalid('extra_paths must be an array of at most 20 nonempty paths')
+    return [p.strip() for p in extra_paths]
+
+
 def _case_summary(doc, last_eval=None):
     baseline = doc.get('baseline') or {}
+    file_snap = (doc.get('snapshot') or {}).get('files')
+    snap_summary = (file_snap or {}).get('summary') if isinstance(file_snap, dict) else None
     return {
         'id': doc['id'],
         'loop_id': doc['loop_id'],
@@ -89,14 +100,20 @@ def _case_summary(doc, last_eval=None):
             'output_keys': sorted((baseline.get('outputs') or {}).keys()),
             'state_update_count': len(baseline.get('state_updates') or []),
             'planned_task_count': len(baseline.get('planned_tasks') or []),
+            **({'file_change_count': len(baseline.get('file_changes') or [])} if 'file_changes' in baseline else {}),
         },
+        **({'file_snapshot': {
+            'source': file_snap.get('source'),
+            'root_count': (snap_summary or {}).get('root_count', len(file_snap.get('roots') or [])),
+            'file_count': (snap_summary or {}).get('file_count', 0),
+        }} if isinstance(file_snap, dict) else {}),
         'created_at': doc['created_at'],
         'updated_at': doc['updated_at'],
         **({'last_eval': last_eval} if last_eval else {}),
     }
 
 
-def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None):
+def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None):
     run = store.get(run_id)
     task = run['tasks'].get(task_id)
     if not task:
@@ -239,6 +256,22 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
     ]
     clean_tags = timelines.normalize_tags(tags if tags is not None else (tl.get('tags') or []))
     clean_assertions = _validate_assertions(assertions)
+    clean_extra_paths = _validate_extra_paths(extra_paths)
+    before_files = file_snapshots.read_execution_snapshot(store, run_id, exec_id, 'before')
+    after_files = file_snapshots.read_execution_snapshot(store, run_id, exec_id, 'after')
+    has_captured_files = bool(
+        (before_files and (before_files.get('roots') or before_files.get('files')))
+        or (after_files and (after_files.get('roots') or after_files.get('files')))
+    )
+    baseline_file_changes = (
+        file_snapshots.diff_manifests(store.filename, before_files, after_files)
+        if (before_files and after_files and has_captured_files)
+        else None
+    )
+    if clean_extra_paths:
+        extra_snap = file_snapshots.capture_live_snapshot(store.filename, extra_paths=clean_extra_paths, source='capture_time')
+        before_files = file_snapshots.merge_snapshots(before_files, extra_snap) if before_files else extra_snap
+    has_before_files = bool(before_files and (before_files.get('roots') or before_files.get('files')))
     title_default = f"{run.get('title') or loop_name} · {node_label}"
     if task['spec'].get('round'):
         title_default += f" ({task['spec']['round']})"
@@ -286,6 +319,7 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             },
             'run_inputs': copy.deepcopy(run.get('inputs') or {}),
             'bindings': copy.deepcopy((run.get('settings') or {}).get('bindings') or {}),
+            **({'files': before_files} if has_before_files else {}),
         },
         'baseline': {
             'loop_key': run.get('loop_key', ''),
@@ -295,15 +329,16 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'outputs': copy.deepcopy(execution.get('outputs') or {}),
             'state_updates': baseline_states,
             'planned_tasks': planned_tasks,
+            **({'file_changes': baseline_file_changes} if baseline_file_changes is not None else {}),
         },
         'created_at': now,
         'updated_at': now,
     }
 
 
-def capture_case(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None):
+def capture_case(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None):
     doc = _extract_case_document(store, run_id, task_id, execution_id=execution_id,
-                                 name=name, notes=notes, tags=tags, assertions=assertions)
+                                 name=name, notes=notes, tags=tags, assertions=assertions, extra_paths=extra_paths)
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         db.execute(
@@ -429,6 +464,7 @@ def list_eval_runs(store, *, loop_id=None, limit=20):
             'id': doc['id'], 'loop_id': doc['loop_id'], 'target': doc.get('target'),
             'notes': doc.get('notes', ''),
             'summary': doc.get('summary'), 'created_at': doc['created_at'],
+            **({'baseline_run': doc['baseline_run']} if doc.get('baseline_run') else {}),
         })
     return {'eval_runs': items, 'total': len(items)}
 
@@ -634,38 +670,62 @@ def _compute_diff(baseline, candidate):
         normalized.sort(key=lambda e: json.dumps(e, ensure_ascii=False, sort_keys=True))
         return normalized
 
+    def _file_sig(changes):
+        return {
+            c.get('path'): {'kind': c.get('kind'), 'after_sha256': c.get('after_sha256')}
+            for c in (changes or [])
+            if isinstance(c, dict) and c.get('path')
+        }
+
     b_plan, c_plan = _plan_sig(baseline.get('planned_tasks')), _plan_sig(candidate.get('planned_tasks'))
     outputs_changed = bool(out_diff)
     state_changed = b_state != c_state
     planned_changed = b_plan != c_plan
+    files_changed = isinstance(baseline, dict) and ('file_changes' in baseline) and (_file_sig(baseline.get('file_changes')) != _file_sig(candidate.get('file_changes')))
     return {
-        'changed': outputs_changed or state_changed or planned_changed,
+        'changed': outputs_changed or state_changed or planned_changed or files_changed,
         'outputs_changed': outputs_changed,
         'outputs_diff': out_diff,
         'state_changed': state_changed,
         'planned_tasks_changed': planned_changed,
+        'files_changed': files_changed,
     }
 
 
-def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_override=None, implementation_id=None, timeout=180, dry_run=False, shared_resource_rows=()):
+def _evaluate_assertions(assertions_list, eval_subject):
+    checks = []
+    for chk in (assertions_list or []):
+        try:
+            ok = evaluate(chk['test'], eval_subject) is True
+            detail = None
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            ok, detail = False, str(exc)
+        checks.append({'message': chk['message'], 'passed': ok, **({'detail': detail} if detail else {})})
+    return checks
+
+
+def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_override=None, implementation_id=None,
+                       timeout=180, dry_run=False, shared_resource_rows=(), store_filename=None,
+                       extra_paths=None, compare_baseline=None, compare_meta=None,
+                       paired_input_snapshot=None, target_kind=None):
     started = time.monotonic()
     node_id = node_override or case_doc['node_id']
     bp = copy.deepcopy(target_doc['loop_definition'])
     from loop_anything.runtime.flow_agent import NODE as FLOW_NODE
     if node_id == FLOW_NODE:
         if not bp.get('flow_agent'):
-            return _error_result(case_doc, node_id, 'Target Loop does not configure flow_agent', started)
+            return _error_result(case_doc, node_id, 'Target Loop does not configure flow_agent', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
     elif node_id not in bp.get('nodes', {}):
-        return _error_result(case_doc, node_id, f'Node {node_id!r} not found in target Loop', started)
+        return _error_result(case_doc, node_id, f'Node {node_id!r} not found in target Loop', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
     impl_entry = target_impls.get(node_id)
     candidates = options(impl_entry)
     chosen_id = implementation_id or (impl_entry.get('default') if isinstance(impl_entry, dict) else None) or next(iter(candidates), None)
     if not chosen_id or chosen_id not in candidates:
-        return _error_result(case_doc, node_id, f'No matching implementation for node {node_id!r}', started)
+        return _error_result(case_doc, node_id, f'No matching implementation for node {node_id!r}', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
     config = copy.deepcopy(candidates[chosen_id])
     if config.get('kind') != 'agent':
-        return _error_result(case_doc, node_id, f'Implementation {chosen_id!r} is kind={config.get("kind")!r}, not agent', started)
+        return _error_result(case_doc, node_id, f'Implementation {chosen_id!r} is kind={config.get("kind")!r}, not agent', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
     snap = case_doc['snapshot']
     try:
@@ -686,8 +746,24 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
             files_manifest = {}
             if pkg_root and Path(pkg_root).is_dir():
                 src_root = Path(pkg_root)
-                for src in sorted(src_root.rglob('*')):
-                    if src.is_file():
+                for env_name in sorted(file_snapshots.RUNTIME_ENV_DIRS):
+                    live_env = src_root / env_name
+                    sb_env = iso_pkg_root / env_name
+                    if live_env.is_dir() and not sb_env.exists() and not sb_env.is_symlink():
+                        try:
+                            sb_env.symlink_to(live_env.resolve())
+                        except OSError:
+                            pass
+                for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+                    cur = Path(dirpath)
+                    dirnames[:] = [
+                        d for d in sorted(dirnames)
+                        if not (cur / d).is_symlink() and not file_snapshots._is_excluded_name(d)
+                    ]
+                    for fname in sorted(filenames):
+                        src = cur / fname
+                        if src.is_symlink() or file_snapshots._is_excluded_name(fname) or not src.is_file():
+                            continue
                         rel = src.relative_to(src_root).as_posix()
                         if rel == MANIFEST:
                             continue
@@ -700,6 +776,112 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                             'sha256': file_hash(data),
                             'executable': bool(os.access(dest, os.X_OK)),
                         }
+
+            # Prepare isolated file sandbox (restoring historical snapshot or live fallback) and path remappers
+            target_node = bp.get('nodes', {}).get(node_id, {})
+            pkg_root_resolved = Path(pkg_root).resolve() if pkg_root else None
+            raw_cwd = config.get('cwd')
+            cwd_in_pkg = False
+            if raw_cwd and pkg_root_resolved:
+                try:
+                    rel_cwd = Path(raw_cwd).resolve().relative_to(pkg_root_resolved)
+                    config['cwd'] = str(iso_pkg_root / rel_cwd)
+                    cwd_in_pkg = True
+                except (ValueError, OSError):
+                    cwd_in_pkg = False
+            live_cwd = None if cwd_in_pkg else raw_cwd
+            node_res_ids = set(target_node.get('resources') or [])
+            target_res_docs = []
+            for sr_id, _sr_rev, _sr_at, sr_doc_raw in shared_resource_rows:
+                if sr_id in node_res_ids:
+                    sr_doc = json.loads(sr_doc_raw)
+                    sr_doc['id'] = sr_id
+                    target_res_docs.append(sr_doc)
+
+            raw_captured = snap.get('files') if isinstance(snap.get('files'), dict) else None
+            captured_files = (
+                raw_captured
+                if (raw_captured and (raw_captured.get('roots') or raw_captured.get('files')))
+                else None
+            )
+            paired_input_files = (
+                paired_input_snapshot
+                if (not captured_files and isinstance(paired_input_snapshot, dict) and (paired_input_snapshot.get('roots') or paired_input_snapshot.get('files')))
+                else (
+                    compare_baseline.get('input_files_snapshot')
+                    if (not captured_files and isinstance(compare_baseline, dict) and isinstance(compare_baseline.get('input_files_snapshot'), dict))
+                    else None
+                )
+            )
+            seed_files = captured_files or paired_input_files
+            used_live_supplement = False
+            if seed_files:
+                effective_files = copy.deepcopy(seed_files)
+                if paired_input_files and not captured_files:
+                    effective_files['source'] = 'paired_baseline'
+                # Ensure any extra_paths or newly-added target cwd/resources are also isolated inside sandbox
+                covered_roots = [Path(r.get('resolved_path') or r['path']) for r in effective_files.get('roots') or [] if r.get('path')]
+                covered_files = {Path(f.get('resolved_path') or f['path']) for f in effective_files.get('files') or [] if f.get('path')}
+                def _is_covered(raw_p):
+                    try:
+                        rp = Path(raw_p).resolve()
+                    except OSError:
+                        return True
+                    if rp in covered_files:
+                        return True
+                    return any(rp == cr or file_snapshots._is_inside(rp, cr) for cr in covered_roots)
+                uncovered_cwd = live_cwd if (live_cwd and not _is_covered(live_cwd)) else None
+                uncovered_res = [
+                    r for r in target_res_docs
+                    if (r.get('location_kind') == 'path' and r.get('location') and not _is_covered(r['location']))
+                    or (r.get('skill_kind') == 'path' and r.get('skill') and not _is_covered(r['skill']))
+                ]
+                if extra_paths or uncovered_cwd or uncovered_res:
+                    supp = file_snapshots.capture_live_snapshot(
+                        store_filename, cwd=uncovered_cwd, shared_resources=uncovered_res,
+                        extra_paths=extra_paths or (), source='live_supplement',
+                    )
+                    effective_files = file_snapshots.merge_snapshots(effective_files, supp)
+                    used_live_supplement = bool(supp.get('roots') or supp.get('files'))
+            else:
+                effective_files = file_snapshots.capture_live_snapshot(
+                    store_filename, cwd=live_cwd, shared_resources=target_res_docs,
+                    context_values=[
+                        snap.get('entries'), snap.get('work_state'), snap.get('work_results'),
+                        (snap.get('task') or {}).get('resolved_inputs'), snap.get('run_inputs'),
+                    ],
+                    extra_paths=extra_paths or (), source='live_fallback',
+                )
+            has_effective_files = bool(effective_files and (effective_files.get('roots') or effective_files.get('files')))
+            reusable_input_snapshot = (
+                copy.deepcopy(effective_files)
+                if (has_effective_files and (not captured_files or used_live_supplement))
+                else None
+            )
+            iso_pkg_resolved = str(iso_pkg_root.resolve())
+            pkg_fwd_rules = []
+            if target_kind == 'installed' and pkg_root_resolved and pkg_root_resolved.is_dir():
+                pkg_fwd_rules.append((str(pkg_root_resolved), iso_pkg_resolved, 'dir'))
+                if str(pkg_root) != str(pkg_root_resolved):
+                    pkg_fwd_rules.append((str(pkg_root), iso_pkg_resolved, 'dir'))
+            pkg_rev_rules = [(iso_pkg_resolved, '@package', 'dir')]
+            if str(iso_pkg_root) != iso_pkg_resolved:
+                pkg_rev_rules.append((str(iso_pkg_root), '@package', 'dir'))
+            sandbox_info = file_snapshots.materialize_sandbox(
+                store_filename, effective_files, tmp / 'fs',
+                extra_forward_rules=pkg_fwd_rules, extra_reverse_rules=pkg_rev_rules,
+            )
+            if config.get('command'):
+                pre_argv = launch_command(config['command'], config.get('agent_model'))
+                file_snapshots.overlay_candidate_code(
+                    store_filename, sandbox_info,
+                    argv=pre_argv, raw_cwd=live_cwd,
+                    baseline_file_changes=(case_doc.get('baseline') or {}).get('file_changes'),
+                )
+            fwd = sandbox_info['forward']
+            rev = sandbox_info['reverse']
+            if fwd is not None and not cwd_in_pkg and config.get('cwd'):
+                config['cwd'] = fwd(config['cwd'])
 
             # Strip builtin $flow_agent from loop_definitions implementations; Store.create
             # materializes it from loop_definition['flow_agent'] with package_root.
@@ -714,20 +896,27 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
             if needed:
                 pkg_doc['requires'] = needed
             (iso_pkg_root / MANIFEST).write_bytes(manifest_bytes(pkg_doc))
+            pkg_before_state = file_snapshots.capture_directory_state(iso_pkg_root)
             with iso_store.connection() as db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('INSERT INTO loop_definitions VALUES (?,?,?,?)',
                            (loop_key, pkg_digest, json.dumps(bp, ensure_ascii=False), json.dumps(stored_impls, ensure_ascii=False)))
                 db.execute('INSERT INTO loop_packages(key, digest, root, document) VALUES (?,?,?,?)',
                            (loop_key, pkg_digest, str(iso_pkg_root), json.dumps(pkg_doc, ensure_ascii=False)))
-                for sr in shared_resource_rows:
-                    db.execute('INSERT OR REPLACE INTO shared_resources VALUES (?,?,?,?)', sr)
+                for sr_id, sr_rev, sr_at, sr_doc_raw in shared_resource_rows:
+                    if fwd is not None:
+                        sr_doc = json.loads(sr_doc_raw)
+                        for fld in ('location', 'skill'):
+                            if sr_doc.get(fld + '_kind') == 'path' and isinstance(sr_doc.get(fld), str):
+                                sr_doc[fld] = fwd(sr_doc[fld])
+                        sr_doc_raw = json.dumps(sr_doc, ensure_ascii=False)
+                    db.execute('INSERT OR REPLACE INTO shared_resources VALUES (?,?,?,?)', (sr_id, sr_rev, sr_at, sr_doc_raw))
                 db.commit()
 
-            # Seed frozen Timeline, entries, state, results, and observations
+            # Seed frozen Timeline, entries, state, results, and observations (remapped into sandbox when active)
             with iso_store.connection() as db:
                 db.execute('BEGIN IMMEDIATE')
-                tl_info = snap.get('timeline') or {}
+                tl_info = file_snapshots.remap_value(snap.get('timeline') or {}, fwd)
                 tl = timelines.create(
                     db,
                     objective=tl_info.get('objective', ''),
@@ -738,7 +927,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 tl_id = tl['id']
                 used_keys = set()
                 for idx, entry in enumerate(snap.get('entries') or [], start=1):
-                    edoc = copy.deepcopy(entry)
+                    edoc = file_snapshots.remap_value(entry, fwd)
                     edoc['sequence'] = idx
                     ekey = edoc.get('key') or f'replay-entry-{idx}'
                     if ekey in used_keys:
@@ -750,14 +939,17 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                         (tl_id, ekey, idx, json.dumps(edoc, ensure_ascii=False)),
                     )
                 for sdoc in (snap.get('work_state') or []):
+                    rsdoc = file_snapshots.remap_value(sdoc, fwd)
                     db.execute('INSERT OR REPLACE INTO work_state VALUES (?,?,?,?,?)',
-                               (tl_id, sdoc['type'], sdoc['id'], sdoc.get('revision', 1), json.dumps(sdoc, ensure_ascii=False)))
+                               (tl_id, rsdoc['type'], rsdoc['id'], rsdoc.get('revision', 1), json.dumps(rsdoc, ensure_ascii=False)))
                 for rdoc in (snap.get('work_results') or []):
+                    rrdoc = file_snapshots.remap_value(rdoc, fwd)
                     db.execute('INSERT OR REPLACE INTO work_results VALUES (?,?,?,?)',
-                               (tl_id, rdoc['id'], rdoc.get('revision', 1), json.dumps(rdoc, ensure_ascii=False)))
+                               (tl_id, rrdoc['id'], rrdoc.get('revision', 1), json.dumps(rrdoc, ensure_ascii=False)))
                 for obs in (snap.get('observations') or []):
+                    robs = file_snapshots.remap_value(obs['document'], fwd)
                     db.execute('INSERT OR REPLACE INTO observation_views VALUES (?,?,?,?,?)',
-                               ('replay-source', obs['name'], tl_id, 1, json.dumps(obs['document'], ensure_ascii=False)))
+                               ('replay-source', obs['name'], tl_id, 1, json.dumps(robs, ensure_ascii=False)))
                 db.commit()
 
             # Filter historical bindings to nodes/candidates still valid in target Loop
@@ -772,21 +964,20 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
             run = iso_store.create(
                 loop_key,
                 tl_info.get('title') or case_doc['name'],
-                inputs=snap.get('run_inputs') or {},
+                inputs=file_snapshots.remap_value(snap.get('run_inputs') or {}, fwd),
                 bindings=valid_bindings,
                 authorization=tl_info.get('constraints', ''),
                 timeline_id=tl_id,
                 notification_route='workspace',
             )
             run_id = run['id']
-            task_snap = snap['task']
+            task_snap = file_snapshots.remap_value(snap['task'], fwd)
             task_spec = copy.deepcopy(task_snap['spec'])
             task_spec['node'] = node_id
             for dep_key in ('after', 'after_refs', 'after_work'):
                 task_spec.pop(dep_key, None)
             task_spec['id'] = task_snap['id']
             task_spec['implementation'] = chosen_id
-            target_node = bp.get('nodes', {}).get(node_id, {})
             resolved_inputs = copy.deepcopy(task_snap.get('resolved_inputs') or {})
             if target_node and not target_node.get('builtin'):
                 bound_inputs = {}
@@ -905,13 +1096,14 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                         'input_keys': sorted((task_snap.get('resolved_inputs') or {}).keys()),
                     },
                     'baseline': case_doc['baseline'],
+                    'sandbox': sandbox_info['summary'],
                     'elapsed_seconds': round(time.monotonic() - started, 3),
                 }
 
             if config.get('executor') or config.get('dispatch'):
-                return _error_result(case_doc, node_id, 'Executor/group remote Agents cannot run directly in local offline replay; bind a local Agent command or use dry_run=true', started)
+                return _error_result(case_doc, node_id, 'Executor/group remote Agents cannot run directly in local offline replay; bind a local Agent command or use dry_run=true', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
             if not config.get('command'):
-                return _error_result(case_doc, node_id, f'Node {node_id!r} ({chosen_id}) has no automatic Agent command configured; use dry_run=true to inspect prompt', started)
+                return _error_result(case_doc, node_id, f'Node {node_id!r} ({chosen_id}) has no automatic Agent command configured; use dry_run=true to inspect prompt', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), _ReplayHandler)
             thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
@@ -925,6 +1117,8 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 template = DEFAULTS['routing' if ctx.get('flow_trigger') else 'task']
                 request_text = process_prompt(config, ctx, config.get('prompt', template))
                 argv = launch_command(config['command'], config.get('agent_model'))
+                if fwd is not None:
+                    argv = [fwd(arg) if isinstance(arg, str) else arg for arg in argv]
                 needs_session = bool(config.get('terminal')) or any(
                     any(ph in str(arg) for ph in ('{{prompt}}', '{{prompt_file}}', '{{session_id}}'))
                     for arg in argv
@@ -976,6 +1170,16 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 {'message': n.get('message'), 'route': n.get('route'), 'reply': bool(n.get('reply'))}
                 for n in after_run.get('notifications', [])
             ]
+            sandbox_changes = file_snapshots.diff_sandbox_vs_snapshot(store_filename, sandbox_info)
+            pkg_changes = file_snapshots.diff_directory_vs_state(
+                iso_pkg_root, pkg_before_state, logical_prefix='@package', reverse=rev,
+            )
+            file_changes = sorted([*sandbox_changes, *pkg_changes], key=lambda c: c['path'])
+            norm_outputs = file_snapshots.remap_value(after_exec.get('outputs') or {}, rev)
+            norm_states = file_snapshots.remap_value(new_states, rev)
+            norm_planned = file_snapshots.remap_value(new_planned, rev)
+            norm_notices = file_snapshots.remap_value(recorded_notices, rev)
+            norm_stderr = rev(stderr_tail) if (rev and stderr_tail) else stderr_tail
             finished_cleanly = owner_for(after_run, token) is None
             task_completed = (after_exec.get('status') == 'completed' or after_task.get('status') == 'completed')
             if cmd_error is None and not finished_cleanly:
@@ -984,32 +1188,79 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
             candidate = {
                 'status': after_exec.get('status') or after_task.get('status'),
                 'lifecycle_state': after_exec.get('lifecycle_state'),
-                'outputs': copy.deepcopy(after_exec.get('outputs') or {}),
-                'state_updates': new_states,
-                'planned_tasks': new_planned,
-                'notifications': recorded_notices,
+                'outputs': norm_outputs,
+                'state_updates': norm_states,
+                'planned_tasks': norm_planned,
+                'file_changes': file_changes,
+                'notifications': norm_notices,
                 'finished': finished_cleanly,
                 'contract_valid': contract_valid,
                 'returncode': returncode,
                 **({'error': cmd_error} if cmd_error else {}),
-                **({'stderr_tail': stderr_tail} if stderr_tail else {}),
+                **({'stderr_tail': norm_stderr} if norm_stderr else {}),
             }
-            diff = _compute_diff(case_doc['baseline'], candidate)
+            historical_baseline = case_doc['baseline']
+            if compare_meta:
+                if compare_baseline and compare_baseline.get('candidate') is not None:
+                    active_baseline = compare_baseline['candidate']
+                    comparison_mode = 'eval_run'
+                else:
+                    active_baseline = historical_baseline
+                    comparison_mode = 'eval_run_missing'
+            else:
+                active_baseline = historical_baseline
+                comparison_mode = 'historical'
+            diff = _compute_diff(active_baseline, candidate)
+            historical_diff = diff if active_baseline is historical_baseline else _compute_diff(historical_baseline, candidate)
             eval_subject = {
-                'baseline': case_doc['baseline'],
+                'baseline': historical_baseline,
+                'historical_baseline': historical_baseline,
                 'candidate': candidate,
-                'diff': diff,
+                'diff': historical_diff,
+                'ab_baseline': active_baseline,
+                'ab_diff': diff,
                 'contract_valid': contract_valid,
             }
-            checks = []
-            for chk in (case_doc.get('assertions') or []):
-                try:
-                    ok = evaluate(chk['test'], eval_subject) is True
-                    detail = None
-                except (KeyError, IndexError, TypeError, ValueError) as exc:
-                    ok, detail = False, str(exc)
-                checks.append({'message': chk['message'], 'passed': ok, **({'detail': detail} if detail else {})})
+            current_assertions = copy.deepcopy(case_doc.get('assertions') or [])
+            checks = _evaluate_assertions(current_assertions, eval_subject)
             passed = contract_valid and all(c['passed'] for c in checks)
+            extra_ab = {}
+            if reusable_input_snapshot is not None:
+                extra_ab['_reusable_input_snapshot'] = reusable_input_snapshot
+            if compare_meta:
+                extra_ab['historical_baseline'] = historical_baseline
+                if compare_baseline is None:
+                    extra_ab['baseline_passed'] = None
+                    extra_ab['regression'] = 'new_case'
+                else:
+                    recorded_base_ok = bool(compare_baseline.get('passed'))
+                    effective_base_ok = recorded_base_ok
+                    assertions_changed = False
+                    if compare_baseline.get('candidate') is not None:
+                        prev_spec = compare_baseline.get('assertions_spec')
+                        spec_differs = (prev_spec is not None and prev_spec != current_assertions)
+                        if prev_spec is None or spec_differs:
+                            base_cand = compare_baseline['candidate']
+                            base_valid = bool(base_cand.get('contract_valid', not base_cand.get('error') and base_cand.get('finished')))
+                            base_subj = {
+                                'baseline': historical_baseline,
+                                'historical_baseline': historical_baseline,
+                                'candidate': base_cand,
+                                'diff': _compute_diff(historical_baseline, base_cand),
+                                'contract_valid': base_valid,
+                            }
+                            base_checks = _evaluate_assertions(current_assertions, base_subj)
+                            effective_base_ok = base_valid and all(c['passed'] for c in base_checks)
+                            assertions_changed = spec_differs or (effective_base_ok != recorded_base_ok)
+                    extra_ab['baseline_passed'] = effective_base_ok
+                    if assertions_changed:
+                        extra_ab['baseline_recorded_passed'] = recorded_base_ok
+                        extra_ab['assertions_changed'] = True
+                    base_in_dig = ((compare_baseline.get('sandbox') or {}).get('input_digest') or '') if isinstance(compare_baseline, dict) else ''
+                    curr_in_dig = (sandbox_info.get('summary') or {}).get('input_digest') or ''
+                    if base_in_dig and curr_in_dig and base_in_dig != curr_in_dig:
+                        extra_ab['inputs_changed'] = True
+                    extra_ab['regression'] = ('still_pass' if passed else 'regressed') if effective_base_ok else ('fixed' if passed else 'still_fail')
             return {
                 'case_id': case_doc['id'],
                 'case_name': case_doc['name'],
@@ -1018,36 +1269,103 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 'dry_run': False,
                 'passed': passed,
                 'error': cmd_error,
-                'baseline': case_doc['baseline'],
+                'comparison_mode': comparison_mode,
+                'baseline': active_baseline,
                 'candidate': candidate,
                 'diff': diff,
                 'assertions': checks,
+                'assertions_spec': current_assertions,
+                'sandbox': sandbox_info['summary'],
                 'elapsed_seconds': round(time.monotonic() - started, 3),
+                **extra_ab,
             }
     except Invalid as exc:
-        return _error_result(case_doc, node_id, str(exc), started)
+        return _error_result(case_doc, node_id, str(exc), started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
 
-def _error_result(case_doc, node_id, message, started):
+def _error_result(case_doc, node_id, message, started, *, compare_baseline=None, compare_meta=None):
+    historical = case_doc.get('baseline', {})
+    current_assertions = copy.deepcopy(case_doc.get('assertions') or [])
+    extra = {}
+    baseline = historical
+    comparison_mode = 'historical'
+    if compare_meta:
+        extra['historical_baseline'] = historical
+        if compare_baseline is None:
+            extra['baseline_passed'] = None
+            extra['regression'] = 'new_case'
+            comparison_mode = 'eval_run_missing'
+        else:
+            recorded_base_ok = bool(compare_baseline.get('passed'))
+            base_ok = recorded_base_ok
+            assertions_changed = False
+            if compare_baseline.get('candidate') is not None:
+                baseline = compare_baseline['candidate']
+                comparison_mode = 'eval_run'
+                prev_spec = compare_baseline.get('assertions_spec')
+                spec_differs = (prev_spec is not None and prev_spec != current_assertions)
+                if prev_spec is None or spec_differs:
+                    base_cand = compare_baseline['candidate']
+                    base_valid = bool(base_cand.get('contract_valid', not base_cand.get('error') and base_cand.get('finished')))
+                    base_subj = {
+                        'baseline': historical,
+                        'historical_baseline': historical,
+                        'candidate': base_cand,
+                        'diff': _compute_diff(historical, base_cand),
+                        'contract_valid': base_valid,
+                    }
+                    base_checks = _evaluate_assertions(current_assertions, base_subj)
+                    base_ok = base_valid and all(c['passed'] for c in base_checks)
+                    assertions_changed = spec_differs or (base_ok != recorded_base_ok)
+            else:
+                comparison_mode = 'eval_run_missing'
+            extra['baseline_passed'] = base_ok
+            if assertions_changed:
+                extra['baseline_recorded_passed'] = recorded_base_ok
+                extra['assertions_changed'] = True
+            extra['regression'] = 'regressed' if base_ok else 'still_fail'
     return {
         'case_id': case_doc['id'],
         'case_name': case_doc['name'],
         'node_id': node_id,
         'passed': False,
         'error': message,
-        'baseline': case_doc.get('baseline', {}),
+        'comparison_mode': comparison_mode,
+        'baseline': baseline,
         'candidate': None,
-        'diff': {'changed': False, 'outputs_changed': False, 'outputs_diff': {}, 'state_changed': False, 'planned_tasks_changed': False},
+        'diff': {'changed': False, 'outputs_changed': False, 'outputs_diff': {}, 'state_changed': False, 'planned_tasks_changed': False, 'files_changed': False},
         'assertions': [],
+        'assertions_spec': current_assertions,
         'elapsed_seconds': round(time.monotonic() - started, 3),
+        **extra,
     }
 
 
 def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_id=None, node_id=None,
            tag=None, source_run_id=None, task_id=None, execution_id=None, implementation_id=None,
+           baseline_eval_run_id=None, extra_paths=None,
            timeout=180, dry_run=False, save_run=True, notes=''):
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise Invalid('timeout must be positive and finite')
+    clean_extra_paths = _validate_extra_paths(extra_paths)
+
+    baseline_run_meta = None
+    baseline_by_case = {}
+    paired_input_by_case = {}
+    if baseline_eval_run_id:
+        base_doc = read_eval_run(store, baseline_eval_run_id)['eval_run']
+        baseline_run_meta = {
+            'eval_run_id': base_doc['id'],
+            'loop_id': base_doc.get('loop_id'),
+            'target': base_doc.get('target'),
+            'notes': base_doc.get('notes', ''),
+            'created_at': base_doc.get('created_at'),
+        }
+        baseline_by_case = {r['case_id']: r for r in (base_doc.get('results') or []) if r.get('case_id')}
+        for cid in baseline_by_case:
+            snap_doc = file_snapshots.read_eval_input_snapshot(store, baseline_eval_run_id, cid)
+            if isinstance(snap_doc, dict):
+                paired_input_by_case[cid] = snap_doc
 
     with tempfile.TemporaryDirectory(prefix='loop-replay-pkg-') as pkg_dir:
         target_doc, target_impls, pkg_root, target_meta = _load_target(store, draft_id=draft_id, key=key, tmp_pkg_dir=pkg_dir)
@@ -1057,7 +1375,7 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
         if source_run_id:
             if not task_id:
                 raise Invalid('source_run_id requires task_id')
-            cases = [_extract_case_document(store, source_run_id, task_id, execution_id=execution_id)]
+            cases = [_extract_case_document(store, source_run_id, task_id, execution_id=execution_id, extra_paths=clean_extra_paths)]
         elif case_id:
             cases = [read_case(store, case_id)['case']]
         elif case_ids:
@@ -1095,9 +1413,21 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
                 timeout=timeout,
                 dry_run=dry_run,
                 shared_resource_rows=shared_resource_rows,
+                store_filename=store.filename,
+                extra_paths=clean_extra_paths,
+                compare_baseline=baseline_by_case.get(case_doc['id']) if baseline_run_meta else None,
+                compare_meta=baseline_run_meta,
+                paired_input_snapshot=paired_input_by_case.get(case_doc['id']) if baseline_run_meta else None,
+                target_kind=target_meta.get('kind'),
             )
             for case_doc in cases
         ]
+
+    reusable_snaps = {}
+    for r in results:
+        snap_doc = r.pop('_reusable_input_snapshot', None)
+        if snap_doc is not None and r.get('case_id'):
+            reusable_snaps[r['case_id']] = snap_doc
 
     passed_count = sum(1 for r in results if r.get('passed'))
     changed_count = sum(1 for r in results if (r.get('diff') or {}).get('changed'))
@@ -1108,6 +1438,19 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
         'changed': changed_count,
         'dry_run': bool(dry_run),
     }
+    if baseline_run_meta and not dry_run:
+        assertions_changed_count = sum(1 for r in results if r.get('assertions_changed'))
+        inputs_changed_count = sum(1 for r in results if r.get('inputs_changed'))
+        summary.update({
+            'baseline_eval_run_id': baseline_run_meta['eval_run_id'],
+            'fixed': sum(1 for r in results if r.get('regression') == 'fixed'),
+            'regressed': sum(1 for r in results if r.get('regression') == 'regressed'),
+            'still_pass': sum(1 for r in results if r.get('regression') == 'still_pass'),
+            'still_fail': sum(1 for r in results if r.get('regression') == 'still_fail'),
+            'unmatched': sum(1 for r in results if r.get('regression') == 'new_case'),
+            **({'assertions_changed': assertions_changed_count} if assertions_changed_count else {}),
+            **({'inputs_changed': inputs_changed_count} if inputs_changed_count else {}),
+        })
     eval_run_id = None
     if save_run and not dry_run and not source_run_id:
         eval_run_id = uid('evalrun')
@@ -1119,6 +1462,7 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
             'summary': summary,
             'results': results,
             'created_at': time.time(),
+            **({'baseline_run': baseline_run_meta} if baseline_run_meta else {}),
         }
         with store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1127,15 +1471,18 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
                 (eval_run_id, target_loop_id, record['created_at'], json.dumps(record, ensure_ascii=False)),
             )
             db.commit()
+        for cid, snap_doc in reusable_snaps.items():
+            file_snapshots.save_eval_input_snapshot(store, eval_run_id, cid, snap_doc)
 
     return {
         'passed': summary['failed'] == 0,
         'eval_run_id': eval_run_id,
         'target': target_meta,
+        **({'baseline_run': baseline_run_meta} if baseline_run_meta else {}),
         'summary': summary,
         'results': results,
         'isolated': True,
         'limitations': [
-            'Only the selected local Agent decision node runs in an isolated throwaway platform store; downstream tasks, child Loops, and platform notifications are intercepted and never executed, while direct local filesystem or network calls made by the Agent command itself remain governed by your local runtime environment.',
+            'Only the selected local Agent decision node runs in an isolated throwaway platform store with snapshotted local workspace/resource files remapped into a temporary sandbox; downstream tasks, child Loops, and platform notifications are intercepted and never executed, while network calls or hardcoded paths outside snapshotted directories remain governed by your local runtime environment.',
         ],
     }

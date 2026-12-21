@@ -205,6 +205,8 @@ def delete_run(store, run_id, metadata_revision=None, _db=None):
                 db.execute('DELETE FROM work_arrangements WHERE timeline_id=?',(timeline['id'],))
             timelines.append(db,timeline['id'],'deleted:'+run_id,'用户删除了此 Run 的执行记录；Timeline 保留。','action',
                              [{'run_id':run_id,'deleted':True}],actor='platform')
+        if 'execution_file_snapshots' in tables:
+            db.execute('DELETE FROM execution_file_snapshots WHERE run_id=?',(run_id,))
         db.execute('DELETE FROM timeline_parts WHERE run_id=?',(run_id,))
         db.execute('DELETE FROM runs WHERE id=?',(run_id,))
         if _db is None:db.commit()

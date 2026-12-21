@@ -92,8 +92,8 @@ test('evalResultsHTML renders field-level diff chips, assertions, and escapes HT
   assert.match(html, /测试 &lt;draft&gt; 改动/);
   assert.match(html, /字段级差异/);
   assert.match(html, /outputs\.report\.strategy/);
-  assert.match(html, /历史线上基线/);
-  assert.match(html, /本次离线回放/);
+  assert.match(html, /历史线上参考/);
+  assert.match(html, /本次 B ·/);
   assert.match(html, /Must pick new/);
 });
 
@@ -238,4 +238,103 @@ test('computeDecisionDiffs ignores Run-scoped sibling task IDs in identical chai
     {id: 'b1', node: 'train', inputs: {dataset: {literal: 'ds-A'}}},
   ];
   assert.equal(vm.runInContext('computeDecisionDiffs(base, cand)', ctx).length, 0);
+});
+
+test('computeDecisionDiffs tracks local file_changes when baseline records them and compareEvalRuns computes A/B fixes and regressions', () => {
+  const {ctx} = createContext();
+  ctx.base = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [],
+    file_changes: [{path: '/ws/config.yaml', kind: 'modified', after_sha256: 'aaaa1111'}],
+  };
+  ctx.cand = {
+    outputs: {decision: {ok: true}},
+    state_updates: [],
+    planned_tasks: [],
+    file_changes: [
+      {path: '/ws/config.yaml', kind: 'modified', after_sha256: 'bbbb2222'},
+      {path: '/ws/note.md', kind: 'added', after_sha256: 'cccc3333'},
+    ],
+  };
+  const fdiffs = vm.runInContext('computeDecisionDiffs(base, cand)', ctx);
+  const byPath = Object.fromEntries(fdiffs.map(d => [`${d.path}:${d.kind}`, d]));
+  assert.ok(byPath['file:/ws/config.yaml:changed']);
+  assert.ok(byPath['file:/ws/note.md:added']);
+
+  // Legacy historical baseline without file_changes key must not emit false file diffs
+  delete ctx.base.file_changes;
+  assert.equal(vm.runInContext('computeDecisionDiffs(base, cand)', ctx).length, 0);
+
+  // Paired A/B run comparison & UI rendering
+  ctx.runA = {
+    id: 'evalrun-A', loop_id: 'iter-opt', created_at: '2026-12-08 10:00',
+    target: {kind: 'installed', name: '迭代寻优', version: '1'},
+    results: [
+      {case_id: 'c1', passed: false, candidate: {status: 'completed', outputs: {d: {a: 'old'}}, state_updates: [], planned_tasks: [], file_changes: []}},
+      {case_id: 'c2', passed: true, candidate: {status: 'completed', outputs: {d: {a: 'keep'}}, state_updates: [], planned_tasks: [], file_changes: []}},
+    ],
+  };
+  ctx.runB = {
+    id: 'evalrun-B', eval_run_id: 'evalrun-B', loop_id: 'iter-opt', created_at: '2026-12-08 10:15',
+    target: {kind: 'draft', name: '迭代寻优', version: '2', revision: 3},
+    baseline_run: {eval_run_id: 'evalrun-A', target: ctx.runA.target, created_at: ctx.runA.created_at},
+    results: [
+      {case_id: 'c1', case_name: 'Case 1', node_id: 'decide', passed: true, elapsed_seconds: 1.0,
+       sandbox: {source: 'execution_before', file_count: 4},
+       historical_baseline: {loop_version: '1', outputs: {d: {a: 'hist'}}, state_updates: [], planned_tasks: []},
+       candidate: {status: 'completed', outputs: {d: {a: 'new'}}, state_updates: [], planned_tasks: [],
+                   file_changes: [{path: '/ws/note.md', kind: 'added', after_size: 42, diff: '+hello'}]}},
+      {case_id: 'c2', case_name: 'Case 2', node_id: 'decide', passed: false, elapsed_seconds: 1.1,
+       candidate: {status: 'completed', outputs: {d: {a: 'broken'}}, state_updates: [], planned_tasks: [], file_changes: []}},
+    ],
+  };
+  const compared = vm.runInContext('compareEvalRuns(runB, runA)', ctx);
+  assert.equal(compared.mode, 'eval_run');
+  assert.equal(compared.summary.fixed, 1);
+  assert.equal(compared.summary.regressed, 1);
+  assert.equal(compared.summary.changed, 2);
+
+  vm.runInContext('evalState.evalRuns = [runB, runA]; evalState.compareBaselineId = "evalrun-A"; evalState.baselineRunCache["evalrun-A"] = runA;', ctx);
+  const html = vm.runInContext('evalResultsHTML(runB)', ctx);
+  assert.match(html, /id="eval-baseline-select"/);
+  assert.match(html, /默认配对基线/);
+  assert.match(html, /✓ 已修复/);
+  assert.match(html, /✕ 退化/);
+  assert.match(html, /沙盒还原 4 文件/);
+  assert.match(html, /本地文件变更（沙盒捕获 1 项）/);
+  assert.match(html, /查看当时历史线上参考/);
+
+  // Threshold-only criteria change (identical outputs, passed true -> false) is flagged as criteria change, NOT regressed
+  ctx.runThreshA = {
+    id: 'evalrun-TA', loop_id: 'iter-opt', created_at: '2026-12-08 11:00',
+    target: {kind: 'draft', name: '迭代寻优', version: '2', revision: 1},
+    results: [{
+      case_id: 'ct1', passed: true,
+      assertions_spec: [{message: 'score >= 0.8', test: {op: 'ge'}}],
+      candidate: {status: 'completed', outputs: {score: 0.9}, state_updates: [], planned_tasks: [], file_changes: []},
+    }],
+  };
+  ctx.runThreshB = {
+    id: 'evalrun-TB', eval_run_id: 'evalrun-TB', loop_id: 'iter-opt', created_at: '2026-12-08 11:05',
+    target: {kind: 'draft', name: '迭代寻优', version: '2', revision: 1},
+    baseline_run: {eval_run_id: 'evalrun-TA', target: ctx.runThreshA.target},
+    results: [{
+      case_id: 'ct1', case_name: 'Threshold Case', node_id: 'decide',
+      passed: false, baseline_passed: false, regression: 'still_fail', assertions_changed: true,
+      assertions_spec: [{message: 'score >= 0.95', test: {op: 'ge'}}],
+      sandbox: {source: 'paired_baseline', file_count: 1},
+      candidate: {status: 'completed', outputs: {score: 0.9}, state_updates: [], planned_tasks: [], file_changes: []},
+    }],
+  };
+  const threshCmp = vm.runInContext('compareEvalRuns(runThreshB, runThreshA)', ctx);
+  assert.equal(threshCmp.summary.changed, 0);
+  assert.equal(threshCmp.summary.regressed, 0);
+  assert.equal(threshCmp.summary.still_fail, 1);
+  assert.equal(threshCmp.summary.assertions_changed, 1);
+  vm.runInContext('evalState.evalRuns = [runThreshB, runThreshA]; evalState.compareBaselineId = "evalrun-TA"; evalState.baselineRunCache["evalrun-TA"] = runThreshA;', ctx);
+  const threshHtml = vm.runInContext('evalResultsHTML(runThreshB)', ctx);
+  assert.match(threshHtml, /验收标准已变/);
+  assert.match(threshHtml, /复用基线沙盒 1 文件/);
+  assert.doesNotMatch(threshHtml, /✕ 退化/);
 });

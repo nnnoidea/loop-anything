@@ -60,6 +60,7 @@ class OfflineReplayTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.store = Store(self.root / 'replay_host.sqlite3')
+        self.store.identity_dir = self.root / 'identity'
         self.tools = PlatformTools(self.store)
         self.agent_script = self.root / 'fake_agent.py'
         self.agent_script.write_text(FAKE_AGENT_SCRIPT, encoding='utf-8')
@@ -653,6 +654,554 @@ class OfflineReplayTests(unittest.TestCase):
         self.assertFalse(diff['state_changed'])
         self.assertFalse(diff['planned_tasks_changed'])
         self.assertFalse(diff['changed'])
+
+    def test_auto_file_snapshot_restores_historical_files_and_isolates_replay_writes(self):
+        from loop_anything.runtime.engine import Engine
+
+        ws = self.root / 'exp_workspace'
+        ws.mkdir()
+        (ws / 'config.yaml').write_text('lr: 0.01\nstage: r1\n', encoding='utf-8')
+
+        kb = self.root / 'shared_kb'
+        kb.mkdir()
+        (kb / 'rules.md').write_text('KB_RULE_AT_EXECUTION_TIME', encoding='utf-8')
+        kb_skill = kb / 'SKILL.md'
+        kb_skill.write_text('Read rules.md before deciding.', encoding='utf-8')
+        self.tools.call('resources', {
+            'action': 'set', 'resource_id': 'exp-kb', 'revision': 0,
+            'name': 'Exp KB', 'location': str(kb), 'skill': str(kb_skill),
+        })
+
+        ext_dir = self.root / 'ext_outputs'
+        ext_dir.mkdir()
+        ext_metrics = ext_dir / 'metrics.json'
+        ext_metrics.write_text('{"f1": 0.71, "tag": "ORIGINAL_METRICS"}', encoding='utf-8')
+        ext_big = ext_dir / 'weights.bin'
+        ext_big.write_bytes(b'B' * (2 * 1024 * 1024 + 32))
+
+        fs_agent = self.root / 'fs_agent.py'
+        fs_agent.write_text(textwrap.dedent("""
+            import json, os, pathlib, re, subprocess, sys
+            prompt = sys.stdin.read()
+            m_ctx = re.search(r'Run context:\\s*(\\{.*\\})', prompt, re.S)
+            ctx = json.loads(m_ctx.group(1))
+            client = ctx['platform_client']
+            cfg_path = pathlib.Path(os.getcwd()) / 'config.yaml'
+            cfg_text = cfg_path.read_text(encoding='utf-8')
+            kb_dir = pathlib.Path(ctx['resources'][0]['location'])
+            kb_text = (kb_dir / 'rules.md').read_text(encoding='utf-8')
+            metrics_path = pathlib.Path(ctx['inputs']['metrics_file'])
+            metrics_text = metrics_path.read_text(encoding='utf-8')
+            big_exists = pathlib.Path(ctx['inputs']['big_file']).is_file()
+            # Mutate local workspace & write a new report file during execution
+            cfg_path.write_text(cfg_text + 'touched: true\\n', encoding='utf-8')
+            out_note = pathlib.Path(os.getcwd()) / 'decision_note.md'
+            out_note.write_text('Written from cwd=' + os.getcwd() + '\\n', encoding='utf-8')
+            rep = subprocess.run([
+                sys.executable, client, 'report_task', '--arguments', json.dumps({
+                    'report_id': 'rep-fs-1', 'event': 'completed',
+                    'envelope': {
+                        'outputs': {'decision': {
+                            'cfg': cfg_text.strip(),
+                            'kb': kb_text.strip(),
+                            'metrics': json.loads(metrics_text)['tag'],
+                            'big_exists': big_exists,
+                            'note_path': str(out_note),
+                        }},
+                    },
+                })
+            ], capture_output=True, text=True)
+            assert rep.returncode == 0, rep.stderr + rep.stdout
+            subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{}'], stdout=subprocess.DEVNULL)
+        """).strip(), encoding='utf-8')
+
+        bp = {
+            'schema_version': 2,
+            'id': 'fs-loop',
+            'name': 'File Snapshot Loop',
+            'version': '1',
+            'handbook': {'instructions': 'Read local files and decide.'},
+            'records': {'decision': {'type': 'object'}},
+            'nodes': {
+                'decide': {
+                    'label': 'Decide',
+                    'instructions': 'Inspect files and write note.',
+                    'resources': ['exp-kb'],
+                    'inputs': {
+                        'metrics_file': {'type': 'string'},
+                        'big_file': {'type': 'string'},
+                    },
+                    'outputs': {'decision': {'record_type': 'decision'}},
+                },
+            },
+            'entry': 'decide',
+            'seed': {
+                'id': 'decide-fs',
+                'node': 'decide',
+                'inputs': {
+                    'metrics_file': {'literal': str(ext_metrics)},
+                    'big_file': {'literal': str(ext_big)},
+                },
+                'outputs': {'decision': {'id': 'decide-fs.decision'}},
+            },
+        }
+        impls = {
+            'decide': {'options': {'default': {
+                'kind': 'agent', 'command': [sys.executable, str(fs_agent)], 'cwd': str(ws),
+            }}, 'default': 'default'},
+        }
+        key = self.store.publish(bp, impls)['key']
+
+        # Execute real live Run via Engine + loopback HTTP so timeline_runtime auto-captures before/after snapshots
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        tools_ref = self.tools
+
+        class _LiveHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+                res = tools_ref.respond(req['tool'], req.get('arguments') or {})
+                body = json.dumps(res, ensure_ascii=False).encode('utf-8')
+                self.send_response(200 if res.get('ok') else 400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        engine = Engine(self.store)
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), _LiveHandler)
+        engine.platform_url = f'http://127.0.0.1:{httpd.server_port}'
+        srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+        srv_thread.start()
+        try:
+            started = self.tools.call('start_run', {'request_id': 'fs-live-1', 'key': key, 'title': 'Live FS Run'})
+            engine.tick(started['run_id'])
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                cur = self.store.get(started['run_id'])
+                execs = cur.get('executions') or []
+                if cur['tasks']['decide-fs']['status'] == 'completed' and execs and not execs[0].get('worker_active'):
+                    break
+                time.sleep(0.05)
+            cur = self.store.get(started['run_id'])
+            self.assertEqual(cur['tasks']['decide-fs']['status'], 'completed', cur['executions'])
+        finally:
+            httpd.shutdown()
+            srv_thread.join(timeout=5)
+            httpd.server_close()
+            engine.close()
+
+        # Now corrupt/overwrite ALL host files AFTER the live Run finished (simulating later rounds!)
+        (ws / 'config.yaml').write_text('lr: 0.99\nstage: LATER_SPOILER_R5\n', encoding='utf-8')
+        (kb / 'rules.md').write_text('LATER_MUTATED_KB_SPOILER', encoding='utf-8')
+        ext_metrics.write_text('{"f1": 0.99, "tag": "LATER_SPOILER_METRICS"}', encoding='utf-8')
+        (ws / 'decision_note.md').write_text('HOST_NOTE_DO_NOT_TOUCH\n', encoding='utf-8')
+
+        captured = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': started['run_id'], 'task_id': 'decide-fs', 'name': 'Historical FS snapshot case',
+        })
+        self.assertGreaterEqual(captured['case']['file_snapshot']['file_count'], 3)
+        case_doc = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'read', 'case_id': captured['case_id']})['case']
+        self.assertEqual(case_doc['snapshot']['files']['source'], 'execution_before')
+        self.assertTrue(any(fc['path'].endswith('decision_note.md') and fc['kind'] == 'added' for fc in case_doc['baseline']['file_changes']))
+
+        # Replay: must restore ORIGINAL pre-execution files (zero spoiler), keep big file accessible,
+        # normalize output paths back to logical paths, and leave host files 100% UNTOUCHED!
+        res = self.tools.call('check_loop', {'mode': 'replay', 'key': key, 'case_id': captured['case_id'], 'timeout': 30})
+        self.assertTrue(res['passed'], res)
+        item = res['results'][0]
+        dec = item['candidate']['outputs']['decision']
+        self.assertEqual(dec['cfg'], 'lr: 0.01\nstage: r1')
+        self.assertEqual(dec['kb'], 'KB_RULE_AT_EXECUTION_TIME')
+        self.assertEqual(dec['metrics'], 'ORIGINAL_METRICS')
+        self.assertTrue(dec['big_exists'])
+        self.assertEqual(dec['note_path'], str((ws / 'decision_note.md').resolve()))
+        self.assertEqual(item['sandbox']['source'], 'execution_before')
+        self.assertFalse(item['diff']['outputs_changed'], item['diff'])
+        self.assertFalse(item['diff']['files_changed'], (case_doc['baseline'].get('file_changes'), item['candidate'].get('file_changes')))
+        self.assertFalse(item['diff']['changed'], item['diff'])
+
+        # Host files must still hold the post-run values untouched by replay!
+        self.assertEqual((ws / 'config.yaml').read_text(encoding='utf-8'), 'lr: 0.99\nstage: LATER_SPOILER_R5\n')
+        self.assertEqual((ws / 'decision_note.md').read_text(encoding='utf-8'), 'HOST_NOTE_DO_NOT_TOUCH\n')
+        self.assertEqual((kb / 'rules.md').read_text(encoding='utf-8'), 'LATER_MUTATED_KB_SPOILER')
+
+    def test_paired_ab_replay_baseline_eval_run_tracks_fixes_regressions_and_file_diffs(self):
+        # Create two cases with assertions: case1 fails under old agent, case2 passes under old agent.
+        c1 = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1',
+            'name': 'Case 1 needs NEW_STRATEGY', 'tags': ['ab-suite'],
+            'assertions': [{'message': 'Must adopt NEW_STRATEGY', 'test': {'op': 'eq', 'args': [{'path': 'candidate.outputs.decision.strategy'}, 'NEW_STRATEGY']}}],
+        })
+        c2 = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1',
+            'name': 'Case 2 needs seen_count >= 1', 'tags': ['ab-suite'],
+            'assertions': [{'message': 'Must read prior result', 'test': {'op': 'ge', 'args': [{'path': 'candidate.outputs.decision.seen_count'}, 1]}}],
+        })
+
+        # Set up an external local directory to verify live_fallback sandbox isolation on legacy (unsnapshotted) cases too!
+        ab_ws = self.root / 'ab_workspace'
+        ab_ws.mkdir()
+        (ab_ws / 'policy.txt').write_text('initial\n', encoding='utf-8')
+
+        def _make_agent(filename, strategy, seen_count, write_text):
+            p = self.root / filename
+            p.write_text(textwrap.dedent(f"""
+                import json, os, pathlib, re, subprocess, sys
+                prompt = sys.stdin.read()
+                client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+                (pathlib.Path(os.getcwd()) / 'policy.txt').write_text({write_text!r}, encoding='utf-8')
+                rep = subprocess.run([
+                    sys.executable, client, 'report_task', '--arguments', json.dumps({{
+                        'report_id': 'rep-ab', 'event': 'completed',
+                        'envelope': {{'outputs': {{'decision': {{'strategy': {strategy!r}, 'seen_count': {seen_count}}}}}}},
+                    }})
+                ], capture_output=True, text=True)
+                assert rep.returncode == 0, rep.stderr + rep.stdout
+                subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{{}}'], stdout=subprocess.DEVNULL)
+            """).strip(), encoding='utf-8')
+            return p
+
+        # Run Baseline A (v1 draft with OLD_STRATEGY): Case 1 fails, Case 2 passes
+        agent_a = _make_agent('agent_a.py', 'OLD_STRATEGY', 1, 'from_A\n')
+        draft_a = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': draft_a['draft_id'], 'revision': draft_a['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(agent_a)], 'cwd': str(ab_ws),
+        })
+        run_a = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': draft_a['draft_id'], 'tag': 'ab-suite',
+            'notes': 'Baseline A', 'timeout': 30,
+        })
+        self.assertEqual(run_a['summary']['passed'], 1)
+        self.assertEqual(run_a['summary']['failed'], 1)
+        # Live fallback sandbox must have protected ab_ws/policy.txt on disk!
+        self.assertEqual((ab_ws / 'policy.txt').read_text(encoding='utf-8'), 'initial\n')
+        self.assertEqual(run_a['results'][0]['sandbox']['source'], 'live_fallback')
+
+        # Run Candidate B (v2 draft with NEW_STRATEGY) paired against Baseline A -> 1 fixed, 1 still_pass, 0 regressed!
+        agent_b = _make_agent('agent_b.py', 'NEW_STRATEGY', 1, 'from_B\n')
+        draft_b = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': draft_b['draft_id'], 'revision': draft_b['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(agent_b)], 'cwd': str(ab_ws),
+        })
+        run_b = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': draft_b['draft_id'], 'tag': 'ab-suite',
+            'baseline_eval_run_id': run_a['eval_run_id'],
+            'notes': 'Candidate B fixes strategy', 'timeout': 30,
+        })
+        self.assertTrue(run_b['passed'], run_b)
+        self.assertEqual(run_b['baseline_run']['eval_run_id'], run_a['eval_run_id'])
+        self.assertEqual(run_b['summary']['fixed'], 1)
+        self.assertEqual(run_b['summary']['still_pass'], 1)
+        self.assertEqual(run_b['summary']['regressed'], 0)
+        by_cid = {r['case_id']: r for r in run_b['results']}
+        self.assertEqual(by_cid[c1['case_id']]['regression'], 'fixed')
+        self.assertEqual(by_cid[c2['case_id']]['regression'], 'still_pass')
+        self.assertEqual(by_cid[c1['case_id']]['comparison_mode'], 'eval_run')
+        self.assertTrue(by_cid[c1['case_id']]['diff']['files_changed'])
+        self.assertIn('historical_baseline', by_cid[c1['case_id']])
+        self.assertEqual((ab_ws / 'policy.txt').read_text(encoding='utf-8'), 'initial\n')
+
+        # Run Candidate C that breaks Case 2 (seen_count=0) against Candidate B -> 1 regressed!
+        agent_c = _make_agent('agent_c.py', 'NEW_STRATEGY', 0, 'from_B\n')
+        draft_c = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': draft_c['draft_id'], 'revision': draft_c['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(agent_c)], 'cwd': str(ab_ws),
+        })
+        run_c = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': draft_c['draft_id'], 'tag': 'ab-suite',
+            'baseline_eval_run_id': run_b['eval_run_id'],
+            'notes': 'Candidate C regresses Case 2', 'timeout': 30,
+        })
+        self.assertFalse(run_c['passed'])
+        self.assertEqual(run_c['summary']['regressed'], 1)
+        self.assertEqual(run_c['summary']['still_pass'], 1)
+        by_cid_c = {r['case_id']: r for r in run_c['results']}
+        self.assertEqual(by_cid_c[c2['case_id']]['regression'], 'regressed')
+        # Same policy.txt content as B -> files_changed must be False!
+        self.assertFalse(by_cid_c[c1['case_id']]['diff']['files_changed'])
+
+        # list_runs exposes baseline_run metadata
+        listed_runs = self.tools.call('check_loop', {'mode': 'eval_cases', 'operation': 'list_runs', 'loop_id': 'iter-opt'})
+        run_b_meta = next(r for r in listed_runs['eval_runs'] if r['id'] == run_b['eval_run_id'])
+        self.assertEqual(run_b_meta['baseline_run']['eval_run_id'], run_a['eval_run_id'])
+
+    def test_candidate_code_overlay_venv_large_relative_file_nested_kb_default_pkg_diff_and_ab_guards(self):
+        # Covers all 7 everyday offline replay edge cases:
+        # 1) candidate local script updated in cwd runs NEW code against HISTORICAL data inputs
+        # 2) nested knowledge/ shared resource inside project root maps to knowledge/rules.md (not root rules.md)
+        # 3) > 2 MiB relative devset.jsonl in cwd remains readable in sandbox
+        # 4) project .venv/bin/python interpreter launches cleanly
+        # 5) default package cwd (no explicit cwd) tracks report.txt file_changes across A/B
+        # 6) legacy unsnapshotted case paired A/B reuses Run A's input snapshot when disk mutates in between
+        # 7) raising assertion threshold alone does NOT falsely mark identical candidate B as 'regressed'
+        proj = self.root / 'real_proj'
+        kb_sub = proj / 'knowledge'
+        venv_bin = proj / '.venv' / 'bin'
+        kb_sub.mkdir(parents=True)
+        venv_bin.mkdir(parents=True)
+
+        # Wrapper interpreter inside .venv/bin/python delegating to real sys.executable
+        venv_py = venv_bin / 'python'
+        venv_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
+        venv_py.chmod(0o755)
+
+        (proj / 'rules.md').write_text('ROOT_WRONG_RULE', encoding='utf-8')
+        (kb_sub / 'rules.md').write_text('SUBDIR_RIGHT_RULE', encoding='utf-8')
+        kb_sub_skill = kb_sub / 'SKILL.md'
+        kb_sub_skill.write_text('Read rules.md in this resource folder.', encoding='utf-8')
+        (proj / 'metrics.json').write_text('{"score": 0.9}', encoding='utf-8')
+        devset = proj / 'devset.jsonl'
+        devset.write_bytes(b'{"x": 1}\n' * ((2 * 1024 * 1024 // 9) + 1024))  # > 2 MiB
+
+        self.tools.call('resources', {
+            'action': 'set', 'resource_id': 'nested-kb', 'revision': 0,
+            'name': 'Nested KB', 'location': str(kb_sub), 'skill': str(kb_sub_skill),
+        })
+
+        def _write_decision_py(impl_tag):
+            (proj / 'decision.py').write_text(textwrap.dedent(f"""
+                import json, os, pathlib, re, subprocess, sys
+                prompt = sys.stdin.read()
+                ctx = json.loads(re.search(r'Run context:\\s*(\\{{\\s*.*\\}})', prompt, re.S).group(1))
+                client = ctx['platform_client']
+                kb_dir = pathlib.Path(ctx['resources'][0]['location'])
+                kb_rule = (kb_dir / 'rules.md').read_text(encoding='utf-8').strip()
+                score = json.loads(pathlib.Path('metrics.json').read_text(encoding='utf-8'))['score']
+                devset_size = pathlib.Path('devset.jsonl').stat().st_size
+                rep = subprocess.run([
+                    sys.executable, client, 'report_task', '--arguments', json.dumps({{
+                        'report_id': 'rep-p1', 'event': 'completed',
+                        'envelope': {{'outputs': {{'decision': {{
+                            'impl': {impl_tag!r},
+                            'kb_rule': kb_rule,
+                            'score': score,
+                            'devset_ok': devset_size > 2 * 1024 * 1024,
+                        }}}}}},
+                    }})
+                ], capture_output=True, text=True)
+                assert rep.returncode == 0, rep.stderr + rep.stdout
+                subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{{}}'], stdout=subprocess.DEVNULL)
+            """).strip(), encoding='utf-8')
+
+        _write_decision_py('implementation A')
+        bp = {
+            'schema_version': 2,
+            'id': 'everyday-loop',
+            'name': 'Everyday Loop',
+            'version': '1',
+            'handbook': {'instructions': 'Run local decision.'},
+            'records': {'decision': {'type': 'object'}},
+            'nodes': {
+                'decide': {
+                    'label': 'Decide',
+                    'instructions': 'Run decision.py',
+                    'resources': ['nested-kb'],
+                    'inputs': {},
+                    'outputs': {'decision': {'record_type': 'decision'}},
+                },
+            },
+            'entry': 'decide',
+            'seed': {'id': 'd-1', 'node': 'decide', 'inputs': {}, 'outputs': {'decision': {'id': 'd-1.decision'}}},
+        }
+        impls = {
+            'decide': {'options': {'default': {
+                'kind': 'agent', 'command': [str(venv_py), 'decision.py'], 'cwd': str(proj),
+            }}, 'default': 'default'},
+        }
+        key = self.store.publish(bp, impls)['key']
+
+        # Run historical online execution (captures implementation A + metrics.json=0.9 + nested-kb + >2MB devset)
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from loop_anything.runtime.engine import Engine
+        tools_ref = self.tools
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode('utf-8'))
+                res = tools_ref.respond(req['tool'], req.get('arguments') or {})
+                body = json.dumps(res, ensure_ascii=False).encode('utf-8')
+                self.send_response(200 if res.get('ok') else 400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        engine = Engine(self.store)
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), _H)
+        engine.platform_url = f'http://127.0.0.1:{httpd.server_port}'
+        th = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+        th.start()
+        try:
+            st_run = self.tools.call('start_run', {'request_id': 'ev-1', 'key': key, 'title': 'Everyday Run'})
+            engine.tick(st_run['run_id'])
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                cur = self.store.get(st_run['run_id'])
+                exs = cur.get('executions') or []
+                if cur['tasks']['d-1']['status'] == 'completed' and exs and not exs[0].get('worker_active'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(self.store.get(st_run['run_id'])['tasks']['d-1']['status'], 'completed')
+        finally:
+            httpd.shutdown()
+            th.join(timeout=5)
+            httpd.server_close()
+            engine.close()
+
+        cap = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': st_run['run_id'], 'task_id': 'd-1', 'name': 'Everyday Case',
+        })
+
+        # Now update decision.py on disk to implementation B AND corrupt live metrics.json to 0.1!
+        _write_decision_py('implementation B')
+        (proj / 'metrics.json').write_text('{"score": 0.1}', encoding='utf-8')
+        draft = self.tools.call('edit_loop', {'action': 'copy', 'key': key, 'new_version': True})
+        rep_b = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': draft['draft_id'], 'case_id': cap['case_id'], 'timeout': 30,
+        })
+        self.assertTrue(rep_b['passed'], rep_b)
+        out_b = rep_b['results'][0]['candidate']['outputs']['decision']
+        self.assertEqual(out_b['impl'], 'implementation B')        # Candidate code B executed!
+        self.assertEqual(out_b['score'], 0.9)                      # Historical input 0.9 restored!
+        self.assertEqual(out_b['kb_rule'], 'SUBDIR_RIGHT_RULE')    # Nested knowledge/ preserved!
+        self.assertTrue(out_b['devset_ok'])                        # > 2 MiB relative devset readable!
+        self.assertEqual(rep_b['results'][0]['candidate']['file_changes'], [])  # Code overlay not reported as diff!
+
+        # Default package directory (no explicit cwd) report.txt diff + Legacy unsnapshotted paired A/B + Threshold change
+        legacy_ws = self.root / 'legacy_ab_ws'
+        legacy_ws.mkdir()
+        (legacy_ws / 'metrics.json').write_text('{"score": 0.9}', encoding='utf-8')
+        legacy_case = self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'capture',
+            'run_id': self.run_id, 'task_id': 'decide-1',
+            'name': 'Legacy Unsnapshotted Case',
+            'assertions': [{'message': 'score >= 0.8', 'test': {'op': 'ge', 'args': [{'path': 'candidate.outputs.decision.score'}, 0.8]}}],
+        })
+
+        # First test default package directory (no explicit cwd!) writing report.txt = "A" vs "B"
+        def _make_pkg_writer(filename, report_body):
+            p = self.root / filename
+            p.write_text(textwrap.dedent(f"""
+                import json, pathlib, re, subprocess, sys
+                prompt = sys.stdin.read()
+                client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+                pathlib.Path('report.txt').write_text({report_body!r}, encoding='utf-8')
+                txt = pathlib.Path('report.txt').read_text(encoding='utf-8')
+                subprocess.check_call([sys.executable, client, 'report_task', '--arguments', json.dumps({{
+                    'report_id': 'rep-pkg', 'event': 'completed',
+                    'envelope': {{'outputs': {{'decision': {{'score': 0.9, 'len': len(txt)}}}}}},
+                }})], stdout=subprocess.DEVNULL)
+                subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{{}}'], stdout=subprocess.DEVNULL)
+            """).strip(), encoding='utf-8')
+            return p
+
+        pkg_script_a = _make_pkg_writer('pkg_a.py', 'A')
+        pkg_script_b = _make_pkg_writer('pkg_b.py', 'B')
+        d_pkg_a = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': d_pkg_a['draft_id'], 'revision': d_pkg_a['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(pkg_script_a)],
+        })
+        d_pkg_b = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': d_pkg_b['draft_id'], 'revision': d_pkg_b['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(pkg_script_b)],
+        })
+        pkg_run_a = self.tools.call('check_loop', {'mode': 'replay', 'draft_id': d_pkg_a['draft_id'], 'case_id': legacy_case['case_id'], 'timeout': 30})
+        self.assertEqual(len(pkg_run_a['results'][0]['candidate']['file_changes']), 1)
+        self.assertEqual(pkg_run_a['results'][0]['candidate']['file_changes'][0]['path'], '@package/report.txt')
+        pkg_run_b = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': d_pkg_b['draft_id'], 'case_id': legacy_case['case_id'],
+            'baseline_eval_run_id': pkg_run_a['eval_run_id'], 'timeout': 30,
+        })
+        self.assertEqual(pkg_run_b['summary']['changed'], 1)
+        self.assertTrue(pkg_run_b['results'][0]['diff']['files_changed'])
+
+        # Next test legacy unsnapshotted paired A/B input stability + threshold-only update (0.8 -> 0.95)
+        reader_script = self.root / 'legacy_reader.py'
+        reader_script.write_text(textwrap.dedent("""
+            import json, pathlib, re, subprocess, sys
+            prompt = sys.stdin.read()
+            client = re.search(r'"platform_client"\\s*:\\s*"([^"]+)"', prompt).group(1)
+            sc = json.loads(pathlib.Path('metrics.json').read_text(encoding='utf-8'))['score']
+            subprocess.check_call([sys.executable, client, 'report_task', '--arguments', json.dumps({
+                'report_id': 'rep-leg', 'event': 'completed',
+                'envelope': {'outputs': {'decision': {'score': sc}}},
+            })], stdout=subprocess.DEVNULL)
+            subprocess.check_call([sys.executable, client, 'finish', '--arguments', '{}'], stdout=subprocess.DEVNULL)
+        """).strip(), encoding='utf-8')
+        d_leg = self.tools.call('edit_loop', {'action': 'copy', 'key': self.loop_key, 'new_version': True})
+        self.tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': d_leg['draft_id'], 'revision': d_leg['revision'],
+            'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(reader_script)], 'cwd': str(legacy_ws),
+        })
+        leg_run_a = self.tools.call('check_loop', {'mode': 'replay', 'draft_id': d_leg['draft_id'], 'case_id': legacy_case['case_id'], 'timeout': 30})
+        self.assertTrue(leg_run_a['passed'])
+        # Reusable snapshot is persisted in SQLite, NEVER leaked into tool stdout or eval_run results payload!
+        self.assertNotIn('input_files_snapshot', leg_run_a['results'][0])
+        self.assertNotIn('_reusable_input_snapshot', leg_run_a['results'][0])
+
+        # Mutate live disk metrics.json to 0.6 between A and B -> paired Run B must reuse Run A's 0.9 snapshot!
+        (legacy_ws / 'metrics.json').write_text('{"score": 0.6}', encoding='utf-8')
+        leg_run_b = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': d_leg['draft_id'], 'case_id': legacy_case['case_id'],
+            'baseline_eval_run_id': leg_run_a['eval_run_id'], 'timeout': 30,
+        })
+        self.assertTrue(leg_run_b['passed'], leg_run_b)
+        self.assertEqual(leg_run_b['results'][0]['candidate']['outputs']['decision']['score'], 0.9)
+        self.assertEqual(leg_run_b['results'][0]['sandbox']['source'], 'paired_baseline')
+        self.assertEqual(leg_run_b['summary']['regressed'], 0)
+
+        # Chained A -> B -> D: pairing against Run B must STILL inherit the pinned 0.9 input snapshot,
+        # and assertions referencing `baseline` / `diff` must keep a stable historical reference frame across standalone and paired runs!
+        hist_strategy = leg_run_a['results'][0]['baseline']['outputs']['decision']['strategy']
+        self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'update', 'case_id': legacy_case['case_id'],
+            'assertions': [
+                {'message': 'historical baseline frame stable', 'test': {'op': 'eq', 'args': [{'path': 'baseline.outputs.decision.strategy'}, hist_strategy]}},
+                {'message': 'historical diff frame stable', 'test': {'op': 'eq', 'args': [{'path': 'diff.outputs_changed'}, True]}},
+                {'message': 'ab diff sees identical candidate', 'test': {'op': 'eq', 'args': [{'path': 'ab_diff.outputs_changed'}, False]}},
+                {'message': 'score >= 0.8', 'test': {'op': 'ge', 'args': [{'path': 'candidate.outputs.decision.score'}, 0.8]}},
+            ],
+        })
+        leg_run_d = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': d_leg['draft_id'], 'case_id': legacy_case['case_id'],
+            'baseline_eval_run_id': leg_run_b['eval_run_id'], 'timeout': 30,
+        })
+        self.assertTrue(leg_run_d['passed'], leg_run_d)
+        self.assertEqual(leg_run_d['results'][0]['candidate']['outputs']['decision']['score'], 0.9)
+
+        # Now raise assertion threshold from 0.8 to 0.95 without changing code/input/output -> regressed MUST be 0!
+        self.tools.call('check_loop', {
+            'mode': 'eval_cases', 'operation': 'update', 'case_id': legacy_case['case_id'],
+            'assertions': [{'message': 'score >= 0.95', 'test': {'op': 'ge', 'args': [{'path': 'candidate.outputs.decision.score'}, 0.95]}}],
+        })
+        leg_run_c = self.tools.call('check_loop', {
+            'mode': 'replay', 'draft_id': d_leg['draft_id'], 'case_id': legacy_case['case_id'],
+            'baseline_eval_run_id': leg_run_a['eval_run_id'], 'timeout': 30,
+        })
+        self.assertFalse(leg_run_c['passed'])
+        self.assertEqual(leg_run_c['summary']['changed'], 0)
+        self.assertEqual(leg_run_c['summary']['regressed'], 0)
+        self.assertEqual(leg_run_c['summary']['still_fail'], 1)
+        self.assertEqual(leg_run_c['summary']['assertions_changed'], 1)
+        self.assertTrue(leg_run_c['results'][0]['assertions_changed'])
 
 
 if __name__ == '__main__':

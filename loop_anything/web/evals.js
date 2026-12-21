@@ -7,10 +7,12 @@ let evalState = {
   cases: [], totalCases: 0, hasMoreCases: false, loadingMoreCases: false,
   tags: [], evalRuns: [], loops: [], drafts: [],
   reviewItems: [], activeRunId: '', activeResult: null, loadingRun: false,
+  compareBaselineId: 'historical', baselineRunCache: {}, loadingBaseline: false,
   loopId: '', editorId: '', lastReviewFetch: 0,
 };
 let evalLoadSerial = 0;
 let evalRunReadSerial = 0;
+let evalBaselineReadSerial = 0;
 let evalBadgeSerial = 0;
 
 function evalCopyText(text, okMsg) {
@@ -274,16 +276,123 @@ function computeDecisionDiffs(baseline, candidate) {
       changes.push({scope: 'planned_tasks', path: 'planned_tasks', kind: 'removed', before: entry.label, after: undefined});
     }
   }
+
+  // 4. Local file changes (only when baseline explicitly tracks file_changes, e.g. A/B replay or snapshotted Run)
+  if (isPlainObj(base) && Object.hasOwn(base, 'file_changes')) {
+    const indexFiles = list => {
+      const map = new Map();
+      for (const f of (Array.isArray(list) ? list : [])) {
+        if (isPlainObj(f) && typeof f.path === 'string' && f.path) map.set(f.path, f);
+      }
+      return map;
+    };
+    const fileLabel = f => `${f.kind || 'modified'}${f.after_sha256 ? ' (' + String(f.after_sha256).slice(0, 8) + ')' : ''}`;
+    const bFiles = indexFiles(base.file_changes);
+    const cFiles = indexFiles(cand.file_changes);
+    for (const fpath of [...new Set([...bFiles.keys(), ...cFiles.keys()])].sort()) {
+      const bf = bFiles.get(fpath);
+      const cf = cFiles.get(fpath);
+      if (bf && cf && (bf.kind || '') === (cf.kind || '') && (bf.after_sha256 || '') === (cf.after_sha256 || '')) continue;
+      const kind = !bf ? 'added' : !cf ? 'removed' : 'changed';
+      changes.push({
+        scope: 'files',
+        path: `file:${fpath}`,
+        kind,
+        before: bf ? fileLabel(bf) : undefined,
+        after: cf ? fileLabel(cf) : undefined,
+      });
+    }
+  }
   return changes;
 }
 
-function evalFieldChangesHTML(baseline, candidate) {
-  if (!candidate) {
-    return '<div class="eval-diff-summary is-unchanged"><span class="muted">本次回放未产出候选结果，无法与历史基线做字段对比。</span></div>';
+function compareEvalRuns(candidateRun, baselineRun = null) {
+  const results = Array.isArray(candidateRun?.results) ? candidateRun.results : [];
+  const isAB = Boolean(baselineRun && baselineRun.id && baselineRun.id !== (candidateRun?.eval_run_id || candidateRun?.id));
+  const baseMap = new Map();
+  if (isAB) {
+    for (const r of (baselineRun.results || [])) {
+      if (r?.case_id) baseMap.set(r.case_id, r);
+    }
   }
-  const changes = computeDecisionDiffs(baseline, candidate);
+  const leftLabel = isAB ? evalTargetLabel(baselineRun.target, baselineRun.loop_id) : '历史线上参考';
+  const items = results.map(item => {
+    const historical = item.historical_baseline || (item.comparison_mode === 'eval_run' ? null : (item.baseline || null));
+    if (isAB) {
+      const baseItem = baseMap.get(item.case_id) || null;
+      const matched = Boolean(baseItem && baseItem.candidate);
+      const left = matched ? baseItem.candidate : null;
+      const changes = (matched && item.candidate) ? computeDecisionDiffs(left, item.candidate) : [];
+      const isChanged = matched && Boolean(item.candidate) && changes.length > 0;
+      const isPairedWithBaseline = candidateRun?.baseline_run?.eval_run_id === baselineRun.id;
+      let regression = 'new_case';
+      let baselinePassed = null;
+      let assertionsChanged = false;
+      let inputsChanged = false;
+      if (baseItem) {
+        const baseDigest = baseItem.sandbox?.input_digest || '';
+        const currDigest = item.sandbox?.input_digest || '';
+        inputsChanged = Boolean((isPairedWithBaseline && item.inputs_changed) || (baseDigest && currDigest && baseDigest !== currDigest));
+        if (isPairedWithBaseline && typeof item.regression === 'string') {
+          baselinePassed = typeof item.baseline_passed === 'boolean' ? item.baseline_passed : Boolean(baseItem.passed);
+          regression = item.regression;
+          assertionsChanged = Boolean(item.assertions_changed);
+        } else {
+          const specChanged = Array.isArray(item.assertions_spec) && Array.isArray(baseItem.assertions_spec) && !deepEqual(item.assertions_spec, baseItem.assertions_spec);
+          assertionsChanged = specChanged;
+          if (!isChanged && Boolean(baseItem.passed) !== Boolean(item.passed)) {
+            // Identical candidate decision with different pass verdict means assertion criteria changed between runs
+            assertionsChanged = true;
+            baselinePassed = Boolean(item.passed);
+          } else {
+            baselinePassed = Boolean(baseItem.passed);
+          }
+          regression = baselinePassed ? (item.passed ? 'still_pass' : 'regressed') : (item.passed ? 'fixed' : 'still_fail');
+        }
+      }
+      return {
+        item, left, leftLabel, matched, changes,
+        changed: isChanged,
+        regression, baselinePassed, assertionsChanged, inputsChanged, historical,
+      };
+    }
+    const left = historical || item.baseline || {};
+    const changes = item.candidate ? computeDecisionDiffs(left, item.candidate) : [];
+    return {
+      item, left, leftLabel, matched: true, changes,
+      changed: Boolean(item.candidate) && changes.length > 0,
+      regression: null, baselinePassed: null, historical,
+    };
+  });
+  const passed = items.filter(x => x.item.passed).length;
+  const changed = items.filter(x => x.changed).length;
+  const summary = {
+    total: items.length,
+    passed,
+    failed: items.length - passed,
+    changed,
+    ...(isAB ? {
+      fixed: items.filter(x => x.regression === 'fixed').length,
+      regressed: items.filter(x => x.regression === 'regressed').length,
+      still_pass: items.filter(x => x.regression === 'still_pass').length,
+      still_fail: items.filter(x => x.regression === 'still_fail').length,
+      unmatched: items.filter(x => x.regression === 'new_case').length,
+      assertions_changed: items.filter(x => x.assertionsChanged).length,
+      inputs_changed: items.filter(x => x.inputsChanged).length,
+    } : {}),
+  };
+  return {mode: isAB ? 'eval_run' : 'historical', baselineLabel: leftLabel, summary, items};
+}
+
+function evalFieldChangesHTML(changes, hasCandidate, matched = true, isAB = false) {
+  if (!hasCandidate) {
+    return `<div class="eval-diff-summary is-unchanged"><span class="muted">本次回放未产出候选结果，无法与${isAB ? '对比基线' : '历史参考'}做字段对比。</span></div>`;
+  }
+  if (!matched) {
+    return '<div class="eval-diff-summary is-unchanged"><span class="muted">所选对比基线中没有这条用例的候选结果，暂无法计算 A/B 差异。</span></div>';
+  }
   if (!changes.length) {
-    return '<div class="eval-diff-summary is-unchanged"><span class="muted">输出、业务状态与下游任务编排均与历史基线一致。</span></div>';
+    return `<div class="eval-diff-summary is-unchanged"><span class="muted">输出、业务状态、下游任务编排与文件变更均与${isAB ? '基线 A ' : '历史参考'}一致。</span></div>`;
   }
   const kindMeta = {
     added: {cls: 'is-added', label: '新增'},
@@ -308,6 +417,26 @@ function evalFieldChangesHTML(baseline, candidate) {
   </div>`;
 }
 
+function evalFileChangesBlockHTML(fileChanges) {
+  if (!Array.isArray(fileChanges) || !fileChanges.length) return '';
+  const labels = {added: {cls: 'is-added', text: '新增'}, modified: {cls: 'is-changed', text: '修改'}, deleted: {cls: 'is-removed', text: '删除'}};
+  return `<details class="eval-raw-compare eval-file-changes">
+    <summary>本地文件变更（沙盒捕获 ${fileChanges.length} 项）</summary>
+    <ul class="eval-file-change-list">${fileChanges.map(f => {
+      const m = labels[f.kind] || labels.modified;
+      const sizeInfo = f.after_size != null ? ` · ${f.after_size} B` : (f.before_size != null ? ` · 原 ${f.before_size} B` : '');
+      return `<li class="eval-file-change-item">
+        <div class="eval-file-change-head">
+          <span class="diff-kind-pill ${m.cls}">${m.text}</span>
+          <code class="diff-path">${esc(f.path)}</code>
+          <small class="muted">${esc(sizeInfo)}${f.note ? ` · ${esc(f.note)}` : ''}</small>
+        </div>
+        ${f.diff ? `<pre class="eval-file-diff-pre">${esc(f.diff)}</pre>` : ''}
+      </li>`;
+    }).join('')}</ul>
+  </details>`;
+}
+
 function evalJSONBlock(label, value) {
   if (value == null || (Array.isArray(value) && !value.length) || (typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length)) {
     return `<div class="eval-subblock"><h5>${esc(label)}</h5><p class="small muted">无</p></div>`;
@@ -315,54 +444,82 @@ function evalJSONBlock(label, value) {
   return `<div class="eval-subblock"><h5>${esc(label)}</h5><pre>${esc(JSON.stringify(value, null, 2))}</pre></div>`;
 }
 
-function evalResultCardHTML(item) {
+function evalResultCardHTML(entry, isAB = false, rightLabel = '本次离线回放') {
+  const {item, left, leftLabel, matched, changes, changed, regression, assertionsChanged, inputsChanged, historical} = entry;
   const statusPill = item.passed
     ? '<span class="badge completed">通过</span>'
     : '<span class="badge fault">未通过</span>';
+  const regPills = {
+    fixed: '<span class="badge completed">✓ 已修复</span>',
+    regressed: '<span class="badge fault">✕ 退化</span>',
+    new_case: '<span class="badge">基线无此用例</span>',
+  };
+  const regPill = isAB && regression && regPills[regression] ? regPills[regression] : '';
+  const criteriaPill = isAB && assertionsChanged ? '<span class="badge waiting">验收标准已变</span>' : '';
+  const inputDriftPill = isAB && inputsChanged ? '<span class="badge waiting">输入文件已变</span>' : '';
   const hasCandidate = Boolean(item.candidate);
-  const changed = hasCandidate
-    ? Boolean(item.diff?.changed || computeDecisionDiffs(item.baseline, item.candidate).length)
-    : Boolean(item.diff?.changed);
   const changePill = !hasCandidate
     ? '<span class="badge fault">未完成回放</span>'
-    : changed
-      ? '<span class="badge waiting">决策有变化</span>'
-      : '<span class="badge">与基线一致</span>';
+    : !matched
+      ? ''
+      : changed
+        ? '<span class="badge waiting">决策有变化</span>'
+        : `<span class="badge">${isAB ? '与基线 A 一致' : '与参考一致'}</span>`;
   const assertions = (item.assertions || []).length
     ? `<ul class="eval-assert-list">${item.assertions.map(a => `<li class="${a.passed ? 'is-pass' : 'is-fail'}"><strong>${a.passed ? '✓' : '✕'}</strong><span>${esc(a.message)}${a.detail ? ` <small>(${esc(a.detail)})</small>` : ''}</span></li>`).join('')}</ul>`
     : '';
-  const base = item.baseline || {};
+  const base = left || {};
   const cand = item.candidate || {};
   const openRaw = hasCandidate && (changed || !item.passed) ? ' open' : '';
-  return `<article class="eval-result-card ${!item.passed ? 'is-failed' : ''}">
+  const sb = item.sandbox;
+  const sbLabel = sb?.source === 'live_fallback'
+    ? '实时沙盒隔离'
+    : (sb?.source === 'paired_baseline' ? '复用基线沙盒' : '沙盒还原');
+  const sbText = sb && (sb.file_count || sb.root_count)
+    ? ` · ${sbLabel} ${sb.file_count || 0} 文件`
+    : '';
+  const leftHead = isAB
+    ? `基线 A · ${esc(leftLabel)} <span>${esc(matched ? (base.status || '—') : '无匹配')}</span>`
+    : `历史线上参考 ${base.loop_version ? `<span>v${esc(base.loop_version)}</span>` : ''}`;
+  const histRefHTML = isAB && historical
+    ? `<details class="eval-raw-compare"><summary>查看当时历史线上参考${historical.loop_version ? ` (v${esc(historical.loop_version)})` : ''}</summary>
+        <div class="eval-diff-col" style="margin-top:8px">
+          ${evalJSONBlock('输出 (outputs)', historical.outputs)}
+          ${evalJSONBlock('状态变更 (state)', historical.state_updates)}
+          ${evalJSONBlock('编排的下游任务 (planned_tasks)', historical.planned_tasks)}
+          ${historical.file_changes?.length ? evalJSONBlock('文件变更 (file_changes)', historical.file_changes.map(f => ({path: f.path, kind: f.kind, after_size: f.after_size}))) : ''}
+        </div>
+      </details>`
+    : '';
+  return `<article class="eval-result-card ${!item.passed || regression === 'regressed' ? 'is-failed' : ''}">
     <header class="eval-result-head">
       <div>
         <h4>${esc(item.case_name || item.case_id)}</h4>
-        <small class="muted">节点 <code>${esc(item.node_id)}</code> · 耗时 ${esc(String(item.elapsed_seconds ?? 0))}s · 用例 <code>${esc(item.case_id)}</code></small>
+        <small class="muted">节点 <code>${esc(item.node_id)}</code> · 耗时 ${esc(String(item.elapsed_seconds ?? 0))}s${esc(sbText)} · 用例 <code>${esc(item.case_id)}</code></small>
       </div>
       <div class="eval-pills">
-        ${statusPill}${changePill}
+        ${statusPill}${regPill}${criteriaPill}${inputDriftPill}${changePill}
         <button type="button" class="btn-ghost eval-copy-btn" data-eval-copy-id="${esc(item.case_id)}" data-eval-copy-name="${esc(item.case_name || '')}">复制引用</button>
       </div>
     </header>
     ${item.error ? `<p class="notice">${esc(item.error)}${cand.stderr_tail ? '\n' + esc(cand.stderr_tail.slice(-400)) : ''}</p>` : ''}
     ${assertions}
-    ${evalFieldChangesHTML(base, item.candidate)}
+    ${evalFieldChangesHTML(changes, hasCandidate, matched, isAB)}
+    ${evalFileChangesBlockHTML(cand.file_changes)}
     <details class="eval-raw-compare"${openRaw}>
-      <summary>完整基线 vs 离线回放原文</summary>
+      <summary>${isAB ? '完整基线 A vs 本次 B 原文' : '完整历史参考 vs 本次离线回放原文'}</summary>
       <div class="eval-diff-grid">
         <section class="eval-diff-col">
-          <div class="eval-diff-label">历史线上基线 ${base.loop_version ? `<span>v${esc(base.loop_version)}</span>` : ''}</div>
-          ${evalJSONBlock('输出 (outputs)', base.outputs)}
-          ${evalJSONBlock('状态变更 (state)', base.state_updates)}
-          ${evalJSONBlock('编排的下游任务 (planned_tasks)', base.planned_tasks)}
+          <div class="eval-diff-label">${leftHead}</div>
+          ${matched ? evalJSONBlock('输出 (outputs)', base.outputs) + evalJSONBlock('状态变更 (state)', base.state_updates) + evalJSONBlock('编排的下游任务 (planned_tasks)', base.planned_tasks) + (base.file_changes?.length ? evalJSONBlock('文件变更 (file_changes)', base.file_changes.map(f => ({path: f.path, kind: f.kind, after_size: f.after_size}))) : '') : '<p class="small muted">对比基线无此用例</p>'}
         </section>
         <section class="eval-diff-col eval-diff-candidate">
-          <div class="eval-diff-label">本次离线回放 <span>${esc(hasCandidate ? (cand.status || '—') : '未执行')}</span></div>
-          ${hasCandidate ? evalJSONBlock('输出 (outputs)', cand.outputs) + evalJSONBlock('状态变更 (state)', cand.state_updates) + evalJSONBlock('编排的下游任务 (planned_tasks)', cand.planned_tasks) : '<p class="small muted">无候选输出</p>'}
+          <div class="eval-diff-label">${esc(rightLabel)} <span>${esc(hasCandidate ? (cand.status || '—') : '未执行')}</span></div>
+          ${hasCandidate ? evalJSONBlock('输出 (outputs)', cand.outputs) + evalJSONBlock('状态变更 (state)', cand.state_updates) + evalJSONBlock('编排的下游任务 (planned_tasks)', cand.planned_tasks) + (cand.file_changes?.length ? evalJSONBlock('文件变更 (file_changes)', cand.file_changes.map(f => ({path: f.path, kind: f.kind, after_size: f.after_size}))) : '') : '<p class="small muted">无候选输出</p>'}
         </section>
       </div>
     </details>
+    ${histRefHTML}
   </article>`;
 }
 
@@ -371,7 +528,7 @@ function evalRunsListHTML(runs, activeRunId) {
     return `<div class="eval-empty-card">
       <div class="eval-empty-body">
         <h3>还没有回归评测记录</h3>
-        <p class="muted">离线回归评测由你的 Agent 在改完草稿 Skill 或节点结构后触发执行，结果会自动沉淀在这里供并排对比。</p>
+        <p class="muted">先对已发布版本跑一次离线回放建基线 A，改完草稿后再跑 B 对比净差异；结果会自动沉淀在这里。</p>
       </div>
       <button type="button" class="btn-ghost" id="eval-copy-agent-hint">复制给 Agent 的示例指令</button>
     </div>`;
@@ -385,10 +542,13 @@ function evalRunsListHTML(runs, activeRunId) {
     const isActive = r.id === activeRunId;
     const targetKind = r.target?.kind === 'draft' ? '草稿' : '已发布';
     const targetTitle = [r.target?.name || r.loop_id, r.target?.version ? 'v' + r.target.version : '', r.target?.kind === 'draft' && r.target?.revision != null ? 'rev ' + r.target.revision : ''].filter(Boolean).join(' · ');
+    const abPill = r.baseline_run ? `<span class="eval-kind-chip">A/B</span>` : '';
+    const regPill = s.regressed ? `<span class="badge fault">${s.regressed} 退化</span>` : (s.fixed ? `<span class="badge completed">+${s.fixed} 修复</span>` : '');
     return `<button type="button" class="eval-run-row ${isActive ? 'is-active' : ''}" data-eval-select-run="${esc(r.id)}" aria-pressed="${isActive}">
       <div class="eval-run-main">
         <div class="eval-run-title-line">
           <span class="eval-kind-chip ${r.target?.kind === 'draft' ? 'is-draft' : ''}">${targetKind}</span>
+          ${abPill}
           <strong>${esc(targetTitle)}</strong>
           <small class="muted">${esc(runDate(r.created_at))}</small>
         </div>
@@ -396,10 +556,38 @@ function evalRunsListHTML(runs, activeRunId) {
       </div>
       <div class="eval-run-metrics">
         <span class="badge ${failed ? 'fault' : 'completed'}">${passed}/${total} 通过</span>
+        ${regPill}
         <span class="badge ${changed ? 'waiting' : ''}">${changed ? `${changed} 处变化` : '无变化'}</span>
       </div>
     </button>`;
   }).join('')}</div>`;
+}
+
+function evalBaselinePickerHTML(result) {
+  if (!result) return '';
+  const curId = result.eval_run_id || result.id;
+  const sameLoopRuns = (evalState.evalRuns || []).filter(r => r.id !== curId && (!result.loop_id || r.loop_id === result.loop_id));
+  const pinnedBase = result.baseline_run;
+  const options = ['<option value="historical"' + (evalState.compareBaselineId === 'historical' ? ' selected' : '') + '>历史线上参考</option>'];
+  const seen = new Set();
+  if (pinnedBase?.eval_run_id && pinnedBase.eval_run_id !== curId) {
+    seen.add(pinnedBase.eval_run_id);
+    const lbl = evalTargetLabel(pinnedBase.target, pinnedBase.loop_id || result.loop_id);
+    const dt = pinnedBase.created_at ? ` · ${runDate(pinnedBase.created_at)}` : '';
+    options.push(`<option value="${esc(pinnedBase.eval_run_id)}"${evalState.compareBaselineId === pinnedBase.eval_run_id ? ' selected' : ''}>默认配对基线：${esc(lbl)}${esc(dt)}</option>`);
+  }
+  for (const r of sameLoopRuns) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    const lbl = evalTargetLabel(r.target, r.loop_id);
+    const dt = r.created_at ? ` · ${runDate(r.created_at)}` : '';
+    options.push(`<option value="${esc(r.id)}"${evalState.compareBaselineId === r.id ? ' selected' : ''}>${esc(lbl)}${esc(dt)}</option>`);
+  }
+  if (options.length <= 1) return '';
+  return `<label class="eval-baseline-picker">
+    <span class="small muted">对比基线</span>
+    <select id="eval-baseline-select">${options.join('')}</select>
+  </label>`;
 }
 
 function evalResultsHTML(result, loading = false) {
@@ -407,25 +595,41 @@ function evalResultsHTML(result, loading = false) {
     return '<section class="compare-section eval-results-section"><p class="empty-inline">正在读取该次评测对比详情…</p></section>';
   }
   if (!result) return '';
-  const s = result.summary || {};
   const targetLabel = evalTargetLabel(result.target, result.loop_id);
   const when = result.created_at ? ` · ${runDate(result.created_at)}` : '';
+  const activeBaseId = evalState.compareBaselineId;
+  const baselineRun = (activeBaseId && activeBaseId !== 'historical') ? (evalState.baselineRunCache[activeBaseId] || null) : null;
+  const compared = compareEvalRuns(result, baselineRun);
+  const s = compared.summary;
+  const isAB = compared.mode === 'eval_run';
+  const pickerHTML = evalBaselinePickerHTML(result);
+  const loadingBaseNote = evalState.loadingBaseline ? '<p class="small muted" style="margin:0 0 10px">正在读取所选对比基线…</p>' : '';
+  const kpiPassSub = isAB
+    ? `${s.fixed ? `+${s.fixed} 修复` : '0 修复'} · ${s.still_pass || 0} 保持通过`
+    : '契约与断言通过';
+  const kpiFailSub = isAB
+    ? (s.regressed ? `${s.regressed} 处相对基线退化` : (s.failed ? '0 退化（原有失败）' : '0 退化 · 全部通过'))
+    : (s.failed ? '请重点复核下方用例' : '全部通过');
   return `<section class="compare-section eval-results-section">
     <div class="compare-section-head">
       <div>
         <h3>评测对比详情</h3>
-        <small class="muted">${esc(targetLabel)}${esc(when)} · 隔离平台状态，不派发下游任务与外部通知</small>
+        <small class="muted">${esc(targetLabel)}${esc(when)} · 隔离平台状态与沙盒小文件，不派发下游任务与外部通知</small>
       </div>
-      <span class="mono small muted">${esc(result.eval_run_id || result.id || '')}</span>
+      <div class="eval-detail-controls">
+        ${pickerHTML}
+        <span class="mono small muted">${esc(result.eval_run_id || result.id || '')}</span>
+      </div>
     </div>
+    ${loadingBaseNote}
     ${result.notes ? `<p class="eval-detail-notes">${esc(result.notes)}</p>` : ''}
     <div class="overview-kpi-strip eval-kpi-strip">
-      <div class="overview-kpi"><span class="overview-kpi-label">回放用例</span><strong class="overview-kpi-value">${s.total || 0}</strong><small>隔离沙盒回放</small></div>
-      <div class="overview-kpi"><span class="overview-kpi-label">通过</span><strong class="overview-kpi-value">${s.passed || 0}</strong><small>契约与断言通过</small></div>
-      <div class="overview-kpi ${s.failed ? 'is-alert' : ''}"><span class="overview-kpi-label">未通过</span><strong class="overview-kpi-value">${s.failed || 0}</strong><small>${s.failed ? '请重点复核下方用例' : '全部通过'}</small></div>
-      <div class="overview-kpi"><span class="overview-kpi-label">相对基线有变化</span><strong class="overview-kpi-value">${s.changed || 0}</strong><small>决策输出或编排变更</small></div>
+      <div class="overview-kpi"><span class="overview-kpi-label">回放用例</span><strong class="overview-kpi-value">${s.total || 0}</strong><small>${isAB ? 'A/B 同场对比' : '沙盒回放'}</small></div>
+      <div class="overview-kpi"><span class="overview-kpi-label">通过</span><strong class="overview-kpi-value">${s.passed || 0}</strong><small>${esc(kpiPassSub)}</small></div>
+      <div class="overview-kpi ${s.failed || s.regressed ? 'is-alert' : ''}"><span class="overview-kpi-label">未通过</span><strong class="overview-kpi-value">${s.failed || 0}</strong><small>${esc(kpiFailSub)}</small></div>
+      <div class="overview-kpi"><span class="overview-kpi-label">${isAB ? '相对基线 A 有变化' : '相对历史有变化'}</span><strong class="overview-kpi-value">${s.changed || 0}</strong><small>输出、状态、计划或文件变更</small></div>
     </div>
-    <div class="eval-result-list">${(result.results || []).map(evalResultCardHTML).join('')}</div>
+    <div class="eval-result-list">${compared.items.map(entry => evalResultCardHTML(entry, isAB, `本次 B · ${targetLabel}`)).join('')}</div>
   </section>`;
 }
 
@@ -447,7 +651,7 @@ function evalCasesHTML(cases, tagHref) {
         ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
         <div class="eval-case-meta">
           ${tags ? `<span class="tag-list">${tags}</span>` : ''}
-          <small class="muted">基线：${(b.output_keys || []).length} 项输出 · ${b.state_update_count || 0} 项状态 · ${b.planned_task_count || 0} 个下游计划${c.assertion_count ? ` · ${c.assertion_count} 条断言` : ''}</small>
+          <small class="muted">基线：${(b.output_keys || []).length} 项输出 · ${b.state_update_count || 0} 项状态 · ${b.planned_task_count || 0} 个下游计划${c.file_snapshot?.file_count ? ` · ${c.file_snapshot.file_count} 文件快照` : ''}${c.assertion_count ? ` · ${c.assertion_count} 条断言` : ''}</small>
         </div>
       </div>
       <div class="eval-case-actions">
@@ -600,6 +804,43 @@ async function refreshLoopReviewStatus(force = false) {
   if (box) box.innerHTML = loopDiagnosticReviewHTML(loopId, evalState.reviewItems, canStartLoopReview(editor), editor.installedKey || '');
 }
 
+async function ensureEvalBaselineLoaded(baselineId) {
+  if (!baselineId || baselineId === 'historical') {
+    evalState.compareBaselineId = 'historical';
+    evalState.loadingBaseline = false;
+    renderEvalsView();
+    return;
+  }
+  evalState.compareBaselineId = baselineId;
+  if (evalState.baselineRunCache[baselineId]) {
+    evalState.loadingBaseline = false;
+    renderEvalsView();
+    return;
+  }
+  const serial = ++evalBaselineReadSerial;
+  evalState.loadingBaseline = true;
+  renderEvalsView();
+  try {
+    const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: baselineId});
+    evalState.baselineRunCache[eval_run.id] = eval_run;
+    if (serial !== evalBaselineReadSerial || evalState.compareBaselineId !== baselineId || (page !== 'evals' && !(page === 'editor' && activeRoute.tab === 'review'))) return;
+    evalState.loadingBaseline = false;
+    renderEvalsView();
+  } catch (error) {
+    if (serial !== evalBaselineReadSerial) return;
+    evalState.compareBaselineId = 'historical';
+    evalState.loadingBaseline = false;
+    if (page === 'evals' || (page === 'editor' && activeRoute.tab === 'review')) renderEvalsView();
+    toast('读取对比基线失败：' + error.message);
+  }
+}
+
+function defaultBaselineForResult(evalRun) {
+  const pinned = evalRun?.baseline_run?.eval_run_id;
+  if (pinned && pinned !== evalRun.id) return pinned;
+  return 'historical';
+}
+
 async function showLoopReviewPanel(loopItem, route = activeRoute) {
   const root = $('loop-review-panel');
   if (!root || !loopItem) return;
@@ -611,6 +852,8 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
   if (switchedLoop) {
     evalState.activeRunId = '';
     evalState.activeResult = null;
+    evalState.compareBaselineId = 'historical';
+    evalState.loadingBaseline = false;
   }
   evalState.loadingRun = false;
   root.innerHTML = '<p class="empty-inline">正在读取复盘报告与回归评测记录…</p>';
@@ -648,8 +891,12 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
     const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId});
     if (serial !== evalLoadSerial || page !== 'editor' || activeRoute.tab !== 'review' || evalState.activeRunId !== nextRunId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
+    evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
+    const defBase = defaultBaselineForResult(eval_run);
+    evalState.compareBaselineId = defBase;
     renderLoopReviewPanelView();
+    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
   } catch (error) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;
@@ -722,8 +969,12 @@ async function selectEvalRun(runId) {
     const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: runId});
     if (serial !== evalRunReadSerial || (page !== 'evals' && !(page === 'editor' && activeRoute.tab === 'review')) || evalState.activeRunId !== runId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
+    evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
+    const defBase = defaultBaselineForResult(eval_run);
+    evalState.compareBaselineId = defBase;
     renderEvalsView();
+    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
   } catch (error) {
     if (serial !== evalRunReadSerial) return;
     evalState.loadingRun = false;
@@ -772,8 +1023,12 @@ async function showEvalsPage(route = activeRoute) {
     const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId});
     if (serial !== evalLoadSerial || page !== 'evals' || evalState.activeRunId !== nextRunId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
+    evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
+    const defBase = defaultBaselineForResult(eval_run);
+    evalState.compareBaselineId = defBase;
     renderEvalsView();
+    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
   } catch (error) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;
@@ -800,7 +1055,12 @@ document.addEventListener('change', event => {
     const loopId = event.target.value;
     evalState.activeRunId = '';
     evalState.activeResult = null;
+    evalState.compareBaselineId = 'historical';
     safely(() => navigateTo({type: 'evals', ...(loopId ? {loopId} : {})}));
+    return;
+  }
+  if (event.target.id === 'eval-baseline-select') {
+    safely(() => ensureEvalBaselineLoaded(event.target.value || 'historical'));
   }
 });
 
@@ -882,8 +1142,8 @@ document.addEventListener('click', event => {
   }
   if (btn.id === 'eval-copy-agent-hint') {
     const lid = (page === 'editor' && editor?.loop_definition?.id) || activeRoute.loopId;
-    const loopPart = lid ? `针对 ${lid} 的最新草稿` : '针对当前修改的 Loop 草稿';
-    evalCopyText(`请用 check_loop(mode="replay") ${loopPart}跑一遍离线回归评测（附上改动说明 notes），然后帮我总结每条用例的决策变化与断言通过情况。`, '已复制 Agent 示例指令');
+    const loopPart = lid ? `针对 ${lid}` : '针对当前 Loop';
+    evalCopyText(`请先用 check_loop(mode="replay") ${loopPart}的当前已发布版本跑一次离线回归建立基线 A，再用 baseline_eval_run_id=A 对最新草稿跑一遍 B（附上改动说明 notes），总结每条用例的修复/退化与净差异。`, '已复制 Agent 示例指令');
     return;
   }
   if (d.evalSelectRun) {
@@ -903,7 +1163,8 @@ document.addEventListener('click', event => {
         <p class="small muted">用例 ID <code>${esc(c.id)}</code> · 来源 Run <code>${esc(c.source?.run_id || '—')}</code> · Task <code>${esc(c.source?.task_id || '—')}</code> · 节点 <code>${esc(c.node_label || c.node_id)}</code></p>
         ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
         ${(c.assertions || []).length ? evalJSONBlock(`已配置断言 (${c.assertions.length})`, c.assertions) : ''}
-        ${evalJSONBlock('历史基线 (baseline)', c.baseline)}
+        ${evalJSONBlock('历史参考 (baseline)', c.baseline)}
+        ${c.snapshot?.files ? evalJSONBlock('本地小文件快照 (snapshot.files)', {source: c.snapshot.files.source, summary: c.snapshot.files.summary, roots: (c.snapshot.files.roots || []).map(r => ({role: r.role, path: r.path, files: Object.keys(r.files || {}).length})), standalone_files: (c.snapshot.files.files || []).map(f => f.path)}) : ''}
         ${evalJSONBlock('冻结上下文摘要 (timeline & task inputs)', {timeline: c.snapshot?.timeline, resolved_inputs: c.snapshot?.task?.resolved_inputs, state_count: (c.snapshot?.work_state || []).length, result_count: (c.snapshot?.work_results || []).length, entry_count: (c.snapshot?.entries || []).length})}
       `;
       if (!$('detail-dialog').open) $('detail-dialog').showModal();

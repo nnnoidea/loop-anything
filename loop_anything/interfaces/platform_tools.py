@@ -112,14 +112,15 @@ _CHECK_LOOP_SCHEMAS = {
         'run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
         'case_id': TEXT, 'eval_run_id': TEXT,
         'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT, 'limit': INT, 'offset': INT,
-        'name': TEXT, 'notes': TEXT, 'tags': STRINGS,
+        'name': TEXT, 'notes': TEXT, 'tags': STRINGS, 'extra_paths': STRINGS,
         'assertions': {'type': 'array', 'items': object_schema({'message': TEXT, 'test': OBJ}, ['message', 'test'])},
     }, ['operation']),
     'replay': object_schema({
         'draft_id': TEXT, 'key': TEXT,
         'case_id': TEXT, 'case_ids': STRINGS, 'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT,
         'source_run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
-        'implementation_id': TEXT, 'timeout': {'type': 'number'}, 'dry_run': BOOL, 'save_run': BOOL, 'notes': TEXT,
+        'implementation_id': TEXT, 'baseline_eval_run_id': TEXT, 'extra_paths': STRINGS,
+        'timeout': {'type': 'number'}, 'dry_run': BOOL, 'save_run': BOOL, 'notes': TEXT,
     }, []),
 }
 
@@ -503,7 +504,7 @@ class PlatformTools:
                         raise Invalid('capture requires run_id and task_id')
                     return replay_mod.capture_case(
                         self.store, a['run_id'], a['task_id'],
-                        **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions') if k in a},
+                        **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions', 'extra_paths') if k in a},
                     )
                 if op == 'list':
                     return replay_mod.list_cases(self.store, **{k: a[k] for k in ('loop_id', 'node_id', 'tag', 'limit', 'offset') if k in a})
