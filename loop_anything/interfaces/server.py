@@ -3,6 +3,7 @@ import json
 import base64
 import gzip
 import mimetypes
+import os
 import re
 import time
 import traceback
@@ -76,6 +77,20 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         def personal_settings_allowed(self):
             return space=='local' and host in ('127.0.0.1','localhost','::1') and self.client_address[0] in ('127.0.0.1','::1') and self.headers.get('Host') in tuple(name+':'+str(server.server_port) for name in ('127.0.0.1','localhost','[::1]'))
 
+        def _companion_mount_forbidden(self):
+            return not self.personal_settings_allowed() and not os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip()
+
+        def _observe_and_resolve_base(self, *, shareable_only=False):
+            from loop_anything.runtime import work as work_runtime
+            proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+            if proto not in ('http', 'https'):
+                origin = (self.headers.get('Origin') or '').strip().lower()
+                proto = 'https' if origin.startswith('https://') else 'http'
+            req_base = work_runtime.validate_host_header(self.headers.get('Host') or '', scheme=proto)
+            if req_base:
+                work_runtime.record_observed_web_base(store, req_base)
+            return work_runtime.resolve_shareable_web_url(store, engine=engine, request_base=req_base, shareable_only=shareable_only)
+
         def do_GET(self):
             try:
                 self.get()
@@ -85,8 +100,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'error': str(exc)}, 404)
 
         def get(self):
+            self._observe_and_resolve_base()
             parts = urlsplit(self.path).path.strip('/').split('/')
             query = {k:v[-1] for k,v in parse_qs(urlsplit(self.path).query,keep_blank_values=True).items()}
+            if len(parts) == 3 and parts[:2] == ['api', 'topics']:
+                from loop_anything.runtime import companion_watch
+                self.send(companion_watch.read_unified_topic(store, parts[2], engine=engine), compressible=True)
+                return
             if len(parts)==4 and parts[:2]==['api','timelines'] and parts[3]=='file':
                 exported = platform_tools.call('manage_timeline', {'action': 'export', 'timeline_id': parts[2]})
                 self.send(exported['document'])
@@ -314,6 +334,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'snapshot': run, 'execution_id': execution['id'], 'token': execution.get('token'),
                            'settings_revision': execution['settings_revision'], 'output_contract': node_for(run, execution['node'])['outputs']})
             else:
+                if parts == ['favicon.ico']:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 rel = '/'.join(parts) if parts != [''] else 'index.html'
                 target = (root / rel).resolve()
                 if target.parent != root or target.suffix not in ('.html', '.js', '.css') or not target.is_file():
@@ -369,6 +393,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'error': 'Internal error; inspect engine console'}, 500)
 
         def post(self, parts, body):
+            req_base = self._observe_and_resolve_base()
             if parts==['api','assignments']:
                 from loop_anything.runtime.web_assignments import start
                 self.send(start(store,body))
@@ -382,23 +407,43 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.communication.settings()['instance_id']:
                 raise Conflict('Request belongs to another platform workspace')
             if parts == ['api', 'companions']:
-                if not self.personal_settings_allowed() and not os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip():
+                if self._companion_mount_forbidden():
                     self.send({'error': '非本机访问接入实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
                     return
-                from loop_anything.runtime import companion_watch, work as work_runtime
-                base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
-                self.send(companion_watch.register_watch(store, body, base_url=base), 200 if body.get('preview_only') else 201)
+                from loop_anything.runtime import companion_watch
+                self.send(companion_watch.register_watch(store, body, base_url=req_base, engine=engine), 200 if body.get('preview_only') else 201)
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'notify-test', 'analyze', 'delete'):
-                from loop_anything.runtime import companion_watch, work as work_runtime
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident'):
+                from loop_anything.runtime import companion_watch
+                tid, act = parts[2], parts[3]
+                if act == 'subscribe':
+                    self.send(companion_watch.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
+                elif act == 'reroot':
+                    if self._companion_mount_forbidden():
+                        self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
+                        return
+                    res = companion_watch.reroot_watch(store, tid, new_path=body.get('new_path') or body.get('path') or '', base_url=req_base, engine=engine)
+                    self.send({'companion': res['companion'], 'topic': companion_watch.read_unified_topic(store, res['companion']['timeline_id'], engine=engine)})
+                else:
+                    self.send(companion_watch.companion_incident_action(store, dict(body, timeline_id=tid)))
+                return
+            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'reroot', 'incident', 'notify-test', 'analyze', 'delete'):
+                from loop_anything.runtime import companion_watch
                 cid, act = parts[2], parts[3]
-                base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
                 if act == 'sync':
-                    self.send(companion_watch.sync_watch(store, cid, base_url=base))
+                    self.send(companion_watch.sync_watch(store, cid, base_url=req_base, engine=engine))
                 elif act == 'subscribe':
-                    self.send(companion_watch.update_subscription(store, cid, body))
+                    self.send(companion_watch.subscribe_unified_topic(store, cid, body, engine=engine, base_url=req_base))
+                elif act == 'reroot':
+                    if self._companion_mount_forbidden():
+                        self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
+                        return
+                    res = companion_watch.reroot_watch(store, cid, new_path=body.get('new_path') or body.get('path') or '', base_url=req_base, engine=engine)
+                    self.send({'companion': res['companion'], 'topic': companion_watch.read_unified_topic(store, res['companion']['timeline_id'], engine=engine)})
+                elif act == 'incident':
+                    self.send(companion_watch.companion_incident_action(store, dict(body, companion_id=cid)))
                 elif act == 'notify-test':
-                    self.send(companion_watch.send_test_digest(store, cid, base_url=base))
+                    self.send(companion_watch.send_test_digest(store, cid, base_url=req_base, engine=engine))
                 elif act == 'analyze':
                     self.send(companion_watch.analyze_watch_with_agent(store, cid, body))
                 else:
@@ -471,19 +516,25 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                                'service': service_info(), 'service_build': LOADED_BUILD,
                                'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     return
+                tool_args = body.get('arguments') if isinstance(body.get('arguments'), dict) else {}
+                if body.get('tool') == 'manage_monitor' and tool_args.get('action') in ('watch_dir', 'reroot_dir') and self._companion_mount_forbidden():
+                    self.send({
+                        'ok': False,
+                        'error': {
+                            'code': 'forbidden',
+                            'message': '非本机访问接入或切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录',
+                        },
+                        'workspace_id': engine.communication.settings()['instance_id'],
+                        'service_build': LOADED_BUILD,
+                    }, 403)
+                    return
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
                 result['workspace_id'] = engine.communication.settings()['instance_id']
                 result['service_build'] = LOADED_BUILD
                 if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
                     from loop_anything.runtime import work as work_runtime
-                    base = work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), shareable_only=True)
-                    if not base:
-                        proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
-                        if proto not in ('http', 'https'):
-                            origin = (self.headers.get('Origin') or '').strip().lower()
-                            proto = 'https' if origin.startswith('https://') else 'http'
-                        base = work_runtime.validate_host_header(self.headers.get('Host') or '', scheme=proto) or work_runtime.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
-                    work_runtime.attach_run_urls(store, result, base)
+                    share_base = self._observe_and_resolve_base(shareable_only=True) or req_base
+                    work_runtime.attach_run_urls(store, result, share_base)
                 self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400)
                 return
             if parts == ['api', 'packages', 'export']:
@@ -546,10 +597,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         result = platform_tools.call('control_run', {'action': 'submit_request',
                             'request_id': body.get('request_id') or uid('control'),
                             'operation': 'command', 'run_id': run_id,
-                            'arguments': {k: body[k] for k in ('action', 'hook_firing', 'notification_id') if k in body}})
+                            'arguments': {k: body[k] for k in ('action', 'hook_firing', 'notification_id', 'ref', 'parameters') if k in body}})
                     else:
                         result = engine.command(run_id, body['action'], body.get('execution_id'),
-                                                **{k: body[k] for k in ('hook_firing', 'notification_id', 'operator_token') if k in body})
+                                                **{k: body[k] for k in ('hook_firing', 'notification_id', 'operator_token', 'parameters') if k in body})
                 elif action == 'submit':
                     result = engine.submit(run_id, body['execution_id'], body['token'], body['envelope'])
                 elif action == 'event':

@@ -1,20 +1,31 @@
 # Shared resources and external experience libraries
 
-Use `resources` (default `action="read"`) to discover external experience libraries, shared directories, and URLs on the connected platform. Each registration stores a stable `resource_id`, `name`, `description`, a `location` (directory or HTTP(S) URL), and a `skill` entry explaining how to query or write back to that resource. `resources(resource_id=...)` returns both the registration (with its published `preview`) and `used_by` (every active Loop / draft node referencing this ID). The platform stores only this metadata; it never opens URLs or reads/mutates files inside a registered directory.
+Use `resources` (defaults to `action="read"`) to discover external experience libraries, shared directories, and reference URLs registered on the connected platform:
+
+- Each registration stores a stable `resource_id`, `name`, `description`, `location` (directory path or HTTP(S) URL), and a `skill` entry explaining how agents query or write back to that resource.
+- Calling `resources(resource_id=...)` returns both the registration record (including its published workbench `preview`) and `used_by` (every active Loop and draft node referencing that `resource_id`).
+- The platform stores registration metadata and previews only—it never fetches registered URLs or reads/mutates files inside a registered directory.
 
 ## Register or update a resource
 
-You can register or update an entry either through the platform tool:
+Register or update an entry either through the `resources` tool:
 
 ```json
 {"action":"set","resource_id":"research-playbook","revision":0,"name":"实验经验库","description":"跨实验沉淀的有效方法、适用边界与已证伪方向","location":"/shared/team/research-playbook","skill":"/shared/team/research-playbook/SKILL.md"}
 ```
 
-or from the database host CLI (`loop-anything --db /absolute/path/to/platform.sqlite3 set-resource resource.json`). Use `revision: 0` to create, and pass the current `revision` on updates (optimistic concurrency lock). Register paths as seen by the machines that will use them; NAS team executors automatically remap paths inside their configured NAS mount root.
+or from the database host CLI:
+
+```sh
+loop-anything --db /absolute/path/to/platform.sqlite3 set-resource resource.json
+```
+
+- Pass `revision: 0` when creating a new resource, and pass the current `revision` when updating (optimistic concurrency lock).
+- Register filesystem paths as seen by the machines that will access them; NAS team executors automatically remap paths located under their configured NAS mount root.
 
 ## Refresh the workbench preview after writing new lessons
 
-When an Agent writes newly distilled lessons into an external experience library (for example, at the end of an experiment Timeline or right after `compare_timelines`), refresh the workbench preview without touching `location` or `skill`:
+Whenever an Agent distills new lessons into an external experience library (for example, at the end of an experiment Timeline or right after `compare_timelines`), update the workbench preview without modifying `location` or `skill`:
 
 ```json
 {
@@ -38,11 +49,11 @@ When an Agent writes newly distilled lessons into an external experience library
 }
 ```
 
-Each preview item supports optional `details` (expandable text), `timeline_id` (links straight to the source Timeline in the workbench), and `link` / `link_label` (an HTTP(S) URL to the external doc or a workbench hash such as `#work/compare?...` or `#run/...`).
+Each preview item also supports optional `details` (expandable text), `timeline_id` (links straight to the source Timeline in the workbench), and `link` / `link_label` (an external HTTP(S) URL or a workbench hash route such as `#work/compare?...` or `#run/...`).
 
 ## Recommended linkage loop with an existing experience library
 
-1. **Mount onto decision and summary nodes**: discover the `resource_id` and call `edit_loop(action="put_node", resources=["research-playbook"])`. The Loop package carries only the ID; at runtime (and during isolated offline replays via `check_loop(mode="replay")`), the platform resolves the registration into `read_task.resources` and the execution prompt context.
-2. **Read before deciding**: instruct planning/decision nodes to consult the mounted resource's Skill under the current constraints and cite any applied lesson ID in their decision rationale.
-3. **Write back at natural consolidation points**: after an experiment concludes/falsifies a hypothesis, or after a cross-Timeline `compare_timelines` review, write the distilled lesson (including constraints, conclusion, and the platform's `web_url` / `compare_url` as evidence provenance) into your external library using its Skill, then call `resources(action="update_preview")` so teammates see the latest summary immediately in the workbench.
-4. **Offline replay safety**: isolated offline replays (`check_loop(mode="replay")`) inherit the registered `shared_resources` metadata read-only so decision nodes can resolve mounted libraries cleanly, while blocking `resources(action="set" | "update_preview")` writes.
+1. **Mount onto decision and summary nodes**: Look up the `resource_id` and call `edit_loop(action="put_node", resources=["research-playbook"])`. The Loop package stores only the `resource_id`; at runtime (and during isolated offline replays via `check_loop(mode="replay")`), the platform resolves the registration into `read_task.resources` and the execution prompt context.
+2. **Consult before deciding**: Instruct planning and decision nodes to read the mounted resource's Skill under the active constraints and cite any applied lesson IDs in their decision rationale.
+3. **Write back at natural consolidation points**: Once an experiment confirms or falsifies a hypothesis—or right after a cross-Timeline `compare_timelines` review—write the distilled lesson (constraints, conclusion, and the platform's `web_url` / `compare_url` as provenance) into the external library via its Skill, then call `resources(action="update_preview")` so teammates immediately see the refreshed summary in the workbench.
+4. **Offline replay safety**: Isolated offline replays (`check_loop(mode="replay")`) inherit registered `shared_resources` metadata read-only so decision nodes can resolve mounted libraries cleanly, while blocking `resources(action="set" | "update_preview")` writes.

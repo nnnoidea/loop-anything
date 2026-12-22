@@ -1,24 +1,26 @@
 # Agent execution sessions and CLI integration
 
-The platform provides live background-agent output and interaction tied to a Run, Task, and attempt. With a registered recoverable native session, it retains only a bounded live tail; successful exit keeps session location/business results and removes duplicate terminal text/prompt. `output_source=native_session` means resume the original session to inspect its execution history, not that nothing executed. Diagnostics remain for failures, absent native sessions, or custom agents lacking a resume command. Disconnecting a viewer does not stop execution; old history is not bulk-deleted.
+The platform natively streams live background-agent output and optional terminal interaction tied to each `(Run, Task, attempt)`:
 
-This is an existing platform capability. Authors supply commands and business methods, not another log viewer, terminal server, identity map, or conversation proxy. Check `read_capabilities(capability="agent_terminal")` on the running service before relying on it.
+- **Output retention & `native_session`**: When an execution registers a recoverable native CLI session, the platform keeps only a bounded live output tail while running; on clean exit, it preserves the native session pointer and committed business results while pruning duplicate terminal scrollback/prompt text. Seeing `output_source="native_session"` means *"resume the original CLI session to inspect its full execution transcript"*—not that nothing ran. Full platform diagnostics remain saved for failed runs, executions without a native session, or custom agents lacking a `resume_command`.
+- **Viewer independence**: Disconnecting a browser or CLI viewer never stops the running agent, and historical records are not bulk-deleted.
+- **Built-in capability**: Verify support on the connected server via `read_capabilities(capability="agent_terminal")`. Loop authors supply only agent CLI commands and domain Skills—never build a separate log viewer, PTY server, session-ID store, or conversation proxy.
 
 ## Ordinary commands: read-only output by default
 
-Existing agent commands retain their behavior: the platform writes the full prompt once to stdin, closes input, and collects stdout/stderr continuously. Example:
+By default (`terminal` omitted or `false`), agent commands run non-interactively: the platform writes the full Task prompt once to `stdin`, closes `stdin`, and collects `stdout` / `stderr` continuously:
 
 ```json
 {"kind":"agent","command":["codex","exec","-"]}
 ```
 
-Output timing depends on CLI flushing. The platform does not append model, permission, tool, or output-format options. Structured CLI output remains verbatim; not every agent emits detailed progress.
+Output arrival depends on when the CLI flushes its buffers, and not every CLI emits granular progress events. The platform runs `command` verbatim—preserving structured JSON or text output as-is without appending model, permission, tool, or output-format flags.
 
 ## Interactive terminals: input to the same process
 
-Set candidate `terminal:true`. PTY hosts currently support macOS/Linux. Windows supports ordinary live output but rejects interactive startup explicitly.
+Set `"terminal": true` on an `agent` implementation candidate to run it inside an interactive PTY. PTY hosts are supported on macOS and Linux (Windows executors support standard read-only live output and reject `terminal: true` startup explicitly).
 
-Configure through public tools:
+Configure an interactive candidate through `edit_loop`:
 
 ```json
 {
@@ -32,45 +34,41 @@ Configure through public tools:
 }
 ```
 
-`{{prompt}}` becomes the full task prompt in one argv element, without a shell. The CLI must accept an initial prompt argument; add only options that it supports.
+Prompt placeholders and PTY environment:
 
-For long context or file-aware CLIs, use `{{prompt_file}}`. The platform creates a private per-execution UTF-8 file (0600), substitutes its path, and also provides `LOOP_ANYTHING_PROMPT_FILE`. The program must read it; it is removed when the process ends. The placeholder does not make a CLI support file input automatically.
-
-Interactive commands require at least one prompt placeholder. Long prompts are not simulated keystrokes; terminal stdin remains available for interaction. PTY uses TERM=xterm-256color, supports ANSI screen/input/resize, and maintains screen state and standard cursor/device responses without a viewer. Users manage CLI login, model, trusted directories, permissions, and tools. The program must be able to call platform tools to participate in a Loop.
+- **Required prompt placeholder**: Every interactive command must include at least one prompt placeholder so `stdin` stays open for live user interaction (prompts are never fed as simulated keystrokes):
+  - `{{prompt}}`: Passes the full Task prompt as a single `argv` element without invoking a shell. Only include CLI flags that the binary supports.
+  - `{{prompt_file}}`: For large contexts or file-aware CLIs, writes the prompt to a private per-execution UTF-8 temp file (`0600`), substitutes its path into `argv`, and sets `LOOP_ANYTHING_PROMPT_FILE` (removed automatically when the process exits). The CLI or wrapper itself must read that file—the placeholder does not magically add file-input support to an unaware binary.
+- **PTY & host setup**: The PTY runs under `TERM=xterm-256color`, supporting ANSI screen rendering, keyboard input, window resizing, and standard cursor/device queries even when no viewer is attached. Users manage CLI login, model choice, trusted directories, permissions, and local tools on the host, and the CLI must be able to invoke platform tools (`scripts/call.py`) to participate in a Loop.
 
 ## Task and exit contract
 
-- Interaction connects to the same running agent, not a new agent or another task owner.
-- Enter additional instructions or answer CLI questions directly. Ctrl+C is forwarded unchanged; the CLI determines its effect.
-- Use read_task, report_task, and finish to submit results. Terminal text is not a business result.
-- After an interactive agent successfully calls finish, the platform stops that session's process group and saves output. Ordinary commands retain natural-exit behavior.
-- A completed terminal is inspection-only; do not send instructions to an agent that lost its operation identity. Continue through task orchestration; retry creates another attempt.
-- Configured timeout, platform shutdown, and unknown-process recovery still apply. Restart preserves output and marks old sessions interrupted; it does not automatically reconnect/resume vendor sessions or treat unknown side effects as success.
+- **Same live process**: Interacting with a terminal attaches directly to the running agent process—never spawning a second agent or transferring Task ownership. Type extra instructions or answer CLI prompts directly; `Ctrl+C` is forwarded unchanged for the CLI to handle.
+- **Formal reporting required**: Terminal text never counts as a business output—the agent must still use `read_task`, `report_task`, and `finish` to submit results.
+- **Process cleanup on `finish`**: Once an interactive (`terminal: true`) agent calls `finish` successfully, the platform stops that session's process group and saves final output. Ordinary non-interactive commands retain natural-exit behavior.
+- **Read-only after completion & safe restarts**: Once a terminal execution finishes or loses its operation token, it becomes inspection-only—do not send instructions to an agent without an active token (continue via task orchestration, where retrying creates a fresh attempt). Configured timeouts, platform shutdowns, and unknown-process recovery still apply: a platform restart preserves captured output and marks in-flight sessions `interrupted`, without auto-reconnecting vendor sessions or treating unknown external side effects as success.
 
 ## Access and acceptance
 
-Logs can contain working directories/business data. Input checks the actual terminal session and execution state. Runtime tokens are masked in persisted output; this is not general business-data redaction. Retained output is local SQLite data read by cursor, not shared with Loop packages. The original machine's CLI manages native session files.
-
-`check_loop(mode="smoke")` starts the configured interactive command and closes its probe after observing a marker. Because an interactive UI may echo the prompt, the check explicitly leaves model response unverified; echo is not model success. It cannot prove all interaction, login, or business tools work. `check_loop(mode="test")` remains simulated acceptance.
+- **Data handling**: Terminal logs may include working directories and domain data. Sending interactive input verifies both terminal session ownership and live execution state. Runtime platform tokens are masked in persisted terminal output, though general business data is not redacted. Retained terminal output lives in local SQLite storage (read by cursor) and is never bundled into Loop packages, while native CLI session files stay managed by the host CLI.
+- **`smoke` vs. `test` checks**: `check_loop(mode="smoke")` launches the configured interactive command and closes its probe after observing a startup marker. Because interactive TUIs often echo the input prompt, `smoke` intentionally leaves live model responses unverified (prompt echo is not model success, nor does `smoke` prove full login, multi-turn interaction, or business tool access). `check_loop(mode="test")` remains simulated acceptance.
 
 ## Task results and native-session recovery
 
-Use `read_task`/`read_timeline_data`/`read_run` for results/history; reading neither starts a CLI nor changes results. Existing capabilities inspect by execution identity, connect to live processes, and resume native sessions. Configure accurate identity/resume commands rather than creating another recovery service.
+Read committed results and execution history through `read_task`, `read_timeline_data`, and `read_run` (reading never starts a CLI or modifies results). Use the platform's built-in execution inspection, live process attachment, and native-session resumption by configuring accurate session-ID detection and `resume_command` templates rather than building a custom recovery service.
 
 ### Store the real native ID
 
-Platform execution IDs and CLI session IDs are stored separately. Sources include:
+Platform `execution_id` values and native CLI `session_id` values are stored separately. Direct `codex` and `claude` commands are recognized automatically; custom wrappers should declare `agent_cli: "codex" | "claude" | "custom"` explicitly. Native session IDs come from four sources:
 
-- Codex: recognize thread.started.thread_id from `codex exec --json` or an explicit `session id:` output line. The platform does not add --json itself.
-- Claude Code: recognize session_id in JSON/stream-json. Interactive startup can explicitly use `["claude","--session-id","{{session_id}}","{{prompt}}"]`; each execution receives a fresh UUID.
-- A currently executing managed agent can call `control_run(action="register_session", execution_id=..., provider=..., session_id=..., cwd=...)` with its actual CLI identity. A Codex tool process can read CODEX_THREAD_ID. Do not guess an unavailable ID, register another execution, or overwrite a different existing association. External entry without its own execution_id follows [entry/session guidance](communication.md#entry-agents-and-session-registration), not another Run's execution.
-- Older executions may recover an ID from their own saved startup output. Otherwise the user supplies it explicitly. The platform does not scan unrelated CLI history or use --last.
-
-Direct codex/claude commands can be recognized. Wrappers declare `agent_cli:"codex"|"claude"|"custom"` explicitly.
+- **Codex output**: Parsed from `thread.started.thread_id` in `codex exec --json` output (the platform does not add `--json` automatically) or an explicit `session id:` output line.
+- **Claude Code output or startup flag**: Parsed from `session_id` in JSON / `stream-json` output, or pre-assigned on interactive startup via `["claude", "--session-id", "{{session_id}}", "{{prompt}}"]` (each execution receives a fresh UUID).
+- **Runtime registration (`register_session`)**: A running managed agent can call `control_run(action="register_session", execution_id=..., provider=..., session_id=..., cwd=...)` with its real CLI ID (for example, reading `CODEX_THREAD_ID` inside a Codex tool process). A user-provided agent may likewise register its ID after its first report establishes an execution and before calling `finish`, using its own token and scope. External entry agents without an `execution_id` follow [entry/session guidance](communication.md#entry-agents-and-session-registration) rather than attaching to another Run's execution. Never guess an unavailable ID, register against a different execution, or overwrite an unrelated existing association.
+- **Saved startup logs or manual entry**: Older executions can recover an ID from their own saved startup output; otherwise the user supplies it explicitly. The platform never scans unrelated local CLI history or passes `--last`.
 
 ### Resume commands
 
-Candidates may declare `resume_command` as argv:
+Implementation candidates can declare `resume_command` as an explicit `argv` array:
 
 ```json
 {
@@ -79,26 +77,24 @@ Candidates may declare `resume_command` as argv:
 }
 ```
 
-For Claude use `["claude","--resume","{{session_id}}","{{prompt}}"]`; other CLIs can provide explicit commands. Include the real ID placeholder and a fresh `{{prompt}}` or `{{prompt_file}}` for current task context/user instructions. The user explicitly chooses the resume command; retain required model, permission, and profile options rather than guessing or adding them.
-
-Recovery is available only for running/paused Runs and keeps the selected task branch's scope. Existing execution of the Task, an active native CLI session, or unknown old process state blocks duplicates. Repeated requests for an execution already resuming attach to its existing process.
-
-Each recovery issues a new platform token; old tokens cannot be reused. Source tasks and committed results retain their historical meaning. Explaining results does not rerun work; modifications use explicit task tools. A recovered session's finish ends that conversation and releases scope without pretending the source Task completed again. Missing native CLI history remains a failure, not an automatic new session.
-
-Retain the CLI's session files. An ID does not replace them and does not move them with a Loop package. The platform already provides registration, resume processes, and result viewing; authors need not rebuild them.
-
-Interface references: [Codex JSON events](https://learn.chatgpt.com/docs/non-interactive-mode), [Claude session/resume options](https://code.claude.com/docs/en/cli-reference). Match the CLI version actually installed on the host.
+- For Claude Code, use `["claude", "--resume", "{{session_id}}", "{{prompt}}"]`; other CLIs can supply their own explicit commands. Always include `{{session_id}}` plus a fresh `{{prompt}}` or `{{prompt_file}}` to pass current Task context and user instructions, and explicitly keep any required model, permission, and profile flags on `resume_command` rather than expecting the platform to guess or append them. Match flags to the CLI version installed on the host (see [Codex JSON events](https://learn.chatgpt.com/docs/non-interactive-mode) and [Claude session/resume options](https://code.claude.com/docs/en/cli-reference)).
+- **Recovery scope and token rules**:
+  - Available only for `running` or `paused` Runs, retaining the selected Task branch's scope and issuing a fresh platform token (expired tokens cannot be reused).
+  - Blocked if the Task already has an active execution, the native CLI session is active elsewhere, or an older process remains in an unknown state. Repeated resume requests for an execution that is already resuming attach to that existing process.
+  - Historical Tasks and committed outputs keep their original meaning: asking a resumed session to explain results does not re-run work (modifications require explicit task tools), and calling `finish` in a recovered conversation closes that recovery session and releases scope without marking the source Task completed again.
+  - Keep native CLI session files on the host (`session_id` does not replace them or move them inside a Loop package). If local native CLI history is missing, recovery fails explicitly rather than starting a blank new session.
 
 ### Recovery boundaries and corrections
 
-Within one platform, a native CLI session stays exclusive until its process truly exits, including the interval after finish and recovery across Tasks/Runs. For unknown state, inspect records and confirm the old CLI and child processes stopped on the host before confirming stoppage through the platform and resuming. Confirming a recovered conversation's process stopped does not change the source business task's failure count.
-
-Automatic native-ID detection is auxiliary. Conflicting IDs produce diagnostics and preserve the existing association without aborting business execution. Users may explicitly correct a wrong manual association. The platform checks the observed prior association, rejects replacing active/unconfirmed sessions, and preserves old-session and association-change history.
-
-For direct Codex/Claude commands, the platform checks explicit resume syntax and a separate session ID, rejecting latest/continue/fork options. Authors of custom wrappers must ensure equivalent native recovery semantics.
-
-An interactive CLI's own exit cleans children still in its process group. Detached or externally launched CLIs are not adopted. A user-provided agent may register its ID after its first report establishes an execution and before finish, with its own token/scope.
+- **Native session exclusivity**: Within one platform instance, a native CLI session stays strictly exclusive until its OS process truly exits—including the window right after `finish` and across cross-Task or cross-Run recoveries. When process state is unknown, inspect records and verify on the host that both the old CLI and its child processes stopped before confirming stoppage on the platform and resuming. Confirming that a *recovered* conversation's process stopped does not alter the source business Task's failure count.
+- **Conflict handling & manual corrections**: Automatic native-ID detection from `stdout` is auxiliary—conflicting IDs emit diagnostics and preserve the existing association without aborting business execution. Users may explicitly correct an erroneous manual association: the platform verifies the prior observed association, rejects replacing active or unconfirmed sessions, and retains full history of prior sessions and association changes.
+- **Explicit resume syntax & process groups**: For direct Codex/Claude commands, the platform enforces explicit resume syntax with a dedicated session ID, rejecting implicit `--last` / `--continue` / `--fork` options (custom wrapper authors must guarantee equivalent single-session semantics). When an interactive CLI exits, only children remaining in its process group are cleaned up; detached or externally launched CLIs are never adopted.
 
 ## Terminal clients and lightweight executors
 
-Without the web UI, use `executors(action="read_session", run_id=..., execution_id=..., session_id?, after?)` for paginated output. `prepare:true` returns the saved native session and exact resume command. User-requested input uses `executors(action="control_session", operation="input", data=..., session_id=...)`; continuation uses `operation="resume", continuation={provider,native_session_id,command,cwd,message}` with preparation's identity/command. Execution stays on the original implementation.executor over HTTP/NAS. Verify unknown processes before `executors(action="confirm_stopped")` or `executors(action="control_session", operation="confirm_stopped")`; neither automatically reexecutes work.
+Without opening the web UI, you can inspect and control terminal sessions directly through `executors`:
+
+- **Read output & prepare resume**: Call `executors(action="read_session", run_id=..., execution_id=..., session_id?, after?)` for cursor-paginated output; pass `prepare: true` to retrieve the saved native session metadata and exact resolved `resume_command`.
+- **Send user input**: Call `executors(action="control_session", operation="input", data=..., session_id=...)` when requested by the user.
+- **Resume a native session**: Call `executors(action="control_session", operation="resume", continuation={provider, native_session_id, command, cwd, message}, ...)` using the identity and command returned by `prepare: true`. Execution always stays on the original `implementation.executor` over HTTP or NAS.
+- **Confirm stoppage**: Verify on the host that an unknown process has exited before calling `executors(action="confirm_stopped")` or `executors(action="control_session", operation="confirm_stopped")`—neither call automatically re-executes work.

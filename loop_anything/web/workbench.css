@@ -234,7 +234,140 @@
 #schedules-list .catalog-card { padding: 18px 20px; }
 .schedule-registration { margin-top: 0; }
 
-/* ---------- Overview ---------- */
+/* ---------- Overview: 30-Second Urgency Triage Console ---------- */
+.triage-console-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap;
+  margin: 18px 0 14px; padding: 10px 14px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+}
+.triage-kpi-pills, .triage-toolbar-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.triage-kpi-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 11px; border-radius: var(--r-pill);
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: var(--fs-xs); font-weight: 550; color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.triage-kpi-pill strong { font-weight: 700; color: var(--text); }
+.triage-kpi-pill.is-danger {
+  background: var(--red-50); border-color: var(--red-200); color: var(--red-700);
+}
+.triage-kpi-pill.is-danger strong { color: var(--red-700); }
+.triage-kpi-pill.is-active {
+  background: var(--green-50); border-color: var(--green-200); color: var(--green-700);
+}
+.triage-kpi-pill.is-active strong { color: var(--green-700); }
+.triage-goal-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 11px; border-radius: var(--r-pill);
+  background: var(--amber-50); border: 1px solid var(--amber-200);
+  color: var(--amber-700); font-size: var(--fs-xs); font-weight: 600; text-decoration: none;
+}
+.triage-goal-pill:hover { background: var(--amber-100); text-decoration: none; }
+.triage-toolbar-actions > a:not(.triage-goal-pill) {
+  font-size: var(--fs-sm); font-weight: 550; color: var(--text-2); text-decoration: none; padding: 0 4px;
+}
+.triage-toolbar-actions > a:not(.triage-goal-pill):hover { color: var(--accent); }
+
+.triage-overview-stack {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px;
+}
+.triage-bucket.is-bucket-attention {
+  border-color: var(--red-200);
+  box-shadow: 0 0 0 3px rgb(225 29 72 / .05);
+}
+.triage-list {
+  list-style: none; margin: 0; padding: 0 16px 8px !important;
+}
+.triage-card {
+  padding: 11px 0 !important;
+  border-top: 1px solid var(--border-subtle);
+  display: grid; gap: 6px;
+}
+.triage-card-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+}
+.triage-card-title-group {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.triage-title-link {
+  font-size: var(--fs-md); font-weight: 650; color: var(--text) !important; text-decoration: none !important;
+}
+.triage-title-link:hover { color: var(--accent) !important; text-decoration: underline !important; }
+.triage-card-right {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0;
+}
+.triage-sub-pill {
+  padding: 2px 9px; min-height: 24px; border-radius: var(--r-pill);
+  font-size: var(--fs-2xs); font-weight: 600; box-shadow: none;
+}
+.triage-sub-pill.is-alert {
+  background: var(--amber-50); border-color: var(--amber-200); color: var(--amber-700);
+}
+.triage-sub-pill.is-alert:hover { background: var(--amber-100); border-color: var(--amber-500); }
+.triage-sub-pill.is-on {
+  background: var(--green-50); border-color: var(--green-200); color: var(--green-700);
+}
+.triage-diagnosis-line {
+  padding: 5px 10px; border-radius: var(--r-sm);
+  background: var(--red-50); border: 1px solid var(--red-200); color: var(--red-700);
+  font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 550; line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.triage-card.is-degraded .triage-diagnosis-line {
+  background: var(--amber-50); border-color: var(--amber-200); color: var(--amber-700);
+}
+.triage-summary-line {
+  margin: 0 !important; padding: 0 !important;
+  font-size: var(--fs-sm) !important; color: var(--text-2); line-height: 1.5;
+}
+
+/* Folded Completed Series Group (Same Owner + Same Tag) */
+.triage-series-item { padding: 8px 0 !important; }
+.triage-series-fold {
+  margin: 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2);
+}
+.triage-series-fold > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 9px 13px; list-style: none;
+}
+.triage-series-fold > summary::-webkit-details-marker { display: none; }
+.triage-series-head-left, .triage-series-head-right {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.triage-series-conclusion {
+  font-size: var(--fs-xs); color: var(--green-700); font-weight: 600;
+  padding: 1px 8px; border-radius: var(--r-pill); background: var(--green-50);
+}
+.triage-expand-hint { font-size: var(--fs-xs); color: var(--text-3); font-weight: 550; }
+.triage-series-children {
+  list-style: none; margin: 0; padding: 4px 13px 8px !important;
+  border-top: 1px solid var(--border-subtle); background: var(--surface);
+}
+.triage-child-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 0 !important; border-top: 1px solid var(--border-subtle); font-size: var(--fs-xs) !important;
+}
+.triage-child-row:first-child { border-top: 0; }
+.triage-child-row a { font-weight: 600; color: var(--text); }
+
+/* Task list badges (#work/timelines) */
+.task-row-badges {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 3px;
+}
+.topic-unsub-warn {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: var(--r-pill);
+  font-size: var(--fs-2xs); font-weight: 650;
+  background: var(--amber-50); border: 1px solid var(--amber-200); color: var(--amber-700);
+}
+.topic-sub-ok {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: var(--r-pill);
+  font-size: var(--fs-2xs); font-weight: 600;
+  background: var(--green-50); color: var(--green-700);
+}
+
 .overview-kpi-strip {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
   margin: 24px 0 20px;

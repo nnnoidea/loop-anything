@@ -1,19 +1,19 @@
 # Recipient runtime configuration
 
-When sharing or moving a Loop, or adjusting paths, agents, and external services, first use `loop_config(action="read_config", key=...)` for the recipient configuration and actual node/candidate IDs in `targets`. Do not copy or rewrite the workflow to adapt a machine.
+When sharing or moving a Loop across machines—or adapting local paths, agent CLIs, and external service endpoints—first call `loop_config(action="read_config", key=...)` to inspect the current recipient configuration and valid node/candidate IDs in `targets`. Never fork or rewrite the Loop definition just to adapt it to a host machine.
 
 ## Templates and personal configuration
 
-- Every export includes `config.example.json`. An authored asset with that name is preserved; otherwise an empty override template is generated. Read a draft template with `loop_config(action="read_config", draft_id=...)` and edit through `edit_loop(action="put_asset")`.
-- Installation creates `loop-configs/<installed-key>.json` in the platform data directory. `loop_config(action="read_config")` returns its exact path, content, and revision. Reinstallation preserves it. Older installations without the file use the package template or empty overrides; configuration is not a prerequisite for Run creation.
-- `loop_config(action="set_config", key=..., revision=..., config=...)` saves the entire configuration. It validates JSON structure, candidate references, and execution fields only; it does not probe directories, programs, login, network, or permissions, or start work. Reread after conflicting edits. Users may directly edit the returned JSON path, not the installed content-addressed package snapshot.
-- New Runs read and snapshot the configuration. Existing Runs, executions, and retries retain their snapshot. Explicit API/agent startup parameters still take precedence.
-- Configuration belongs to an installed version. New versions have separate configuration, avoiding automatic reuse of obsolete node mappings. Service configuration can live on team NAS storage; `cwd` refers to the actual execution machine.
-- Exports and Loop copies carry the author template, not recipient overrides. Put reusable configuration needs in the template. Keep credentials in the execution environment or existing platform integrations, not templates. The platform does not guess or replace hardcoded private paths.
+- **`config.example.json` in packages:** Every exported package includes `config.example.json` (preserving your authored file if attached via `edit_loop(action="put_asset")`, or generating an empty override template otherwise; read a draft's template via `loop_config(action="read_config", draft_id=...)`).
+- **Installed config location:** Installing a Loop initializes `loop-configs/<installed-key>.json` inside the platform data directory (`loop_config(action="read_config")` returns its exact file path, JSON content, and `revision`). Reinstalling preserves existing overrides, and older installations without the file fall back to the package template or empty overrides—setting recipient config is optional before creating a Run.
+- **Saving and validation (`set_config`):** `loop_config(action="set_config", key=..., revision=..., config=...)` replaces the entire configuration object. It validates JSON syntax, candidate references, and execution field shapes only—it does **not** probe local directories, binaries, CLI login state, network reachability, or permissions, nor does it start work. Reread before retrying on a revision conflict. Users may edit the returned `loop-configs/<installed-key>.json` file directly, but must never modify the immutable content-addressed package snapshot.
+- **Run snapshots & precedence:** Newly created Runs read and snapshot recipient configuration at startup (explicit API or agent startup parameters still take top precedence), while existing Runs, active executions, and retries keep their original snapshot.
+- **Per-version isolation & remote hosts:** Configuration belongs to a specific installed version `key`, so installing a newer version starts with separate configuration rather than silently reusing obsolete node mappings. Even if platform service storage lives on shared team NAS, `cwd` always refers to the filesystem on the actual execution machine (`executor`).
+- **Sharing & credentials:** Exports and Loop copies carry only the author's `config.example.json` template—never a recipient's personal overrides. Document expected machine settings in the template, keep credentials in the execution environment or platform integrations (never in templates), and avoid hardcoded private paths (the platform never guesses or rewrites paths automatically).
 
 ## Configuration example
 
-Use actual IDs from `read_loop` and `loop_config(action="read_config").targets`; these are illustrative:
+Substitute actual node and candidate IDs from `read_loop` and `loop_config(action="read_config").targets`:
 
 ```json
 {
@@ -37,21 +37,32 @@ Use actual IDs from `read_loop` and `loop_config(action="read_config").targets`;
 }
 ```
 
-`inputs` reuses startup parameters and mappings such as `seed.inputs.*.run` for data locations, service URLs, model names, and other business configuration. Authors explicitly declare/pass them; scripts and agents read actual inputs. Adding a key alone does not rewrite commands, scripts, or downstream parameters. Merge order is Loop defaults → configuration inputs → current startup inputs. Same-name top-level values replace whole values, without recursive merging.
-
-`implementations` maps node ID → candidate ID → execution overrides. Supported fields are `command`, `observe`, `cwd`, `timeout`, `executor`, `dispatch`, `agent_cli`, `resume_command`, and `terminal`. argv stays an array; relative cwd is based on the installed package. Shell and variable expansion are not implicit. Use `clear:["dispatch"]` to remove original fields—for example, before replacing group dispatch with a local CLI command. dispatch and executor remain mutually exclusive.
-
-A new local candidate for an existing node needs `kind:agent/command/external`. The platform does not select it automatically; choose through `bindings`. Existing candidate kinds cannot change here; choose another candidate instead. Omitted startup bindings inherit configuration. Explicit bindings replace the entire mapping: `{}` uses Loop defaults; a node's `null` leaves it unbound.
-
-The Loop declares flow_agent and the recipient can customize its execution fields in the local configuration. Edit nodes, contracts, Skills, routes, and lifecycle rules in the Loop definition. Notification outlets, Bots, and team connections use existing platform tools, not duplicate configuration here.
+- **`inputs`:** Supplies startup parameters (consumed through mappings like `seed.inputs.*.run`) for dataset directories, service URLs, model names, and other environment settings. Authors must explicitly declare and pass these inputs so scripts and agents read them—adding an undeclared key to `config.inputs` does not rewrite commands, scripts, or downstream parameters. Merge precedence is **Loop defaults → `config.inputs` → explicit Run startup `inputs`**, replacing same-name top-level values whole without deep recursive merging.
+- **`implementations` (`node_id → candidate_id → execution overrides`):**
+  - Supported fields: `command` (`argv` stays an array, with no implicit shell or `$VAR` expansion), `observe`, `cwd` (relative paths resolve from the installed package directory), `timeout`, `executor`, `dispatch`, `agent_cli`, `resume_command`, and `terminal`.
+  - Use `clear: ["dispatch"]` to remove inherited fields—for example, before replacing named/group `dispatch` with a local CLI `command` (`dispatch` and `executor` are mutually exclusive).
+- **Local candidates and `bindings`:**
+  - Adding a new local candidate under an existing node requires `kind` (`"agent"`, `"command"`, or `"external"`), plus explicit selection in `bindings` (new candidates are never selected automatically, and existing package candidates cannot change `kind` here—pick or add another candidate ID instead).
+  - Omitting `bindings` at Run startup inherits `config.bindings`. Passing explicit startup `bindings` replaces the entire map: `{}` uses Loop defaults, and setting a node to `null` leaves it unbound.
+- **Configuration boundaries:** Recipients can also customize execution fields for a Loop's declared `flow_agent` here. Edit nodes, contracts, Skills, routes, and lifecycles in the Loop definition itself; configure notification outlets, Bots, and team connections through their dedicated platform tools rather than duplicating them in `loop_config`.
 
 ### Agent models
 
-Open **模型设置** on an installed Loop to edit its default model or choose a model for one Agent node. For a managed Codex node, use its explicit node setting, then an explicitly saved Loop default, then the model in the candidate’s Codex command. If all three are absent, use `gpt-6.1-sol`. Leave the Loop default blank to use the models declared in commands. Preferences set the model argument on Codex commands launched by the platform, including such commands assigned to an executor. A manually acquired task uses the current Agent session. Named-agent dispatch uses the recipient's launch settings, and other Agent command types choose their own models.
+Open **模型设置** on an installed Loop in the web UI to set a Loop-wide default model or per-node model choices. For platform-launched managed Codex commands (including commands assigned to a remote `executor`), model precedence resolves in order:
 
-Model preferences are stored in the recipient configuration as `"agent_models": {"default":"gpt-6.1-sol","nodes":{"review":"gpt-6.2-sol"}}`. Use `loop_config(action="read_models", key=...)` and `loop_config(action="set_models", key=..., revision=..., models=...)` to edit this section while retaining the other configuration. Remove a node from `models.nodes` to inherit. The same precedence applies to a Codex flow Agent, whose node key is `$flow_agent`. Newly started Runs and explicit method upgrades capture these preferences. The Run view shows the model requested for a configured Agent execution.
+1. Explicit per-node model setting (`agent_models.nodes.<node_id>`)
+2. Explicitly saved Loop default (`agent_models.default`; leave blank to defer to candidate commands)
+3. Model flag declared in the candidate's Codex `command`
+4. Fallback default: `gpt-6.1-sol`
 
-Save `{ "action":"set_config", "key":"pkg-...", "revision":"READ_REVISION", "config":{...} }` in a local JSON file, then:
+*(Manually acquired tasks run in the caller's active Agent session; named-agent `dispatch` uses the recipient's launch profile; and non-Codex Agent command types manage their own model flags.)*
+
+Model preferences live in recipient configuration under `"agent_models": {"default": "gpt-6.1-sol", "nodes": {"review": "gpt-6.2-sol"}}`:
+- Call `loop_config(action="read_models", key=...)` and `loop_config(action="set_models", key=..., revision=..., models=...)` to read or update `agent_models` without disturbing other config sections.
+- Remove a node entry from `models.nodes` so it inherits again; configure a Codex built-in flow Agent under the special node key `"$flow_agent"`.
+- Newly started Runs and explicit method upgrades snapshot these preferences, and the Run view displays the requested model for each configured Agent execution.
+
+To apply a full configuration update from the CLI, save `{"action": "set_config", "key": "pkg-...", "revision": "READ_REVISION", "config": {...}}` to a local file and run:
 
 ```sh
 python3 scripts/call.py loop_config --arguments @config-request.json

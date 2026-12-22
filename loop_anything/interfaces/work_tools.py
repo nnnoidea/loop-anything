@@ -1,6 +1,8 @@
 """Consolidated workspace tools for Timelines, Runs, observations, monitors, sessions and waits."""
+import json
 from loop_anything.interfaces.agent_tasks import RunTools, object_schema
-from loop_anything.runtime.model import Invalid, Conflict, contract
+from loop_anything.interfaces.communication_tools import CHAT_CONTEXT
+from loop_anything.runtime.model import Invalid, Conflict, contract, digest
 from loop_anything.runtime import timelines, work
 
 T = {'type': 'string', 'minLength': 1}
@@ -18,13 +20,25 @@ _TIMELINE_MANAGE_SCHEMAS = {
     'set_tags': object_schema({'timeline_id': T, 'tags': {'type': 'array', 'items': LABEL}}, ['timeline_id', 'tags']),
     'export': object_schema({'timeline_id': T}, ['timeline_id']),
     'import': object_schema({'document': O, 'request_id': T}, ['document', 'request_id']),
+    'subscribe': object_schema({
+        'timeline_id': T, 'companion_id': T,
+        'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
+        'morning_digest': B, 'subscription': O,
+        'owner': TEXT, 'created_by': TEXT, 'chat_context': CHAT_CONTEXT,
+        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
+        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
+    }, []),
+    'bind_chat': object_schema({
+        'owner': TEXT, 'created_by': TEXT, 'chat_context': CHAT_CONTEXT,
+    }, []),
 }
 
 _CONTROL_RUN_SCHEMAS = {
-    'pause': object_schema({'run_id': T, 'token': TEXT}, ['run_id']),
-    'resume': object_schema({'run_id': T, 'token': TEXT}, ['run_id']),
+    'pause': object_schema({'run_id': T, 'token': TEXT, 'ref': TEXT}, []),
+    'resume': object_schema({'run_id': T, 'token': TEXT, 'ref': TEXT}, []),
     'terminate': object_schema({'run_id': T, 'token': TEXT}, ['run_id']),
-    'release_gate': object_schema({'run_id': T, 'token': TEXT, 'hook_firing': T}, ['run_id', 'hook_firing']),
+    'release_gate': object_schema({'run_id': T, 'token': TEXT, 'hook_firing': TEXT, 'ref': TEXT, 'parameters': O}, []),
+    'adjust_gate': object_schema({'run_id': T, 'token': TEXT, 'hook_firing': TEXT, 'ref': TEXT, 'parameters': O}, ['parameters']),
     'retry_notification': object_schema({'run_id': T, 'token': TEXT, 'notification_id': T}, ['run_id', 'notification_id']),
     'change_settings': object_schema({'run_id': T, 'token': TEXT, 'revision': {'type': 'integer'}, 'change': O},
                                      ['run_id', 'revision', 'change']),
@@ -61,12 +75,39 @@ _MONITOR_MANAGE_SCHEMAS = {
     'restart': object_schema({'monitor_id': T, 'confirmed_stopped': B}, ['monitor_id']),
     'set_visibility': object_schema({'monitor_id': T, 'show_on_dashboard': B}, ['monitor_id', 'show_on_dashboard']),
     'watch_dir': object_schema({
-        'path': T, 'title': TEXT, 'owner': TEXT,
+        'path': T, 'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
+        'chat_context': CHAT_CONTEXT,
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
+        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
+        'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
         'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
-        'notify': O, 'preview_only': B,
+        'subscription': O, 'preview_only': B,
         'tags': {'type': 'array', 'items': LABEL},
     }, ['path']),
+    'subscribe_dir': object_schema({
+        'companion_id': T, 'timeline_id': T, 'ref': T,
+        'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
+        'chat_context': CHAT_CONTEXT,
+        'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
+        'morning_digest': B, 'subscription': O,
+        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
+        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
+        'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
+        'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
+    }, []),
+    'reroot_dir': object_schema({
+        'companion_id': T, 'timeline_id': T, 'new_path': TEXT, 'path': TEXT,
+    }, []),
+    'incident_action': object_schema({
+        'companion_id': T, 'timeline_id': T, 'ref': T,
+        'operation': {'type': 'string', 'enum': ['inspect_logs', 'snooze', 'dormant', 'wake', 'set_threshold', 'pause']},
+        'op': {'type': 'string', 'enum': ['inspect_logs', 'snooze', 'dormant', 'wake', 'set_threshold', 'pause']},
+        'incident_id': TEXT,
+        'snooze_hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
+        'hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
+        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
+        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
+    }, []),
     'sync_dir': object_schema({'companion_id': T}, ['companion_id']),
     'analyze_dir': object_schema({
         'companion_id': T, 'force': B,
@@ -185,9 +226,9 @@ def definitions():
           'offset': N, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}},
          [], True),
         ('manage_timeline',
-         'Create, update objective/constraints, replace tags, export or import an independent Timeline. action=update returns a check notice: inspect the Timeline and running tasks and report to the user without pausing or rescheduling.',
+         'Create, update objective/constraints, replace tags, export/import a Timeline, subscribe a topic to Feishu/notification presets (action=subscribe), or bind the current Feishu chat session as owner default outlet and backfill open P0 alerts (action=bind_chat). action=update returns a check notice: inspect the Timeline and running tasks and report to the user without pausing or rescheduling.',
          _merge_props({'type': 'string', 'enum': list(_TIMELINE_MANAGE_SCHEMAS),
-                       'description': 'create, update, set_tags, export, or import.'},
+                       'description': 'create, update, set_tags, export, import, subscribe, or bind_chat.'},
                       _TIMELINE_MANAGE_SCHEMAS),
          ['action'], False),
         ('append_timeline',
@@ -213,9 +254,9 @@ def definitions():
          _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
         ('manage_monitor',
-         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), or watch/sync/analyze/unwatch external read-only NAS/local experiment directories (action=watch_dir|sync_dir|analyze_dir|unwatch_dir).',
+         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), or watch/subscribe/reroot/sync/analyze/unwatch external read-only NAS/local experiment directories and handle Feishu incident actions (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|analyze_dir|unwatch_dir).',
          _merge_props({'type': 'string', 'enum': list(_MONITOR_MANAGE_SCHEMAS),
-                       'description': 'register, start, stop, restart, set_visibility, watch_dir, sync_dir, analyze_dir, or unwatch_dir.'},
+                       'description': 'register, start, stop, restart, set_visibility, watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, analyze_dir, or unwatch_dir.'},
                       _MONITOR_MANAGE_SCHEMAS),
          ['action'], False),
         ('read_monitor',
@@ -249,6 +290,24 @@ def definitions():
     ]
     return [dict(name=n, description=d, inputSchema=object_schema(p, r), annotations={'readOnlyHint': ro})
             for n, d, p, r, ro in entries]
+
+
+def _resolve_run_id_from_ref(store, run_id='', ref=''):
+    if isinstance(run_id, str) and run_id.strip():
+        return run_id.strip()
+    clean_ref = str(ref or '').strip().strip('[]')
+    if clean_ref.startswith('ref:'):
+        clean_ref = clean_ref[4:].strip()
+    if clean_ref.startswith('r-'):
+        short_hex = clean_ref[2:].split('/', 1)[0].strip()
+        if short_hex:
+            with store.connection() as db:
+                rows = db.execute("SELECT id FROM runs WHERE id LIKE ? ORDER BY rowid DESC", (f'run-{short_hex}%',)).fetchall()
+                if not rows:
+                    rows = db.execute("SELECT id FROM runs WHERE id LIKE ? ORDER BY rowid DESC", (f'%{short_hex}%',)).fetchall()
+            if rows:
+                return rows[0][0]
+    raise Invalid('Supply run_id (or a valid [ref:r-xxxxxx] reference)')
 
 
 def call(store, name, a):
@@ -299,6 +358,15 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _TIMELINE_MANAGE_SCHEMAS[action], 'arguments')
+        if action == 'bind_chat':
+            from loop_anything.runtime import companion_watch
+            return companion_watch.bind_owner_chat(store, sub)
+        if action == 'subscribe':
+            target_id = sub.get('timeline_id') or sub.get('companion_id')
+            if not target_id:
+                raise Invalid('subscribe requires timeline_id or companion_id')
+            from loop_anything.runtime import companion_watch
+            return companion_watch.subscribe_unified_topic(store, target_id, sub)
         if action in ('export', 'import'):
             from loop_anything.runtime import timeline_transfer
             return getattr(timeline_transfer, action + '_timeline')(store, **sub)
@@ -388,9 +456,23 @@ def call(store, name, a):
                 store.log(run, 'agent_action_change', sub['reason'],
                           detail={'task_id': task['id'], 'operation': sub['operation'], 'source': ref})
                 return {'task': task}
+        if action in ('release_gate', 'adjust_gate') or (action in ('pause', 'resume') and (sub.get('ref') or not sub.get('token'))):
+            run_id = _resolve_run_id_from_ref(store, sub.get('run_id', ''), sub.get('ref', ''))
+            token = sub.get('token') or None
+            if action in ('pause', 'resume') and not token and not sub.get('ref'):
+                raise Invalid('Use control_run(action=submit_request); runtime writes require the supplied execution identity')
+            with store.edit(run_id) as run:
+                RunTools(store, run_id, token).runtime.command_in_run(
+                    run,
+                    action,
+                    hook_firing=sub.get('hook_firing') or sub.get('ref') or None,
+                    operator_token=token,
+                    parameters=sub.get('parameters'),
+                )
+                return {'run_id': run_id, 'status': run['status'], 'applied': True}
         if not sub.get('token'):
             raise Invalid('Use control_run(action=submit_request); runtime writes require the supplied execution identity')
-        run_id = sub.pop('run_id')
+        run_id = _resolve_run_id_from_ref(store, sub.pop('run_id', ''), sub.pop('ref', ''))
         token = sub.pop('token')
         return RunTools(store, run_id, token).call('control_run', {'action': action, **sub})
     if name == 'observations':
@@ -412,10 +494,27 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _MONITOR_MANAGE_SCHEMAS[action], 'arguments')
-        if action in ('watch_dir', 'sync_dir', 'analyze_dir', 'unwatch_dir'):
+        if action in ('watch_dir', 'subscribe_dir', 'reroot_dir', 'incident_action', 'sync_dir', 'analyze_dir', 'unwatch_dir'):
             from loop_anything.runtime import companion_watch
             if action == 'watch_dir':
                 return companion_watch.register_watch(store, sub)
+            if action == 'subscribe_dir':
+                target_id = sub.get('companion_id') or sub.get('timeline_id')
+                if not target_id and sub.get('ref'):
+                    with store.connection() as db:
+                        target_id = companion_watch._resolve_companion_by_id_or_ref(db, ref=sub['ref'])['id']
+                if not target_id:
+                    raise Invalid('subscribe_dir requires companion_id, timeline_id, or ref')
+                return companion_watch.subscribe_unified_topic(store, target_id, sub)
+            if action == 'reroot_dir':
+                target_id = sub.get('companion_id') or sub.get('timeline_id')
+                if not target_id:
+                    raise Invalid('reroot_dir requires companion_id or timeline_id')
+                return companion_watch.reroot_watch(store, target_id, new_path=sub.get('new_path') or sub.get('path') or '')
+            if action == 'incident_action':
+                if not (sub.get('operation') or sub.get('op')):
+                    raise Invalid('incident_action requires operation (or op)')
+                return companion_watch.companion_incident_action(store, sub)
             if action == 'sync_dir':
                 return companion_watch.sync_watch(store, sub['companion_id'])
             if action == 'analyze_dir':

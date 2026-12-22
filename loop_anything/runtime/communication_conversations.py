@@ -1,8 +1,36 @@
 """Conversation provenance and explicitly mapped Agent notification identities."""
 import copy
 import json
+import time
+from contextlib import nullcontext
 from loop_anything.runtime.model import Invalid, Conflict, digest
 from loop_anything.runtime.store import uid
+
+
+def infer_chat_type(source):
+    """Classify a Feishu/Lark session as 'p2p' or 'group' without external API calls."""
+    if isinstance(source, dict):
+        explicit = source.get('chat_type', '')
+        if explicit in ('p2p', 'group'):
+            return explicit
+        if source.get('thread_root') or source.get('thread_id'):
+            return 'group'
+        session_key = str(source.get('session_key') or '')
+        chat_id = str(source.get('chat_id') or '')
+    else:
+        session_key = str(source or '')
+        chat_id = ''
+    parts = [p.strip() for p in session_key.split(':') if p.strip()]
+    tail = parts[1:] if len(parts) > 1 and parts[0] in ('feishu', 'lark') else parts
+    if any(seg in ('p2p', 'dm', 'private') for seg in tail):
+        return 'p2p'
+    if any(seg in ('root', 'thread', 'group') for seg in tail):
+        return 'group'
+    if any(seg.startswith(('oc_', 'om_', 'omt_')) for seg in tail):
+        return 'group'
+    if chat_id.startswith('oc_'):
+        return 'group'
+    return 'p2p'
 
 
 def entry_sender(comm,context):
@@ -11,7 +39,39 @@ def entry_sender(comm,context):
     return bridge_sender({'project':context['entry_project'],'platform':context['platform']},context['session_key'])
 
 
-def from_source(comm,source):
+def _save_owner_chat_binding(db, binding_id, conversation, owner=''):
+    has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
+    if not has_work:
+        return None
+    row = db.execute("SELECT document FROM work_objects WHERE kind='owner_chat_binding' AND id=?", (binding_id,)).fetchone()
+    prior = json.loads(row[0]) if row else {}
+    clean_owner = str(owner or '').strip()
+    effective_owner = clean_owner or str(prior.get('owner') or '').strip()
+    owners = list(dict.fromkeys(x for x in [*(prior.get('owners') or []), effective_owner, clean_owner] if isinstance(x, str) and x.strip()))
+    chat_type = infer_chat_type(conversation)
+    record = {
+        'id': binding_id,
+        'binding_id': binding_id,
+        'route': f'conversation:{binding_id}',
+        'owner': effective_owner,
+        'owners': owners,
+        'project': conversation['entry_project'],
+        'platform': conversation['platform'],
+        'session_key': conversation['session_key'],
+        'chat_id': conversation.get('chat_id', ''),
+        'thread_root': conversation.get('thread_root'),
+        'thread_id': conversation.get('thread_id'),
+        'chat_type': chat_type,
+        'updated_at': time.time(),
+    }
+    db.execute(
+        'INSERT INTO work_objects VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET document=excluded.document',
+        ('owner_chat_binding', binding_id, json.dumps(record, ensure_ascii=False)),
+    )
+    return record
+
+
+def from_source(comm, source, *, owner='', _db=None):
     """Persist bridge metadata and a local adapter, without probing the channel."""
     if not isinstance(source,dict) or set(source)-{'platform','entry_project','session_key','chat_type','chat_id','thread_id','thread_root'}:
         raise Invalid('Chat context accepts platform, entry_project, session_key and optional chat_type, chat_id, thread_id, thread_root')
@@ -25,27 +85,66 @@ def from_source(comm,source):
     if thread and context['thread_root']==thread:context['thread_root']=None
     if thread:context.setdefault('thread_id',thread)
     if context['chat_type'] not in ('p2p','group','unknown'):raise Invalid('Invalid chat type')
+    instance_id = comm.settings(_db)['instance_id'] if _db is not None else comm.settings()['instance_id']
     sender=entry_sender(comm,context)
-    binding={'id':'conversation-'+digest([comm.settings()['instance_id'],source,sender])[:40],
-             'group_id':None,'enabled':True,'sender_instance':comm.settings()['instance_id'],
+    binding={'id':'conversation-'+digest([instance_id,source,sender])[:40],
+             'group_id':None,'enabled':True,'sender_instance':instance_id,
              'level':'key','conversation':context}
-    with comm.transaction() as db:
+    clean_owner = str(owner or '').strip()
+    if _db is None:
+        with comm.store.connection() as rdb:
+            existing_b = rdb.execute('SELECT 1 FROM communication_notification_bindings WHERE id=?', (binding['id'],)).fetchone()
+            has_work = rdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
+            existing_o = rdb.execute("SELECT document FROM work_objects WHERE kind='owner_chat_binding' AND id=?", (binding['id'],)).fetchone() if has_work else True
+            if existing_b and existing_o:
+                saved_owner = json.loads(existing_o[0]).get('owner', '') if isinstance(existing_o, tuple) or hasattr(existing_o, '__getitem__') else ''
+                if not clean_owner or saved_owner == clean_owner:
+                    return resolve(comm, binding['id'])
+    with (nullcontext(_db) if _db is not None else comm.transaction()) as db:
         db.execute('INSERT OR IGNORE INTO communication_notification_bindings VALUES (?,?)',(binding['id'],json.dumps(dict(binding,sender=sender))))
-    return resolve(comm,binding['id'])
+        _save_owner_chat_binding(db, binding['id'], context, owner=owner)
+    return resolve(comm, binding['id'], _db=_db)
 
 
-def resolve(comm, ident, include_sender=False, refresh_sender=False):
-    with comm.store.connection() as db:
+def remember_owner_session(store, chat_context, owner='', *, _db=None):
+    """Capture/reuse a Feishu/Lark conversation binding and remember owner session metadata."""
+    if not chat_context:
+        return None
+    from loop_anything.runtime.communication import service
+    comm = service(store)
+    binding = from_source(comm, chat_context, owner=owner, _db=_db)
+    with (nullcontext(_db) if _db is not None else store.connection()) as db:
+        row = db.execute("SELECT document FROM work_objects WHERE kind='owner_chat_binding' AND id=?", (binding['id'],)).fetchone()
+    if row:
+        return json.loads(row[0])
+    conv = binding['conversation']
+    return {
+        'id': binding['id'],
+        'binding_id': binding['id'],
+        'route': f"conversation:{binding['id']}",
+        'owner': str(owner or '').strip(),
+        'project': conv['entry_project'],
+        'platform': conv['platform'],
+        'session_key': conv['session_key'],
+        'chat_type': infer_chat_type(conv),
+        'thread_root': conv.get('thread_root'),
+        'updated_at': time.time(),
+    }
+
+
+def resolve(comm, ident, include_sender=False, refresh_sender=False, *, _db=None):
+    with (nullcontext(_db) if _db is not None else comm.store.connection()) as db:
         row=db.execute('SELECT document FROM communication_notification_bindings WHERE id=?',(ident,)).fetchone()
     binding=json.loads(row[0]) if row else {}
-    if 'conversation' not in binding or binding.get('sender_instance')!=comm.settings()['instance_id']:
+    instance_id = comm.settings(_db)['instance_id'] if _db is not None else comm.settings()['instance_id']
+    if 'conversation' not in binding or binding.get('sender_instance')!=instance_id:
         raise Invalid('Unknown conversation on this platform')
     # Resolve an unselected transport after configuration is fixed; freeze it once chosen.
     if refresh_sender and binding.get('sender',{}).get('configuration_error'):
         sender=entry_sender(comm,binding['conversation'])
         if not sender.get('configuration_error'):
             binding['sender']=sender
-            with comm.transaction() as db:
+            with (nullcontext(_db) if _db is not None else comm.transaction()) as db:
                 db.execute("UPDATE communication_notification_bindings SET document=? WHERE id=? AND json_extract(document,'$.sender.configuration_error') IS NOT NULL",(json.dumps(binding),ident))
                 binding=json.loads(db.execute('SELECT document FROM communication_notification_bindings WHERE id=?',(ident,)).fetchone()[0])
     return {k:copy.deepcopy(v) for k,v in binding.items() if include_sender or k!='sender'}

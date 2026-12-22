@@ -1,50 +1,53 @@
 # Authoring tools and integration contracts
 
-Start with capability mapping in [build.md](build.md). This reference covers fields and integration steps; consult only the current operation. Live service list schemas are authoritative.
+Start with capability mapping in [build.md](build.md). This reference details authoring fields and runtime integration contracts—consult only the section relevant to your current step, and treat the running service's live `list` tool schemas as authoritative.
 
 Jump to [editing](#basic-editing), [Skill files](#author-skill-files-and-references), [conditional steps](#optional-steps-arrange-only-when-conditions-hold), [runtime wrappers](#simple-entry-points-for-runtime-agents), [result display](#generic-result-display), [existing designs](#modify-an-existing-design), [parallel scopes](#parallel-branches-and-global-decisions), [lifecycles/retries](#execution-lifecycle-and-attached-monitoring), [wait nodes](#platform-wait-nodes), and [runtime verification](#runtime-verification).
 
 ## Basic editing
 
-- **Start/reuse:** `list_loops` finds assets and `read_loop` reads actual definitions. `edit_loop(action="create")` creates a draft with a handbook and optional entry. `edit_loop(action="copy")` copies an installed version to a draft; for ordinary revisions use `new_version:true` to preserve Loop ID and select a later version automatically, without changing Runs. Ordinary copy is for an explicitly separate Loop.
-- **Business handbook:** `edit_loop(action="set_loop")` writes the author's handbook, purpose, default startup inputs, and explicit runtime limits. Platform Skills do not own business content.
-- **Nodes:** `edit_loop(action="put_node")` writes responsibilities, ports, and optional author Skills. `skills:[{"name":"Method","content":"Author-provided method"}]` binds content delivered at dispatch and available through read_task. Port lists use name plus type, or schema for nested contracts; output record types are generated. Use assertions, such as eq over values, for mechanical completion constraints; constraints do not fill results. Entry-port changes update initial locations.
+- **Start or reuse a Loop:** Use `list_loops` to find existing Loops and drafts, and `read_loop` to inspect definitions. `edit_loop(action="create")` initializes a new draft with a handbook and optional entry. `edit_loop(action="copy")` copies an installed version into a draft—pass `new_version: true` for ordinary revisions so the draft keeps the same `loop_id` and publishes as the next version automatically without disturbing active Runs (omit `new_version` only when forking a separate Loop).
+- **Business handbook:** `edit_loop(action="set_loop")` sets the Loop's business handbook, purpose, default startup inputs, and explicit runtime limits. Keep domain guidance in the Loop handbook rather than in platform Skills.
+- **Nodes:** `edit_loop(action="put_node")` defines a node's responsibilities, input/output ports, summary metadata, and optional author Skills:
+  - **Skills:** `skills: [{"name": "Method", "content": "Author-provided method"}]` (or `path` bindings) delivers guidance at dispatch and exposes it via `read_task`.
+  - **Ports and assertions:** Declare ports with `name` + `type` (or `schema` for nested payloads); output record types are generated automatically. Use mechanical assertions (such as `eq` checks over output values) to enforce completion constraints—assertions validate reported outputs rather than auto-populating results. Changing entry-node ports updates initial record locations automatically.
+  - **Node description (`description`):** Write a concise overview in `nodes.<id>.description` via `edit_loop(action="put_node", description=...)` explaining what work the node owns, what it delivers, and how it helps the workflow. Both Loop and Run readers display this summary above implementation details, so keep CLI commands, field names, and detailed procedures inside instructions and Skills. Descriptions remain optional for older packages, and an empty string clears the introduction.
+  - **Card summary metrics (`readout`):** Decide which reported facts tell a reader at a glance what an execution attempt achieved, and declare `edit_loop(action="put_node").readout` (or `nodes.<id>.readout`) as an ordered list—for example: `[{"path":"progress.progress","label":"已核对"},{"path":"progress.metrics.errors","label":"发现差异","unit":"项"},{"path":"outputs.review.conclusion","label":"核对结论"}]`. Progress reports supply `detail.phase`, `detail.progress`, or `detail.metrics`; `completed` reports supply `envelope.outputs`. Choose a few high-signal scalar values or explicit conclusions with short human-readable labels and optional `unit`s (unavailable values stay omitted). Keep file paths in artifact outputs, routing logic in the Loop definition, and cross-node or cross-round summaries in the existing Run observation view.
+- **Reusable plans (`put_step` / `connect_steps`):** `edit_loop(action="put_step")` adds a node step to a named plan. `implementation` can pin a specific candidate, though selection is normally left to Run/Task bindings. `plan_parameters` declares the plan's runtime input schema, and `each` points to a list path for batch fan-out. `edit_loop(action="connect_steps")` wires an upstream step output to a downstream input (`collect: true` gathers outputs across an `each` batch).
+- **Initial and literal step inputs:** Configure explicit sources on `edit_loop(action="put_step").inputs`, such as `{"record": "initial.result"}` (always check `read_loop` for actual entry-output record IDs rather than guessing). Use `literal` for constant values and `{"literal": {"$": "values.parameter"}}` for substitutions (inside `each`, `item` refers to the current list element).
+- **Implementation candidates:** `edit_loop(action="set_implementation")` takes `node_id`, `implementation_id`, and configuration for `agent`, `command`, `external`, `event`, `timer`, `approval`, or `loop` (see [loop-calls.md](loop-calls.md)). You can register multiple candidate IDs per node:
+  - `default: true` marks the Loop default, `default: false` clears that candidate's default status, and omitting `default` preserves current selection (existing candidates can toggle selection by passing only `implementation_id` and `default`).
+  - Supply real command `argv` arrays (`external` candidates also require `observe`). Pass `unbind: true` to delete a candidate—never bind a fake simulation script as a placeholder. Attach packaged scripts and docs with `edit_loop(action="put_asset")`.
+- **Optional fallback agent:** Confirm whether the user wants agent-driven failure recovery. If so, create a non-entry node with `inputs: []`, recovery instructions, and an author Skill, bind an `agent` candidate to it, and set `edit_loop(action="set_loop").fallback_node` to that node's ID (an empty string `""` disables fallback). The fallback agent inspects failures via Run tools and reports via standard node reporting—the platform never implicitly reuses another node's agent.
+- **Notifications:** Attach `notify` arrays to lifecycle transitions or call `notify` from scripts/agents using default routing; recipients bind concrete delivery channels in platform/Run settings. See [notifications](notifications.md).
+- **Completion:** Declare a mechanical `completion_rule` whenever Run completion is decidable from state/counts. When a role judges whether to close the Run, bind the evidence checks and completion settings update to that role—do not add custom terminal flags to nodes.
+- **Agent commands:** Set `kind: "agent"` with a user CLI command array such as `["codex", "exec", "-"]`, configuring `cwd` and `timeout` explicitly as needed (an omitted agent timeout is unlimited; `command` scripts default to 60 seconds). The platform pipes the prompt to `stdin` and executes `argv` unchanged—preserving user model, tool, and permission flags without custom launchers or tool registrations.
+- **Recipient configuration:** Exported packages include `config.example.json` (customize it with `edit_loop(action="put_asset")` to document local overrides). Recipients adapt paths, agents, and endpoints via `loop_config(action="read_config"|"set_config")`, which new Runs snapshot at creation; see [configuration](loop-config.md).
+- **Verify and deliver:** `check_loop(mode="validate")` validates structure and separately lists nodes missing implementations. Keep saving fixes to the same draft. Publish when the user wants a locally runnable version: `manage_loop(action="publish", auto_version=true)` manages version numbers (reusing identical content snapshots) and returns the current `draft_id` and `revision`. `manage_loop(action="export")` bundles all assets (`--output FILE.loop.zip` on the CLI saves the archive).
 
-When building each node, decide which reported facts tell someone what this attempt achieved. Declare `edit_loop(action="put_node").readout` (or `nodes.<id>.readout`) as an ordered list, for example `[{"path":"progress.progress","label":"已核对"},{"path":"progress.metrics.errors","label":"发现差异","unit":"项"},{"path":"outputs.review.conclusion","label":"核对结论"}]`. Use a short human-readable label and scalar values. A progress report supplies `detail.phase`, `detail.progress` or `detail.metrics`; a completed report supplies `envelope.outputs`. Report meaningful comparisons or conclusions explicitly. Pick the few values a person needs for this node, with units where relevant. Keep file locations in artifact outputs and routing in the Loop definition. An unavailable value stays absent. Use the existing observation view for conclusions across nodes or rounds.
+**First Task startup (`entry` and `seed`):**
+- For a fixed first Task, declare an `entry` node and its `seed`.
+- For a top-level Run without a `seed`, the starting Agent reads the handbook and Timeline, then calls `control_run(action="submit_request", operation="edit_tasks")` to schedule the initial business tasks (an unattended Agent entry requires a configured executor).
+- For a called child Loop without its own entry/seed, declare the initial Task in the parent candidate's `loop.seed` at build time (see [Loop calls](loop-calls.md) for input/output mappings).
 
-Write a short description for each node when authoring a Loop. Explain what work the node owns, what it delivers, and how that helps the workflow. Store the text in `nodes.<id>.description` or use `edit_loop(action="put_node", description=...)`. The Loop and Run readers show it before implementation or execution details. Keep commands, field names, and full execution rules in instructions and Skills. Descriptions remain optional for older packages, and an empty description clears the introduction.
+**Timeline progress reporting:**
+Each Loop is responsible for reporting meaningful task progress to the Timeline—explaining what has been established, what remains unfinished, and the key business parameters, results, or record references needed so a related Loop's Agent (or human reader) can understand progress without private session context. You do not need to dump every raw input or internal trace, and the platform will not guess which inputs matter or patch sparse reports; treat missing progress context as a Skill/reporting authoring issue rather than adding a rigid global business schema or platform gate.
 
-- **Reusable batches:** `edit_loop(action="put_step")` adds a node to a named plan. implementation optionally fixes a candidate, but normally leave selection to Run/Task bindings. plan_parameters declares runtime parameters; each points to a list. `edit_loop(action="connect_steps")` connects output/input; collect:true gathers expanded results.
-- **Initial/reused inputs:** use explicit `edit_loop(action="put_step").inputs` sources such as `{"record":"initial.result"}`. Obtain real entry-output locations from read_loop rather than guessing. Use literal for values and `{"literal":{"$":"values.parameter"}}` for substitutions; item refers to list elements.
-- **Candidates:** `edit_loop(action="set_implementation")` takes node_id, implementation_id, and agent/command/external/event/timer/approval configuration; Loop calls are described in [loop-calls.md](loop-calls.md). Add several candidate IDs per node. default:true selects the Loop default, false clears that candidate's default status, omission preserves selection. Existing candidates can update selection with only ID/default. Provide real argv; external also needs observe. unbind:true removes a candidate, not a fake simulated implementation. `edit_loop(action="put_asset")` attaches authored scripts/docs.
-- **Optional fallback:** establish whether the user wants agent recovery. If so, create a nonentry node with inputs:[], recovery responsibilities and author Skill; bind an agent candidate and `edit_loop(action="set_loop").fallback_node` to its ID. Empty string disables it. It reads issues through Run tools and uses ordinary node reporting. Never select another node's agent implicitly.
-- **Notifications:** configure lifecycle notify arrays or call notify from scripts/agents, using default routing. Users configure/select actual platform/Run outlets. See [notifications](notifications.md).
-- **Completion:** declare a mechanical completion rule when the end condition is decidable. If a role decides when to close the Run, bind its evidence checks and completion action to that role. Do not add node terminal flags.
-- **Agent commands:** set kind=agent and user-provided command such as `["codex","exec","-"]`; set cwd/timeout explicitly as needed. An omitted agent timeout is unlimited; script commands default to 60 seconds. The platform supplies a prompt on stdin and runs argv unchanged, retaining user model/tool/permission choices. No special launcher or tool registration is needed.
-- **Recipient configuration:** packages include config.example.json; authors can provide an explained template with `edit_loop(action="put_asset")`. Recipients adapt paths/agents/services with `loop_config(action="read_config"|"set_config")`. New Runs snapshot configuration; see [configuration](loop-config.md).
-- **Verify/deliver:** `check_loop(mode="validate")` checks structure and separately lists missing implementations. Continue saving the draft after fixes. Publish when the user wants a locally usable version or to run it. `manage_loop(action="publish", auto_version=true)` manages versions/reuses identical content and returns current draft_id/revision. `manage_loop(action="export")` includes assets; client --output FILE.loop.zip saves it.
-
-For a fixed first Task, declare an entry and its seed. For a top-level Run without a seed, the starting Agent reads the handbook and Timeline, then uses `control_run(action="submit_request", operation="edit_tasks")` to arrange the first business tasks. For a called Loop without a seed, declare the first Task in the parent’s `loop.seed` at build time. An unattended Agent entry needs a configured executor. See [Loop calls](loop-calls.md) for the input and output mappings.
-
-The Loop is responsible for submitting meaningful task progress to the Timeline. Its instructions should explain what has been established, what remains unfinished, and the business parameters, results or references needed to understand that progress, where applicable. A related Loop's Agent should be able to use those records without the original Run's private context. This does not require copying every task input or process detail: the platform does not infer which inputs matter or repair incomplete business reporting. Missing essential progress is a Loop authoring issue; review it in the Loop's Skill and examples, rather than adding a universal business schema or a platform gate.
-
-Every edit includes draft_id and the latest returned revision. Reread/reassess conflicts instead of overwriting. Tools return validation; incomplete drafts can be saved, but structural errors must be fixed before publication.
+**Concurrency and draft revisions:**
+Pass `draft_id` and the latest returned `revision` on every edit. If a revision conflict occurs, reread and reconcile rather than overwriting. Tools return validation status on every edit: incomplete drafts (`validation.valid: false`) can be saved freely, while structural errors must be resolved before publishing.
 
 ## Author Skill files and references
 
-Preserve an author's SKILL.md, references/, and scripts/ relative structure. Attach files with `edit_loop(action="put_asset")` or existing directory-asset packaging.
+Keep an author's relative `SKILL.md`, `references/`, and `scripts/` directory layout intact, attaching files via `edit_loop(action="put_asset")` or directory-asset packaging:
 
-- Loop Skill: `edit_loop(action="set_loop").handbook_path` binds a package entry such as skills/research/SKILL.md. An inline handbook introduction may remain; empty clears the file binding.
-- Node Skill: `edit_loop(action="put_node").skills` accepts `[{"name":"Review method","path":"skills/review/SKILL.md"}]`; inline content remains supported.
-- `check_loop(mode="validate")` checks bound entry files are attached before publication. Authors include referenced resources; Markdown is not automatically scanned/rewritten.
-
-handbook_path is a tool argument stored as loop_definition.handbook.path. Direct loop.json edits use `"handbook":{"path":"skills/research/SKILL.md"}`, optionally with an instructions introduction, not a top-level handbook_path field. Node bindings are loop_definition.nodes.<id>.skills[].path. Verify the actual binding resolves to registered assets; parseable JSON or file existence alone is insufficient.
-
-Installed read_loop returns resolved_path for Loop/node Skills; read_run(view=snapshot) returns the handbook's path and read_task the node Skill's path. Read files directly and resolve references/scripts relative to their directory. path is the package binding; resolved_path is a read result, never written back into the definition.
+- **Loop Skill (handbook):** `edit_loop(action="set_loop").handbook_path` binds a package entry such as `"skills/research/SKILL.md"` (an inline handbook introduction can coexist; passing `""` clears the file binding). Note that `handbook_path` is a tool parameter stored in `loop.json` as `"handbook": {"path": "skills/research/SKILL.md"}` (optionally alongside `"instructions"`), **not** a top-level `handbook_path` key in `loop.json`.
+- **Node Skill:** `edit_loop(action="put_node").skills` accepts `[{"name": "Review method", "path": "skills/review/SKILL.md"}]` (stored at `loop_definition.nodes.<id>.skills[].path`); inline `content` entries remain supported.
+- **Asset validation:** `check_loop(mode="validate")` verifies that bound Skill entry files exist in package assets before publication—always verify bindings resolve to registered package assets (valid JSON syntax or host file existence alone is not enough). Because Markdown links are not automatically scanned or rewritten, make sure to attach all referenced docs and scripts as assets.
+- **Runtime `resolved_path`:** Reading an installed Loop via `read_loop` returns `resolved_path` for Loop and node Skills; at runtime, `read_run(view="snapshot")` returns the handbook path and `read_task` returns node Skill paths. Agents read those files directly and resolve sibling `references/` or `scripts/` relative to the Skill file's directory. Never write `resolved_path` back into a Loop definition—`path` is the portable package binding, whereas `resolved_path` is a read-only local path.
 
 ## Event-triggered task generation
 
-Define a plan, then bind source-node routes with `edit_loop(action="put_node")`. Omission preserves, a supplied array replaces, and [] clears. This maps research output parameter sets into experiments plus aggregation; research must declare requests as an array output:
+Define a reusable plan first, then bind `routes` on the source node with `edit_loop(action="put_node")` (omitting `routes` preserves existing routes, passing an array replaces them, and `[]` clears them). For example, to map `research` output requests into a batch of `experiment` tasks followed by `review` aggregation (`research` declares `requests` as an array output port):
 
 ```json
 {
@@ -57,7 +60,7 @@ Define a plan, then bind source-node routes with `edit_loop(action="put_node")`.
 }
 ```
 
-The corresponding round plan:
+With the corresponding `round` plan:
 
 ```json
 {
@@ -69,143 +72,160 @@ The corresponding round plan:
 }
 ```
 
-Research only reports `report_task(event=completed,envelope.outputs={requests:[...]})`. The template binds Task parameters for commands; do not separately handcraft IDs, dependencies, or aggregation lists. Initialization can use routes and submit settings/business outputs together.
+At runtime, `research` simply calls `report_task(event="completed", envelope.outputs={requests: [...]})`. The plan template binds Task parameters, generates Task IDs, wires dependencies, and sets up output collection automatically—never handcraft IDs, dependency arrays, or aggregation lists in a post-report script. Entry initialization nodes can use routes too, committing Run `settings` and business `outputs` in one report.
 
 | Route field | Meaning |
 | --- | --- |
-| id, event, plan, values | Required: unique rule ID within the node, lifecycle-report event, existing plan, parameter object |
-| each | Optional report-context array path, e.g. outputs.groups; one plan batch per item, zero for an empty array |
-| when | Optional deterministic boolean evaluated per item before triggering; false omits, missing fields/nonbooleans error |
-| steps | Optional build_plan-style input/parameter/implementation/skip overrides |
-| round | Optional display label with interpolation such as `{item.name}` |
+| `id`, `event`, `plan`, `values` | Required: unique rule ID within the node, lifecycle-report event, target plan name, and mapped plan parameter object |
+| `each` | Optional report-context array path (e.g., `outputs.groups`); generates one plan batch per item (zero batches for an empty array) |
+| `when` | Optional deterministic boolean evaluated per item before parameter mapping; `false` omits the item, while missing fields or non-booleans raise an error |
+| `steps` | Optional `build_plan`-style per-step `inputs`, `parameters`, `implementation`, or `skip` overrides |
+| `round` | Optional display label supporting string interpolation such as `"{item.name}"` |
 
-`{"$":"outputs.requests"}` preserves types; strings can interpolate `{parameters.name}`. Context includes inputs, outputs (completed business outputs), parameters, settings (including settings supplied in this report), detail, attempt, task_revision, task.id, task.node, task.outputs (output destinations), and transition.from/event/to. each adds item/index; without each they are null/0. No operation tokens or arbitrary Run internals are exposed here.
+**Context, expressions, and evaluation order:**
+- **Substitutions:** `{"$": "outputs.requests"}` preserves exact JSON types, while strings can interpolate placeholders like `"{parameters.name}"`.
+- **Available report context:** `inputs`, `outputs` (committed business outputs on `completed`), `parameters`, `settings` (including settings updated in this report), `detail`, `attempt`, `task_revision`, `task.id`, `task.node`, `task.outputs` (output record destinations), and `transition.from` / `event` / `to`. `each` binds `item` and `index` (otherwise `null` and `0`). Operation tokens and internal Run structures are not exposed.
+- **Condition & step-override ordering:**
+  - `route.when` (e.g., `{"path": "outputs.decision.again"}`, or `each: "outputs.groups"` paired with `when: {"path": "item.enabled"}`) evaluates **before** `values` mapping, so omitted items do not need downstream fields populated.
+  - Plan `step.when` reads mapped batch `values` and evaluates **before** `step.each`.
+  - Route `steps` overrides expand once in the report context and pass resulting business data through verbatim without re-interpreting embedded `{...}` or `$` strings inside user payloads (whereas direct `build_plan` step overrides evaluate against `values` / `item` / `index`). Overrides can pick declared candidates, override parameters, or skip steps, provided downstream consumers of skipped steps have valid alternative inputs or are also skipped.
 
-Use `when={"path":"outputs.decision.again"}` or `each="outputs.groups"` with `when={"path":"item.enabled"}`. route.when runs before mapping, so omitted items need not supply later fields. Plan step.when reads batch values and runs before step.each. Route steps expand once in report context; resulting business data is passed unchanged, without reinterpreting embedded braces or $. Direct build_plan steps still use values/item/index. Overrides may select declared candidates, parameters, or omission; consumers of omitted steps require valid alternatives.
-
-Only events accepted by the current execution lifecycle trigger routes, across agents, commands, external jobs, timers, and events. Declare custom lifecycle transitions first, then use report_task.detail. Routes do not subscribe to arbitrary system events; receive those through a matching event Task and its completed report.
-
-The report transaction validates all matching rules/batches and envelope.tasks: parameters, implementations, task budget, output destinations, and dependencies must pass before results/tasks commit. Generated tasks are descendants of the source. Routes are themselves author declarations, independent of script plan_nodes permission. Cycles may generate new Tasks; actual Task dependencies cannot cycle.
-
-Failure leaves no partial generated Tasks. Tool callers can fix/re-report; scripts/timers follow existing error reporting; event delivery records rejection. Invalid rules on a platform-generated error produce a visible fault rather than recursive errors. Identical execution/report_id/content returns the original receipt; conflicting content errors, and stale monitor reports do not trigger routes.
-
-Each evaluated route returns its ID, status, batches and omitted item indices. Matching routes have status `fired` and a `route_fired` history entry. A route that produces no batch has status `skipped` and a `route_skipped` entry; a skipped decision creates zero Agent tasks. Partially matched batches retain their omissions. Retrying the same report returns the original receipt.
+**Lifecycle triggers, transactions, and receipts:**
+- **Supported events:** Any event accepted by the candidate's current execution lifecycle can trigger routes across agents, commands, external jobs, timers, and event nodes. For custom events, declare the lifecycle transition first and report payload fields via `report_task.detail`. Routes do not subscribe directly to raw system events—receive external events via an `event` wait Task whose `completed` report triggers the route.
+- **Atomic validation & commit:** Every report transaction validates all matching routes, expanded batches, and `envelope.tasks`—checking parameter schemas, candidate bindings, task budgets, output destinations, and dependency DAGs—before committing state, outputs, and generated Tasks together. Generated Tasks become descendants of the reporting Task. Routes are declarative Loop definitions (independent of script `plan_nodes` permissions). Cyclic route definitions across rounds are allowed; concrete Task dependency cycles are rejected.
+- **Failure & deduplication:** Validation failures leave zero partial generated Tasks. Direct tool callers can fix and re-report; scripts/timers follow standard error reporting; external event deliveries record rejection; and a broken route on a platform-generated error raises an explicit fault rather than looping recursively. Retrying the exact same `(execution, report_id, content)` returns the original receipt (`conflicting` payloads error out, and stale observer reports never trigger routes).
+- **Route receipts:** Each evaluated route returns its `id`, `status`, generated `batches`, and omitted item indices. Routes producing at least one batch report `status: "fired"` (with a `route_fired` history entry); routes producing no batches report `status: "skipped"` (with `route_skipped`, creating zero Agent tasks for skipped decision routes). Partially matched `each` batches record their omitted item indices.
 
 ## Optional steps: arrange only when conditions hold
 
-`edit_loop(action="put_step").parameters` can use `{"$":"values.options"}` for a complete Task parameter object, or item during expansion. Call-time steps.<step>.parameters overrides selected fields: expand both objects, then merge top-level keys with current values winning and nested objects replaced whole. Both must resolve to objects. No field-copying helper is needed. each uses a values-relative list path, e.g. experiments; $ references use values/item/index.
-
-`edit_loop(action="put_step").when` uses deterministic expressions over batch values only. Example `{"path":"values.action.stages.prediction.enabled"}` creates Tasks only for true; false creates neither Tasks nor output placeholders. Omission preserves the condition; when={} clears it; direct definition editing removes the field.
-
-The condition is evaluated once during build_plan for the entire step before each, not against runtime results or individual items. Missing fields, invalid expressions, and nonbooleans error rather than mean false. Explicit steps.<step>.skip=true takes precedence for this invocation.
-
-Consumers of omitted outputs are rejected unless given valid reused input or also omitted. Order-only dependencies follow existing omission behavior, without placeholders. Preview/receipts explain omissions. A business output named status does not change Task state.
+- **Parameter binding and call-time merging:** `edit_loop(action="put_step").parameters` can map a full Task parameter object via `{"$": "values.options"}` (or `{"$": "item"}` during `each` expansion, where `each` names a `values`-relative list path like `"experiments"` and `$` paths read `values`, `item`, or `index`). At call time, `steps.<step>.parameters` can override specific keys: both expressions must resolve to JSON objects, and top-level keys merge with call-time overrides winning and nested objects replaced whole—no field-copying helper needed.
+- **Step conditions (`step.when`):** `edit_loop(action="put_step").when` evaluates a deterministic boolean expression over batch `values` only (for example, `{"path": "values.action.stages.prediction.enabled"}`):
+  - Evaluates **once** per `build_plan` batch for the whole step **before** `each` (never against runtime outputs or per-item elements).
+  - `true` creates the Tasks; `false` creates neither Tasks nor output placeholders.
+  - Missing fields, invalid expressions, or non-booleans raise an error rather than defaulting to `false`.
+  - Passing `steps.<step>.skip: true` takes precedence for that invocation.
+  - Omitting `when` on `put_step` preserves the existing condition; `when: {}` clears it via tool edit (or delete the `when` key when editing `loop.json` directly).
+- **Downstream handling of omitted steps:** Consumers reading `inputs` from an omitted step are rejected unless supplied with a valid reused input or also omitted; order-only `after` dependencies follow standard omission behavior without placeholders. Previews and receipts explain every omission. Note that a business output field named `status` never alters Task execution state.
 
 ## Simple entry points for runtime agents
 
-Prefer routes for result-triggered plans. Package wrappers are for genuinely repeated business adaptations/compositions. Add scripts/instructions with `edit_loop(action="put_asset")` and bind skills[].path, without registering new tools. Document commands, parameters, receipts, and error handling; business rules remain author-owned.
+Prefer declarative `routes` for result-triggered task batches. Introduce packaged wrapper scripts only for genuinely repeated business adaptations or multi-step compositions—attach scripts and instructions via `edit_loop(action="put_asset")` and bind `skills[].path` without registering custom tools. Document CLI usage, parameters, receipts, and error recovery in the Skill while keeping business rules author-owned.
 
-Wrappers call the same HTTP tools or call.py and read actual address/Run/Task/token from wake-up context. Do not hardcode local paths or copy the Timeline. Background nodes use platform_url with run_id/token. A provided tool_url is already identity-bound; follow [scoped entry](scoped-entry.md), without those fields in arguments. Use the supplied entry text and resolve conditional references/scripts relative to its file.
+**Wake-up context and endpoints:**
+Wrappers call the standard HTTP endpoints or bundled `call.py`, reading addresses, `run_id`, `task_id`, and `token` from their wake-up context (never hardcode local machine paths or maintain a shadow copy of the Timeline):
+- Background nodes authenticate against `platform_url` using `run_id` + `token`.
+- Scoped sessions receive an identity-bound `tool_url`—follow [scoped entry](scoped-entry.md) and omit `run_id`/`token` from tool arguments.
+- Resolve conditional references and sibling scripts relative to the bound Skill file's directory.
 
-Check every receipt and return actual submission outcomes. Reuse edit_tasks preview/atomic commit for grouped edits. Reports and independent task edits are separate transactions: if report_task(event=completed) succeeds and edit_tasks(action="build_plan") fails, do not rerun completion from scratch. Use stable arrangement keys, retain completed receipts, reread Tasks/plans, and skip committed steps on recovery. A few known successors may be submitted in completion-envelope tasks; batched successors use atomic routes. Recover separate calls according to their actual boundaries. Required outputs and finish still apply; execution identity, scope and output checks remain enforced.
+**Transactions and crash recovery:**
+Always check receipts and return actual submission outcomes. Use `edit_tasks` preview and atomic commit for grouped task edits. Keep transaction boundaries straight: `report_task` and standalone `edit_tasks` calls are **separate transactions**. If `report_task(event="completed")` commits and a subsequent `edit_tasks(action="build_plan")` fails, do **not** rerun execution or completion from scratch—use stable arrangement keys (`batch_key` / `ref`), retain committed receipts, reread Tasks/plans, and resume only uncommitted steps (a few known successors can ride inside `report_task`'s completion `envelope.tasks`, while batched successors belong in atomic `routes`). Execution identity, scope, required output validation, and `finish` scope release remain strictly enforced.
 
-Agent candidates support a shared prompt string alongside command. `edit_loop(action="set_implementation")` can edit prompt alone. Example:
+**Custom agent prompt templates:**
+`agent` candidates accept an optional `prompt` template alongside `command` (editable independently via `edit_loop(action="set_implementation")`):
 
 ```text
 Read the author instructions in this context's skills and use their packaged scripts to perform the work.
 {{context}}
 ```
 
-Only {{context}} expands to JSON; other text is unchanged, with no hidden appended instructions. Omission uses the platform prompt; an explicit empty string means an empty prompt. The default dispatch includes the assigned entry texts, evidence and tool signatures. Background context includes run_id, execution_id, task_id, token, scope_task, platform_url, platform_client, loop_key, handbook, node_id, instructions, skills. See [scoped entry](scoped-entry.md) for its additional context.
+- Only `{{context}}` expands to JSON; all surrounding text passes through unchanged with zero hidden instructions appended.
+- Omitting `prompt` uses the platform's default dispatch prompt (which delivers bound entry texts, upstream evidence, and tool signatures); passing `prompt: ""` sends an empty prompt (`clear: ["prompt"]` restores the platform default).
+- Background `{{context}}` includes `run_id`, `execution_id`, `task_id`, `token`, `scope_task`, `platform_url`, `platform_client`, `loop_key`, `handbook`, `node_id`, `instructions`, and `skills` (see [scoped entry](scoped-entry.md) for additional scoped fields).
 
-An executing node receives the Timeline objective and constraints. Its inputs and output contract are included. Use `read_task` for missing or updated task details. A routing decision also receives `flow_trigger` and the policy bound to its route. A route that owns Run closure receives the closure procedure in that policy. Business nodes read the common constraints and their own instructions. Construction guidance and the capability catalog are available through `read_capabilities`.
+**Role context at dispatch:**
+- An executing business node receives the Timeline objective and constraints, shared handbook rules, its own node instructions/Skills, resolved inputs, and output contract (call `read_task` for missing or updated task details; construction guidance and capabilities live in `read_capabilities`).
+- A routing Agent decision additionally receives `flow_trigger` and the policy bound to its route (including the Run closure procedure if that route owns ending the Run).
 
 ## Generic result display
 
-The platform renders structured results as text, fields, and tables; do not rebuild a viewer. Use schema title/description to explain fields; business field names are not interpreted. Runtime round explicitly groups work; workflows without rounds need not provide it.
+The web UI automatically renders structured outputs as formatted text, fields, and tables—do not build custom result viewers. Use JSON Schema `title` and `description` to label fields (raw property names are not interpreted semantically). Supply runtime `round` labels only when grouping iterative work into rounds makes sense.
 
-Use `readout` for short scalar inputs, results and progress. An entry such as `{"path":"inputs.action.hypothesis","label":"待验证假设"}` shows the resolved input from the execution on its task card alongside status and progress. Only selected scalar fields are sent; missing fields are omitted. For selected-node details, optionally declare `edit_loop(action="put_node").details` (or `nodes.<id>.details`) as an ordered list of panels. Each panel has a `title`, `fields`, and optionally `when` and `note`. Each field declares a `label` and `sources`, such as `[{"path":"outputs.review.score"}]`. It can add a `unit`, a `labels` map for named values, or a `format` of `text`, `folded`, `duration` (seconds), or `percent` (fraction). Scalar fields take the first available source. Text fields combine distinct strings, with `*` selecting entries of a list, as in `outputs.review.findings.*.summary`.
-
-Use deterministic expressions for panel and field `when` conditions and computed details, with paths rooted at `outputs`, `inputs`, `parameters`, `status`, or `timing`. `timing.elapsed_seconds` uses the attempt's start and end. An optional `observation: {"key":"phase","value":"processing"}` on a panel makes `timing.observed_seconds` available from accepted reports whose detail has that value. It measures from the first matching report to completion or the most recent matching report if still running. The first populated matching panel is shown. Missing values are omitted. For retained tasks with no original display declaration, a later version of the same Loop can declare details for the same node; the task still uses its original execution contract.
-
-File outputs use `schema:{"type":"string","format":"file"}` and an actual path value. Relative paths resolve under the attempt's cwd, or the installed package if cwd is absent. Files must be inside that directory. The platform previews images/provides file access, errors on absent files, and does not treat arbitrary strings as files or retain external file history. Use distinct filenames per execution to keep older artifacts.
+- **Task-card summaries (`readout`):** Highlights selected scalar inputs, progress metrics, and outputs directly on the task card alongside status and progress—for example, `{"path": "inputs.action.hypothesis", "label": "待验证假设"}`. Only declared scalar fields are sent; missing values are omitted.
+- **Selected-node detail panels (`details`):** Optionally declare `edit_loop(action="put_node").details` (or `nodes.<id>.details`) as an ordered list of panels:
+  - Each panel has `title`, `fields`, and optional `when`, `note`, and `observation`.
+  - Each field declares `label` and `sources` (e.g., `[{"path": "outputs.review.score"}]`), plus optional `unit`, `labels` (named-value map), or `format` (`"text"`, `"folded"`, `"duration"` in seconds, or `"percent"` as a fraction).
+  - Scalar fields take the first available source; text fields combine distinct strings and support `*` list traversal (such as `outputs.review.findings.*.summary`).
+- **Panel conditions and timing:** Panel/field `when` expressions and computed details use deterministic paths rooted at `outputs`, `inputs`, `parameters`, `status`, or `timing`:
+  - `timing.elapsed_seconds` measures attempt start to finish.
+  - Adding `observation: {"key": "phase", "value": "processing"}` on a panel exposes `timing.observed_seconds`, measured from the first accepted report matching `detail.phase == "processing"` to completion (or to the latest matching report while still running).
+  - The first matching panel with at least one populated field is displayed, omitting missing fields. For retained tasks from an older Loop version that lacked display metadata, publishing a later version of the same Loop with `details` on that `node_id` enriches display while keeping the task's original execution contract.
+- **File and image artifacts:** Declare file outputs with `schema: {"type": "string", "format": "file"}` and return a real path inside the attempt's `cwd` (or inside the installed package directory when `cwd` is unset; paths outside that root or missing files error out). The platform renders image previews and file downloads, never treats plain strings without `"format": "file"` as files, and does not retain history when external files are overwritten in place—use distinct filenames per execution to preserve historical artifacts.
 
 ## Modify an existing design
 
-1. Match loop_id across versions/drafts with list_loops and continue the current draft. revision/updated_at identify ongoing work; a new conversation is not a reason to copy the Loop.
-2. Read the needed object and edit against its latest returned revision. Unfiltered read_loop still returns the complete definition for initial orientation.
-3. Inspect changes with field paths and actual before/after; additions omit before, deletions omit after. Asset receipts report size, executable, content_changed, not full bodies. validation.valid=false means not publishable, not a failed save.
-4. Fix validation.issues paths and validate again. errors retains text; issues locates the first encountered structural problem, not necessarily every error. Publish only when needed; old Runs do not migrate.
+1. **Continue the active draft:** Match `loop_id` across versions and drafts with `list_loops` and continue the existing draft (`revision` and `updated_at` identify active work—a new conversation is never a reason to fork a duplicate Loop).
+2. **Read before editing:** Query the specific object you need (unfiltered `read_loop` returns the full definition for initial orientation) and submit edits against the latest returned `revision`.
+3. **Check edit diffs:** Inspect receipts via changed field paths and `before` / `after` values (additions omit `before`, deletions omit `after`, and asset receipts report `size`, `executable`, and `content_changed` rather than full file bodies). Note that `validation.valid: false` means "not yet publishable," not a failed save.
+4. **Resolve validation issues:** Fix paths reported in `validation.issues` and re-run validation (`errors` holds summary text, while `issues` pinpoints the first encountered structural error rather than every error at once). Publish only when needed; existing Runs never auto-migrate.
 
-Targeted queries use read_loop with either draft_id or installed key:
+Use targeted `read_loop` queries with either `draft_id` or an installed `key`:
 
 | Object | Extra arguments |
 | --- | --- |
-| Node, implementations, output types | node_id |
-| One candidate including lifecycle | node_id, implementation_id |
-| Plan | plan |
-| Step | plan, step |
-| Script/Skill asset body | asset_path |
+| Node, implementations, output types | `node_id` |
+| One candidate including lifecycle | `node_id`, `implementation_id` |
+| Plan | `plan` |
+| Step | `plan`, `step` |
+| Script/Skill asset body | `asset_path` |
 
-Results include value/references and draft identity/revision or installed key. references finds declarative uses: plan nodes, consumed step outputs, bound Skills, and command arguments referring to package files. It does not analyze scripts or indirect Markdown references. Text assets return UTF-8; binary assets use encoding=base64. Installed versions are read-only; edit via drafts.
+Targeted reads return `value`, `references`, and draft identity/`revision` (or installed `key`). `references` lists declarative usages—plan steps using a node, consumed step outputs, bound Skills, and command arguments matching package asset paths—without parsing script source or indirect Markdown links. Text assets return UTF-8; binary assets return `encoding: "base64"`. Installed versions are read-only; always edit through drafts.
 
-Change only an existing candidate's command via `edit_loop`:
+**Candidate updates and `set_implementation` rules:**
+
+To update only an existing candidate's command:
 
 ```json
 {"action":"set_implementation","draft_id":"DRAFT_ID","revision":12,"node_id":"train","implementation_id":"local","command":["python3","scripts/train_v2.py"]}
 ```
 
-The stored implementations catalog maps each node to `{options:{CANDIDATE_ID:{kind:"agent"}},default:"CANDIDATE_ID"}`. Even one candidate uses options; a bare `{kind:...}` node entry is rejected. default is optional; an unselected candidate waits for an explicit binding.
+- **Catalog shape:** Stored `implementations` map each node to `{"options": {"CANDIDATE_ID": {"kind": "agent", ...}}, "default": "CANDIDATE_ID"}`. Even a single candidate nests under `options` (a bare `{"kind": ...}` node entry is rejected). `default` is optional; unbound nodes wait for an explicit Run or Task binding.
+- **Partial field updates:** `edit_loop(action="set_implementation")` modifies **only** supplied fields (even when `kind` is repeated), preserving omitted `prompt`, `cwd`, `timeout`, `lifecycle`, and `default` status (`default: true` must be passed explicitly to change default selection). Use `clear: ["timeout", "prompt"]` to delete optional fields (never set and clear the same field in one call). Passing `prompt: ""` sends an empty prompt, whereas `clear: ["prompt"]` restores the platform default prompt.
+- **Candidate `parameter_schema`:** Optionally constrains Task parameters alongside the node contract (inspect via targeted `read_loop`; omit to preserve; `clear: ["parameter_schema"]` to remove; validation never injects defaults).
+- **Effective candidate validation:** Adding, batching, editing, and retrying Tasks validate against the effective candidate (`Task selection → Run binding → Loop default`). Changing Run bindings mid-Run leaves incompatible unstarted Tasks waiting for parameter fixes rather than launching invalid commands, while already-dispatched attempts keep their snapshotted contract. Tasks can also be arranged unbound and validated once selected. Because `fallback_node` dispatches with empty `{}` parameters, its candidate schema cannot require custom fields (read failure context via Timeline tools).
+- **Changing `kind`:** Requires supplying a new `lifecycle` (or `clear: ["lifecycle"]` to adopt the new kind's default template) plus explicitly clearing incompatible fields from the previous kind (e.g., `clear: ["prompt"]` when switching from `agent` to `command`), since authoring tools never silently delete author fields.
 
-`edit_loop(action="set_implementation")` changes supplied fields only, even when kind is repeated. Omitted prompt/cwd/timeout/lifecycle remain; editing a candidate does not change its default selection implicitly. Use default:true explicitly. clear:["timeout","prompt"] removes optional fields; the same field cannot be cleared/set together. Empty prompt sends empty content; clear prompt restores the platform default.
+**Collection replacement, assets, record cleanup, and deletion order:**
 
-Optional object parameter_schema constrains a candidate's Task parameters in addition to the node contract. Read it through targeted read_loop. Omission preserves it; clear:["parameter_schema"] removes it. Validation never injects defaults.
-
-Adding, batching, editing, and retrying validate against the effective implementation: Task selection, then Run binding, then Loop default. Changing Run bindings leaves incompatible unexecuted Tasks waiting for correction, not starting with invalid parameters. Dispatched attempts keep their contract. Tasks can be arranged unbound and checked after selection. Fallback uses empty parameters, so its candidate cannot require private fields; read context through Timeline tools.
-
-A kind change requires a new lifecycle or clear:["lifecycle"] for the kind template, plus explicit removal of incompatible old fields. Tools never silently delete author content. For example, clear agent prompt when changing to a real command implementation.
-
-Collections are preserved when omitted and wholly replaced when supplied: ports/Skills, step inputs/after, and lifecycle all follow this rule. Read first; one element is not an append. `edit_loop(action="connect_steps")` edits one connection without rewriting other inputs.
-
-Read assets by asset_path and write with `edit_loop(action="put_asset").content`. Omitted executable retains permissions. Delete with `edit_loop(action="put_asset", path="PACKAGE_PATH", remove=true)`, without content/executable. Deletion does not cascade through nodes/Skills; drafts may temporarily have missing references but must be fixed before publishing. Inspect both references and actual script uses.
-
-Deleting nodes/outputs removes generated node.port record types that lost their final output reference in this edit. Shared types, published versions, and Runs remain. `check_loop(mode="validate").unused_records` lists other unused types; remove explicitly with `edit_loop(action="set_loop").remove_records` after checking. Referenced types cannot be removed.
-
-Unspecified template inputs remain missing, not empty-filled. Inspect step sources and receipt locations to repair absent/deleted upstream references. Validation checks declared contracts; authors determine additional business needs.
-
-`edit_loop(action="remove_step")` requires consumers handled first; deleting the last step also requires removing routes that use its plan. `edit_loop(action="remove_node")` requires removal of referencing steps. Change references before deletion. Continue the same draft; publish for a usable version and export for sharing.
-
-Routes declare cyclic task generation, plan_nodes permits explicit script arrangements, and concrete dependencies remain acyclic. Loops may be built/shared/installed and Runs created with missing implementations; selection is required for actual execution. Authors supply scripts/environments; paths/dependencies are not automatically repaired. See [run.md](run.md); definition editing differs from changing an active Timeline.
+- **Collections replace whole:** Omitting a collection preserves it, while supplying it **replaces the entire collection**—node `ports` / `skills`, step `inputs` / `after`, and candidate `lifecycle` all follow this rule (read first; passing one item overwrites rather than appends, though `edit_loop(action="connect_steps")` updates a single step connection in place).
+- **Asset CRUD:** Read via `asset_path`, write via `edit_loop(action="put_asset").content` (omitting `executable` preserves file permissions), and delete via `edit_loop(action="put_asset", path="PACKAGE_PATH", remove=true)` (omit `content` and `executable`). Asset deletion does not cascade into nodes or Skills; drafts may temporarily hold broken asset paths, but check both declarative `references` and script usages and fix dangling paths before publishing.
+- **Generated record cleanup:** Deleting nodes or output ports automatically removes auto-generated `node.port` record types that lost their final output reference in that edit (shared types, published versions, and active Runs remain untouched). Check `check_loop(mode="validate").unused_records` for other orphaned types and remove them explicitly via `edit_loop(action="set_loop").remove_records` (referenced types cannot be removed).
+- **Unwired inputs & safe deletion order:** Unspecified step inputs remain missing rather than empty-filled—inspect step sources and edit receipts to repair deleted upstream ports. `remove_step` requires rewiring or removing downstream consumers first (and removing routes targeting the plan before deleting its final step); `remove_node` requires removing referencing plan steps first.
+- **Loops with unbound nodes:** Loops can be built, exported, installed, and instantiated into Runs even with missing candidate implementations—concrete candidate selection is only required when dispatching a Task on that node. Authors supply scripts and host environments (paths and external dependencies are never auto-repaired). See [run.md](run.md) for active Timeline edits vs. Loop definition edits.
 
 ## Parallel branches and global decisions
 
-Agents normally arrange work in their own Task branch; one node template can serve several parallel Tasks. parent_id expresses ownership, while inputs/after express dependency. Common aggregation is arranged by the shared ancestor. Later steps reuse existing nodes/plans.
+Runtime agents normally arrange work within their own Task branch (`parent_id` tracks ownership, while `inputs` and `after` express data and ordering dependencies). A single node definition can serve multiple parallel Tasks, with shared aggregation scheduled by their common ancestor and subsequent steps reusing existing nodes and plans.
 
-For a normal decision node that needs whole-Run scope, set global_agent_node and provide an agent candidate. Initialization and fallback also have global scope. Ordinary branches should produce separate results and explicit aggregation rather than coordinating by overwriting one global record.
+When a dedicated business decision node needs whole-Run scheduling scope, set `global_agent_node` on the Loop and bind an `agent` candidate (entry initialization and `fallback_node` also have global scope). Parallel worker branches should emit separate outputs into an explicit aggregation step rather than coordinating by overwriting one shared global record.
 
 ## Execution lifecycle and attached monitoring
 
-Storage and transition calculation are separate: Timeline stores facts/state/history; the generic state machine evaluates lifecycle rules; the platform commits state/results/matching arrangements together. Authors still use `edit_loop(action="set_implementation")`, routes, and report_task; authors do not need a separate state store or internal transition calls. External identity, observation times, and check errors remain separate; waiting alone does not prove monitoring is healthy.
+Timeline persistence and lifecycle evaluation are cleanly separated: the Timeline stores facts, state, and history; the generic state machine evaluates lifecycle rules; and the platform commits state transitions, outputs, and route-generated Tasks atomically. Authors work exclusively through `edit_loop(action="set_implementation")`, `routes`, and `report_task`—no separate state store or internal transition calls needed. For external jobs, external job IDs, observation timestamps, and observer errors remain distinct fields (being in a `waiting` state alone does not prove monitoring is healthy).
 
-Candidates determine sync/async execution. `edit_loop(action="set_implementation")` stores an explicit lifecycle:{initial,transitions} template, readable/editable through tools. Templates are not business decisions. Omitting lifecycle uses the current kind template; dispatch snapshots the actual rules.
+**Lifecycle matrix structure (`{initial, transitions}`):**
+- Candidate kinds determine synchronous vs. asynchronous execution. `edit_loop(action="set_implementation")` stores an explicit `lifecycle: {initial, transitions}` matrix (omitting `lifecycle` uses the current kind's default template, and dispatch snapshots the active rules).
+- Transition rows take `{from, event, to}` plus an optional deterministic `when` condition reading `inputs`, `parameters`, `settings`, `detail`, `outputs`, `attempt` (1-based total execution count for that Task), and `task_revision`. State and event IDs allow letters, digits, `_`, and `-`.
+- Multiple rows sharing `(from, event)` require mutually exclusive `when` conditions so **exactly one** row matches at runtime (row order is **not** priority; zero or multiple matches surface an explicit issue).
+- `initial` starts each execution attempt (before execution begins, a Task may wait on unresolved inputs, scope, or pause hooks). `completed`, `fault`, `retry`, and `agent` are terminal attempt exits with no outgoing transitions:
+  - `completed` requires a `completed` report supplying every declared output and passing schema/assertion checks.
+  - `retry` launches a new attempt of the same Task.
+  - `agent` hands off to `fallback_node` (or leaves a visible issue if unconfigured).
 
-Rows are {from,event,to}. Multiple rows for one state/event require distinct when conditions, with exactly one runtime match; row order is not priority. Expressions read inputs, parameters, settings, detail, outputs, attempt (one-based execution count), task_revision. State/event IDs allow letters, numbers, underscores, hyphens. initial starts the attempt; completed/fault/retry/agent are exits, not ordinary stages with outgoing transitions. retry starts another attempt of the same Task. agent uses the configured fallback or leaves an issue. completed requires a completed event with every output, passing outputs/assertions validation. Lifecycle describes an execution stage; the Task may wait for inputs, scope, or pause points before execution.
-
-Commands generally use executing → completed/fault. An external candidate combines command submission with attached observe monitoring of the same external_id/Task/attempt. Report submitted/progress/completed/failed through report_task. Monitor process failure produces check_error; by default it preserves external state, stops checking, and exposes an issue. Resume observation after repair without resubmission. Authors may add stages/events; uncovered reports preserve state/event and enter explicit issue handling rather than guessed transitions.
-
-process_error covers platform-detected missing delivery, nonzero exit, timeout, etc. Later process exit does not retract committed success. Scope/version/output/live-process protection cannot be bypassed through matrix edits. Normal waiting is not automatically failure. Without fallback_node, issues remain visible; with it, existing scopes and three-failure handling apply.
-
-See [reporting](run.md#unified-event-and-result-reporting) for script integration. Helpers may wrap tools, but business facts/results still require real verification. History supports diagnosis and optimization suggestions, not automatic Loop rewriting.
+**Commands, external observers, and error events:**
+- **`command` candidates** typically run `executing → completed | fault`.
+- **`external` candidates** pair a submission `command` with an attached `observe` monitor sharing `(external_id, Task, attempt)`, reporting `submitted`, `progress`, `completed`, or `failed` via `report_task`.
+- **`check_error` (observer failure):** Emitted when the `observe` monitor process itself fails. By default, it preserves the external job's state, stops polling, and exposes an issue so observation can resume after repair without resubmitting the external job (`check_error` means observer failure only—it cannot transition to `completed`, `fault`, or `retry`, nor resubmit external work, though it may explicitly hand off to `agent` fallback; resumed observation keeps `external_id` and returns to its pre-handoff state).
+- **`process_error` (platform process failure):** Covers missing report delivery, non-zero exit codes, or timeouts (once `completed` is committed, a later process exit never retracts committed success). Matrix edits cannot bypass scope, revision, output-contract, or live-process safety checks.
+- **Uncovered events & waiting:** Uncovered `(from, event)` reports preserve current state/event and enter explicit issue handling rather than guessing transitions. Normal queue/run waiting is not treated as failure. Without `fallback_node`, issues stay visible; with `fallback_node`, standard scope rules and the three-agent-failure pause/notification limit apply. See [reporting](run.md#unified-event-and-result-reporting) for script integration (execution history supports diagnosis and tuning suggestions, not automatic Loop rewriting).
 
 ### Declare recovery in the matrix
 
-`to:"retry"` reuses the Task. Optional parameters overrides listed top-level fields, retaining others; nested values replace whole objects and existing $ references apply. The platform validates complete parameters against node/effective candidate before recording the match. At retry it rechecks current contracts/budgets and atomically applies parameters, Task revision, and retry record. Unchanged-parameter retry does not increment revision.
+Transitioning `to: "retry"` reuses the same Task (preserving Task ID and downstream references):
+- An optional `parameters` object on the transition row overrides listed top-level fields while retaining unlisted fields (nested objects replace whole, and `$` references apply).
+- The platform validates complete merged parameters against node and effective-candidate schemas when matching the transition, and rechecks active contracts and budgets at retry launch before atomically recording updated parameters, `task_revision` (incremented only if parameter values actually changed), and the retry attempt.
+- Branch on `attempt` (e.g., `{"op": "le", "args": [{"path": "attempt"}, 2]}` vs. `ge` 3). When adding conditional `failed` rows, replace the original unconditional `failed → fault` row so rows do not overlap.
 
-Use attempt expressions, e.g. `{"op":"le","args":[{"path":"attempt"},2]}` for the first two attempts and ge 3 afterward. An unconditional failed → fault does not become automatic retry by itself. Replace the original event row when adding branches to avoid overlapping an unconditional row. Retry/handoff are visible in configuration and execution details.
-
-Example for an existing command candidate: first failed attempt retries unchanged, second retries with batch=8, third and later hand off. batch is illustrative; use an actually permitted field/value satisfying contracts. This policy is not enabled by default.
-
-Read draft_id/node_id/implementation_id first, confirm kind=command, and use the current revision. Save the following as recovery.json with real identities/revision. Omitted command and other fields remain:
+For example, on a `command` candidate: retry attempt 1 unchanged, retry attempt 2 with `batch: 8`, and hand off attempt 3+ to fallback `agent` (`batch` is illustrative—use fields permitted by your schema; this policy is opt-in, not default). First read `draft_id`, `node_id`, `implementation_id`, and the current `revision`, confirm `kind == "command"`, and save `recovery.json` (omitted `command` and other candidate fields stay preserved):
 
 ```json
 {
@@ -228,54 +248,51 @@ Read draft_id/node_id/implementation_id first, confirm kind=command, and use the
 }
 ```
 
-Run at the Skill root or use an absolute script path:
+Apply and validate from the Skill root (or via absolute `call.py` path):
 
 ```sh
 python3 scripts/call.py edit_loop --arguments @recovery.json
 python3 scripts/call.py check_loop --arguments '{"mode":"validate","draft_id":"ACTUAL_DRAFT_ID"}'
 ```
 
-Check edit ok:true and validation valid:true, reread the saved lifecycle, and use the new revision for later edits. This only saves a draft; it does not publish/start/change existing Runs.
+Verify `ok: true` and `valid: true`, reread the saved lifecycle, and use the newly returned `revision` for subsequent edits (saving updates the draft only without publishing or altering active Runs).
 
-attempt counts all executions of that Task, not consecutive failures. Parameter changes preserve Task ID/downstream references and increment revision only if values actually change. agent needs explicit fallback_node and a usable candidate or leaves an issue. The example retries actively reported failed only; missing reports/nonzero exits remain process_error → fault under original fallback handling, not these attempt branches.
+Keep these lifecycle recovery rules in mind:
 
-Lifecycle is replaced whole. Preserve unrelated stages/rows when changing failure behavior. Do not apply this executing matrix directly to external: modify its actual submitting/waiting failure states while retaining submitted/check_error rows.
-
-Zero/multiple matches, expression errors, or invalid retry parameters become explicit issues. process_error may go to fault/retry/agent, but automatic retry waits for confirmed process termination. check_error means observation failure only; it cannot complete/fault/retry or resubmit external work. It may explicitly hand off to enabled fallback. Resumed observation retains external_id and returns to its pre-handoff observation state.
-
-Align observer reports with lifecycle from/event rows, including platform process_error and post-submission external check_error. Use user constraints or confirmed external failure conditions for retry/wait limits; time in queue/running is not itself failure.
-
-Retry waits for the old process to exit and writable scope; paused Runs do not retry. An authorized operator may explicitly take over retry or cancel, invalidating the pending transition. Confirmed-ended pending retries continue after restart; unknown process outcomes retain a reason until verified and recovered through existing retry tools. Existing limits and three-agent-failure pause/notification remain.
-
-Observation stops on completed/fault/retry/agent. In-flight reports may return stale:true,accepted:false: evidence is retained without changing Tasks/results/failure counts. Do not create another Task or resubmit external work for that reason.
-
-Configure fallback_node and its candidate through existing bindings. An agent without command waits for external takeover and cannot auto-wake. Runtime checks list actual cwd, missing programs/scripts, and unverified agent trust/login. Authors verify noninteractive startup there; the platform never changes cwd/trust automatically.
+- **`attempt` and failure event distinctions:** `attempt` counts all executions of that Task (not consecutive failures). In the example above, only actively reported `failed` events hit the retry branches—missing reports or crashes still emit `process_error → fault`.
+- **Whole-matrix replacement & `external` candidates:** Supplying `lifecycle` replaces the entire matrix, so preserve all unrelated stages and rows. Do **not** paste a `command` candidate's single-stage `executing` matrix onto an `external` candidate—edit its `submitting` / `waiting` failure transitions while keeping `submitted` and `check_error` rows intact, and align observer scripts with declared `(from, event)` rows. Base retry/wait limits on user constraints or confirmed external failure states rather than raw queue duration.
+- **Process-exit safety & restarts:** Automatic retries (including `process_error → retry`) wait for confirmed process termination and writable scope; paused Runs hold retries, and operator takeover or cancellation invalidates a pending auto-retry. Across a service restart, pending retries whose old process is confirmed ended continue automatically, while unknown process outcomes retain a holding reason until verified and retried through operator tools.
+- **Observer shutdown & stale receipts:** Attached monitoring stops on `completed`, `fault`, `retry`, or `agent`. Late in-flight observer reports may return `stale: true, accepted: false`—evidence is logged without mutating Tasks, outputs, or failure counts, so never spawn duplicate Tasks or resubmit external jobs because of a stale receipt.
+- **Fallback readiness:** Bind `fallback_node` and its `agent` candidate explicitly (an agent without a `command` waits for manual takeover and cannot auto-wake). Runtime checks inspect actual `cwd`, missing binaries/scripts, and unverified CLI login/trust; verify non-interactive CLI startup on the target machine, as the platform never modifies `cwd` or CLI trust settings automatically.
 
 ## Platform wait nodes
 
-Add timer/event nodes with `edit_loop(action="put_node")` + `edit_loop(action="set_implementation")`; no polling script or resident agent is required.
+Declare `timer` and `event` wait nodes with `edit_loop(action="put_node")` + `edit_loop(action="set_implementation")`—no polling script or resident agent required:
 
-- timer: wait contains exactly one seconds or timezone-aware ISO until, e.g. 2026-10-01T09:00:00+08:00. Relative time begins when the Task starts waiting; persisted deadlines are not recalculated on restart. Usually there are no outputs; declare wait.outputs if outputs exist.
-- event: event names the event; wait.key correlates it, defaulting to Task parameters.event_key. Optional wait.timeout limits seconds. A matching payload supplies all outputs and is validated/committed. Events may arrive first; one event is consumed by one waiting execution.
-- wait supports `{parameters.name}` and `{"$":"parameters.name"}`. Question/reply event name, correlation key, and output structure must agree.
-- Expiry reports timeout; the initial matrix faults, but authors may configure retry/agent. Cancelling a wait starts no external operation; alternative downstream inputs require explicit arrangement. Pausing stops progression; resume respects the original deadline.
+- **`timer`:** `wait` specifies **either** `seconds` (relative duration starting when the Task begins waiting; persisted deadlines are not reset across service restarts) **or** a timezone-aware ISO `until` timestamp (e.g., `"2026-10-01T09:00:00+08:00"`). Timers normally have no outputs; specify `wait.outputs` if output ports are declared.
+- **`event`:** `event` names the incoming event type, and `wait.key` correlates deliveries (defaulting to Task `parameters.event_key`), with an optional `wait.timeout` in seconds. A matching event payload supplies all declared outputs and is validated and committed atomically. Events arriving before the Task enters waiting are matched properly, and each event delivery is consumed by a single waiting execution.
+- **Substitutions & agreement:** `wait` fields support both `"{parameters.name}"` interpolation and `{"$": "parameters.name"}` substitution; keep event name, correlation key, and output schema consistent between sender and wait node.
+- **Expiry, cancel, and pause:** Deadline expiry reports `timeout` (faulting in the default matrix, or configurable to `retry` / `agent`). Cancelling a wait triggers no external operation (downstream consumers require explicit alternative input arrangements). Pausing halts lifecycle progression while resume honors the original deadline.
 
-Generic example, without business methods:
+Generic `event` wait candidate example:
 
 ```json
 {"action":"set_implementation","draft_id":"DRAFT_ID","revision":1,"node_id":"wait_reply","kind":"event","event":"reply","wait":{"key":"{parameters.question_id}","timeout":86400}}
 ```
 
-Use the real revision and declare output contracts first. Add notify to the completed row for completion messages; authors choose content/output fields.
+Use your draft's current `revision`, declare node output ports first, and optionally add `notify` to the `completed` lifecycle row for completion alerts.
 
 ## Runtime verification
 
-`check_loop(mode="validate")` and static smoke do not execute candidates. Explicit `check_loop(mode="smoke", key=..., node_id?, implementation_id?, timeout?, cases?)` checks installed agent startup and external lifecycles. It runs selected agents with real argv/cwd, potentially invoking models (default 30 seconds per check), and simulates external reports, duplicates, and post-retry check_error in a temporary Timeline. It does not run real external business work or modify Runs. Omitted selectors check every candidate, including fallback.
+`check_loop(mode="validate")` performs static structural checks without executing candidates. To verify installed agent startup and external lifecycles, run `check_loop(mode="smoke", key=..., node_id?, implementation_id?, timeout?, cases?)` (or CLI `smoke-runtime <key> --node <node> --implementation <id> --timeout 30 --cases cases.json`):
 
-For conditional transitions, cases supplies node, implementation, state, event, and required attempt/parameters/inputs/settings/detail/expected. Only those cases are verified; business output contracts/services still need acceptance. unknown is not success; ready means no known failure; verified means every item passed. Corrupt packages do not execute. CLI: `smoke-runtime <key> --node <node> --implementation <id> --timeout 30 --cases cases.json`.
+- Launches selected `agent` candidates with their real `argv` and `cwd` (potentially invoking live models; default 30 seconds per check).
+- Simulates external lifecycle reports, duplicate reports, and post-retry `check_error` inside a temporary Timeline without launching real external business jobs or modifying live Runs.
+- Omitting `node_id` / `implementation_id` checks every candidate, including `fallback_node`; corrupt packages refuse to execute.
+- **Conditional lifecycle `cases`:** Supply `node`, `implementation`, `state`, `event`, and required `attempt`, `parameters`, `inputs`, `settings`, `detail`, and `expected` outcome. Only supplied conditional cases are tested (real business output contracts and external services still require acceptance testing). In results, `unknown` is **not** success, `ready` means no known failure, and `verified` means every check passed.
 
 ## Further construction tools
 
-See [contracts](contracts.md) for conditional parameters, stable Task/output refs, `check_loop(mode="validate_parameters")`, and `check_loop(mode="preview_plan")`, and [testing](testing.md) for `check_loop(mode="test")`/scenarios. `read_capabilities` exposes these and other mechanisms.
+See [contracts](contracts.md) for conditional parameter schemas, stable Task/output `ref`s, `check_loop(mode="validate_parameters")`, and `check_loop(mode="preview_plan")`, and [testing](testing.md) for `check_loop(mode="test")` scenario testing and offline decision replay. `read_capabilities` lists all active mechanisms on the service.
 
-Exports derive capability requirements from routes, extended schemas, refs, scenarios, and requires. All packages use package/2; package/1 is unsupported. requires may add explicit requirements. Install/import/copy/reexport preserve package requirements; unknown formats reject rather than downgrade. Reread live schemas after updating a service; source edits alone are not a running-service upgrade.
+Package exports automatically derive capability requirements from `routes`, extended schemas, `ref`s, `scenarios`, and explicit `requires` entries. All packages use `package/2` (`package/1` is unsupported); install, import, copy, and re-export preserve capability requirements, and unknown package formats reject cleanly rather than downgrading. Always re-read live `list` schemas after upgrading and restarting a platform service—editing local repository source alone does not update an already-running service process.

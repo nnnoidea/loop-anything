@@ -175,8 +175,194 @@ class TimelineRuntime:
             missing.append({'reason': 'invalid_parameters', 'implementation': ident, 'detail': str(exc)})
         return values, sources, missing
 
+    def _soft_gate_spec(self, run, tasks):
+        gate = run['settings'].get('pre_burn_gate')
+        if not gate:
+            return None
+        if gate is True:
+            cfg = {'enabled': True, 'seconds': 900}
+        elif isinstance(gate, dict):
+            if not gate.get('enabled', True):
+                return None
+            cfg = gate
+        else:
+            return None
+        target_nodes = cfg.get('nodes')
+        target_tasks = cfg.get('tasks')
+        logical = logical_node(run, tasks['spec']['node'])
+        if isinstance(target_tasks, list) and target_tasks:
+            if tasks['id'] not in target_tasks:
+                return None
+        elif isinstance(target_nodes, list) and target_nodes:
+            if tasks['spec']['node'] not in target_nodes and logical not in target_nodes:
+                return None
+        else:
+            if tasks['spec']['node'] == '$flow_agent' or tasks['origin'].get('flow_agent') or tasks['origin'].get('fallback'):
+                return None
+            if tasks['origin'].get('entry'):
+                impl = selected(run, tasks)[1] or {}
+                if impl.get('kind') == 'agent' and not any(impl.get(k) for k in ('command', 'dispatch', 'executor')):
+                    return None
+        return cfg
+
+    def _apply_soft_gate(self, run, tasks, hook_id, gate_cfg):
+        now = time.time()
+        rev = tasks.get('revision', 1)
+        key = f'{hook_id}:{tasks["id"]}:r{rev}'
+        firing = next((f for f in run['hook_firings'] if f['id'] == key), None)
+        if firing is not None:
+            if firing['status'] == 'held':
+                if run.get('status') != 'paused' and not firing.get('paused_at') and now >= firing.get('expires_at', now + 900):
+                    firing.update(status='auto_released', released_at=now)
+                    Store.log(run, 'gate_auto_released', '15m soft gate expired without pause; auto-dispatching ' + tasks['id'],
+                              detail={'gate': firing['id'], 'task_id': tasks['id']})
+                    return False
+                return True
+            return False
+
+        seconds = float(gate_cfg.get('seconds', 900))
+        mins = max(1, int(round(seconds / 60.0)))
+        short_run = run['id'].removeprefix('run-')[:6]
+        task_tag = str(tasks['spec'].get('round') or tasks['spec'].get('ref') or tasks['id'])
+        ref = f'r-{short_run}/gate-{task_tag}'
+        node_doc = run['loop_definition']['nodes'].get(logical_node(run, tasks['spec']['node']), {})
+        task_title = str(tasks['spec'].get('round') or tasks['spec'].get('ref') or node_doc.get('label') or tasks['id'])
+        rationale = str(
+            gate_cfg.get('why_pivoted')
+            or gate_cfg.get('rationale')
+            or (tasks['spec'].get('parameters') or {}).get('rationale')
+            or run['settings'].get('objective')
+            or f'准备启动节点 {task_title}'
+        ).strip()
+        raw_diff = gate_cfg.get('recipe_diff')
+        if isinstance(raw_diff, list) and raw_diff:
+            recipe_diff = [str(x) for x in raw_diff[:4] if str(x).strip()]
+        else:
+            params = tasks['spec'].get('parameters') or {}
+            recipe_diff = [f'{k}={v}' for k, v in params.items() if k != 'rationale' and isinstance(v, (str, int, float, bool))][:4]
+            if not recipe_diff:
+                resolved_vals = self.resolve_inputs(run, tasks)[0]
+                recipe_diff = [f'{k}={v}' for k, v in resolved_vals.items() if isinstance(v, (str, int, float, bool))][:4]
+
+        firing = {
+            'id': key,
+            'hook': hook_id,
+            'tasks': tasks['id'],
+            'action': 'soft_gate',
+            'status': 'held',
+            'at': now,
+            'expires_at': now + seconds,
+            'seconds': seconds,
+            'ref': ref,
+            'title': task_title,
+            'why_pivoted': rationale,
+            'recipe_diff': recipe_diff,
+        }
+        run['hook_firings'].append(firing)
+        Store.log(run, 'soft_gate', f'Soft gate held {int(seconds)}s before {tasks["id"]}', detail=firing)
+
+        from loop_anything.runtime import work as work_runtime
+        from loop_anything.runtime.notifications import outlet_info
+        link = work_runtime.topic_deep_link(self.store, run.get('timeline_id', ''), focus='next-move', engine=self.engine, shareable_only=True)
+        gpu_bit = (' ' + str(gate_cfg['gpu_label']).strip()) if gate_cfg.get('gpu_label') else ''
+        line1 = f'⏭ [{mins}m 后上卡{gpu_bit}] {run["title"]} · 拟启动 {task_title}'
+        line2 = f'转向依据：{rationale[:140]}'
+        line3 = f"配方 Δ：{', '.join(recipe_diff) if recipe_diff else '沿用当前配置'}" + (f' · 审阅：{link}' if link else '')
+        line4 = f'💬 原地回复：{mins}m 无操作自动放行｜回「暂停」拦截｜回「改 参数=值」微调参数 [ref:{ref}]'
+        msg = '\n'.join([line1, line2, line3, line4])
+
+        tl_sub = (run.get('timeline') or {}).get('subscription')
+        if isinstance(tl_sub, dict) and tl_sub.get('route'):
+            info = outlet_info(self.store, tl_sub['route'])
+            target_route = 'workspace' if (info['is_group'] or tl_sub.get('preset') == 'stop_loss') else tl_sub['route']
+        else:
+            req_route = gate_cfg.get('route', 'default')
+            eff_route = run['settings'].get('notification_route', 'user') if req_route == 'default' else req_route
+            info = outlet_info(self.store, eff_route) if eff_route not in ('user', 'workspace', 'default') else {'is_group': False}
+            target_route = 'workspace' if info.get('is_group') else req_route
+        enqueue(
+            self.store,
+            run,
+            key,
+            {'message': msg, 'route': target_route, 'format': 'lockscreen', 'lockscreen_text': True},
+            tasks['id'],
+            tasks.get('execution_id'),
+        )
+        return True
+
+    def _update_gated_task_parameters(self, run, task, patch):
+        if not isinstance(patch, dict) or not patch:
+            return
+        merged = dict(task['spec'].get('parameters') or {}, **copy.deepcopy(patch))
+        candidate = dict(task['spec'], parameters=merged)
+        check_task(run['loop_definition'], candidate)
+        check_selection(run, candidate)
+        task['spec']['parameters'] = merged
+        task['revision'] = task.get('revision', 1) + 1
+
+    def _consume_gate_events(self, run):
+        held_firings = [f for f in run['hook_firings'] if f.get('status') == 'held' and f.get('action') in ('soft_gate', 'pause')]
+        for ev in run['events']:
+            if ev.get('consumed_by') or ev.get('name') not in ('pause', 'release_gate', 'adjust_gate', 'gate_control'):
+                continue
+            payload = ev.get('payload') if isinstance(ev.get('payload'), dict) else {}
+            act = payload.get('action', ev['name']) if ev['name'] == 'gate_control' else ev['name']
+            if act not in ('pause', 'release_gate', 'adjust_gate'):
+                continue
+            ev_key = ev.get('key')
+            matched = next(
+                (
+                    f for f in held_firings
+                    if f['status'] == 'held'
+                    and (
+                        (not ev_key and not ev.get('task_id'))
+                        or ev_key in (f['id'], f.get('ref'), f.get('tasks'))
+                        or ev.get('task_id') == f.get('tasks')
+                    )
+                ),
+                None,
+            )
+            if matched is None:
+                if act == 'pause' and not ev.get('task_id'):
+                    run['status'] = 'paused'
+                    ev['consumed_by'] = 'run:pause'
+                    Store.log(run, 'pause', 'Run paused by external event', detail={'event_id': ev['id']})
+                continue
+            task = run['tasks'].get(matched['tasks'])
+            if task and isinstance(payload.get('parameters'), dict) and payload['parameters']:
+                try:
+                    old_rev = task.get('revision', 1)
+                    self._update_gated_task_parameters(run, task, payload['parameters'])
+                    # Rebind firing ID if task revision bumped so released gate matches the updated task
+                    if task.get('revision', 1) != old_rev and matched['action'] == 'soft_gate':
+                        matched['id'] = f"{matched['hook']}:{task['id']}:r{task['revision']}"
+                    matched['recipe_diff'] = [f'{k}={v}' for k, v in (task['spec'].get('parameters') or {}).items()
+                                              if k != 'rationale' and isinstance(v, (str, int, float, bool))][:4]
+                except Invalid as exc:
+                    ev['consumed_by'] = 'rejected'
+                    Store.log(run, 'event_rejected', str(exc))
+                    continue
+            ev['consumed_by'] = matched['id']
+            if act == 'pause':
+                run['status'] = 'paused'
+                matched['paused_at'] = time.time()
+                Store.log(run, 'gate_paused', 'Soft gate intercepted; Run paused', detail={'gate': matched['id'], 'event_id': ev['id']})
+            elif act == 'release_gate' or (act == 'adjust_gate' and payload.get('release', True)):
+                matched.update(status='released', released_at=time.time())
+                matched.pop('paused_at', None)
+                if matched.get('action') == 'soft_gate' and run.get('status') == 'paused':
+                    run['status'] = 'running'
+                    run['agent_failures'] = 0
+                Store.log(run, 'gate_released', 'Gate released by external event', detail={'gate': matched['id'], 'event_id': ev['id']})
+            else:
+                Store.log(run, 'gate_adjusted', 'Gated task parameters adjusted', detail={'gate': matched['id'], 'event_id': ev['id']})
+
     def apply_hooks(self, run, tasks, phase, transition=None):
         held = False
+        if phase == 'before':
+            soft_cfg = self._soft_gate_spec(run, tasks)
+            if soft_cfg is not None:
+                held |= self._apply_soft_gate(run, tasks, 'pre_burn_gate', soft_cfg)
         for hook in run['settings']['hooks']:
             if not hook.get('enabled', True) or hook['phase'] != phase:
                 continue
@@ -186,6 +372,11 @@ class TimelineRuntime:
             if target.get('tasks') and target['tasks'] != tasks['id']:
                 continue
             if phase == 'transition' and any(hook.get(k) and hook[k] != transition.get(k) for k in ('event','from','to')):
+                continue
+            if hook['action'] == 'soft_gate':
+                if hook['frequency'] == 'once' and any(f['hook'] == hook['id'] and f.get('tasks') != tasks['id'] for f in run['hook_firings']):
+                    continue
+                held |= self._apply_soft_gate(run, tasks, hook['id'], hook)
                 continue
             key = hook['id'] + ':' + tasks['id'] + (':' + tasks['execution_id'] + ':' + transition['report_id'] if transition else '')
             firing = next((f for f in run['hook_firings'] if f['id'] == key), None)
@@ -284,7 +475,10 @@ class TimelineRuntime:
                 if reason:
                     self.end_run(run, reason)
             if run['status'] == 'running':
-                if not run.get('superseded_by'):self.apply_retries(run)
+                if not run.get('superseded_by'):
+                    self._consume_gate_events(run)
+                if run['status'] == 'running' and not run.get('superseded_by'):
+                    self.apply_retries(run)
                 # Observe/consume existing tasks before admitting new tasks.
                 for e in run['executions']:
                     if run['status'] != 'running':break
@@ -405,16 +599,23 @@ class TimelineRuntime:
                 if reason:
                     self.end_run(run, reason)
             # Notifications may finish delivery while business tasks is paused/complete.
+            now_ts = time.time()
             for notification in run['notifications']:
                 if notification['status'] != 'pending':
+                    continue
+                if notification.get('next_retry_at') and notification['next_retry_at'] > now_ts:
                     continue
                 if notification['route'] != 'workspace' and 'sender' not in notification:
                     try:
                         route=run['settings'].get('notification_route',notification['route']) if notification['route']=='user' and 'requested_route' not in notification else notification['route']
                         from loop_anything.runtime.notifications import delivery_context
                         notification['route'],notification['sender']=sender_for(self.store,delivery_context(run,notification.get('context')),route)
+                        if isinstance(notification.get('sender'), dict) and notification['sender'].get('_conversation'):
+                            notification['conversation'] = notification['sender'].pop('_conversation')
+                            notification['conversation_id'] = notification['sender'].pop('_conversation_id', None)
                     except NotificationConfigurationError as exc:
                         notification.update(status='waiting_configuration',error=str(exc));continue
+                notification.pop('next_retry_at', None)
                 notification.update(status='sending', token=uid('delivery'), attempt=notification['attempt'] + 1)
                 deliveries.append(copy.deepcopy(notification))
             if jobs or deliveries:
@@ -943,7 +1144,9 @@ class TimelineRuntime:
                 except Invalid:pass
 
     def deliver(self, run_id, notification, snapshot):
+        from loop_anything.runtime.notifications import NotificationNotSent, RETRY_BACKOFF_SECONDS, deliver_command
         configuration_error = False
+        not_sent_error = False
         try:
             if notification['route'] == 'workspace':
                 receipt = {'delivered': True, 'channel': 'workspace', 'reference': notification['id']}
@@ -959,11 +1162,13 @@ class TimelineRuntime:
                                task_status=task.get('status', ''))
                 from urllib.parse import quote
                 from loop_anything.runtime import work as work_runtime
-                base = work_runtime.preferred_http_base(getattr(self.engine, 'platform_url', ''), getattr(self.engine, 'web_url', ''), shareable_only=True)
+                base = work_runtime.resolve_shareable_web_url(self.store, engine=self.engine, shareable_only=True)
                 if base:
                     msg_text = str(notification.get('message') or '')
                     task_id = notification.get('tasks')
-                    if task_id:
+                    if notification.get('format') == 'lockscreen' or notification.get('lockscreen_text'):
+                        candidate_web = f"{base}/#work/timelines/{quote(timeline_id, safe='')}" if timeline_id else f"{base}/#run/{quote(run_id, safe='')}"
+                    elif task_id:
                         candidate_web = f"{base}/#run/{quote(run_id, safe='')}/task/{quote(task_id, safe='')}"
                     elif timeline_id:
                         candidate_web = f"{base}/#work/timelines/{quote(timeline_id, safe='')}"
@@ -972,22 +1177,33 @@ class TimelineRuntime:
                     if candidate_web not in msg_text and f"/#work/timelines/{quote(timeline_id, safe='')}" not in msg_text and f"/#run/{quote(run_id, safe='')}" not in msg_text:
                         payload['web_url'] = candidate_web
                     tags = (snapshot.get('timeline') or {}).get('tags') or []
-                    if isinstance(tags, list) and tags and isinstance(tags[0], str) and tags[0].strip():
+                    if not (notification.get('format') == 'lockscreen' or notification.get('lockscreen_text')) and isinstance(tags, list) and tags and isinstance(tags[0], str) and tags[0].strip():
                         candidate_cmp = f"{base}/#work/compare?tag={quote(tags[0].strip(), safe='')}"
                         if candidate_cmp not in msg_text and '/#work/compare' not in msg_text:
                             payload['compare_url'] = candidate_cmp
                 payload['outlet']={k:adapter[k] for k in ('channel','identity','destination') if k in adapter}
-                from loop_anything.runtime.notifications import deliver_command
                 receipt = deliver_command(adapter,payload,run_command)
             error = None
         except Exception as exc:
             receipt, error = None, str(exc)
             configuration_error = isinstance(exc, NotificationConfigurationError)
+            not_sent_error = isinstance(exc, NotificationNotSent)
         with self.store.edit(run_id) as run:
             row = next(n for n in run['notifications'] if n['id'] == notification['id'])
             if row.get('token') != notification['token'] or row['status'] != 'sending':
                 return
-            row.update(status='waiting_configuration' if configuration_error else 'fault' if error else 'delivered', receipt=receipt, error=error)
+            attempt_idx = max(0, int(row.get('attempt', 1)) - 1)
+            if configuration_error:
+                row.update(status='waiting_configuration', receipt=None, error=error, retryable_not_sent=True)
+            elif not_sent_error and attempt_idx < len(RETRY_BACKOFF_SECONDS):
+                row.update(status='pending', receipt=None, error=error, retryable_not_sent=True,
+                           next_retry_at=time.time() + RETRY_BACKOFF_SECONDS[attempt_idx])
+            elif error:
+                row.update(status='fault', receipt=None, error=error,
+                           retryable_not_sent=False,
+                           delivery_outcome='not_sent_exhausted' if not_sent_error else 'delivery_unknown')
+            else:
+                row.update(status='delivered', receipt=receipt, error=None, retryable_not_sent=False)
             Store.log(run, 'notification_' + row['status'], row['message'], detail={'id': row['id'], 'route': row['route'], 'receipt': receipt, 'error': error})
 
     def change_settings(self, run_id, revision, change, operator_token=None):
@@ -999,13 +1215,21 @@ class TimelineRuntime:
         guard_write(run, operator_token)
         if set(change) & SEMANTIC_FIELDS:
             raise Invalid('Use manage_timeline(action=update) for objective/constraints and follow its check notice')
-        allowed = SEMANTIC_FIELDS | ENDING_FIELDS | {'hooks', 'bindings', 'fallback_node', 'global_agent_node', 'notification_command', 'notification_route'}
+        allowed = SEMANTIC_FIELDS | ENDING_FIELDS | {'hooks', 'bindings', 'fallback_node', 'global_agent_node', 'notification_command', 'notification_route', 'pre_burn_gate'}
         if set(change) - allowed:
             raise Invalid('Unknown Programmable Timeline field')
         if run['status'] in ('completed', 'terminated'):
             raise Conflict('Run ended')
         if revision != run['settings']['revision']:
             raise Conflict('Programmable Timeline revision changed')
+        if 'pre_burn_gate' in change and change['pre_burn_gate'] is not None and type(change['pre_burn_gate']) is not bool:
+            pbg = change['pre_burn_gate']
+            if not isinstance(pbg, dict) or set(pbg) - {'enabled', 'seconds', 'nodes', 'tasks', 'gpu_label', 'why_pivoted', 'rationale', 'recipe_diff', 'route'}:
+                raise Invalid('pre_burn_gate must be boolean or {enabled, seconds, nodes, tasks, gpu_label, why_pivoted, recipe_diff, route}')
+            if 'seconds' in pbg and (type(pbg['seconds']) not in (int, float) or not math.isfinite(pbg['seconds']) or pbg['seconds'] <= 0):
+                raise Invalid('pre_burn_gate.seconds must be a positive number')
+            if 'nodes' in pbg and (not isinstance(pbg['nodes'], list) or any(not isinstance(n, str) or n not in run['loop_definition']['nodes'] for n in pbg['nodes'])):
+                raise Invalid('pre_burn_gate.nodes must reference declared nodes')
         before = copy.deepcopy(run['settings'])
         candidate = dict(before, **copy.deepcopy(change))
         validate_settings(candidate)
@@ -1019,15 +1243,17 @@ class TimelineRuntime:
             if not hook.get('id') or hook['id'] in seen:
                 raise Invalid('Hook IDs must be unique')
             seen.add(hook['id'])
-            if hook.get('action') not in ('pause', 'notify','signal') or hook.get('phase') not in ('before', 'after', 'transition') or hook.get('frequency') not in ('once', 'always'):
+            if hook.get('action') not in ('pause', 'notify', 'signal', 'soft_gate') or hook.get('phase') not in ('before', 'after', 'transition') or hook.get('frequency') not in ('once', 'always'):
                 raise Invalid('Invalid hook action/phase/frequency')
             if hook['action']=='signal' and not (isinstance(hook.get('name'),str) and hook['name'].strip()):raise Invalid('Signal hook needs a name')
             if hook['action'] == 'notify':
                 validate_notice({'message':hook.get('message') or 'Task notification','route':hook.get('route','default')})
             for field in ('event','from','to'):
                 if field in hook and not isinstance(hook[field],str):raise Invalid('Hook transition selectors must be text')
-            if hook['action'] == 'pause' and hook['phase'] != 'before':
-                raise Invalid('Pause gates run before dispatch; choose the downstream node')
+            if hook['action'] in ('pause', 'soft_gate') and hook['phase'] != 'before':
+                raise Invalid('Pause and soft gates run before dispatch; choose the downstream node')
+            if hook['action'] == 'soft_gate' and 'seconds' in hook and (type(hook['seconds']) not in (int, float) or not math.isfinite(hook['seconds']) or hook['seconds'] <= 0):
+                raise Invalid('soft_gate seconds must be positive')
             if not isinstance(hook.get('target'), dict) or set(hook['target']) - {'node', 'tasks'} or not hook['target']:
                 raise Invalid('Hook needs node or tasks target')
             if not all(isinstance(v, str) and v for v in hook['target'].values()):
@@ -1044,28 +1270,37 @@ class TimelineRuntime:
         Store.log(run, 'settings', 'Programmable Timeline changed', detail={'before': before, 'after': candidate})
 
     def command(self, run_id, action, execution_id=None, hook_firing=None, notification_id=None,
-                operator_token=None):
+                operator_token=None, parameters=None):
         with self.store.edit(run_id) as run:
-            self.command_in_run(run, action, execution_id, hook_firing, notification_id, operator_token)
+            self.command_in_run(run, action, execution_id, hook_firing, notification_id, operator_token, parameters=parameters)
         return self.store.get(run_id)
 
-    def command_in_run(self, run, action, execution_id=None, hook_firing=None, notification_id=None, operator_token=None):
+    def command_in_run(self, run, action, execution_id=None, hook_firing=None, notification_id=None, operator_token=None, parameters=None):
         guard_write(run, operator_token)
         if action == 'retry_notification':
             row = next((n for n in run['notifications'] if n['id'] == notification_id), None)
             if row is None:
                 raise Invalid('Unknown notification_id')
-            if row['status'] != 'fault' and not waiting_configuration(row):
+            if row['status'] not in ('fault', 'delivery_unknown') and not waiting_configuration(row):
                 raise Conflict('Notification is not failed')
             if not row.get('sender',{}).get('command') and row['route']!='workspace':row.pop('sender',None)
+            row.pop('next_retry_at', None)
             row['status'] = 'pending'
             return
         if run['status'] in ('completed', 'terminated'):
             raise Conflict('Run ended')
         if action in ('pause', 'resume', 'terminate'):
             run['status'] = {'pause': 'paused', 'resume': 'running', 'terminate': 'terminated'}[action]
+            if action == 'pause':
+                now_ts = time.time()
+                for f in run.get('hook_firings') or []:
+                    if f.get('status') == 'held' and f.get('action') == 'soft_gate':
+                        f['paused_at'] = now_ts
             if action == 'resume':
                 run['agent_failures'] = 0
+                for f in run.get('hook_firings') or []:
+                    if f.get('status') == 'held':
+                        f.pop('paused_at', None)
                 for task in run['tasks'].values():
                     task.pop('agent_failures', None)
             if action == 'terminate':
@@ -1078,13 +1313,34 @@ class TimelineRuntime:
                         if tasks['execution_id']:
                             self.engine.execution(run, tasks['execution_id']).update(status='cancelled')
                             revoke_execution_token(self.engine.execution(run, tasks['execution_id']))
-        elif action == 'release_gate':
-            firing = next((f for f in run['hook_firings'] if f['id'] == hook_firing), None)
+        elif action in ('release_gate', 'adjust_gate'):
+            if hook_firing:
+                firing = next(
+                    (f for f in run['hook_firings'] if f['id'] == hook_firing or f.get('ref') == hook_firing or (f.get('tasks') == hook_firing and f['status'] == 'held')),
+                    None,
+                )
+            else:
+                firing = next((f for f in reversed(run['hook_firings']) if f['status'] == 'held' and f.get('action') in ('soft_gate', 'pause')), None)
             if firing is None:
                 raise Invalid('Unknown hook_firing')
             if firing['status'] != 'held':
                 raise Conflict('Gate is not held')
-            firing['status'] = 'released'
+            if isinstance(parameters, dict) and parameters:
+                task = run['tasks'].get(firing.get('tasks'))
+                if task is None:
+                    raise Invalid('Unknown gated task')
+                old_rev = task.get('revision', 1)
+                self._update_gated_task_parameters(run, task, parameters)
+                if task.get('revision', 1) != old_rev and firing.get('action') == 'soft_gate':
+                    firing['id'] = f"{firing['hook']}:{task['id']}:r{task['revision']}"
+                firing['recipe_diff'] = [f'{k}={v}' for k, v in (task['spec'].get('parameters') or {}).items()
+                                         if k != 'rationale' and isinstance(v, (str, int, float, bool))][:4]
+            if action == 'release_gate':
+                firing.update(status='released', released_at=time.time())
+                firing.pop('paused_at', None)
+                if firing.get('action') == 'soft_gate' and run.get('status') == 'paused':
+                    run['status'] = 'running'
+                    run['agent_failures'] = 0
         elif action == 'retry':
             e = self.engine.execution(run, execution_id)
             if run['tasks'][e['task_id']].get('execution_id') != execution_id:

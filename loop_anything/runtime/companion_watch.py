@@ -42,6 +42,7 @@ STATUS_LABELS = {
     'completed': '已完成',
     'running': '运行中',
     'stalled': '疑似停滞',
+    'degraded': '静默退化',
     'incomplete': '启动异常',
     'waiting_primary': '待起全量',
     'prepared': '待启动',
@@ -50,9 +51,46 @@ STATUS_LABELS = {
     'regressed': '指标回退',
     'pending': '待开始',
 }
+FIVE_STATE_LABELS = {
+    'queued': '⏳ 排队/拉起中',
+    'healthy': '🟢 健康推进',
+    'degraded': '🟠 静默退化',
+    'slow': '🟡 短时卡顿',
+    'stopped': '🔴 已停摆',
+}
+_PUBLIC_MOUNT_EXACT = {
+    '/', '/Users', '/home', '/tmp', '/private', '/private/tmp',
+    '/var', '/private/var', '/Volumes', '/mnt', '/mnt/nas', '/mnt/shared', '/mnt/storage',
+    '/data', '/shared', '/opt', '/etc', '/root',
+}
+_RECIPE_WHITELIST = (
+    ('lr', ('learning_rate', 'lr', 'base_lr', 'peak_lr')),
+    ('data', ('train_file', 'dataset', 'data_path', 'dataset_name', 'data', 'train_data')),
+    ('sampling', ('sampling', 'sample_strategy', 'sampler', 'selection_strategy', 'selection')),
+    ('model', ('model_name_or_path', 'base_model', 'model_path', 'checkpoint', 'ckpt', 'model')),
+    ('batch_size', ('per_device_train_batch_size', 'global_batch_size', 'train_batch_size', 'batch_size', 'bsz')),
+    ('steps', ('max_steps', 'num_train_epochs', 'epochs')),
+    ('temp', ('temperature', 'kd_temperature', 'temp')),
+    ('beta', ('kl_coef', 'beta', 'alpha', 'gamma', 'weight_decay')),
+)
 _NAS_OWNER_RE = re.compile(r'/mnt/[^/]+/[^/]+/([A-Za-z0-9_.-]{2,40})/')
 _ERROR_LOG_RE = re.compile(
-    r'(CUDA out of memory|OutOfMemoryError|Traceback \(most recent call last\)|RuntimeError:|AssertionError:|oom-killer|SIGKILL|\bKilled\b)',
+    r'(CUDA out of memory|OutOfMemoryError|NCCL error|ProcessGroupNCCL|Watchdog caught collective operation timeout|'
+    r'Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):|oom-killer|Out of memory: Killed process|'
+    r'SIGKILL|Segmentation fault|\bKilled\b|No space left on device|Disk quota exceeded|Input/output error|'
+    r'CalledProcessError|ChildFailedError|(?:exitcode|exit_code|returncode|exit status)\s*[=:]?\s*[1-9]\d*)',
+)
+_EXCEPTION_LINE_RE = re.compile(
+    r'^\s*(?:(?:\[rank\d+\]:?\s*)|(?:ERROR[:\s]+)|(?:CRITICAL[:\s]+))?'
+    r'([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt|Fault))(?::\s*(.+))?\s*$'
+)
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_TQDM_LINE_RE = re.compile(
+    r'(\d{1,3})%\|[^|\r\n]{0,60}\|\s*(\d+)\s*/\s*(\d+)\s*\[([0-9:]+)<([0-9:?]+)(?:,\s*([^\]]+))?\]'
+)
+_STEP_PROGRESS_RE = re.compile(
+    r'(?:global_step|step|iter|iteration|batch|processed|shard)[s\s:=]+(\d+)\s*/\s*(\d+)',
+    re.I,
 )
 _EXPLICIT_ROUND_RE = re.compile(r'(?:^|[-_.])(?:round|iter|iteration|wave)[-_.]?(\d{1,3})(?:$|[-_.])', re.I)
 _SENSITIVE_TEXT_RE = re.compile(
@@ -133,9 +171,11 @@ def _validate_watch_path(path_str):
         raise Invalid('拒绝访问系统或凭据敏感目录')
     allowed_env = os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip()
     if allowed_env:
-        allowed_roots = [str(Path(p.strip()).expanduser().resolve(strict=False)) for p in allowed_env.split(os.pathsep) if p.strip()]
-        if allowed_roots and not any(res_str == ar or res_str.startswith(ar.rstrip('/') + '/') for ar in allowed_roots):
+        allowed_roots = [str(Path(p.strip()).expanduser().resolve(strict=False)).rstrip('/') for p in allowed_env.split(os.pathsep) if p.strip()]
+        if allowed_roots and not any(res_str == ar or res_str.startswith(ar + '/') for ar in allowed_roots):
             raise Invalid('所填路径不在允许挂载的实验根目录范围内')
+    if _is_public_mount_boundary(raw) or _is_public_mount_boundary(resolved):
+        raise Invalid('拒绝直接挂载系统根目录、用户主目录或公共共享挂载根：' + str(raw))
     if not raw.exists() or not raw.is_dir():
         raise Invalid('实验目录不存在、尚未挂载或不是文件夹：' + str(raw))
     return raw
@@ -400,9 +440,38 @@ def _extract_paths_and_rows(doc, fallback_dir=None):
     return output_path, input_path, row_count
 
 
+def _compute_format_valid_rate(fmt_counts):
+    """Compute (valid_count, total_count, valid_rate, top_fallback_key, top_fallback_count) from response_format_counts."""
+    if not isinstance(fmt_counts, dict) or not fmt_counts:
+        return 0, 0, None, None, 0
+    clean = {str(k): int(v) for k, v in fmt_counts.items() if type(v) in (int, float) and v >= 0}
+    total = sum(clean.values())
+    if total <= 0:
+        return 0, 0, None, None, 0
+
+    def _is_valid_key(k):
+        kl = k.strip().lower()
+        if any(bad in kl for bad in ('invalid', 'fallback', 'error', 'fail', 'raw', 'empty', 'trunc', 'reject', 'malform', 'bad')):
+            return False
+        return (
+            kl == 'valid'
+            or kl.startswith(('valid_', 'schema', 'parsed', 'strict'))
+            or kl.endswith('_valid')
+            or kl in ('ok', 'success', 'passed')
+        )
+
+    valid_keys = [k for k in clean if _is_valid_key(k)]
+    if not valid_keys:
+        return 0, total, None, None, 0
+    v_cnt = sum(clean[k] for k in valid_keys)
+    non_valid = [(k, v) for k, v in clean.items() if k not in valid_keys]
+    top_fb_k, top_fb_v = max(non_valid, key=lambda kv: kv[1], default=(None, 0))
+    return v_cnt, total, round(v_cnt / total, 4), top_fb_k, top_fb_v
+
+
 def _inspect_stage_dir(stage_dir, now, stall_seconds):
     mf_path = stage_dir / 'manifest.json'
-    metrics_path = next((stage_dir / n for n in ('metrics.json', 'result.json', 'eval_results.json', 'summary.json') if (stage_dir / n).is_file()), None)
+    metrics_path = next((stage_dir / n for n in ('metrics.json', 'result.json', 'results.json', 'eval_results.json', 'summary.json') if (stage_dir / n).is_file()), None)
     sqlite_path = stage_dir / 'state.sqlite'
     stats = _dir_file_stats(stage_dir)
     latest_mtime = stats['latest_mtime']
@@ -450,8 +519,7 @@ def _inspect_stage_dir(stage_dir, now, stall_seconds):
         err_counts = doc.get('infer_error_distribution') if isinstance(doc, dict) and isinstance(doc.get('infer_error_distribution'), dict) else {}
         clean_fmt = {str(k): int(v) for k, v in fmt_counts.items() if type(v) in (int, float)}
         clean_err = {str(k): int(v) for k, v in err_counts.items() if type(v) in (int, float)}
-        fmt_sum = sum(clean_fmt.values())
-        stage_valid_rate = round(clean_fmt.get('valid', 0) / fmt_sum, 4) if fmt_sum > 0 and 'valid' in clean_fmt else None
+        _, _, stage_valid_rate, _, _ = _compute_format_valid_rate(clean_fmt)
         metrics = _extract_numeric_metrics(metrics_doc or manifest or {})
 
         has_strong_completion = (
@@ -563,6 +631,38 @@ def _inspect_stage_dir(stage_dir, now, stall_seconds):
             'sample_paths': [],
         }
 
+    if stats['file_count'] > 0:
+        stage_hits = _scan_log_errors(stage_dir, max_files=4)
+        if stage_hits:
+            hit0 = stage_hits[0]
+            return {
+                'name': stage_dir.name,
+                'family': _stage_family(stage_dir.name),
+                'version': _version_rank(stage_dir.name),
+                'status': 'failed',
+                'issue': hit0['root_cause'],
+                'root_cause': hit0['root_cause'],
+                'bottom_error_class': hit0.get('bottom_error_class', ''),
+                'log_tail': hit0.get('log_tail', []),
+                'merged_log_files': hit0.get('merged_files', []),
+                'rerun_hint': hit0.get('rerun_hint', ''),
+                'idle_seconds': round(max(0.0, now - latest_mtime)) if latest_mtime else 0,
+                'started_at': earliest_mtime or latest_mtime,
+                'completed_at': None,
+                'duration_seconds': None,
+                'updated_at': latest_mtime,
+                'row_count': None,
+                'output_path': '',
+                'input_path': '',
+                'valid_rate': None,
+                'format_counts': {},
+                'error_counts': {},
+                'metrics': {},
+                'has_live_output': False,
+                'live_output_bytes': 0,
+                'sample_paths': [],
+            }
+
     return {
         'name': stage_dir.name,
         'family': _stage_family(stage_dir.name),
@@ -586,11 +686,18 @@ def _inspect_stage_dir(stage_dir, now, stall_seconds):
 
 
 def _looks_like_stage_subdir(d):
-    if (d / 'manifest.json').is_file() or (d / 'state.sqlite').is_file() or (d / 'metrics.json').is_file() or (d / 'result.json').is_file():
+    if (d / 'manifest.json').is_file() or (d / 'state.sqlite').is_file() or (d / 'metrics.json').is_file() or (d / 'result.json').is_file() or (d / 'results.json').is_file():
         return True
     fam = _stage_family(d.name)
-    if fam in ('smoke', 'full', 'train', 'infer', 'prediction', 'scoring', 'eval') and (d / 'state').is_dir():
-        return True
+    if fam in ('smoke', 'full', 'train', 'infer', 'prediction', 'scoring', 'eval'):
+        if (d / 'state').is_dir():
+            return True
+        try:
+            with os.scandir(d) as it:
+                if any(e.is_file(follow_symlinks=False) and e.name.endswith(('.log', '.err', '.jsonl', '.gz')) for e in it):
+                    return True
+        except OSError:
+            pass
     return False
 
 
@@ -601,7 +708,7 @@ def _shard_group_prefix(name):
     return name.split('-', 1)[0].lower()
 
 
-def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=None, prev_shard_cache=None):
+def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=None, prev_shard_cache=None, min_valid_rate=0.80):
     shards = []
     next_shard_cache = {}
     all_families = []
@@ -619,9 +726,12 @@ def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=No
             sh_st = shard_dir.stat()
             for e in sorted(os.scandir(shard_dir), key=lambda x: x.name):
                 if e.is_dir(follow_symlinks=False) and e.name not in EXCLUDED_DIRS and e.name != 'state':
-                    sub_dirs.append(Path(e.path))
+                    sd_p = Path(e.path)
+                    sub_dirs.append(sd_p)
                     est = e.stat(follow_symlinks=False)
-                    sub_sigs.append((e.name, round(est.st_mtime, 3), est.st_size))
+                    mf_p = sd_p / 'manifest.json'
+                    mf_sig = (round(mf_p.stat().st_mtime, 3), mf_p.stat().st_size) if mf_p.is_file() else (-1, -1)
+                    sub_sigs.append((e.name, round(est.st_mtime, 3), est.st_size, mf_sig))
             sh_sig = (round(sh_st.st_mtime, 3), sh_st.st_size, tuple(sub_sigs))
         except OSError:
             continue
@@ -861,11 +971,29 @@ def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=No
         else:
             status_detail = '尚未开始'
 
+        bad_stage = next((s for s in sh['stages'].values() if s['status'] == 'failed'), None) if row_status == 'failed' else None
+        if bad_stage and bad_stage.get('bottom_error_class'):
+            anomalies.append({
+                'kind': 'log_error',
+                'unit': sh['name'],
+                'shards': [sh['name']],
+                'bottom_error_class': bad_stage['bottom_error_class'],
+                'root_cause': bad_stage.get('root_cause') or bad_stage.get('issue', ''),
+                'message': f"[{sh['name']}] {bad_stage.get('root_cause') or bad_stage.get('issue', '')}",
+                'log_tail': bad_stage.get('log_tail', []),
+                'merged_files': bad_stage.get('merged_log_files', []),
+                'rerun_hint': bad_stage.get('rerun_hint', ''),
+            })
         row_obj = {
             'name': sh['name'],
             'status': row_status,
             'status_label': STATUS_LABELS.get(row_status, row_status),
             'status_detail': status_detail,
+            'root_cause': (bad_stage.get('root_cause') or bad_stage.get('issue', '')) if bad_stage else '',
+            'bottom_error_class': bad_stage.get('bottom_error_class', '') if bad_stage else '',
+            'log_tail': bad_stage.get('log_tail', []) if bad_stage else [],
+            'merged_log_files': bad_stage.get('merged_log_files', []) if bad_stage else [],
+            'rerun_hint': bad_stage.get('rerun_hint', '') if bad_stage else '',
             'is_latest_completion': is_latest,
             'is_skipped_hint': is_skipped_dated,
             'row_count': p_rows,
@@ -944,23 +1072,34 @@ def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=No
             'message': f"{len(waiting_primary_shards)} 个任务仅完成冒烟、尚未启动全量 {primary_family}（{', '.join(waiting_primary_shards[:4])}{'…' if len(waiting_primary_shards) > 4 else ''}）{skip_bit}",
         })
 
-    fmt_total = sum(agg_format.values())
-    valid_count = agg_format.get('valid', 0)
-    valid_rate = round(valid_count / fmt_total, 4) if fmt_total > 0 else None
-    if fmt_total > 0 and 'valid' in agg_format and valid_rate < 0.85:
-        top_issue = max(((k, v) for k, v in agg_format.items() if k != 'valid'), key=lambda kv: kv[1], default=(None, 0))
-        if top_issue[0]:
-            pct = round(top_issue[1] / fmt_total * 100, 1)
-            anomalies.append({
+    valid_count, fmt_total, valid_rate, top_fb_name, top_fb_cnt = _compute_format_valid_rate(agg_format)
+    is_quality_degraded = bool(fmt_total >= 1000 and valid_rate is not None and valid_rate < min_valid_rate)
+    if fmt_total > 0 and valid_rate is not None and (valid_rate < max(0.85, min_valid_rate)):
+        fb_name = top_fb_name or 'fallback'
+        fb_cnt = top_fb_cnt if top_fb_name else max(0, fmt_total - valid_count)
+        if fb_cnt > 0:
+            pct = round(fb_cnt / fmt_total * 100, 1)
+            fb_anom = {
                 'kind': 'format_fallback',
-                'metric': top_issue[0],
-                'rate': round(top_issue[1] / fmt_total, 4),
-                'message': f"格式回退提醒：{top_issue[0]} 占比 {pct}%（valid {round(valid_rate * 100, 1)}%）",
-            })
+                'metric': fb_name,
+                'rate': round(fb_cnt / fmt_total, 4),
+                'valid_rate': valid_rate,
+                'sample_count': fmt_total,
+                'degraded': is_quality_degraded,
+                'message': (
+                    f"质量护栏退化：valid {round(valid_rate * 100, 1)}% < {round(min_valid_rate * 100)}%（{fb_name} 占比 {pct}%，样本 {fmt_total:,} 条）"
+                    if is_quality_degraded
+                    else f"格式回退提醒：{fb_name} 占比 {pct}%（valid {round(valid_rate * 100, 1)}%）"
+                ),
+            }
+            if is_quality_degraded:
+                anomalies.insert(0, fb_anom)
+            else:
+                anomalies.append(fb_anom)
     non_none_errors = {k: v for k, v in agg_errors.items() if k.lower() not in ('none', 'ok', '0') and v > 0}
     if non_none_errors:
         err_desc = ', '.join(f'{k}={v}' for k, v in sorted(non_none_errors.items()))
-        anomalies.append({'kind': 'infer_errors', 'errors': non_none_errors, 'message': f'推理错误统计（非 none）：{err_desc}'})
+        anomalies.append({'kind': 'infer_errors', 'errors': non_none_errors, 'sample_count': fmt_total, 'message': f'推理错误统计（非 none）：{err_desc}'})
 
     prim = stage_summary[primary_family]
     shard_total = len(shards)
@@ -989,8 +1128,8 @@ def _inspect_batch_shards(root, child_dirs, now, stall_seconds, authority_doc=No
         'waiting_primary': len(waiting_primary_shards),
         'pending': sum(1 for r in shard_rows if r['status'] == 'pending'),
     }
-    has_urgent = bool(failed_shards or incomplete_shards or stalled_shards or skipped_shards)
-    health_status = 'completed' if overall_status == 'completed' else ('attention' if (has_urgent or waiting_primary_shards) else 'healthy')
+    has_urgent = bool(failed_shards or incomplete_shards or stalled_shards or skipped_shards or is_quality_degraded)
+    health_status = 'attention' if is_quality_degraded else ('completed' if overall_status == 'completed' else ('attention' if (has_urgent or waiting_primary_shards) else 'healthy'))
     health_bits = [f"{primary_family} {prim['completed']}/{shard_total} 完成（{prim['rows']:,} 条）"]
     if running_shards:
         health_bits.append(f"{len(running_shards)} 项进行中")
@@ -1727,12 +1866,43 @@ def _tail_read_text(path, tail_bytes=65536):
         return ''
 
 
+def _detect_loss_anomaly(losses):
+    """Return ('nan_inf' | 'spike' | '', detail_str) from an ordered list of raw loss values."""
+    finite_vals = []
+    for raw in losses:
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in ('nan', 'inf', '-inf', '+inf', 'infinity', '-infinity'):
+                return 'nan_inf', f'loss={raw.strip()}'
+            try:
+                raw = float(low)
+            except ValueError:
+                continue
+        if type(raw) in (int, float):
+            if not math.isfinite(raw):
+                return 'nan_inf', f'loss={raw}'
+            finite_vals.append(float(raw))
+    if len(finite_vals) >= 4:
+        tail3 = finite_vals[-3:]
+        prior = [v for v in finite_vals[:-2] if v > 0]
+        if prior and tail3[0] < tail3[1] < tail3[2]:
+            base_min = min(prior)
+            if tail3[2] >= max(base_min * 2.5, base_min + 1.2):
+                return 'spike', f'loss 连续暴涨 ({round(base_min, 4)} → {round(tail3[2], 4)})'
+    return '', ''
+
+
 def _parse_trainer_state_meta_and_entries(fp):
     """Parse trainer_state.json even when > 2 MiB by falling back to a bounded head+tail scan."""
-    meta = {'found': True, 'global_step': 0, 'max_steps': 0, 'completed': False}
+    meta = {
+        'found': True, 'global_step': 0, 'max_steps': 0, 'completed': False,
+        'loss_anomaly': '', 'loss_anomaly_detail': '', 'latest_loss': None,
+        'steps_per_second': None, 'mtime': 0.0,
+    }
     entries = []
     try:
         st = fp.stat()
+        meta['mtime'] = st.st_mtime
     except OSError:
         return entries, meta
     if st.st_size <= MAX_META_BYTES:
@@ -1740,44 +1910,63 @@ def _parse_trainer_state_meta_and_entries(fp):
         if isinstance(doc, dict):
             gs = doc.get('global_step')
             ms = doc.get('max_steps')
-            if type(gs) in (int, float):
+            if type(gs) in (int, float) and math.isfinite(gs):
                 meta['global_step'] = int(gs)
-            if type(ms) in (int, float):
+            if type(ms) in (int, float) and math.isfinite(ms):
                 meta['max_steps'] = int(ms)
             if meta['max_steps'] > 0 and meta['global_step'] >= meta['max_steps']:
                 meta['completed'] = True
             if isinstance(doc.get('log_history'), list):
                 entries = [e for e in doc['log_history'] if isinstance(e, dict)]
-        return entries, meta
+    else:
+        # Large (> 2 MiB) trainer_state.json: extract global_step/max_steps and recent log_history objects from tail + head
+        tail = _tail_read_text(fp, tail_bytes=98304)
+        head = _safe_read_text(fp, max_bytes=8192)
+        for blob in (tail, head):
+            if not meta['global_step']:
+                m_gs = re.findall(r'"global_step"\s*:\s*(\d+)', blob)
+                if m_gs:
+                    meta['global_step'] = int(m_gs[-1])
+            if not meta['max_steps']:
+                m_ms = re.findall(r'"max_steps"\s*:\s*(\d+)', blob)
+                if m_ms:
+                    meta['max_steps'] = int(m_ms[-1])
+        if meta['max_steps'] > 0 and meta['global_step'] >= meta['max_steps']:
+            meta['completed'] = True
+        for m_obj in re.finditer(r'\{[^{}]{8,800}\}', tail):
+            try:
+                obj = json.loads(m_obj.group(0))
+                if isinstance(obj, dict) and ('step' in obj or 'loss' in obj or 'eval_loss' in obj):
+                    entries.append(obj)
+            except ValueError:
+                continue
 
-    # Large (> 2 MiB) trainer_state.json: extract global_step/max_steps and recent log_history objects from tail + head
-    tail = _tail_read_text(fp, tail_bytes=98304)
-    head = _safe_read_text(fp, max_bytes=8192)
-    for blob in (tail, head):
-        if not meta['global_step']:
-            m_gs = re.findall(r'"global_step"\s*:\s*(\d+)', blob)
-            if m_gs:
-                meta['global_step'] = int(m_gs[-1])
-        if not meta['max_steps']:
-            m_ms = re.findall(r'"max_steps"\s*:\s*(\d+)', blob)
-            if m_ms:
-                meta['max_steps'] = int(m_ms[-1])
-    if meta['max_steps'] > 0 and meta['global_step'] >= meta['max_steps']:
-        meta['completed'] = True
-    for m_obj in re.finditer(r'\{[^{}]{8,800}\}', tail):
-        try:
-            obj = json.loads(m_obj.group(0))
-            if isinstance(obj, dict) and ('step' in obj or 'loss' in obj or 'eval_loss' in obj):
-                entries.append(obj)
-        except ValueError:
-            continue
+    raw_losses = [e.get('loss') for e in entries if 'loss' in e]
+    l_kind, l_detail = _detect_loss_anomaly(raw_losses)
+    if l_kind:
+        meta['loss_anomaly'] = l_kind
+        meta['loss_anomaly_detail'] = l_detail
+    for e in reversed(entries):
+        lv = e.get('loss')
+        if type(lv) in (int, float) and math.isfinite(lv):
+            meta['latest_loss'] = round(float(lv), 6)
+            break
+    for e in reversed(entries):
+        sps = e.get('train_steps_per_second') or e.get('steps_per_second') or e.get('eval_steps_per_second')
+        if type(sps) in (int, float) and math.isfinite(sps) and sps > 0:
+            meta['steps_per_second'] = round(float(sps), 4)
+            break
     return entries, meta
 
 
 def _parse_trainer_series(root):
     """Extract numeric training/eval curves and step completion state from trainer_state.json or logging.jsonl."""
     series_map = {}
-    trainer_meta = {'found': False, 'global_step': 0, 'max_steps': 0, 'completed': False}
+    trainer_meta = {
+        'found': False, 'global_step': 0, 'max_steps': 0, 'completed': False,
+        'loss_anomaly': '', 'loss_anomaly_detail': '', 'latest_loss': None,
+        'steps_per_second': None, 'mtime': 0.0,
+    }
     ts_files = []
     log_jsonl_files = []
     if (root / 'trainer_state.json').is_file() and not (root / 'trainer_state.json').is_symlink():
@@ -1808,11 +1997,19 @@ def _parse_trainer_series(root):
     points_by_key = {}
     for _, fp in ts_files:
         entries, t_meta = _parse_trainer_state_meta_and_entries(fp)
-        if entries or t_meta['max_steps'] or t_meta['global_step']:
+        if entries or t_meta['max_steps'] or t_meta['global_step'] or t_meta['loss_anomaly']:
             trainer_meta['found'] = True
             trainer_meta['global_step'] = max(trainer_meta['global_step'], t_meta['global_step'])
             trainer_meta['max_steps'] = max(trainer_meta['max_steps'], t_meta['max_steps'])
             trainer_meta['completed'] = trainer_meta['completed'] or t_meta['completed']
+            trainer_meta['mtime'] = max(trainer_meta['mtime'], t_meta.get('mtime') or 0.0)
+            if t_meta.get('loss_anomaly') and not trainer_meta['loss_anomaly']:
+                trainer_meta['loss_anomaly'] = t_meta['loss_anomaly']
+                trainer_meta['loss_anomaly_detail'] = t_meta['loss_anomaly_detail']
+            if t_meta.get('latest_loss') is not None and trainer_meta['latest_loss'] is None:
+                trainer_meta['latest_loss'] = t_meta['latest_loss']
+            if t_meta.get('steps_per_second') and not trainer_meta['steps_per_second']:
+                trainer_meta['steps_per_second'] = t_meta['steps_per_second']
             for idx, e in enumerate(entries, start=1):
                 step = e.get('step') or e.get('global_step') or e.get('epoch') or idx
                 if type(step) not in (int, float) or not math.isfinite(step):
@@ -1825,7 +2022,7 @@ def _parse_trainer_series(root):
             if entries:
                 break
 
-    if not points_by_key:
+    if not points_by_key and log_jsonl_files:
         for fp in log_jsonl_files[:4]:
             tail = _tail_read_text(fp, tail_bytes=131072)
             entries = []
@@ -1838,6 +2035,30 @@ def _parse_trainer_series(root):
                             entries.append(obj)
                     except ValueError:
                         continue
+            if entries:
+                trainer_meta['found'] = True
+                try:
+                    trainer_meta['mtime'] = max(trainer_meta['mtime'], fp.stat().st_mtime)
+                except OSError:
+                    pass
+                l_kind, l_detail = _detect_loss_anomaly([e.get('loss') for e in entries if 'loss' in e])
+                if l_kind and not trainer_meta['loss_anomaly']:
+                    trainer_meta['loss_anomaly'] = l_kind
+                    trainer_meta['loss_anomaly_detail'] = l_detail
+                for e in reversed(entries):
+                    gs = e.get('global_step') or e.get('step')
+                    ms = e.get('max_steps') or e.get('total_steps')
+                    if type(gs) in (int, float) and math.isfinite(gs):
+                        trainer_meta['global_step'] = max(trainer_meta['global_step'], int(gs))
+                    if type(ms) in (int, float) and math.isfinite(ms):
+                        trainer_meta['max_steps'] = max(trainer_meta['max_steps'], int(ms))
+                    lv = e.get('loss')
+                    if trainer_meta['latest_loss'] is None and type(lv) in (int, float) and math.isfinite(lv):
+                        trainer_meta['latest_loss'] = round(float(lv), 6)
+                    if trainer_meta['global_step'] and trainer_meta['latest_loss'] is not None:
+                        break
+                if trainer_meta['max_steps'] > 0 and trainer_meta['global_step'] >= trainer_meta['max_steps']:
+                    trainer_meta['completed'] = True
             for idx, e in enumerate(entries, start=1):
                 step = e.get('step') or e.get('global_step') or e.get('epoch') or idx
                 if type(step) not in (int, float) or not math.isfinite(step):
@@ -1861,8 +2082,106 @@ def _parse_trainer_series(root):
     return out, trainer_meta
 
 
-def _scan_log_errors(root):
-    hits = []
+def _clean_log_lines(raw_text):
+    if not raw_text:
+        return []
+    cleaned = _scrub_sensitive_text(_ANSI_ESCAPE_RE.sub('', raw_text))
+    lines = []
+    for raw_ln in cleaned.replace('\r\n', '\n').split('\n'):
+        # Keep only the final overwritten frame of a carriage-return tqdm line
+        parts = [seg.strip() for seg in raw_ln.split('\r') if seg.strip()]
+        if parts:
+            lines.append(parts[-1])
+    return lines
+
+
+def _infer_rerun_hint(unit_dir, root_resolved=None, bottom_error_class='', log_head=''):
+    """Derive a strictly file-evidence-driven rerun command without fabricating scripts."""
+    scripts = []
+    for search_dir in ([unit_dir, unit_dir.parent] if unit_dir.parent != unit_dir else [unit_dir]):
+        if root_resolved is not None:
+            try:
+                search_dir.resolve(strict=False).relative_to(root_resolved)
+            except ValueError:
+                continue
+        try:
+            for pat in ('run*.sh', 'train*.sh', 'infer*.sh', 'eval*.sh', 'launch*.sh'):
+                for sp in sorted(search_dir.glob(pat)):
+                    if _is_safe_file_target(sp, root_resolved=root_resolved):
+                        scripts.append((search_dir, sp))
+        except OSError:
+            pass
+        if scripts:
+            break
+    cmd = ''
+    if scripts:
+        sdir, sp = scripts[0]
+        cmd = f'cd {sdir} && bash {sp.name}'
+    elif log_head:
+        for ln in _clean_log_lines(log_head)[:30]:
+            m_cmd = re.match(r'^(?:\+\s+|Command:\s*|cmd:\s*)((?:torchrun|python3?|accelerate|deepspeed|bash)\s+.+)$', ln)
+            if m_cmd:
+                cmd = f'cd {unit_dir} && {m_cmd.group(1).strip()[:200]}'
+                break
+    if not cmd:
+        return ''
+    if bottom_error_class == 'CUDA OOM':
+        return f'{cmd}  # 提示：先调小 batch_size 或开启 gradient_checkpointing'
+    if bottom_error_class in ('FileNotFoundError', 'KeyError'):
+        return f'{cmd}  # 提示：先核对缺失权重或输入文件落盘后再补跑'
+    return cmd
+
+
+def _reverse_extract_root_cause(lines):
+    """Walk from the bottom of log lines upwards to extract the true stack-bottom exception or crash signal."""
+    if not lines:
+        return '', ''
+    tail_window = lines[-120:]
+
+    # 1. Reverse scan for explicit fatal signatures (CUDA OOM, NCCL, IO, Python exception stack bottom, Signal/ExitCode)
+    for idx in range(len(tail_window) - 1, -1, -1):
+        ln = tail_window[idx].strip()
+        if not ln or 'Traceback (most recent call last)' in ln:
+            continue
+        low = ln.lower()
+        if 'cuda out of memory' in low or 'outofmemoryerror' in low or 'cublas_status_alloc_failed' in low:
+            detail = re.sub(r'^(?:(?:\[rank\d+\]:?\s*)|(?:RuntimeError:\s*)|(?:torch\.cuda\.OutOfMemoryError:\s*))+', '', ln).strip()
+            return 'CUDA OOM', f"[CUDA OOM] {detail or 'CUDA out of memory'}"[:200]
+        if 'nccl error' in low or 'processgroupnccl' in low or 'watchdog caught collective operation timeout' in low or 'distbackenderror' in low:
+            detail = re.sub(r'^(?:\[rank\d+\]:?\s*)', '', ln).strip()
+            return 'NCCL Error', f'[NCCL Error] {detail}'[:200]
+        if any(tok in low for tok in ('no space left on device', 'disk quota exceeded', 'stale file handle', 'input/output error')):
+            return 'IOError', f'[IOError] {ln}'[:200]
+        m_exc = _EXCEPTION_LINE_RE.match(ln)
+        if m_exc:
+            exc_cls = m_exc.group(1).split('.')[-1]
+            exc_msg = (m_exc.group(2) or '').strip()
+            # Continue if next line or message is actually CUDA OOM already caught above
+            return exc_cls, (f'[{exc_cls}] {exc_msg}' if exc_msg else f'[{exc_cls}] 进程抛出未捕获异常')[:200]
+        if any(tok in low for tok in ('oom-killer', 'out of memory: killed process', 'sigkill', 'segmentation fault')):
+            return 'SIGKILL', f'[SIGKILL] {ln}'[:200]
+        if re.search(r'(?:^|\s)Killed(?:\s|$)', ln):
+            return 'SIGKILL', f'[SIGKILL] 进程被系统终止 ({ln})'[:200]
+        m_exit = re.search(r'(?:CalledProcessError|ChildFailedError|(?:local_rank|process|command)[^\n]{0,60}?(?:exitcode|exit_code|returncode|exit status)\s*[=:]?\s*([1-9]\d*))', ln, re.I)
+        if m_exit:
+            code_bit = f"ExitCode {m_exit.group(1)}" if m_exit.group(1) else 'SubprocessFailed'
+            return code_bit, f'[{code_bit}] {ln}'[:200]
+
+    # 2. If a truncated Traceback block exists without a standard Exception: line at bottom, grab the bottom-most frame/line
+    tb_indices = [i for i, ln in enumerate(tail_window) if 'Traceback (most recent call last)' in ln]
+    if tb_indices:
+        after_tb = [ln.strip() for ln in tail_window[tb_indices[-1] + 1:] if ln.strip()]
+        if after_tb:
+            bottom_ln = after_tb[-1]
+            return 'RuntimeException', f'[RuntimeException] {bottom_ln}'[:200]
+        return 'RuntimeException', '[RuntimeException] 异常堆栈在日志尾部被截断'
+    return '', ''
+
+
+def _scan_log_errors(root, *, tail_line_limit=40):
+    """Reverse stack-bottom log error scanner with millisecond/same-unit dual-log deduplication."""
+    root_resolved = root.resolve(strict=False)
+    raw_hits = []
     log_files = []
     try:
         for dirpath, dirnames, filenames in os.walk(root):
@@ -1872,8 +2191,10 @@ def _scan_log_errors(root):
                 continue
             dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIRS]
             for fn in filenames:
-                if fn.endswith(('.log', '.err', 'stderr.txt')):
+                if fn.endswith(('.log', '.err', 'stderr.txt', 'stdout.txt')):
                     fp = Path(dirpath) / fn
+                    if not _is_safe_file_target(fp, root_resolved=root_resolved):
+                        continue
                     try:
                         log_files.append((fp.stat().st_mtime, fp))
                     except OSError:
@@ -1881,21 +2202,420 @@ def _scan_log_errors(root):
     except OSError:
         return []
     log_files.sort(key=lambda pair: (pair[0], str(pair[1])), reverse=True)
-    for l_mtime, lf in log_files[:12]:
+    for l_mtime, lf in log_files[:16]:
         try:
-            tail = _tail_read_text(lf, tail_bytes=16384)
-            m = _ERROR_LOG_RE.search(tail)
-            if m:
-                hits.append({
-                    'kind': 'log_error',
-                    'file': str(lf.relative_to(root)),
-                    'mtime': l_mtime,
-                    'match': m.group(1),
-                    'message': f"日志 {lf.relative_to(root)} 出现异常关键字：{m.group(1)}",
-                })
+            tail = _tail_read_text(lf, tail_bytes=32768)
+            if not tail or not _ERROR_LOG_RE.search(tail):
+                continue
+            lines = _clean_log_lines(tail)
+            err_cls, root_cause = _reverse_extract_root_cause(lines)
+            if not err_cls:
+                continue
+            rel_path = lf.relative_to(root).as_posix()
+            rel_parts = Path(rel_path).parts
+            unit_key = rel_parts[0] if len(rel_parts) >= 2 else ''
+            unit_dir = (root / unit_key) if unit_key and (root / unit_key).is_dir() else root
+            head_txt = _safe_read_text(lf, max_bytes=4096, root_resolved=root_resolved)
+            rerun_hint = _infer_rerun_hint(unit_dir, root_resolved=root_resolved, bottom_error_class=err_cls, log_head=head_txt)
+            kept_tail = lines[-max(15, min(50, int(tail_line_limit))):]
+            norm_sig = re.sub(
+                r'(\[rank\d+\]|\brank\s*[=:]?\s*\d+|\bpid\s*[=:]?\s*\d+|0x[0-9a-fA-F]+|\d{2}:\d{2}:\d{2}[.,]?\d*)',
+                '',
+                root_cause.lower(),
+            ).strip()[:96]
+            raw_hits.append({
+                'kind': 'log_error',
+                'unit': unit_key,
+                'file': rel_path,
+                'merged_files': [rel_path],
+                'mtime': l_mtime,
+                'bottom_error_class': err_cls,
+                'match': err_cls,
+                'root_cause': root_cause,
+                'norm_sig': norm_sig,
+                'log_tail': kept_tail,
+                'rerun_hint': rerun_hint,
+            })
         except OSError:
             continue
-    return hits
+
+    # Deduplicate/merge same-unit dual logs (e.g. infer.log + prediction.stdout.log or multi-rank logs)
+    merged = []
+    for hit in raw_hits:
+        matched_existing = None
+        for ex in merged:
+            if ex['unit'] == hit['unit'] and ex['bottom_error_class'] == hit['bottom_error_class']:
+                if ex['norm_sig'] == hit['norm_sig'] or abs(ex['mtime'] - hit['mtime']) <= 120.0:
+                    matched_existing = ex
+                    break
+        if matched_existing is not None:
+            if hit['file'] not in matched_existing['merged_files']:
+                matched_existing['merged_files'].append(hit['file'])
+                matched_existing['merged_files'].sort()
+            if len(hit['log_tail']) > len(matched_existing['log_tail']):
+                matched_existing['log_tail'] = hit['log_tail']
+            if not matched_existing['rerun_hint'] and hit['rerun_hint']:
+                matched_existing['rerun_hint'] = hit['rerun_hint']
+            continue
+        merged.append(hit)
+
+    out = []
+    for hit in merged:
+        files_label = hit['file'] if len(hit['merged_files']) == 1 else f"{hit['merged_files'][0]} 等 {len(hit['merged_files'])} 份同源日志"
+        out.append({
+            'kind': 'log_error',
+            'unit': hit['unit'],
+            'file': hit['file'],
+            'merged_files': hit['merged_files'],
+            'mtime': hit['mtime'],
+            'bottom_error_class': hit['bottom_error_class'],
+            'match': hit['bottom_error_class'],
+            'root_cause': hit['root_cause'],
+            'log_tail': hit['log_tail'],
+            'rerun_hint': hit['rerun_hint'],
+            'message': f"{hit['root_cause']}（来源：{files_label}）",
+        })
+    return out
+
+
+def _extract_log_tail_progress_and_nan(directory, root_resolved=None):
+    """Read active log tail in a unit directory for tqdm/step progress or NaN loss when no JSON metrics exist yet."""
+    log_cands = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(directory):
+            if len(Path(dirpath).relative_to(directory).parts) > 2:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIRS]
+            for fn in filenames:
+                if fn.endswith(('.log', '.err', 'stderr.txt', 'stdout.txt')):
+                    fp = Path(dirpath) / fn
+                    if _is_safe_file_target(fp, root_resolved=root_resolved):
+                        try:
+                            log_cands.append((fp.stat().st_mtime, fp))
+                        except OSError:
+                            pass
+    except OSError:
+        return None, ''
+    if not log_cands:
+        return None, ''
+    log_cands.sort(key=lambda pair: pair[0], reverse=True)
+    for _, fp in log_cands[:3]:
+        tail = _tail_read_text(fp, tail_bytes=16384)
+        lines = _clean_log_lines(tail)
+        loss_nan = ''
+        for ln in reversed(lines[-40:]):
+            if re.search(r'\bloss\s*[=:]\s*(?:nan|inf|-inf|infinity)\b', ln, re.I) or 'loss is nan' in ln.lower():
+                loss_nan = 'loss=NaN/Inf'
+                break
+        for ln in reversed(lines[-40:]):
+            m_tq = _TQDM_LINE_RE.search(ln)
+            if m_tq:
+                pct = float(m_tq.group(1))
+                cur_s, max_s = int(m_tq.group(2)), int(m_tq.group(3))
+                eta_raw = m_tq.group(5) if m_tq.group(5) != '?' else ''
+                rate_raw = (m_tq.group(6) or '').strip()
+                return {
+                    'step': cur_s,
+                    'max_steps': max_s,
+                    'pct': round((cur_s / max_s) * 100, 1) if max_s > 0 else pct,
+                    'eta_text': eta_raw,
+                    'throughput_text': rate_raw,
+                    'source': 'log_tail',
+                }, loss_nan
+            m_st = _STEP_PROGRESS_RE.search(ln)
+            if m_st:
+                cur_s, max_s = int(m_st.group(1)), int(m_st.group(2))
+                if max_s > 0 and 0 <= cur_s <= max_s:
+                    m_loss = re.search(r'\bloss\s*[=:]\s*([0-9]+(?:\.[0-9]+)?(?:e[+-]?\d+)?)', ln, re.I)
+                    loss_val = round(float(m_loss.group(1)), 6) if m_loss else None
+                    return {
+                        'step': cur_s,
+                        'max_steps': max_s,
+                        'pct': round((cur_s / max_s) * 100, 1),
+                        'loss': loss_val,
+                        'eta_text': '',
+                        'throughput_text': f'{cur_s}/{max_s}',
+                        'source': 'log_tail',
+                    }, loss_nan
+        if loss_nan:
+            return None, loss_nan
+    return None, ''
+
+
+def _scale_multiplier_from_name(name, row_count=None):
+    """Dynamic expected duration multiplier for 200k / 400k / 1M shards."""
+    if type(row_count) is int and row_count > 0:
+        if row_count >= 800_000:
+            return 2.5
+        if row_count >= 350_000:
+            return 1.6
+        return 1.0
+    low = str(name or '').lower()
+    for m in _DATA_SCALE_TOKEN_RE.finditer(low):
+        tok = m.group(1)
+        num = float(tok[:-1])
+        val = num * (1e6 if tok[-1] == 'm' else 1e3)
+        if val >= 800_000:
+            return 2.5
+        if val >= 350_000:
+            return 1.6
+    return 1.0
+
+
+def _classify_five_state(*, status, idle_seconds=0, stall_seconds=1800, stage_name='', unit_name='',
+                         row_count=None, valid_rate=None, sample_total=0, min_valid_rate=0.80,
+                         loss_anomaly='', loss_anomaly_detail='', root_cause='', is_queued=False):
+    """Map a GPU unit/shard/round into the 5 precise operational states with honest stopped duration."""
+    idle = max(0, int(round(idle_seconds or 0)))
+    fam = _stage_family(stage_name) if stage_name else ''
+    stage_tag = f' ({fam})' if fam in ('smoke', 'full') else ''
+
+    # 1. Silent degradation checks (highest value GPU-saving signal!)
+    if loss_anomaly:
+        return 'degraded', f"🟠 静默退化 ({loss_anomaly_detail or 'Loss NaN/突增'})", 0
+    eff_samples = max(int(sample_total or 0), int(row_count or 0) if type(row_count) is int else 0)
+    if valid_rate is not None and eff_samples >= 1000 and valid_rate < min_valid_rate:
+        return 'degraded', f"🟠 静默退化 (valid {round(valid_rate * 100, 1)}% < {round(min_valid_rate * 100)}%)", 0
+    if status == 'completed' and row_count == 0:
+        return 'degraded', f'🟠 静默退化{stage_tag} (空产出 0 条)', 0
+
+    # 2. Hard crash / failed / incomplete startup -> stopped
+    if status in ('failed', 'incomplete') or (root_cause and status != 'completed'):
+        dur_txt = _fmt_duration(idle)
+        lbl = f'🔴 已停摆 {dur_txt}{stage_tag}' if dur_txt else f'🔴 已报错退出{stage_tag}'
+        return 'stopped', lbl, idle
+
+    # 3. Stalled -> distinguish brief slowness (🟡 slow) vs dead stop (🔴 stopped) dynamically by scale & smoke/full
+    if status == 'stalled':
+        scale_mult = 0.6 if fam == 'smoke' else _scale_multiplier_from_name(unit_name, row_count)
+        hard_stop_threshold = max(stall_seconds * 2.5 * scale_mult, 1800.0 if fam == 'smoke' else 5400.0 * scale_mult)
+        dur_txt = _fmt_duration(idle) or '超时'
+        if idle >= hard_stop_threshold:
+            where = ' · 卡在 smoke' if fam == 'smoke' else (f' · {fam}' if fam == 'full' else '')
+            return 'stopped', f'🔴 已停摆 {dur_txt}{where}', idle
+        where = '卡在 smoke' if fam == 'smoke' else (f'{fam} 阶段' if fam == 'full' else '短时无写入')
+        return 'slow', f'🟡 短时卡顿 ({where} {dur_txt})', idle
+
+    # 4. Queued / initializing
+    if is_queued or status in ('pending', 'queued', 'initializing'):
+        return 'queued', '⏳ 排队/拉起中', 0
+
+    # 5. Active running -> healthy
+    if status in ('running', 'in_progress', 'executing', 'training'):
+        return 'healthy', '🟢 健康推进', 0
+
+    return 'healthy', STATUS_LABELS.get(status, status), 0
+
+
+def _shorten_recipe_val(val):
+    s = str(val).strip().strip('\'"`')
+    if not s:
+        return ''
+    if '/' in s:
+        parts = [p for p in s.strip('/').split('/') if p]
+        s = '/'.join(parts[-2:]) if len(parts) >= 2 and parts[-1].startswith('checkpoint-') else (parts[-1] if parts else s)
+    return s[:36] + ('…' if len(s) > 36 else '')
+
+
+def _extract_whitelist_recipe(unit_dir, root_resolved=None, extra_doc=None):
+    """Extract only the 8 canonical hyperparameter keys from small metadata/config/script files."""
+    out = {}
+
+    def _absorb_dict(d, depth=0):
+        if not isinstance(d, dict) or depth > 2:
+            return
+        low_map = {str(k).lower().lstrip('-'): v for k, v in d.items()}
+        for canon, aliases in _RECIPE_WHITELIST:
+            if canon in out:
+                continue
+            for al in aliases:
+                if al.lower() in low_map:
+                    v = low_map[al.lower()]
+                    if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+                        out[canon] = _shorten_recipe_val(v)
+                        break
+        for sub_k in ('parameters', 'args', 'training_args', 'hyperparameters', 'config', 'recipe', 'data'):
+            if isinstance(d.get(sub_k), dict):
+                _absorb_dict(d[sub_k], depth + 1)
+
+    if isinstance(extra_doc, dict):
+        _absorb_dict(extra_doc)
+
+    if unit_dir and unit_dir.is_dir():
+        for jf in ('action.json', 'spec.json', 'config.json', 'training_args.json', 'manifest.json', 'metrics.json'):
+            fp = unit_dir / jf
+            if _is_safe_file_target(fp, root_resolved=root_resolved):
+                doc = _safe_read_json(fp, root_resolved=root_resolved)
+                if isinstance(doc, dict):
+                    _absorb_dict(doc)
+        yaml_cands = [unit_dir / n for n in ('config.yaml', 'train_config.yaml', 'data_recipe.yaml', 'recipe.yaml')]
+        if (unit_dir / 'exp_dir').is_dir() and not (unit_dir / 'exp_dir').is_symlink():
+            try:
+                yaml_cands.extend(sorted((unit_dir / 'exp_dir').glob('*.y*ml'))[:2])
+            except OSError:
+                pass
+        for yf in yaml_cands[:3]:
+            if not _is_safe_file_target(yf, root_resolved=root_resolved):
+                continue
+            txt = _safe_read_text(yf, max_bytes=16384, root_resolved=root_resolved)
+            if 'data' not in out:
+                uris = _RECIPE_URI_RE.findall(txt)
+                if uris:
+                    out['data'] = _shorten_recipe_val(uris[0]) if len(uris) == 1 else f"{_shorten_recipe_val(uris[0])}+{len(uris)-1}"
+            for canon, aliases in _RECIPE_WHITELIST:
+                if canon in out:
+                    continue
+                for al in aliases:
+                    m_y = re.search(rf'^\s*{re.escape(al)}\s*:\s*([^\s#]+)', txt, re.M | re.I)
+                    if m_y:
+                        out[canon] = _shorten_recipe_val(m_y.group(1))
+                        break
+        try:
+            sh_cands = sorted(unit_dir.glob('run*.sh'))[:2] or sorted(unit_dir.glob('train*.sh'))[:2]
+        except OSError:
+            sh_cands = []
+        for sf in sh_cands:
+            if not _is_safe_file_target(sf, root_resolved=root_resolved):
+                continue
+            txt = _safe_read_text(sf, max_bytes=16384, root_resolved=root_resolved)
+            for canon, aliases in _RECIPE_WHITELIST:
+                if canon in out:
+                    continue
+                for al in aliases:
+                    pat = rf'(?:^|\s)(?:--{re.escape(al)}|{re.escape(al.upper())}|{re.escape(al)})(?:\s*[=]\s*|\s+)([^\s\\\'"]+)'
+                    m_s = re.search(pat, txt, re.M)
+                    if m_s and not m_s.group(1).startswith('$'):
+                        out[canon] = _shorten_recipe_val(m_s.group(1))
+                        break
+    return out
+
+
+def _diff_recipes(curr_recipe, base_recipe, *, top_k=2):
+    """Compute concise Top-2 whitelist recipe delta strings (zero nagging warnings)."""
+    if not curr_recipe:
+        return []
+    if not base_recipe:
+        return [f'{k}={curr_recipe[k]}' for k, _ in _RECIPE_WHITELIST if k in curr_recipe][:top_k]
+    diffs = []
+    for canon, _ in _RECIPE_WHITELIST:
+        cv = curr_recipe.get(canon)
+        bv = base_recipe.get(canon)
+        if cv and cv != bv:
+            diffs.append(f'{canon}={cv}')
+    return diffs[:top_k]
+
+
+def _is_public_mount_boundary(cand_path):
+    """Guard parent workspace sniffing and watch roots so they never escape into /, /Users, /home, /tmp, /mnt, /mnt/nas, etc."""
+    raw_norm = os.path.normpath(str(cand_path)).rstrip('/') or '/'
+    if raw_norm in _PUBLIC_MOUNT_EXACT:
+        return True
+    try:
+        res = cand_path.resolve(strict=False)
+    except OSError:
+        return True
+    if _is_forbidden_resolved_path(res):
+        return True
+    res_str = str(res).rstrip('/') or '/'
+    if res_str == '/System/Volumes/Data' or res_str.startswith('/System/Volumes/Data/'):
+        res_str = res_str[len('/System/Volumes/Data'):] or '/'
+        res = Path(res_str)
+    if res_str in _PUBLIC_MOUNT_EXACT:
+        return True
+    parts = res.parts  # ('/', 'Users', 'alice', ...)
+    if len(parts) <= 2:
+        return True
+    # Block direct user home directories (/Users/<user>, /home/<user>) and direct volume roots (/Volumes/<vol>)
+    if parts[1] in ('Users', 'home', 'Volumes') and len(parts) <= 3:
+        return True
+    # Block NAS top-level mount/bucket roots (/mnt/<share>, /mnt/nas/<bucket>)
+    if parts[1] == 'mnt':
+        if len(parts) <= 3:
+            return True
+        if parts[2] in ('nas', 'shared', 'storage') and len(parts) <= 4:
+            return True
+    # Block bare system temporary root directories (/tmp/tmpXXX or /private/var/folders/.../T/tmpXXX)
+    if res.parent in (Path('/tmp'), Path('/private/tmp')) and res.name.startswith('tmp'):
+        return True
+    if res.parent.name == 'T' and 'folders' in parts and res.name.startswith('tmp'):
+        return True
+    allowed_env = os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip()
+    if allowed_env:
+        allowed_roots = [str(Path(p.strip()).expanduser().resolve(strict=False)).rstrip('/') for p in allowed_env.split(os.pathsep) if p.strip()]
+        if allowed_roots and not any(res_str == ar or res_str.startswith(ar + '/') for ar in allowed_roots):
+            return True
+    return False
+
+
+def _dir_has_experiment_signature(d):
+    try:
+        for marker in (
+            'metrics.json', 'result.json', 'eval_results.json', 'summary.json', 'manifest.json',
+            'trainer_state.json', 'state.sqlite', 'action.json', 'spec.json', 'config.json',
+            'config.yaml', 'train_config.yaml', 'data_recipe.yaml', 'logging.jsonl',
+        ):
+            if (d / marker).is_file():
+                return True
+        if (d / 'exp_dir').is_dir() or (d / 'checkpoints').is_dir() or (d / 'results').is_dir():
+            return True
+        with os.scandir(d) as it:
+            for idx, entry in enumerate(it):
+                if idx >= 32:
+                    break
+                if entry.name in EXCLUDED_DIRS or entry.name.startswith('.'):
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    if entry.name.endswith(('.sh', '.log', '.jsonl', '.jsonl.gz', '.safetensors', '.pt', '.ckpt')):
+                        return True
+                elif entry.is_dir(follow_symlinks=False):
+                    if entry.name.startswith('checkpoint-') or _stage_family(entry.name) in STAGE_ORDER:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _sniff_parent_workspace(root):
+    """Read-only 1~2 level parent workspace sniffer with strict public-mount boundaries."""
+    candidates = []
+    cur = root
+    for depth in (1, 2):
+        parent = cur.parent
+        if parent == cur or _is_public_mount_boundary(parent):
+            break
+        cur = parent
+        try:
+            if not parent.is_dir() or parent.is_symlink():
+                break
+            entries = list(os.scandir(parent))
+        except OSError:
+            break
+        subdirs = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False) and e.name not in EXCLUDED_DIRS and not e.name.startswith('.')]
+        if len(subdirs) > 80:
+            continue
+        has_anchor = any((parent / af).is_file() for af in ('scope_authority.json', 'results.tsv', 'README.md', 'recipe.yaml', 'config.yaml'))
+        exp_sibs = [sd for sd in subdirs[:50] if _dir_has_experiment_signature(sd)]
+        if len(exp_sibs) >= 2 or (has_anchor and len(exp_sibs) >= 1 and depth == 2):
+            candidates.append({
+                'depth': depth,
+                'path': str(parent.resolve(strict=False)),
+                'name': parent.name,
+                'sibling_count': len(exp_sibs),
+                'has_anchor': has_anchor,
+            })
+    if not candidates:
+        return None
+    chosen = candidates[0]
+    if len(candidates) == 2:
+        c1, c2 = candidates
+        if c1['name'].lower() in ('outputs', 'output', 'runs', 'results', 'experiments', 'exps', 'logs', 'checkpoints') and (c2['has_anchor'] or c2['sibling_count'] >= 2):
+            chosen = c2
+    return {
+        'path': chosen['path'],
+        'sibling_count': chosen['sibling_count'],
+        'label': f"上级工作区 {chosen['name']}（含 {chosen['sibling_count']} 项同组实验）",
+    }
 
 
 def _extract_lineage_fields(doc, dir_name=''):
@@ -1924,30 +2644,40 @@ def _extract_lineage_fields(doc, dir_name=''):
     return parent_id, round_num, hypothesis, decision
 
 
-def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, authority_doc=None):
+def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, authority_doc=None, min_valid_rate=0.80):
+    root_resolved = root.resolve(strict=False)
     latest_activity = _latest_mtime_in_dir(root)
     rounds = []
     sample_paths = []
     agg_metrics = {}
     series_points = {}
     anomalies = _scan_log_errors(root)
-    log_err_by_dir = {}
+    log_hit_by_dir = {}
+    root_log_hit = None
     for hit in anomalies:
-        parts = Path(hit.get('file', '')).parts
-        if len(parts) >= 2:
-            log_err_by_dir.setdefault(parts[0], hit.get('match', '日志报错'))
+        unit = hit.get('unit') or ''
+        if unit:
+            log_hit_by_dir.setdefault(unit, hit)
+        elif root_log_hit is None:
+            root_log_hit = hit
 
     json_targets = []
-    for fname in ('metrics.json', 'result.json', 'eval_results.json', 'summary.json', 'timeline.json', 'manifest.json'):
+    for fname in ('metrics.json', 'result.json', 'results.json', 'eval_results.json', 'summary.json', 'timeline.json', 'manifest.json'):
         if (root / fname).is_file():
             json_targets.append(('root', root / fname))
     for d in child_dirs[:60]:
+        if d.name.startswith('checkpoint-') or d.name in ('results', 'checkpoints', 'logs', 'exp_dir', 'data', 'state', 'final'):
+            # Internal subfolders of a single training run are not sibling research rounds
+            d_mt = _latest_mtime_in_dir(d)
+            if d_mt > latest_activity:
+                latest_activity = d_mt
+            continue
         d_mtime = _latest_mtime_in_dir(d)
         if d_mtime > latest_activity:
             latest_activity = d_mtime
         found_doc = None
         found_file = None
-        for fname in ('metrics.json', 'result.json', 'eval_results.json', 'summary.json', 'manifest.json'):
+        for fname in ('metrics.json', 'result.json', 'results.json', 'eval_results.json', 'summary.json', 'manifest.json'):
             if (d / fname).is_file():
                 found_doc = _safe_read_json(d / fname)
                 if found_doc is not None:
@@ -1973,7 +2703,7 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                     for hit in anomalies:
                         hparts = Path(hit.get('file', '')).parts
                         if len(hparts) >= 2 and hparts[0] == d.name and hparts[1] == sub_e.name:
-                            sub_err = hit.get('match')
+                            sub_err = hit.get('root_cause') or hit.get('match')
                     ist_status = 'failed' if (sub_err and st_info['status'] != 'completed') else st_info['status']
                     inner_stages.append({
                         'name': sub_e.name,
@@ -1986,8 +2716,25 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             pass
         inner_stages.sort(key=lambda s: (STAGE_ORDER.index(s['family']) if s['family'] in STAGE_ORDER else 50, s['name']))
 
-        dir_err = log_err_by_dir.get(d.name)
-        has_aux_signal = bool(spec_doc or dir_err or inner_stages or (d / 'trainer_state.json').is_file() or (d / 'state.sqlite').is_file())
+        dir_hit = log_hit_by_dir.get(d.name)
+        dir_err = (dir_hit.get('root_cause') or dir_hit.get('match')) if dir_hit else None
+        d_launcher = ''
+        try:
+            with os.scandir(d) as d_it:
+                for de in sorted(d_it, key=lambda x: x.name):
+                    if de.is_file(follow_symlinks=False) and de.name.endswith('.sh'):
+                        d_launcher = de.name
+                        break
+        except OSError:
+            pass
+        d_readme_meta = _parse_readme_metadata(_safe_read_text(d / 'README.md', root_resolved=root_resolved)) if (d / 'README.md').is_file() else None
+        is_prepared_dir = bool(
+            found_doc is None and not dir_err and not inner_stages
+            and not (d / 'trainer_state.json').is_file() and not (d / 'state.sqlite').is_file()
+            and (bool(d_launcher) and (bool(d_readme_meta and d_readme_meta.get('explicit_unstarted')) or (d / 'exp_dir').is_dir())
+                 or bool(d_readme_meta and d_readme_meta.get('explicit_unstarted')))
+        )
+        has_aux_signal = bool(spec_doc or dir_err or inner_stages or is_prepared_dir or (d / 'trainer_state.json').is_file() or (d / 'state.sqlite').is_file())
         if found_doc is not None or has_aux_signal:
             meta_doc = found_doc if isinstance(found_doc, dict) else (spec_doc if isinstance(spec_doc, dict) else {})
             m = _extract_numeric_metrics(found_doc) if found_doc is not None else {}
@@ -1998,6 +2745,24 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                         if m:
                             break
             out_path, in_path, r_rows = _extract_paths_and_rows(meta_doc, fallback_dir=d)
+            if r_rows is None and d_readme_meta and d_readme_meta.get('row_count') is not None:
+                r_rows = d_readme_meta['row_count']
+            fmt_counts = meta_doc.get('response_format_counts') if isinstance(meta_doc.get('response_format_counts'), dict) else {}
+            _, fmt_sum, parsed_vr, _, _ = _compute_format_valid_rate(fmt_counts)
+            r_valid_rate = parsed_vr if parsed_vr is not None else (
+                round(float(meta_doc['valid_rate']), 4) if type(meta_doc.get('valid_rate')) in (int, float) and math.isfinite(meta_doc['valid_rate']) else None
+            )
+            _, sub_tmeta = _parse_trainer_series(d) if ((d / 'trainer_state.json').is_file() or (d / 'logging.jsonl').is_file()) else ([], {'found': False, 'loss_anomaly': '', 'loss_anomaly_detail': ''})
+            log_prog, log_nan = _extract_log_tail_progress_and_nan(d, root_resolved=root_resolved)
+            loss_anom = sub_tmeta.get('loss_anomaly') or ('nan_inf' if log_nan else '')
+            loss_anom_detail = sub_tmeta.get('loss_anomaly_detail') or log_nan
+            if loss_anom:
+                anomalies.append({
+                    'kind': 'loss_degraded',
+                    'shards': [d.name],
+                    'message': f"[{d.name}] 训练静默退化：{loss_anom_detail}",
+                })
+
             if found_doc is not None:
                 raw_st = str(meta_doc.get('status') or '').strip().lower()
                 doc_err = meta_doc.get('error')
@@ -2011,6 +2776,8 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                     status = 'running' if (now - d_mtime) <= stall_seconds else 'stalled'
                 else:
                     status = raw_st or 'completed'
+            elif is_prepared_dir:
+                status = 'prepared'
             elif dir_err or any(s['status'] == 'failed' for s in inner_stages):
                 status = 'failed'
             elif any(s['status'] == 'running' for s in inner_stages) or (now - d_mtime) <= stall_seconds:
@@ -2025,17 +2792,31 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             except OSError:
                 comp_at = d_mtime if status == 'completed' else None
             parent_id, round_num, hypothesis, decision = _extract_lineage_fields({**(spec_doc or {}), **(meta_doc or {})}, d.name)
+            if not hypothesis and d_readme_meta and d_readme_meta.get('h1'):
+                hypothesis = d_readme_meta['h1']
             rounds.append({
                 'name': d.name,
                 'status': status,
                 'status_label': STATUS_LABELS.get(status, status),
+                'launcher_script': d_launcher,
                 'round_num': round_num,
                 'parent_id': parent_id,
                 'hypothesis': hypothesis,
                 'decision': decision,
-                'error_hint': dir_err or '',
+                'error_hint': dir_err or (str(meta_doc.get('error') or '')[:180] if status == 'failed' else ''),
+                'root_cause': (dir_hit.get('root_cause') if dir_hit else '') or (str(meta_doc.get('error') or '')[:180] if status == 'failed' else ''),
+                'bottom_error_class': dir_hit.get('bottom_error_class', '') if dir_hit else '',
+                'merged_log_files': dir_hit.get('merged_files', []) if dir_hit else [],
+                'log_tail': dir_hit.get('log_tail', []) if dir_hit else [],
+                'rerun_hint': dir_hit.get('rerun_hint', '') if dir_hit else '',
+                'loss_anomaly': loss_anom,
+                'loss_anomaly_detail': loss_anom_detail,
+                'live_progress': log_prog,
+                'trainer_meta': sub_tmeta if sub_tmeta.get('found') else None,
                 'inner_stages': inner_stages,
                 'row_count': r_rows,
+                'valid_rate': r_valid_rate,
+                'sample_count': fmt_sum,
                 'output_path': out_path,
                 'input_path': in_path,
                 'metrics': m,
@@ -2050,7 +2831,7 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                         sample_paths.append(meta_doc[pk])
 
     tsv_path = root / 'results.tsv'
-    if _is_safe_file_target(tsv_path, root_resolved=root.resolve(strict=False)):
+    if _is_safe_file_target(tsv_path, root_resolved=root_resolved):
         try:
             if tsv_path.stat().st_size <= MAX_META_BYTES:
                 lines = [ln for ln in _scrub_sensitive_text(tsv_path.read_text(encoding='utf-8', errors='replace')).splitlines() if ln.strip()]
@@ -2082,11 +2863,13 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                             'hypothesis': (row_dict.get('hypothesis') or row_dict.get('description') or row_dict.get('note') or '')[:140],
                             'decision': row_dict.get('decision') or row_dict.get('verdict') or '',
                             'error_hint': row_dict.get('error') or '',
+                            'root_cause': row_dict.get('error') or '',
                             'inner_stages': [],
                             'row_count': None,
                             'output_path': row_dict.get('output') or row_dict.get('path') or '',
                             'input_path': '',
                             'metrics': m,
+                            '_raw_row': row_dict,
                             'completed_at': tsv_path.stat().st_mtime if rstatus == 'completed' else None,
                             'updated_at': tsv_path.stat().st_mtime,
                         })
@@ -2096,16 +2879,57 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             pass
 
     has_root_done_doc = False
+    root_out_path = ''
+    root_in_path = ''
+    root_row_count = None
+    root_valid_rate = None
+    root_fmt_sum = 0
     for label, jp in json_targets:
         doc = _safe_read_json(jp)
         if isinstance(doc, dict):
             agg_metrics.update(_extract_numeric_metrics(doc))
+            op, ip, rc = _extract_paths_and_rows(doc, fallback_dir=root)
+            if op and not root_out_path:
+                root_out_path = op
+            if ip and not root_in_path:
+                root_in_path = ip
+                sample_paths.append(ip)
+            if op:
+                sample_paths.append(op)
+            if rc is not None and root_row_count is None:
+                root_row_count = rc
+            fc = doc.get('response_format_counts')
+            if isinstance(fc, dict):
+                _, fsum, r_vr, _, _ = _compute_format_valid_rate(fc)
+                if r_vr is not None:
+                    root_fmt_sum = fsum
+                    root_valid_rate = r_vr
+            elif type(doc.get('valid_rate')) in (int, float) and math.isfinite(doc['valid_rate']):
+                root_valid_rate = round(float(doc['valid_rate']), 4)
             st_val = str(doc.get('status') or '').strip().lower()
-            if jp.name in ('metrics.json', 'result.json', 'eval_results.json', 'summary.json') and st_val not in ('failed', 'error', 'fault', 'running', 'in_progress'):
+            if jp.name in ('metrics.json', 'result.json', 'results.json', 'eval_results.json', 'summary.json') and st_val not in ('failed', 'error', 'fault', 'running', 'in_progress'):
                 if not doc.get('error'):
                     has_root_done_doc = True
 
     trainer_series, trainer_meta = _parse_trainer_series(root)
+    root_log_prog, root_log_nan = _extract_log_tail_progress_and_nan(root, root_resolved=root_resolved)
+    root_loss_anom = trainer_meta.get('loss_anomaly') or ('nan_inf' if root_log_nan else '')
+    root_loss_detail = trainer_meta.get('loss_anomaly_detail') or root_log_nan
+    if root_loss_anom and not rounds:
+        anomalies.insert(0, {
+            'kind': 'loss_degraded',
+            'shards': [root.name],
+            'message': f'训练静默退化：{root_loss_detail}',
+        })
+    if root_valid_rate is not None and max(root_fmt_sum, root_row_count or 0) >= 1000 and root_valid_rate < min_valid_rate and not rounds:
+        anomalies.insert(0, {
+            'kind': 'format_fallback',
+            'valid_rate': root_valid_rate,
+            'sample_count': max(root_fmt_sum, root_row_count or 0),
+            'degraded': True,
+            'message': f'质量护栏退化：valid {round(root_valid_rate * 100, 1)}% < {round(min_valid_rate * 100)}%',
+        })
+
     series = trainer_series if trainer_series else [
         {'name': k, 'points': pts}
         for k, pts in series_points.items()
@@ -2121,43 +2945,129 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
 
     has_done_marker = (root / '_SUCCESS').is_file() or (root / 'DONE').is_file() or (root / 'final').is_dir()
     strong_train_completed = has_done_marker or has_root_done_doc or trainer_meta['completed']
-    has_root_log_error = any(a.get('kind') == 'log_error' and len(Path(a.get('file', '')).parts) == 1 for a in anomalies)
+    any_root_err_hit = root_log_hit or (anomalies[0] if (not rounds and any(a.get('kind') == 'log_error' for a in anomalies)) else None)
+    if any_root_err_hit and any_root_err_hit.get('kind') != 'log_error':
+        any_root_err_hit = next((a for a in anomalies if a.get('kind') == 'log_error'), None)
+    has_root_log_error = any_root_err_hit is not None
 
     has_active = any(r['status'] in ('running', 'executing', 'training', 'in_progress') for r in rounds)
     idle = max(0.0, now - latest_activity) if latest_activity else 0.0
+    is_single_leaf = False
+
     if rounds:
+        stalled_r_names = [r['name'] for r in rounds if r['status'] == 'stalled']
         if has_active and idle > stall_seconds:
             overall_status = 'stalled'
-            anomalies.append({'kind': 'stalled', 'activity_ts': int(latest_activity or 0), 'message': f'目录已连续 {round(idle / 60)} 分钟无文件更新'})
+            anomalies.append({
+                'kind': 'stalled',
+                'shards': stalled_r_names or [r['name'] for r in rounds if r['status'] != 'completed'],
+                'activity_ts': int(latest_activity or 0),
+                'message': f'目录已连续 {round(idle / 60)} 分钟无文件更新',
+            })
         elif has_active:
             overall_status = 'running'
         elif all(r['status'] == 'completed' for r in rounds):
             overall_status = 'completed'
+        elif all(r['status'] in ('completed', 'prepared', 'configured') for r in rounds):
+            overall_status = 'running'
         elif any(r['status'] == 'failed' for r in rounds):
             overall_status = 'failed'
-        elif any(r['status'] == 'stalled' for r in rounds) or idle > stall_seconds:
+            if stalled_r_names:
+                anomalies.append({
+                    'kind': 'stalled',
+                    'shards': stalled_r_names,
+                    'activity_ts': int(latest_activity or 0),
+                    'message': f"{len(stalled_r_names)} 个实验超过阈值无文件更新（{', '.join(stalled_r_names[:4])}）",
+                })
+        elif stalled_r_names or idle > stall_seconds:
             overall_status = 'stalled'
-        else:
-            overall_status = 'running'
-    elif strong_train_completed:
-        overall_status = 'completed'
-    elif has_root_log_error and idle > 30.0:
-        overall_status = 'failed'
-    elif agg_metrics or series or trainer_meta['found']:
-        if idle > stall_seconds:
-            overall_status = 'stalled'
-            step_hint = f"（当前进度 {trainer_meta['global_step']}/{trainer_meta['max_steps']} 步）" if trainer_meta['max_steps'] > 0 else ''
             anomalies.append({
                 'kind': 'stalled',
+                'shards': stalled_r_names or [r['name'] for r in rounds if r['status'] != 'completed'],
                 'activity_ts': int(latest_activity or 0),
-                'message': f"训练已连续 {round(idle / 60)} 分钟无文件更新{step_hint}（可能在执行长评测或进程已退出）",
+                'message': (
+                    f"{len(stalled_r_names)} 个实验超过阈值无文件更新（{', '.join(stalled_r_names[:4])}）"
+                    if stalled_r_names
+                    else f'目录已连续 {round(idle / 60)} 分钟无文件更新'
+                ),
             })
         else:
             overall_status = 'running'
-    elif has_root_log_error:
-        overall_status = 'failed'
     else:
-        overall_status = 'pending'
+        root_readme = _safe_read_text(root / 'README.md', root_resolved=root_resolved) if (root / 'README.md').is_file() else ''
+        explicit_unstarted = bool(_UNSTARTED_README_RE.search(root_readme))
+        has_leaf_evidence = bool(
+            strong_train_completed or has_root_log_error or agg_metrics or series
+            or trainer_meta['found'] or root_log_prog or root_loss_anom
+            or json_targets or _dir_has_experiment_signature(root)
+        )
+        if strong_train_completed:
+            overall_status = 'completed'
+        elif has_root_log_error:
+            overall_status = 'failed'
+        elif agg_metrics or series or trainer_meta['found'] or root_log_prog:
+            if idle > stall_seconds:
+                overall_status = 'stalled'
+                step_hint = f"（当前进度 {trainer_meta['global_step']}/{trainer_meta['max_steps']} 步）" if trainer_meta['max_steps'] > 0 else ''
+                anomalies.append({
+                    'kind': 'stalled',
+                    'activity_ts': int(latest_activity or 0),
+                    'message': f"训练已连续 {round(idle / 60)} 分钟无文件更新{step_hint}（可能在执行长评测或进程已退出）",
+                })
+            else:
+                overall_status = 'running'
+        elif has_leaf_evidence and not explicit_unstarted:
+            root_stats = _dir_file_stats(root)
+            if root_stats['has_live_output'] and not any((root / p).is_file() for p in ('run.sh', 'train.sh')) and root_stats['live_output_bytes'] > 0:
+                overall_status = 'running' if idle <= stall_seconds else 'stalled'
+            else:
+                overall_status = 'pending'
+        else:
+            overall_status = 'pending'
+
+        # Single-leaf directory self-healing: synthesize 1/1 single task unit so counts are never all-0!
+        if has_leaf_evidence:
+            is_single_leaf = True
+            leaf_status = 'prepared' if (explicit_unstarted and overall_status == 'pending') else overall_status
+            if not root_out_path and leaf_status == 'completed':
+                _, _, fallback_rc = _extract_paths_and_rows({}, fallback_dir=root)
+                if root_row_count is None:
+                    root_row_count = fallback_rc
+                for cand in ('predictions.schema-v2.jsonl.gz', 'predictions.jsonl.gz', 'predictions.jsonl', 'model.safetensors'):
+                    if (root / cand).is_file():
+                        root_out_path = str(root / cand)
+                        break
+                if not root_out_path:
+                    root_out_path = str(root)
+            rounds = [{
+                'name': root.name,
+                'is_self_leaf': True,
+                'status': leaf_status,
+                'status_label': STATUS_LABELS.get(leaf_status, leaf_status),
+                'round_num': _explicit_round_num(root.name),
+                'parent_id': '',
+                'hypothesis': _parse_readme_metadata(root_readme).get('h1', '') if root_readme else '',
+                'decision': '',
+                'error_hint': any_root_err_hit.get('root_cause', '') if any_root_err_hit else '',
+                'root_cause': any_root_err_hit.get('root_cause', '') if any_root_err_hit else '',
+                'bottom_error_class': any_root_err_hit.get('bottom_error_class', '') if any_root_err_hit else '',
+                'merged_log_files': any_root_err_hit.get('merged_files', []) if any_root_err_hit else [],
+                'log_tail': any_root_err_hit.get('log_tail', []) if any_root_err_hit else [],
+                'rerun_hint': (any_root_err_hit.get('rerun_hint', '') if any_root_err_hit else '') or _infer_rerun_hint(root, root_resolved=root_resolved),
+                'loss_anomaly': root_loss_anom,
+                'loss_anomaly_detail': root_loss_detail,
+                'live_progress': root_log_prog,
+                'trainer_meta': trainer_meta if trainer_meta.get('found') else None,
+                'inner_stages': [],
+                'row_count': root_row_count,
+                'valid_rate': root_valid_rate,
+                'sample_count': root_fmt_sum,
+                'output_path': root_out_path,
+                'input_path': root_in_path,
+                'metrics': {k: v for k, v in agg_metrics.items() if not k.startswith(('latest_', 'best_'))} or dict(agg_metrics),
+                'completed_at': latest_activity if leaf_status == 'completed' else None,
+                'updated_at': latest_activity,
+            }]
 
     completed_rounds = sorted(
         [r for r in rounds if r.get('status') == 'completed'],
@@ -2170,11 +3080,12 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
         cts = r.get('completed_at') or r.get('updated_at') or 0.0
         is_latest = bool(cts and newest_ts and (newest_ts - cts) <= LATEST_WAVE_WINDOW_SECONDS)
         r['is_latest_completion'] = is_latest
+        default_out = str(root) if r.get('is_self_leaf') else str(root / r['name'])
         recent_completions.append({
             'name': r['name'],
-            'stage': 'round',
+            'stage': 'leaf' if r.get('is_self_leaf') else 'round',
             'row_count': r.get('row_count'),
-            'output_path': r.get('output_path') or str(root / r['name']),
+            'output_path': r.get('output_path') or default_out,
             'input_path': r.get('input_path') or '',
             'completed_at': cts,
             'completed_at_text': _fmt_ts(cts),
@@ -2182,9 +3093,9 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
         })
     latest_completion = recent_completions[0] if recent_completions else None
 
-    is_research = authority_doc is not None or bool(rounds)
+    is_research = authority_doc is not None or (bool(rounds) and not is_single_leaf)
     mode = 'research_workspace' if is_research else 'training_dir'
-    mode_label = f'多轮实验目录 ({len(rounds)} 项)' if rounds else ('Auto Research 工作区' if authority_doc else '训练 / 实验目录')
+    mode_label = '单实验目录 (1/1)' if is_single_leaf else (f'多轮实验目录 ({len(rounds)} 项)' if rounds else ('Auto Research 工作区' if authority_doc else '训练 / 实验目录'))
     owner, exp_hint = _infer_owner_and_context(root, sample_paths, authority_doc)
 
     done_cnt = sum(1 for r in rounds if r['status'] == 'completed')
@@ -2195,7 +3106,8 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
     if metric_bits:
         headline_parts.append(' · '.join(metric_bits))
     if anomalies:
-        headline_parts.append(f"{len(anomalies)} 项异常提醒")
+        top_msg = anomalies[0].get('root_cause') or anomalies[0].get('message') or f"{len(anomalies)} 项异常提醒"
+        headline_parts.append(top_msg if len(anomalies) == 1 else f"{top_msg} 等 {len(anomalies)} 项异常")
     headline = ' · '.join(headline_parts) or '已接入目录，等待新实验产物落盘'
 
     research_graph = _build_iterative_research_graph(rounds[:60], series, anomalies)
@@ -2208,8 +3120,10 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             'total': len(rounds),
             'completed': done_cnt,
             'running': sum(1 for r in rounds if r['status'] in ('running', 'in_progress', 'executing', 'training')),
-            'stalled': sum(1 for r in rounds if r['status'] == 'stalled') or (1 if overall_status == 'stalled' else 0),
+            'stalled': sum(1 for r in rounds if r['status'] == 'stalled') or (1 if overall_status == 'stalled' and not rounds else 0),
             'incomplete': sum(1 for r in rounds if r['status'] == 'failed'),
+            'failed': sum(1 for r in rounds if r['status'] == 'failed'),
+            'prepared': sum(1 for r in rounds if r['status'] == 'prepared'),
             'waiting_primary': 0,
             'pending': sum(1 for r in rounds if r['status'] == 'pending'),
         },
@@ -2220,6 +3134,7 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
     return {
         'mode': mode,
         'mode_label': mode_label,
+        'is_single_leaf': is_single_leaf,
         'structure_fingerprint': gen_fp,
         'overall_status': overall_status,
         'inferred_owner': owner,
@@ -2507,7 +3422,7 @@ def _merge_wrapped_batches(exp_dir, matched_batches, authority_doc=None, next_wr
     }
 
 
-def _inspect_nested_batch(exp_dir, now, stall_seconds, authority_doc=None, prev_shard_cache=None):
+def _inspect_nested_batch(exp_dir, now, stall_seconds, authority_doc=None, prev_shard_cache=None, min_valid_rate=0.80):
     try:
         sub_dirs = sorted(
             [Path(e.path) for e in os.scandir(exp_dir) if e.is_dir(follow_symlinks=False) and e.name not in EXCLUDED_DIRS],
@@ -2521,7 +3436,7 @@ def _inspect_nested_batch(exp_dir, now, stall_seconds, authority_doc=None, prev_
     if all(_stage_family(sd.name) in STAGE_ORDER for sd in sub_dirs):
         return None
 
-    direct = _inspect_batch_shards(exp_dir, sub_dirs, now, stall_seconds, authority_doc, prev_shard_cache=prev_shard_cache)
+    direct = _inspect_batch_shards(exp_dir, sub_dirs, now, stall_seconds, authority_doc, prev_shard_cache=prev_shard_cache, min_valid_rate=min_valid_rate)
     if direct is not None:
         if direct['stages'] != ['main']:
             return dict(direct, wrapper_prefix='')
@@ -2542,7 +3457,7 @@ def _inspect_nested_batch(exp_dir, now, stall_seconds, authority_doc=None, prev_
             except OSError:
                 continue
             w_prev = prev_shard_cache.get(f'__wrap__:{wd.name}') if isinstance(prev_shard_cache, dict) else None
-            wb = _inspect_batch_shards(wd, w_children, now, stall_seconds, authority_doc, prev_shard_cache=w_prev)
+            wb = _inspect_batch_shards(wd, w_children, now, stall_seconds, authority_doc, prev_shard_cache=w_prev, min_valid_rate=min_valid_rate)
             if wb is not None and (wb['stages'] != ['main'] or len(wb['shards']) >= 2):
                 matched_batches.append((wd.name, wb))
                 if wb.get('_shard_cache'):
@@ -3105,7 +4020,7 @@ def _has_exact_dir_mention(name, text):
     return bool(re.search(rf'(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_.-])', text))
 
 
-def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc=None, prev_snap=None):
+def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc=None, prev_snap=None, min_valid_rate=0.80):
     """Sample-agnostic, content-proven multi-stage causal analyzer with incremental NAS caching."""
     root_resolved = root.resolve(strict=False)
     top_readme = _safe_read_text(root / 'README.md', root_resolved=root_resolved) if (root / 'README.md').is_file() else ''
@@ -3266,7 +4181,7 @@ def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc
         is_infer_kw = bool(re.search(r'(?:^|[_-])(?:infer|inference|predict|rollout|sample_gen)(?:$|[_-]|\d)', low_name))
         prev_nested_sh_cache = cached_entry.get('shard_cache') if isinstance(cached_entry, dict) else None
         nested_batch = (
-            _inspect_nested_batch(d, now, stall_seconds, authority_doc, prev_shard_cache=prev_nested_sh_cache)
+            _inspect_nested_batch(d, now, stall_seconds, authority_doc, prev_shard_cache=prev_nested_sh_cache, min_valid_rate=min_valid_rate)
             if (not is_mat_dir and (is_infer_kw or not (readme_txt or recipe_files or run_scripts)))
             else None
         )
@@ -3531,7 +4446,21 @@ def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc
                 item['status'] = 'failed'
                 item['has_issue'] = True
                 item['diagnosis'] = log_errs[0]['message']
-                anomalies.append({'kind': 'log_error', 'shards': [d.name], 'message': f"[{d.name}] {log_errs[0]['message']}"})
+                item['root_cause'] = log_errs[0].get('root_cause', log_errs[0]['message'])
+                item['bottom_error_class'] = log_errs[0].get('bottom_error_class', '')
+                item['merged_log_files'] = log_errs[0].get('merged_files', [])
+                item['log_tail'] = log_errs[0].get('log_tail', [])
+                item['rerun_hint'] = log_errs[0].get('rerun_hint', '')
+                anomalies.append({
+                    'kind': 'log_error',
+                    'shards': [d.name],
+                    'root_cause': item['root_cause'],
+                    'bottom_error_class': item['bottom_error_class'],
+                    'merged_files': item['merged_log_files'],
+                    'log_tail': item['log_tail'],
+                    'rerun_hint': item['rerun_hint'],
+                    'message': f"[{d.name}] {log_errs[0]['message']}",
+                })
             elif train_art['is_stalled']:
                 item['status'] = 'stalled'
                 item['has_issue'] = True
@@ -4000,17 +4929,24 @@ def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc
         {
             'name': it['name'],
             'stage_role': it['stage_role'],
+            'parent_id': it.get('primary_parent', ''),
             'status': it['status'],
             'status_label': STATUS_LABELS.get(it['status'], it['status']),
             'status_detail': it['diagnosis'],
             'is_latest_completion': bool(it.get('is_latest_completion')),
             'is_batch_parent': bool(it.get('batch_summary')),
+            'batch_summary': it.get('batch_summary'),
             'launcher_script': it.get('launcher_script', ''),
             'row_count': it.get('row_count'),
             'table_count': it.get('table_count') or it.get('materialized_table_count') or 0,
             'output_path': it.get('output_path', ''),
             'input_path': '',
             'metrics': it.get('metrics', {}),
+            'root_cause': it.get('root_cause', ''),
+            'bottom_error_class': it.get('bottom_error_class', ''),
+            'merged_log_files': it.get('merged_log_files', []),
+            'log_tail': it.get('log_tail', []),
+            'rerun_hint': it.get('rerun_hint', ''),
             'evidence_files': it.get('evidence_files', []),
             'completed_at': it.get('completed_at'),
             'updated_at': it.get('updated_at'),
@@ -4049,6 +4985,7 @@ def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc
         'latest_completion': latest_completion,
         'recent_completions': all_recent_completions[:20],
         'rounds': rounds_payload,
+        'causal_links': causal_links,
         'nested_shards': nested_shards_flat,
         'metrics': metrics_out,
         'series': [],
@@ -4057,11 +4994,790 @@ def _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc
     }
 
 
-def inspect_directory(path_str, *, stall_minutes=30, now=None, prev_snap=None):
+def _pick_primary_research_metric(rounds):
+    eval_keys = [k for k in PRIMARY_METRIC_KEYS if k != 'loss']
+    for pk in eval_keys:
+        if any(type((r.get('metrics') or {}).get(pk)) in (int, float) for r in rounds):
+            return pk
+    if any(type((r.get('metrics') or {}).get('loss')) in (int, float) for r in rounds):
+        return 'loss'
+    skip = {'total_experiments', 'completed_experiments', 'prepared_experiments', 'attention_experiments', 'materialized_tables', 'latest_recipe_rows'}
+    for r in rounds:
+        for k, v in (r.get('metrics') or {}).items():
+            if k not in skip and not k.startswith(('latest_', 'best_')) and type(v) in (int, float):
+                return k
+    return None
+
+
+def _is_lower_better(metric_name):
+    if not metric_name:
+        return False
+    low = metric_name.lower()
+    return any(tok in low for tok in ('loss', 'err', 'wer', 'cer', 'perplexity', 'ppl', 'mae', 'rmse', 'mse'))
+
+
+def _format_delta_vs_ref(val, ref_val, ref_name, lower_better):
+    if type(val) not in (int, float) or type(ref_val) not in (int, float):
+        return ''
+    diff = (ref_val - val) if lower_better else (val - ref_val)
+    if abs(ref_val) > 1e-9:
+        pct = (diff / abs(ref_val)) * 100.0
+        return f'{pct:+.1f}% vs {ref_name}' if ref_name else f'{pct:+.1f}%'
+    return f'{diff:+.4g} vs {ref_name}' if ref_name else f'{diff:+.4g}'
+
+
+def _build_trainer_progress_obj(tmeta, now, started_at=None, live_prog=None, cur_bytes=0, prev_bytes=0, prev_at=0.0):
+    if isinstance(tmeta, dict) and tmeta.get('max_steps', 0) > 0:
+        gs = int(tmeta.get('global_step') or 0)
+        ms = int(tmeta['max_steps'])
+        pct = round(min(100.0, (gs / ms) * 100.0), 1)
+        sps = tmeta.get('steps_per_second')
+        rem = max(0, ms - gs)
+        eta_sec = None
+        tp_txt = f'{gs}/{ms} 步'
+        if type(sps) in (int, float) and sps > 0:
+            eta_sec = round(rem / sps)
+            tp_txt += f' · {round(sps * 60, 1)} step/m'
+        elif started_at and gs > 0 and now > started_at + 5:
+            rate = gs / (now - started_at)
+            if rate > 0:
+                eta_sec = round(rem / rate)
+                tp_txt += f' · {round(rate * 60, 1)} step/m'
+        if tmeta.get('latest_loss') is not None:
+            tp_txt += f" · loss={tmeta['latest_loss']}"
+        return {
+            'step': gs,
+            'max_steps': ms,
+            'pct': pct,
+            'loss': tmeta.get('latest_loss'),
+            'eta_seconds': eta_sec,
+            'eta_text': _fmt_duration(eta_sec) if eta_sec else '',
+            'throughput_text': tp_txt,
+            'source': 'trainer_state',
+        }
+    if isinstance(live_prog, dict):
+        return live_prog
+    if cur_bytes > 0:
+        mb = cur_bytes / (1024.0 * 1024.0)
+        tp_txt = f'已写 {mb:.1f} MB'
+        if prev_bytes and cur_bytes > prev_bytes and prev_at and now > prev_at + 1:
+            d_mb_min = ((cur_bytes - prev_bytes) / (1024.0 * 1024.0)) / ((now - prev_at) / 60.0)
+            if d_mb_min >= 0.05:
+                tp_txt += f' · {d_mb_min:.1f} MB/min'
+        return {
+            'step': None,
+            'max_steps': None,
+            'pct': None,
+            'loss': None,
+            'eta_seconds': None,
+            'eta_text': '',
+            'throughput_text': tp_txt,
+            'source': 'file_growth',
+        }
+    return None
+
+
+def _attach_three_layer_observability(snap, root, now, stall_seconds, *, min_valid_rate=0.80, prev_snap=None):
+    """Attach canonical North Star, L1 Vitals, L2 Up Next + Recent Wave, L3 Spine, and Parent Sniffing."""
+    root_resolved = root.resolve(strict=False)
+    mode = snap.get('mode', 'training_dir')
+    snap['min_valid_rate'] = round(float(min_valid_rate), 4)
+
+    # 1. Bounded Parent Workspace Sniffing (only for single-leaf or <=1 round directories)
+    rounds = snap.get('rounds') or []
+    if mode in ('training_dir', 'research_workspace') and (snap.get('is_single_leaf') or len(rounds) <= 1) and not (root / 'scope_authority.json').is_file() and not (root / 'results.tsv').is_file():
+        snap['suggested_parent_workspace'] = _sniff_parent_workspace(root)
+    else:
+        snap['suggested_parent_workspace'] = None
+
+    # 2. Batch Shards Mode -> Batch North Star + Vitals + Wave + Throughput Funnel Spine
+    if mode == 'batch_shards':
+        shards = snap.get('shards') or []
+        prim = snap.get('primary_stage') or 'full'
+        stages = snap.get('stages') or [prim]
+        stage_sum = snap.get('stage_summary') or {}
+        prim_sum = stage_sum.get(prim) or {'completed': 0, 'rows': 0}
+        done_cnt = int(prim_sum.get('completed') or 0)
+        total_cnt = len(shards)
+        proc_rows = int(prim_sum.get('rows') or 0)
+        avg_rows = (proc_rows / done_cnt) if done_cnt > 0 and proc_rows > 0 else 0
+        est_total_rows = round(avg_rows * total_cnt) if (done_cnt < total_cnt and avg_rows > 0) else (proc_rows or None)
+
+        fmt_dist = snap.get('format_distribution') or {}
+        fmt_total = sum(int(v) for v in fmt_dist.values() if type(v) in (int, float))
+        valid_rate = snap.get('valid_rate')
+        is_degraded = bool(
+            (valid_rate is not None and max(fmt_total, proc_rows) >= 1000 and valid_rate < min_valid_rate)
+            or any(a.get('kind') == 'zero_rows' for a in (snap.get('anomalies') or []))
+        )
+        fb_rate = round(1.0 - valid_rate, 4) if valid_rate is not None else None
+        healthy_paths = [
+            s['output_path'] for s in shards
+            if s.get('status') == 'completed'
+            and s.get('output_path')
+            and s.get('row_count') != 0
+            and (s.get('valid_rate') is None or s['valid_rate'] >= min_valid_rate)
+        ]
+        if is_degraded and valid_rate is not None and valid_rate < min_valid_rate:
+            gr_label = f"🟠 质量护栏: valid {round(valid_rate * 100, 1)}% (fallback {round((1.0 - valid_rate) * 100, 1)}%)"
+        elif valid_rate is not None:
+            gr_label = f"护栏: ✓ valid {round(valid_rate * 100, 1)}%"
+        elif is_degraded:
+            gr_label = '🟠 质量护栏: 存在 0 条空产出分片'
+        else:
+            gr_label = '护栏: ✓ 达标'
+
+        batch_out = {
+            'processed_rows': proc_rows,
+            'total_rows': est_total_rows,
+            'done_shards': done_cnt,
+            'completed_shards': done_cnt,
+            'total_shards': total_cnt,
+            'valid_rate': valid_rate,
+            'fallback_rate': fb_rate,
+            'min_valid_rate': min_valid_rate,
+            'degraded': is_degraded,
+            'guardrail_ok': not is_degraded,
+            'copy_paths': healthy_paths[:50],
+        }
+        ns_summary = f"📦 有效产出: {proc_rows:,} 条 ({done_cnt}/{total_cnt} 分片) · {gr_label}"
+        snap['north_star'] = {
+            'mode': 'batch',
+            'summary_text': ns_summary,
+            'champion': None,
+            'latest_completion': snap.get('latest_completion'),
+            'latest_is_regressed': False,
+            'batch_output': batch_out,
+            'batch_progress': batch_out,
+            'guardrail': {'ok': not is_degraded, 'status': 'degraded' if is_degraded else 'ok', 'label': gr_label},
+            'primary_copy_path': '\n'.join(healthy_paths[:20]) if healthy_paths else str(root),
+            'primary_copy_label': '复制可用分片路径',
+        }
+        snap['champion'] = None
+        snap['latest_is_regressed'] = False
+
+        # Vitals & Wave items for batch shards
+        log_hits = _scan_log_errors(root)
+        hit_by_shard = {h['unit']: h for h in log_hits if h.get('unit')}
+        vitals = []
+        if valid_rate is not None and max(fmt_total, proc_rows) >= 1000 and valid_rate < min_valid_rate:
+            vitals.append({
+                'id': 'quality-guardrail',
+                'name': f'{prim} 数据质量护栏',
+                'five_state': 'degraded',
+                'state_label': f"🟠 静默退化 (valid {round(valid_rate * 100, 1)}%)",
+                'stopped_seconds': 0,
+                'progress_pct': round((done_cnt / total_cnt) * 100, 1) if total_cnt else 0.0,
+                'progress_text': f"{done_cnt}/{total_cnt} 分片 · {proc_rows:,} 条",
+                'eta_text': '',
+                'root_cause': f"格式回退占比 {round((1.0 - valid_rate) * 100, 1)}%，跌破 {round(min_valid_rate * 100)}% 质量红线",
+                'bottom_error_class': 'QualityDegraded',
+                'merged_log_files': [],
+                'log_tail': [],
+                'rerun_hint': '',
+                'blast_radius': {'blocked_downstream_count': 0, 'downstream_names': [], 'blocked_downstream': []},
+                'auto_retry': None,
+            })
+
+        wave_items = []
+        for sh in shards:
+            sh_stages = sh.get('stages') or {}
+            active_fam = prim
+            for cand_f in reversed(stages):
+                st_c = sh_stages.get(cand_f)
+                if st_c and st_c.get('status') != 'pending':
+                    active_fam = cand_f
+                    break
+            st_obj = sh_stages.get(active_fam) or {}
+            idle_s = st_obj.get('idle_seconds') or (round(max(0.0, now - (sh.get('updated_at') or now))) if sh.get('updated_at') else 0)
+            sh_hit = hit_by_shard.get(sh['name'])
+            rc_str = (sh_hit.get('root_cause') if sh_hit else '') or (sh.get('status_detail') if sh['status'] in ('failed', 'incomplete') else '')
+            is_q = bool(sh['status'] == 'running' and (st_obj.get('elapsed_seconds') or 0) < 180 and not st_obj.get('row_count'))
+            f_state, f_label, stop_sec = _classify_five_state(
+                status=sh['status'],
+                idle_seconds=idle_s,
+                stall_seconds=stall_seconds,
+                stage_name=st_obj.get('name') or active_fam,
+                unit_name=sh['name'],
+                row_count=sh.get('row_count'),
+                valid_rate=sh.get('valid_rate'),
+                sample_total=sh.get('row_count') or 0,
+                min_valid_rate=min_valid_rate,
+                root_cause=rc_str if sh['status'] in ('failed', 'incomplete') else '',
+                is_queued=is_q,
+            )
+            att_cnt = max((s.get('attempts', 1) for s in sh_stages.values() if isinstance(s, dict)), default=1)
+            auto_retry = {'attempt': att_cnt, 'max_attempts': att_cnt, 'label': f'第 {att_cnt} 次尝试'} if att_cnt > 1 else None
+            m_txt = f"{sh['row_count']:,} 条" if type(sh.get('row_count')) is int else (sh.get('status_label') or '')
+            if sh.get('valid_rate') is not None:
+                m_txt += f" (valid {round(sh['valid_rate'] * 100, 1)}%)"
+            wave_items.append({
+                'name': sh['name'],
+                'status': sh['status'],
+                'five_state': 'healthy' if (sh['status'] == 'completed' and f_state != 'degraded') else f_state,
+                'state_label': '✅ 已完成' if (sh['status'] == 'completed' and f_state != 'degraded') else f_label,
+                'stopped_seconds': stop_sec,
+                'attempts': att_cnt,
+                'metric_text': m_txt,
+                'row_count': sh.get('row_count'),
+                'valid_rate': sh.get('valid_rate'),
+                'recipe_diff': [],
+                'output_path': sh.get('output_path', ''),
+                'root_cause': rc_str,
+                'log_tail': sh_hit.get('log_tail', []) if sh_hit else [],
+                'rerun_hint': sh_hit.get('rerun_hint', '') if sh_hit else '',
+                'updated_at': sh.get('completed_at') or sh.get('updated_at') or 0.0,
+                'is_champion': False,
+                'is_latest_completion': bool(sh.get('is_latest_completion')),
+                'is_regressed': False,
+                'is_engineering_fault': sh['status'] in ('failed', 'incomplete', 'stalled') or f_state in ('stopped', 'degraded'),
+            })
+            if sh['status'] in ('running', 'stalled', 'failed', 'incomplete') or f_state == 'degraded':
+                if len(vitals) < 12:
+                    sh_dir = root / sh['name'] / (st_obj.get('name') or active_fam)
+                    lp, _ = _extract_log_tail_progress_and_nan(sh_dir, root_resolved=root_resolved) if sh_dir.is_dir() else (None, '')
+                    el_txt = _fmt_duration(st_obj.get('elapsed_seconds'))
+                    p_txt = (lp.get('throughput_text') if lp else '') or (f'已运行 {el_txt}' if el_txt else '')
+                    vitals.append({
+                        'id': f"shard:{sh['name']}",
+                        'unit_name': sh['name'],
+                        'name': f"{sh['name']} ({st_obj.get('name') or active_fam})",
+                        'five_state': f_state,
+                        'state_label': f_label,
+                        'stopped_seconds': stop_sec,
+                        'progress': lp,
+                        'progress_pct': lp.get('pct') if lp else None,
+                        'progress_text': p_txt,
+                        'eta_text': lp.get('eta_text', '') if lp else '',
+                        'root_cause': rc_str,
+                        'bottom_error_class': sh_hit.get('bottom_error_class', '') if sh_hit else '',
+                        'merged_log_files': sh_hit.get('merged_files', []) if sh_hit else [],
+                        'log_tail': sh_hit.get('log_tail', []) if sh_hit else [],
+                        'rerun_hint': sh_hit.get('rerun_hint', '') if sh_hit else '',
+                        'blast_radius': {'blocked_downstream_count': 0, 'downstream_names': [], 'blocked_downstream': []},
+                        'auto_retry': auto_retry,
+                    })
+
+        wave_items.sort(key=lambda x: (
+            0 if x['five_state'] in ('stopped', 'degraded', 'slow') else (1 if x['status'] == 'running' else 2),
+            -(x.get('updated_at') or 0.0),
+            x['name'],
+        ))
+        waiting_p = [sh for sh in shards if sh['status'] == 'waiting_primary']
+        up_next = None
+        if waiting_p and not any(sh['status'] == 'running' for sh in shards):
+            w0 = waiting_p[0]
+            w_idle = round(max(0.0, now - (w0.get('updated_at') or now))) if w0.get('updated_at') else 0
+            up_next = {
+                'kind': 'prepared_idle',
+                'title': f"{len(waiting_p)} 个分片已完成冒烟，待启动全量 {prim}",
+                'rationale': f"包含 {', '.join(s['name'] for s in waiting_p[:3])}",
+                'why_pivoted': '',
+                'recipe_diff': [],
+                'launcher_path': str(root),
+                'script_path': str(root),
+                'launcher_script': '',
+                'table_count': 0,
+                'row_count': None,
+                'idle_seconds': w_idle,
+                'idle_text': _fmt_duration(w_idle),
+                'gate': None,
+            }
+
+        funnel_stages = []
+        for fam in stages:
+            sc = stage_sum.get(fam) or {}
+            fc_done = int(sc.get('completed') or 0)
+            funnel_stages.append({
+                'stage': fam,
+                'label': fam,
+                'completed': fc_done,
+                'running': int(sc.get('running') or 0),
+                'stalled': int(sc.get('stalled') or 0),
+                'failed': int(sc.get('incomplete') or 0) + int(sc.get('failed') or 0),
+                'total': total_cnt,
+                'rows': int(sc.get('rows') or 0),
+                'pct': round((fc_done / total_cnt) * 100, 1) if total_cnt else 0.0,
+            })
+
+        snap['vitals'] = vitals
+        snap['up_next'] = up_next
+        snap['recent_wave'] = {'total_count': len(wave_items), 'items': wave_items}
+        snap['recent_tasks'] = wave_items[:5]
+        snap['spine'] = {
+            'kind': 'throughput_funnel',
+            'stages': funnel_stages,
+            'series': snap.get('series') or [],
+        }
+        return snap
+
+    # 3. Research / Iterative / Topic / Single-Leaf Mode
+    prev_recipe_cache = (prev_snap or {}).get('_recipe_cache') if isinstance(prev_snap, dict) else {}
+    next_recipe_cache = {}
+    recipes_by_name = {}
+    for r in rounds:
+        u_dir = root if r.get('is_self_leaf') else (root / r['name'])
+        sig = _quick_dir_sig(u_dir) if u_dir.is_dir() else ('__row__', r['name'])
+        cached_rcp = prev_recipe_cache.get(r['name']) if isinstance(prev_recipe_cache, dict) else None
+        if cached_rcp and cached_rcp.get('sig') == sig:
+            rcp = dict(cached_rcp.get('recipe') or {})
+        else:
+            rcp = _extract_whitelist_recipe(u_dir if u_dir.is_dir() else None, root_resolved=root_resolved, extra_doc=r.get('_raw_row'))
+        next_recipe_cache[r['name']] = {'sig': sig, 'recipe': rcp}
+        recipes_by_name[r['name']] = rcp
+    snap['_recipe_cache'] = next_recipe_cache
+
+    primary_metric = _pick_primary_research_metric(rounds)
+    lower_better = _is_lower_better(primary_metric)
+
+    # Chronological / round order for lineage & champion progression
+    def _chrono_key(idx_r):
+        idx, r = idx_r
+        rn = r.get('round_num')
+        return (0 if rn is not None else 1, rn if rn is not None else idx, r.get('completed_at') or r.get('updated_at') or 0.0, idx)
+
+    chrono_rounds = [r for _, r in sorted(enumerate(rounds), key=_chrono_key)]
+    by_name = {r['name']: r for r in rounds}
+
+    # Build downstream dependency map for blast_radius
+    downstream_map = {}
+    for r in rounds:
+        pid = r.get('parent_id')
+        if pid and pid in by_name and pid != r['name']:
+            downstream_map.setdefault(pid, []).append(r['name'])
+    for lk in (snap.get('causal_links') or []):
+        src, dst = lk.get('from'), lk.get('to')
+        if src and dst and src != dst:
+            lst = downstream_map.setdefault(src, [])
+            if dst not in lst:
+                lst.append(dst)
+
+    def _blocked_downstream(u_name):
+        direct = downstream_map.get(u_name) or []
+        blocked = [
+            dn for dn in direct
+            if by_name.get(dn, {}).get('status') in ('prepared', 'waiting_primary', 'configured', 'pending')
+        ]
+        # Also if in topic_workspace and upstream batch_infer/materialize has issue while any post_train is prepared
+        if not blocked and mode == 'topic_workspace':
+            u_role = by_name.get(u_name, {}).get('stage_role')
+            if u_role in ('base_train', 'batch_infer', 'data_materialize'):
+                for cand_r in rounds:
+                    if cand_r['name'] != u_name and cand_r.get('status') == 'prepared' and cand_r.get('stage_role') == 'post_train':
+                        if cand_r['name'] not in blocked:
+                            blocked.append(cand_r['name'])
+        return blocked
+
+    # Evaluate guardrail & metrics per round
+    baseline_round = None
+    for r in chrono_rounds:
+        if r.get('status') == 'completed' and primary_metric and type((r.get('metrics') or {}).get(primary_metric)) in (int, float):
+            if r.get('round_num') == 0 or any(k in r['name'].lower() for k in ('baseline', 'base', 'init', 'random')):
+                baseline_round = r
+                break
+    if baseline_round is None and primary_metric:
+        for r in chrono_rounds:
+            if r.get('status') == 'completed' and type((r.get('metrics') or {}).get(primary_metric)) in (int, float):
+                baseline_round = r
+                break
+
+    champion_round = None
+    champion_val = None
+    guardrail_ok_by_name = {}
+    degraded_by_name = {}
+    for r in chrono_rounds:
+        r_deg = bool(
+            r.get('loss_anomaly')
+            or r.get('row_count') == 0
+            or (r.get('valid_rate') is not None and max(int(r.get('sample_count') or 0), int(r.get('row_count') or 0)) >= 1000 and r['valid_rate'] < min_valid_rate)
+        )
+        degraded_by_name[r['name']] = r_deg
+        r_disc = str(r.get('decision') or '').strip().lower() in ('discard', 'discarded', 'reject', 'rejected')
+        g_ok = (r.get('status') == 'completed' and not r_deg and not r_disc)
+        guardrail_ok_by_name[r['name']] = g_ok
+        if g_ok and primary_metric:
+            val = (r.get('metrics') or {}).get(primary_metric)
+            if type(val) in (int, float):
+                if champion_val is None or ((val < champion_val) if lower_better else (val > champion_val)):
+                    champion_val = val
+                    champion_round = r
+
+    # Compute recipe_diff against parent (or baseline / prior round)
+    baseline_recipe = recipes_by_name.get(baseline_round['name']) if baseline_round else (recipes_by_name.get(chrono_rounds[0]['name']) if chrono_rounds else {})
+    prev_anchor_recipe = baseline_recipe
+    for idx, r in enumerate(chrono_rounds):
+        cur_rcp = recipes_by_name.get(r['name']) or {}
+        if baseline_round and r['name'] == baseline_round['name'] and not r.get('parent_id'):
+            r['recipe_diff'] = []
+        elif idx == 0 and not r.get('parent_id'):
+            r['recipe_diff'] = [f'{k}={cur_rcp[k]}' for k, _ in _RECIPE_WHITELIST if k in cur_rcp][:2] if len(chrono_rounds) == 1 else []
+        else:
+            ref_rcp = recipes_by_name.get(r.get('parent_id') or '') or prev_anchor_recipe
+            r['recipe_diff'] = _diff_recipes(cur_rcp, ref_rcp, top_k=2)
+        if guardrail_ok_by_name.get(r['name']) and cur_rcp:
+            prev_anchor_recipe = cur_rcp
+
+    completed_chrono = [r for r in chrono_rounds if r.get('status') == 'completed']
+    latest_done_round = max(completed_chrono, key=lambda r: (r.get('completed_at') or r.get('updated_at') or 0.0)) if completed_chrono else None
+    latest_is_regressed = False
+    if champion_round and latest_done_round and latest_done_round['name'] != champion_round['name'] and primary_metric:
+        l_val = (latest_done_round.get('metrics') or {}).get(primary_metric)
+        l_disc = str(latest_done_round.get('decision') or '').strip().lower() in ('discard', 'discarded', 'reject', 'rejected')
+        if l_disc:
+            latest_is_regressed = True
+        elif type(l_val) in (int, float) and champion_val is not None:
+            latest_is_regressed = (l_val > champion_val + 1e-6) if lower_better else (l_val < champion_val - 1e-6)
+
+    any_topic_degraded = any(degraded_by_name.values()) or any(
+        a.get('kind') in ('loss_degraded', 'zero_rows') or (a.get('kind') == 'format_fallback' and a.get('degraded'))
+        for a in (snap.get('anomalies') or [])
+    )
+    gr_obj = {
+        'ok': not any_topic_degraded,
+        'status': 'degraded' if any_topic_degraded else 'ok',
+        'label': '🟠 护栏: 存在退化告警' if any_topic_degraded else '护栏: ✓ 达标',
+    }
+
+    champion_obj = None
+    if champion_round and primary_metric and champion_val is not None:
+        base_val = (baseline_round.get('metrics') or {}).get(primary_metric) if baseline_round else None
+        base_name = baseline_round['name'] if baseline_round else ''
+        delta_txt = '基线锚点' if (baseline_round and champion_round['name'] == base_name) else _format_delta_vs_ref(champion_val, base_val, base_name, lower_better)
+        c_out = champion_round.get('output_path') or (str(root) if champion_round.get('is_self_leaf') else str(root / champion_round['name']))
+        champion_obj = {
+            'name': champion_round['name'],
+            'metric': primary_metric,
+            'metric_name': primary_metric,
+            'value': champion_val,
+            'metric_value': champion_val,
+            'delta_vs_baseline': delta_txt,
+            'baseline_name': base_name,
+            'baseline_value': base_val,
+            'guardrail_ok': True,
+            'guardrail_text': '✓ 达标',
+            'output_path': c_out,
+            'completed_at': champion_round.get('completed_at') or champion_round.get('updated_at'),
+            'recipe_diff': champion_round.get('recipe_diff', []),
+        }
+
+    latest_ns_obj = None
+    if latest_done_round:
+        l_val = (latest_done_round.get('metrics') or {}).get(primary_metric) if primary_metric else None
+        l_out = latest_done_round.get('output_path') or (str(root) if latest_done_round.get('is_self_leaf') else str(root / latest_done_round['name']))
+        latest_ns_obj = {
+            'name': latest_done_round['name'],
+            'metric': primary_metric,
+            'metric_name': primary_metric,
+            'value': l_val,
+            'metric_value': l_val,
+            'row_count': latest_done_round.get('row_count'),
+            'output_path': l_out,
+            'completed_at': latest_done_round.get('completed_at') or latest_done_round.get('updated_at'),
+            'latest_is_regressed': latest_is_regressed,
+        }
+
+    if champion_obj:
+        delta_bit = f", {champion_obj['delta_vs_baseline']}" if champion_obj['delta_vs_baseline'] else ''
+        reg_bit = f" · 注：最新轮 {latest_ns_obj['name']} 掉点已归档" if (latest_is_regressed and latest_ns_obj) else ''
+        ns_summary = f"🏆 当前最优: {champion_obj['name']} ({primary_metric} {champion_val}{delta_bit}) · {gr_obj['label']}{reg_bit}"
+        copy_path = champion_obj['output_path']
+        copy_lbl = '复制 🏆 最佳达标产物'
+    else:
+        ns_summary = snap.get('headline') or '实验观测中'
+        copy_path = (latest_ns_obj.get('output_path') if latest_ns_obj else '') or str(root)
+        copy_lbl = '复制产物路径'
+
+    snap['north_star'] = {
+        'mode': 'research',
+        'summary_text': ns_summary,
+        'champion': champion_obj,
+        'latest_completion': latest_ns_obj,
+        'latest_is_regressed': latest_is_regressed,
+        'batch_output': None,
+        'batch_progress': None,
+        'guardrail': gr_obj,
+        'primary_copy_path': copy_path,
+        'primary_copy_label': copy_lbl,
+    }
+    snap['champion'] = champion_obj
+    snap['latest_is_regressed'] = latest_is_regressed
+
+    # Build Vitals (L1), Wave (L2), Up Next (L2), and Spine (L3)
+    vitals = []
+    wave_items = []
+    mainline = []
+    falsified_hypotheses = []
+    engineering_faults = []
+    running_best_val = None
+
+    for r in chrono_rounds:
+        st = r.get('status', 'pending')
+        u_dir = root if r.get('is_self_leaf') else (root / r['name'])
+        idle_s = round(max(0.0, now - (r.get('updated_at') or now))) if r.get('updated_at') else 0
+        rc_str = r.get('root_cause') or r.get('error_hint') or ''
+        # For nested batch parent in topic_workspace, surface nested batch fault summary
+        bs = r.get('batch_summary')
+        if not rc_str and bs and (bs.get('incomplete') or bs.get('stalled')):
+            rc_str = r.get('status_detail') or ''
+        f_state, f_label, stop_sec = _classify_five_state(
+            status=st,
+            idle_seconds=idle_s,
+            stall_seconds=stall_seconds,
+            stage_name=r.get('stage_role') or '',
+            unit_name=r['name'],
+            row_count=r.get('row_count'),
+            valid_rate=r.get('valid_rate'),
+            sample_total=r.get('sample_count') or r.get('row_count') or 0,
+            min_valid_rate=min_valid_rate,
+            loss_anomaly=r.get('loss_anomaly') or '',
+            loss_anomaly_detail=r.get('loss_anomaly_detail') or '',
+            root_cause=rc_str if st in ('failed', 'incomplete') else '',
+            is_queued=bool(st == 'pending' and snap.get('is_single_leaf') and idle_s < 300),
+        )
+        r['five_state'] = 'healthy' if (st == 'completed' and f_state != 'degraded') else f_state
+        r['state_label'] = '✅ 已完成' if (st == 'completed' and f_state != 'degraded') else (
+            '⏳ 待上卡启动' if st == 'prepared' else f_label
+        )
+        r['stopped_seconds'] = stop_sec
+
+        val = (r.get('metrics') or {}).get(primary_metric) if primary_metric else None
+        parent_r = by_name.get(r.get('parent_id') or '') or baseline_round
+        p_val = (parent_r.get('metrics') or {}).get(primary_metric) if (parent_r and primary_metric and parent_r['name'] != r['name']) else None
+        d_txt = _format_delta_vs_ref(val, p_val, parent_r['name'] if parent_r else '', lower_better) if p_val is not None else ''
+        if primary_metric and type(val) in (int, float):
+            m_txt = f'{primary_metric}={val}' + (f' ({d_txt})' if d_txt else '')
+        elif type(r.get('row_count')) is int:
+            m_txt = f"{r['row_count']:,} 条"
+        else:
+            m_txt = r.get('status_detail') or STATUS_LABELS.get(st, st)
+
+        is_champ = bool(champion_obj and r['name'] == champion_obj['name'])
+        is_eng_fault = st in ('failed', 'incomplete', 'stalled', 'waiting_primary') or f_state in ('stopped', 'degraded')
+        is_disc = str(r.get('decision') or '').strip().lower() in ('discard', 'discarded', 'reject', 'rejected')
+        is_reg = False
+        if st == 'completed' and not is_eng_fault:
+            if is_disc:
+                is_reg = True
+            elif primary_metric and type(val) in (int, float):
+                if running_best_val is None:
+                    running_best_val = val
+                    role = 'champion' if is_champ else 'baseline'
+                    mainline.append({
+                        'name': r['name'],
+                        'role': role,
+                        'label': ('🏆 ' if is_champ else '⚓ ') + r['name'],
+                        'metric_text': m_txt,
+                        'delta_vs_baseline': champion_obj['delta_vs_baseline'] if is_champ else '基线锚点',
+                        'recipe_diff': r.get('recipe_diff', []),
+                        'output_path': r.get('output_path', ''),
+                        'status': 'completed',
+                    })
+                else:
+                    improved = (val < running_best_val - 1e-6) if lower_better else (val > running_best_val + 1e-6)
+                    if improved or is_champ:
+                        running_best_val = min(running_best_val, val) if lower_better else max(running_best_val, val)
+                        mainline.append({
+                            'name': r['name'],
+                            'role': 'champion' if is_champ else 'promoted',
+                            'label': ('🏆 ' if is_champ else '') + r['name'],
+                            'metric_text': m_txt,
+                            'delta_vs_baseline': _format_delta_vs_ref(val, (baseline_round.get('metrics') or {}).get(primary_metric) if baseline_round else None, baseline_round['name'] if baseline_round else '', lower_better),
+                            'recipe_diff': r.get('recipe_diff', []),
+                            'output_path': r.get('output_path', ''),
+                            'status': 'completed',
+                        })
+                    else:
+                        is_reg = True
+                        falsified_hypotheses.append({
+                            'name': r['name'],
+                            'hypothesis': r.get('hypothesis') or (' / '.join(r.get('recipe_diff') or []) or '对照消融未超前序锚点'),
+                            'metric_text': m_txt,
+                            'delta_text': d_txt,
+                            'recipe_diff': r.get('recipe_diff', []),
+                        })
+            else:
+                # Pipeline stage without comparative scalar metric -> part of mainline progression
+                mainline.append({
+                    'name': r['name'],
+                    'role': 'promoted',
+                    'label': r['name'],
+                    'metric_text': m_txt,
+                    'delta_vs_baseline': '',
+                    'recipe_diff': r.get('recipe_diff', []),
+                    'output_path': r.get('output_path', ''),
+                    'status': 'completed',
+                })
+        elif is_eng_fault:
+            engineering_faults.append({
+                'name': r['name'],
+                'root_cause': rc_str or f_label,
+                'stopped_text': _fmt_duration(stop_sec),
+                'stopped_seconds': stop_sec,
+                'rerun_hint': r.get('rerun_hint') or (_infer_rerun_hint(u_dir, root_resolved=root_resolved) if u_dir.is_dir() else ''),
+            })
+        elif st in ('running', 'in_progress', 'executing', 'training', 'prepared'):
+            mainline.append({
+                'name': r['name'],
+                'role': 'in_flight',
+                'label': r['name'],
+                'metric_text': m_txt,
+                'delta_vs_baseline': '',
+                'recipe_diff': r.get('recipe_diff', []),
+                'output_path': r.get('output_path', ''),
+                'status': st,
+            })
+
+        if is_disc and st == 'completed' and not is_eng_fault and not any(fh['name'] == r['name'] for fh in falsified_hypotheses):
+            falsified_hypotheses.append({
+                'name': r['name'],
+                'hypothesis': r.get('hypothesis') or '已标记放弃该假设分支',
+                'metric_text': m_txt,
+                'delta_text': d_txt,
+                'recipe_diff': r.get('recipe_diff', []),
+            })
+
+        wave_items.append({
+            'name': r['name'],
+            'status': 'regressed' if is_reg else st,
+            'five_state': r['five_state'],
+            'state_label': '× 假设已证伪' if is_reg else ('🏆 当前擂主' if is_champ else r['state_label']),
+            'stopped_seconds': stop_sec,
+            'attempts': 1,
+            'primary_metric': primary_metric,
+            'metric_value': val,
+            'metric_delta_text': d_txt,
+            'metric_text': m_txt,
+            'row_count': r.get('row_count'),
+            'valid_rate': r.get('valid_rate'),
+            'recipe_diff': r.get('recipe_diff', []),
+            'output_path': r.get('output_path') or (str(u_dir) if st == 'completed' else ''),
+            'root_cause': rc_str,
+            'log_tail': r.get('log_tail', []),
+            'rerun_hint': r.get('rerun_hint', ''),
+            'updated_at': r.get('completed_at') or r.get('updated_at') or 0.0,
+            'is_champion': is_champ,
+            'is_latest_completion': bool(r.get('is_latest_completion')),
+            'is_regressed': is_reg,
+            'is_engineering_fault': is_eng_fault,
+        })
+
+        # Populate L1 Vitals ONLY for active or unresolved abnormal GPU units
+        if st in ('running', 'in_progress', 'executing', 'training', 'failed', 'incomplete', 'stalled', 'waiting_primary') or f_state in ('degraded', 'stopped', 'slow', 'queued'):
+            if st in ('configured', 'prepared', 'completed') and f_state not in ('degraded', 'stopped'):
+                continue
+            tmeta = r.get('trainer_meta')
+            if tmeta is None and u_dir.is_dir() and ((u_dir / 'trainer_state.json').is_file() or (u_dir / 'logging.jsonl').is_file()):
+                _, tmeta = _parse_trainer_series(u_dir)
+            lp = r.get('live_progress')
+            if lp is None and u_dir.is_dir() and st in ('running', 'stalled'):
+                lp, _ = _extract_log_tail_progress_and_nan(u_dir, root_resolved=root_resolved)
+            d_stats = _dir_file_stats(u_dir) if u_dir.is_dir() else {'live_output_bytes': 0, 'earliest_mtime': None}
+            prog_obj = _build_trainer_progress_obj(
+                tmeta, now, started_at=d_stats.get('earliest_mtime'), live_prog=lp,
+                cur_bytes=d_stats.get('live_output_bytes') or 0,
+            )
+            if prog_obj is None and bs:
+                pct_bs = round((bs['completed'] / bs['total']) * 100.0, 1) if bs.get('total') else 0.0
+                prog_obj = {
+                    'step': bs['completed'],
+                    'max_steps': bs['total'],
+                    'pct': pct_bs,
+                    'loss': None,
+                    'eta_seconds': None,
+                    'eta_text': '',
+                    'throughput_text': f"{bs['completed']}/{bs['total']} 分片 · {bs.get('rows', 0):,} 条",
+                    'source': 'shards',
+                }
+            blocked_ds = _blocked_downstream(r['name'])
+            rerun_cmd = r.get('rerun_hint') or (_infer_rerun_hint(u_dir, root_resolved=root_resolved, bottom_error_class=r.get('bottom_error_class', '')) if u_dir.is_dir() else '')
+            vitals.append({
+                'id': f"unit:{r['name']}",
+                'name': r['name'],
+                'five_state': f_state,
+                'state_label': f_label,
+                'stopped_seconds': stop_sec,
+                'stopped_text': _fmt_duration(stop_sec),
+                'progress': prog_obj,
+                'progress_pct': prog_obj.get('pct') if prog_obj else None,
+                'progress_text': prog_obj.get('throughput_text', '') if prog_obj else '',
+                'eta_text': prog_obj.get('eta_text', '') if prog_obj else '',
+                'root_cause': rc_str,
+                'bottom_error_class': r.get('bottom_error_class', ''),
+                'merged_log_files': r.get('merged_log_files', []),
+                'log_tail': r.get('log_tail', []),
+                'rerun_hint': rerun_cmd,
+                'blast_radius': {
+                    'blocked_downstream_count': len(blocked_ds),
+                    'downstream_names': blocked_ds,
+                    'blocked_downstream': blocked_ds,
+                },
+                'auto_retry': None,
+            })
+
+    wave_items.sort(key=lambda x: (
+        0 if x['five_state'] in ('stopped', 'degraded', 'slow') else (1 if x['status'] in ('running', 'prepared') else 2),
+        -(x.get('updated_at') or 0.0),
+        x['name'],
+    ))
+
+    # Up Next (L2)
+    prep_rounds = sorted(
+        [r for r in rounds if r.get('status') == 'prepared'],
+        key=lambda r: (r.get('updated_at') or 0.0, r['name']),
+        reverse=True,
+    )
+    up_next = None
+    if prep_rounds:
+        p0 = prep_rounds[0]
+        p_dir = root if p0.get('is_self_leaf') else (root / p0['name'])
+        l_scr = p0.get('launcher_script') or ''
+        l_path = str(p_dir / l_scr) if l_scr else str(p_dir)
+        p_idle = round(max(0.0, now - (p0.get('updated_at') or now))) if p0.get('updated_at') else 0
+        spec_bits = []
+        if p0.get('table_count'):
+            spec_bits.append(f"{p0['table_count']} 张表")
+        if type(p0.get('row_count')) is int:
+            spec_bits.append(f"{p0['row_count']:,} 行")
+        if l_scr:
+            spec_bits.append(l_scr)
+        rationale = ' · '.join(spec_bits) or (p0.get('hypothesis') or '配置与启动脚本已就绪，尚未上卡启动')
+        up_next = {
+            'kind': 'prepared_idle',
+            'title': p0['name'],
+            'rationale': rationale,
+            'why_pivoted': rationale,
+            'recipe_diff': p0.get('recipe_diff', []),
+            'launcher_path': l_path,
+            'script_path': l_path,
+            'launcher_script': l_scr,
+            'table_count': p0.get('table_count') or 0,
+            'row_count': p0.get('row_count'),
+            'idle_seconds': p_idle,
+            'idle_text': _fmt_duration(p_idle),
+            'gate': None,
+        }
+
+    snap['vitals'] = vitals
+    snap['up_next'] = up_next
+    snap['recent_wave'] = {'total_count': len(wave_items), 'items': wave_items}
+    snap['recent_tasks'] = wave_items[:5]
+    snap['spine'] = {
+        'kind': 'research_spine',
+        'primary_metric': primary_metric,
+        'mainline': mainline,
+        'falsified_hypotheses': falsified_hypotheses,
+        'engineering_faults': engineering_faults,
+        'series': snap.get('series') or [],
+    }
+    return snap
+
+
+def inspect_directory(path_str, *, stall_minutes=30, min_valid_rate=0.80, now=None, prev_snap=None):
     """Strictly read-only adaptive inspection of a single local or NAS experiment directory."""
     root = _validate_watch_path(path_str)
     now = time.time() if now is None else float(now)
     stall_seconds = max(60.0, float(stall_minutes) * 60.0)
+    min_vr = float(min_valid_rate) if type(min_valid_rate) in (int, float) and 0.0 < float(min_valid_rate) <= 1.0 else 0.80
     authority_doc = _safe_read_json(root / 'scope_authority.json') if (root / 'scope_authority.json').is_file() else None
 
     try:
@@ -4072,6 +5788,10 @@ def inspect_directory(path_str, *, stall_minutes=30, now=None, prev_snap=None):
     except OSError as exc:
         raise Invalid('无法读取目录内容：' + str(exc)) from exc
 
+    def _finalize(raw_snap):
+        out = dict(raw_snap, scanned_at=now, root_path=str(root))
+        return _attach_three_layer_observability(out, root, now, stall_seconds, min_valid_rate=min_vr, prev_snap=prev_snap)
+
     looks_like_iterative = (
         authority_doc is not None
         or (root / 'results.tsv').is_file()
@@ -4080,9 +5800,9 @@ def inspect_directory(path_str, *, stall_minutes=30, now=None, prev_snap=None):
 
     if not looks_like_iterative and len(child_dirs) >= 2:
         if isinstance(prev_snap, dict) and prev_snap.get('mode') == 'topic_workspace':
-            topic = _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc, prev_snap=prev_snap)
+            topic = _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc, prev_snap=prev_snap, min_valid_rate=min_vr)
             if topic is not None:
-                return dict(topic, scanned_at=now, root_path=str(root))
+                return _finalize(topic)
         recipe_or_launcher_cnt = sum(
             1 for d in child_dirs[:120]
             if (d / 'exp_dir').is_dir() or any(d.glob('run*.sh')) or any(d.glob('train*.sh')) or (d / 'config.yaml').is_file()
@@ -4092,75 +5812,178 @@ def inspect_directory(path_str, *, stall_minutes=30, now=None, prev_snap=None):
             if re.search(r'(?:^|[_-])(?:infer|inference|predict|rollout|materialize|preprocess|eval|benchmark)', d.name.lower()) or (d / 'logs').is_dir()
         )
         if recipe_or_launcher_cnt >= 2 or (recipe_or_launcher_cnt >= 1 and infer_or_mat_cnt >= 1):
-            topic = _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc, prev_snap=prev_snap)
+            topic = _inspect_topic_workspace(root, child_dirs, now, stall_seconds, authority_doc, prev_snap=prev_snap, min_valid_rate=min_vr)
             if topic is not None:
-                return dict(topic, scanned_at=now, root_path=str(root))
+                return _finalize(topic)
 
     batch = _inspect_batch_shards(
         root, child_dirs, now, stall_seconds, authority_doc,
         prev_shard_cache=(prev_snap or {}).get('_shard_cache') if isinstance(prev_snap, dict) else None,
+        min_valid_rate=min_vr,
     )
     if batch is not None and batch['stages'] != ['main'] and not (looks_like_iterative and set(batch['stages']).issubset({'train', 'eval', 'scoring', 'prediction', 'prepare', 'acquire'}) and any((d / 'metrics.json').is_file() or (d / 'action.json').is_file() for d in child_dirs[:20])):
-        return dict(batch, scanned_at=now, root_path=str(root))
+        return _finalize(batch)
     if batch is not None and batch['stages'] == ['main'] and len(batch['shards']) >= 2 and not looks_like_iterative:
         # Flat batch shards only when manifest.json carries batch row_count/format distribution rather than research metrics
         has_batch_manifest = any((d / 'manifest.json').is_file() and not (d / 'metrics.json').is_file() for d in child_dirs[:20])
         if has_batch_manifest:
-            return dict(batch, scanned_at=now, root_path=str(root))
+            return _finalize(batch)
 
     # Check 1-level batch wrapper directory (e.g. <batch>/<scale>/<shard>/<stage>)
     if not looks_like_iterative and 1 <= len(child_dirs) <= 3:
-        wrapped_batch = _inspect_nested_batch(root, now, stall_seconds, authority_doc)
+        wrapped_batch = _inspect_nested_batch(root, now, stall_seconds, authority_doc, min_valid_rate=min_vr)
         if wrapped_batch is not None and wrapped_batch['stages'] != ['main']:
-            return dict(wrapped_batch, scanned_at=now, root_path=str(root))
+            return _finalize(wrapped_batch)
 
-    return dict(_inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, authority_doc),
-                scanned_at=now, root_path=str(root))
+    return _finalize(_inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, authority_doc, min_valid_rate=min_vr))
 
 
-def _validate_notify_config(store, notify):
-    if notify is None:
+DEFAULT_DEBOUNCE_SECONDS = 90.0
+DEFAULT_HYSTERESIS_SECONDS = 900.0
+DEFAULT_PREPARED_IDLE_SECONDS = 7200.0
+DORMANT_AFTER_SECONDS = 48 * 3600.0
+STALL_COOLDOWN_SECONDS = 6 * 3600.0
+MAX_NOTICES_PER_HOUR = 3
+
+
+def _short_companion_ref(companion_id):
+    raw = str(companion_id or '').removeprefix('companion-')
+    return f'c-{raw[:6]}'
+
+
+def available_outlets(store):
+    return notifications.available_outlets(store)
+
+
+def _remember_chat_session(store, chat_context, owner='', _db=None):
+    if not isinstance(chat_context, dict) or not chat_context:
+        return None
+    from loop_anything.runtime import communication_conversations
+    return communication_conversations.remember_owner_session(store, chat_context, owner=owner, _db=_db)
+
+
+def _normalize_subscription_config(store, body=None, *, owner='', chat_context=None, existing_sub=None, _db=None):
+    """Normalize subscription inputs into the canonical {route, preset, morning_digest, subscribed, label, is_group} contract."""
+    body = body if isinstance(body, dict) else {}
+    raw_sub = body.get('subscription') if isinstance(body.get('subscription'), dict) else None
+
+    # Guard against empty destination fake-binding!
+    for candidate in (body, raw_sub):
+        if isinstance(candidate, dict):
+            if 'cc_connect' in candidate and candidate.get('cc_connect') is not None:
+                dest = str(candidate.get('destination') or '').strip()
+                if not dest:
+                    raise Invalid('请指定有效的飞书会话 destination，或在飞书对机器人发送「绑定」自动记住私聊出口（严禁提交空 destination）')
+            if 'destination' in candidate and candidate.get('route') == 'cc_connect' and not str(candidate.get('destination') or '').strip():
+                raise Invalid('严禁提交空 destination 假订阅')
+
+    explicit = None
+    if raw_sub is not None:
+        explicit = dict(raw_sub)
+    elif any(k in body for k in ('route', 'preset', 'morning_digest')):
+        explicit = {k: body[k] for k in ('route', 'preset', 'morning_digest') if k in body}
+        if existing_sub and 'route' not in explicit:
+            explicit['route'] = existing_sub.get('route', '')
+        if existing_sub and 'preset' not in explicit:
+            explicit['preset'] = existing_sub.get('preset', 'core')
+        if existing_sub and 'morning_digest' not in explicit:
+            explicit['morning_digest'] = existing_sub.get('morning_digest', True)
+    elif existing_sub is not None and not chat_context:
+        explicit = dict(existing_sub)
+
+    sub = notifications.normalize_topic_subscription(store, explicit, owner=owner, chat_context=chat_context, _db=_db)
+
+    # Ensure canonical boolean & label fields are always populated
+    route_val = str(sub.get('route') or '').strip()
+    is_sub = bool(route_val and route_val != 'workspace')
+    sub['subscribed'] = is_sub
+    if not sub.get('label'):
+        p_lbl = '仅止损与里程碑' if sub.get('preset') == 'stop_loss' else '核心看护'
+        sub['label'] = f"{p_lbl} · {route_val}" if is_sub else '未开启飞书告警'
+    return sub
+
+
+def _resolve_topic_deep_link(store, timeline_id, *, focus='', engine=None, base_url=''):
+    from urllib.parse import quote
+    url = work.topic_deep_link(store, timeline_id, focus=focus, engine=engine, request_base=base_url, shareable_only=True)
+    if url:
+        return url
+    return f"#work/timelines/{quote(str(timeline_id or ''), safe='')}" + (f'?focus={quote(focus, safe="")}' if focus else '')
+
+
+def _human_projection_summary(snap, active_incidents=None):
+    """Clean 1-line human-readable status summary for Timeline projection (eliminates flattened dict KV noise)."""
+    ns = (snap or {}).get('north_star') or {}
+    ns_txt = str(ns.get('summary_text') or '').strip()
+    open_incs = [inc for inc in (active_incidents or {}).values() if inc.get('status') == 'open']
+    if open_incs:
+        top = open_incs[0]
+        inc_txt = top.get('root_cause') or top.get('summary') or ''
+        if ns_txt and inc_txt and inc_txt not in ns_txt:
+            return f'{ns_txt} · {inc_txt}'[:280]
+        return (inc_txt or ns_txt or snap.get('headline') or '发现待处理异常')[:280]
+    return (ns_txt or (snap or {}).get('headline') or '外部实验目录观察中')[:280]
+
+
+def _top_anomaly_summary(snap, active_incidents=None):
+    open_incs = [inc for inc in (active_incidents or {}).values() if inc.get('status') == 'open']
+    if open_incs:
+        top = sorted(open_incs, key=lambda x: (0 if x.get('kind') in ('crash', 'valid_rate', 'loss_degraded') else 1, -(x.get('blast_radius') or 0)))[0]
         return {
-            'route': '', 'cc_connect': None, 'destination': '',
-            'on_milestone': True, 'on_complete': True, 'on_anomaly': True, 'on_stall': True,
+            'id': top['id'],
+            'kind': top['kind'],
+            'severity': 'P0',
+            'root_cause': top.get('root_cause') or top.get('summary', ''),
+            'message': top.get('summary') or top.get('root_cause', ''),
+            'stopped_seconds': top.get('stopped_seconds', 0),
+            'valid_rate': top.get('valid_rate'),
+            'blast_radius': top.get('blast_radius', 0),
         }
-    if not isinstance(notify, dict):
-        raise Invalid('notify 配置须为对象')
-    route = str(notify.get('route') or '').strip()
-    destination = str(notify.get('destination') or '').strip()
-    bot = notify.get('cc_connect')
-    if bot is not None:
-        from loop_anything.runtime.cc_connect import validate_bot
-        validate_bot(bot)
-        route = 'cc_connect'
-    elif route and route not in ('workspace', 'cc_connect'):
-        channels = store.notification_channels()['channels']
-        if route not in channels:
-            raise Invalid('未知的通知渠道：' + route)
-    return {
-        'route': route,
-        'cc_connect': copy.deepcopy(bot) if bot else None,
-        'destination': destination,
-        'on_milestone': bool(notify.get('on_milestone', True)),
-        'on_complete': bool(notify.get('on_complete', True)),
-        'on_anomaly': bool(notify.get('on_anomaly', True)),
-        'on_stall': bool(notify.get('on_stall', True)),
-    }
+    anoms = [a for a in ((snap or {}).get('anomalies') or []) if a.get('kind') != 'prepared_unstarted']
+    if anoms:
+        a0 = anoms[0]
+        return {
+            'kind': a0.get('kind', 'anomaly'),
+            'severity': 'P0' if a0.get('kind') in ('log_error', 'stage_failed', 'incomplete_init', 'loss_degraded') or a0.get('degraded') else 'P1',
+            'root_cause': a0.get('root_cause') or a0.get('message', ''),
+            'message': a0.get('message', ''),
+            'stopped_seconds': 0,
+            'valid_rate': a0.get('valid_rate'),
+            'blast_radius': 0,
+        }
+    return None
 
 
-def _sync_timeline_projection(db, watch, snap, new_events):
+def _sync_timeline_projection(db, watch, snap, timeline_notes=None):
     tl_id = watch['timeline_id']
     now = time.time()
-    latest_c = snap.get('latest_completion')
-    summary_val = {
-        'mode': snap['mode'],
-        'overall_status': snap['overall_status'],
-        'headline': snap['headline'],
-        'owner': watch.get('owner', ''),
-        'path': watch['path'],
-        **(snap.get('metrics') or {}),
-        **({'latest_completed_task': latest_c['name'], 'latest_output_path': latest_c.get('output_path', '')} if latest_c else {}),
-    }
+    human_summary = _human_projection_summary(snap, watch.get('active_incidents'))
+    top_anom = _top_anomaly_summary(snap, watch.get('active_incidents'))
+
+    # 1. Link companion_id, owner, subscription, and human summary onto Timeline document
+    try:
+        timelines.link_companion(db, tl_id, watch['id'], owner=watch.get('owner', ''), subscription=watch.get('subscription'))
+        tl_doc = timelines.get(db, tl_id)
+        changed_tl = False
+        for k, v in (
+            ('companion_id', watch['id']),
+            ('owner', watch.get('owner', '')),
+            ('subscription', watch.get('subscription')),
+            ('top_anomaly', (top_anom.get('root_cause') or top_anom.get('message')) if top_anom else None),
+            ('north_star_summary', human_summary),
+        ):
+            if tl_doc.get(k) != v:
+                tl_doc[k] = v
+                changed_tl = True
+        if watch.get('title') and tl_doc.get('title') != watch['title']:
+            tl_doc['title'] = watch['title']
+            changed_tl = True
+        if changed_tl:
+            timelines.save(db, tl_doc)
+    except Invalid:
+        pass
+
+    # 2. Write clean human-readable string (never flattened machine dict!) into work_state
     existing = db.execute(
         'SELECT revision, document FROM work_state WHERE timeline_id=? AND type=? AND id=? ORDER BY revision DESC LIMIT 1',
         (tl_id, 'companion_status', 'overview'),
@@ -4170,12 +5993,12 @@ def _sync_timeline_projection(db, watch, snap, new_events):
     if existing:
         prev_doc = json.loads(existing['document'])
         next_rev = existing['revision'] + 1
-        if digest(prev_doc.get('value')) == digest(summary_val):
+        if prev_doc.get('value') == human_summary:
             should_write_state = False
     if should_write_state:
         srow = {
             'type': 'companion_status', 'id': 'overview', 'revision': next_rev,
-            'value': summary_val, 'refs': [{'companion_id': watch['id'], 'path': watch['path']}],
+            'value': human_summary, 'refs': [{'companion_id': watch['id'], 'path': watch['path']}],
             'run_id': None, 'task_id': None, 'execution_id': None, 'at': now,
         }
         db.execute(
@@ -4183,6 +6006,7 @@ def _sync_timeline_projection(db, watch, snap, new_events):
             (tl_id, 'companion_status', 'overview', next_rev, json.dumps(srow, ensure_ascii=False)),
         )
 
+    # 3. Sync numeric observation_views for trend charts & cross-Timeline compare
     series_to_plot = list(snap.get('series') or [])
     if not series_to_plot and snap['mode'] == 'batch_shards':
         done_pts = []
@@ -4192,6 +6016,10 @@ def _sync_timeline_projection(db, watch, snap, new_events):
                 done_pts.append({'x': idx, 'y': pst['row_count'], 'label': sh['name']})
         if len(done_pts) >= 2:
             series_to_plot = [{'name': 'shard_rows', 'points': done_pts}]
+    if not series_to_plot and snap.get('metrics'):
+        for mk, mv in (snap.get('metrics') or {}).items():
+            if mk in PRIMARY_METRIC_KEYS and type(mv) in (int, float) and math.isfinite(mv):
+                series_to_plot.append({'name': mk, 'points': [{'x': 1, 'y': mv}]})
 
     if series_to_plot:
         normalized_series = []
@@ -4214,7 +6042,7 @@ def _sync_timeline_projection(db, watch, snap, new_events):
         if normalized_series:
             from loop_anything.runtime import observations as obs_runtime
             view_payload = {
-                'summary': snap['headline'],
+                'summary': human_summary,
                 'series': normalized_series,
             }
             obs_runtime.validate_view(view_payload)
@@ -4224,7 +6052,7 @@ def _sync_timeline_projection(db, watch, snap, new_events):
                 (watch['id'], '伴随指标趋势', tl_id, 1, json.dumps(obs_doc, ensure_ascii=False)),
             )
 
-    for ev in new_events:
+    for ev in (timeline_notes or []):
         timelines.append(
             db, tl_id, ev['key'], ev['message'], 'progress',
             [{'companion_id': watch['id'], 'kind': ev['kind']}], actor='platform',
@@ -4248,290 +6076,874 @@ def _completed_item_names(snap):
     return out
 
 
-def _anomaly_event_keys_and_items(anom):
-    """Generate stable per-item keys so shard jitter does not cause combinatoric duplicate blasts."""
-    akind = anom.get('kind', 'anomaly')
-    if akind == 'format_fallback':
-        return [f"anom:format_fallback:{anom.get('metric', 'default')}"]
-    if akind == 'infer_errors':
-        return [f"anom:infer_errors:{','.join(sorted((anom.get('errors') or {}).keys()))}"]
-    if akind in ('stalled', 'incomplete_init', 'waiting_primary', 'prepared_unstarted', 'stage_failed'):
-        shards = sorted(anom.get('shards') or [])
-        if shards:
-            return [f"anom:{akind}:{s}" for s in shards]
-        if akind == 'stalled' and anom.get('activity_ts') is not None:
-            return [f"anom:stalled_dir:{anom['activity_ts']}"]
-        return [f"anom:{akind}:{digest(anom.get('message', ''))[:12]}"]
-    if akind == 'log_error' and anom.get('file'):
-        return [f"anom:log_error:{anom['file']}:{anom.get('match', '')}"]
-    return [f"anom:{akind}:{digest(anom.get('message', ''))[:12]}"]
+def _extract_raw_p0_candidates(snap, min_valid_rate=0.80):
+    """Extract clustered P0 incident candidates from the current snapshot."""
+    cands = {}
+    vitals = snap.get('vitals') or []
+    blast_by_unit = {
+        u['name']: (u.get('blast_radius') or {}).get('downstream_names') or []
+        for u in vitals if isinstance(u, dict) and u.get('name')
+    }
+    max_blast_names = []
+    for ds_list in blast_by_unit.values():
+        for dn in ds_list:
+            if dn not in max_blast_names:
+                max_blast_names.append(dn)
+
+    # 1. Quality Guardrail Degradation (<min_valid_rate / <60% / <30% buckets)
+    ns = snap.get('north_star') or {}
+    bo = ns.get('batch_output') or {}
+    vr = snap.get('valid_rate') if snap.get('valid_rate') is not None else bo.get('valid_rate')
+    sample_cnt = max(
+        int(bo.get('processed_rows') or 0),
+        sum(int(v) for v in (snap.get('format_distribution') or {}).values() if type(v) in (int, float)),
+    )
+    for anom in (snap.get('anomalies') or []):
+        if anom.get('kind') == 'format_fallback' and anom.get('degraded'):
+            if vr is None:
+                vr = anom.get('valid_rate')
+            sample_cnt = max(sample_cnt, int(anom.get('sample_count') or 0))
+    if vr is not None and sample_cnt >= 1000 and vr < min_valid_rate:
+        bucket = 3 if vr < 0.30 else (2 if vr < 0.60 else 1)
+        fb_pct = round((1.0 - vr) * 100.0, 1)
+        vr_pct = round(vr * 100.0, 1)
+        cands['incident:degraded:valid_rate'] = {
+            'id': 'incident:degraded:valid_rate',
+            'kind': 'valid_rate',
+            'severity': 'P0',
+            'unit': snap.get('primary_stage') or 'output',
+            'bottom_error_class': 'QualityDegraded',
+            'root_cause': f'valid {vr_pct}% ({fb_pct}% 格式回退)，跌穿 {round(min_valid_rate * 100)}% 质量红线',
+            'summary': f'数据质量退化 valid {vr_pct}%（回退 {fb_pct}%，样本 {sample_cnt:,} 条）',
+            'stopped_seconds': 0,
+            'valid_rate': vr,
+            'bucket': bucket,
+            'affected_shards': [],
+            'total_shards': int(bo.get('total_shards') or 0),
+            'blast_radius': len(max_blast_names),
+            'blocked_downstream': max_blast_names,
+        }
+
+    # 2. Loss NaN/Inf/Spike & Zero-Row Silent Degradation
+    for anom in (snap.get('anomalies') or []):
+        ak = anom.get('kind')
+        if ak == 'loss_degraded':
+            sh_list = anom.get('shards') or ['main']
+            inc_id = f"incident:degraded:loss:{sh_list[0]}"
+            ds = blast_by_unit.get(sh_list[0]) or max_blast_names
+            cands[inc_id] = {
+                'id': inc_id,
+                'kind': 'loss_degraded',
+                'severity': 'P0',
+                'unit': sh_list[0],
+                'bottom_error_class': 'LossDegraded',
+                'root_cause': anom.get('message', '训练 Loss NaN/暴涨'),
+                'summary': anom.get('message', '训练 Loss NaN/暴涨'),
+                'stopped_seconds': 0,
+                'valid_rate': None,
+                'bucket': 1,
+                'affected_shards': sh_list,
+                'total_shards': len(snap.get('rounds') or []) or 1,
+                'blast_radius': len(ds),
+                'blocked_downstream': ds,
+            }
+        elif ak == 'zero_rows':
+            inc_id = 'incident:degraded:zero_rows'
+            prev_z = cands.get(inc_id)
+            sh_name = anom.get('shard') or 'main'
+            aff = sorted(set((prev_z.get('affected_shards') if prev_z else []) + [sh_name]))
+            cands[inc_id] = {
+                'id': inc_id,
+                'kind': 'zero_rows',
+                'severity': 'P0',
+                'unit': sh_name,
+                'bottom_error_class': 'ZeroRowsOutput',
+                'root_cause': f"{len(aff)} 个已完成单元产出行数为 0 ({', '.join(aff[:3])})",
+                'summary': f"{len(aff)} 个已完成单元产出行数为 0",
+                'stopped_seconds': 0,
+                'valid_rate': None,
+                'bucket': 1,
+                'affected_shards': aff,
+                'total_shards': len(snap.get('shards') or []) or 1,
+                'blast_radius': len(max_blast_names),
+                'blocked_downstream': max_blast_names,
+            }
+
+    # 3. Crash / Stack-Bottom Exception / Startup Incomplete (clustered by bottom_error_class)
+    log_error_units = {
+        a.get('unit') or ((a.get('shards') or [''])[0])
+        for a in (snap.get('anomalies') or [])
+        if a.get('kind') == 'log_error'
+    } - {''}
+    for anom in (snap.get('anomalies') or []):
+        ak = anom.get('kind')
+        if ak == 'log_error':
+            err_cls = anom.get('bottom_error_class') or anom.get('match') or 'RuntimeError'
+            inc_id = f'incident:crash:{err_cls}'
+            unit_name = anom.get('unit') or ((anom.get('shards') or [''])[0]) or Path(snap.get('root_path', 'task')).name
+            stop_sec = next((u.get('stopped_seconds', 0) for u in vitals if (u.get('unit_name') or u.get('name')) == unit_name), 0)
+            ds = blast_by_unit.get(unit_name) or max_blast_names
+            rc = anom.get('root_cause') or anom.get('message', '')
+            if inc_id in cands:
+                ex = cands[inc_id]
+                if unit_name and unit_name not in ex['affected_shards']:
+                    ex['affected_shards'].append(unit_name)
+                ex['stopped_seconds'] = max(ex['stopped_seconds'], stop_sec)
+            else:
+                cands[inc_id] = {
+                    'id': inc_id,
+                    'kind': 'crash',
+                    'severity': 'P0',
+                    'unit': unit_name,
+                    'bottom_error_class': err_cls,
+                    'root_cause': rc,
+                    'summary': f"{unit_name}: {rc}" if unit_name else rc,
+                    'stopped_seconds': stop_sec,
+                    'valid_rate': None,
+                    'bucket': 1,
+                    'affected_shards': [unit_name] if unit_name else [],
+                    'total_shards': len(snap.get('rounds') or snap.get('shards') or []) or 1,
+                    'blast_radius': len(ds),
+                    'blocked_downstream': ds,
+                }
+        elif ak in ('stage_failed', 'incomplete_init'):
+            err_cls = 'IncompleteInit' if ak == 'incomplete_init' else 'StageFailed'
+            inc_id = f'incident:crash:{err_cls}'
+            raw_aff = list(anom.get('shards') or [])
+            aff = [s for s in raw_aff if s not in log_error_units] if ak == 'stage_failed' else raw_aff
+            if ak == 'stage_failed' and raw_aff and not aff:
+                continue
+            stop_sec = max((u.get('stopped_seconds', 0) for u in vitals if any(s in u.get('name', '') for s in aff[:4])), default=0)
+            cands[inc_id] = {
+                'id': inc_id,
+                'kind': 'crash',
+                'severity': 'P0',
+                'unit': aff[0] if aff else 'batch',
+                'bottom_error_class': err_cls,
+                'root_cause': anom.get('message', ''),
+                'summary': anom.get('message', ''),
+                'stopped_seconds': stop_sec,
+                'valid_rate': None,
+                'bucket': 1,
+                'affected_shards': aff,
+                'total_shards': len(snap.get('shards') or snap.get('rounds') or []) or max(1, len(aff)),
+                'blast_radius': len(max_blast_names),
+                'blocked_downstream': max_blast_names,
+            }
+
+    # 4. Stalled Shards / Training Stall (with 6h batch cooldown & >=50% avalanche bucket=2 ice-breaker!)
+    stalled_anoms = [a for a in (snap.get('anomalies') or []) if a.get('kind') == 'stalled']
+    if stalled_anoms:
+        stage_key = snap.get('primary_stage') or 'main'
+        inc_id = f'incident:stalled:{stage_key}'
+        aff = []
+        for sa in stalled_anoms:
+            for sh_n in (sa.get('shards') or []):
+                if sh_n not in aff:
+                    aff.append(sh_n)
+        total_sh = len(snap.get('shards') or snap.get('rounds') or []) or 1
+        stalled_cnt = len(aff) or 1
+        ratio = stalled_cnt / max(1, total_sh)
+        bucket = 2 if (total_sh >= 2 and ratio >= 0.50) else 1
+        max_stop_sec = max(
+            [u.get('stopped_seconds', 0) for u in vitals if u.get('five_state') in ('stopped', 'slow')] or [0]
+        )
+        if not max_stop_sec and snap.get('last_activity_at') and snap.get('scanned_at'):
+            max_stop_sec = max(0, round(snap['scanned_at'] - snap['last_activity_at']))
+        dur_txt = _fmt_duration(max_stop_sec)
+        msg0 = stalled_anoms[0].get('message', '任务停滞无写入')
+        cands[inc_id] = {
+            'id': inc_id,
+            'kind': 'stalled',
+            'severity': 'P0',
+            'unit': aff[0] if aff else Path(snap.get('root_path', 'task')).name,
+            'bottom_error_class': 'Stalled',
+            'root_cause': f"{stalled_cnt}/{total_sh} 分片停滞 {dur_txt}" if snap.get('mode') == 'batch_shards' else (f"已停摆 {dur_txt} · {msg0}" if dur_txt else msg0),
+            'summary': msg0,
+            'stopped_seconds': max_stop_sec,
+            'valid_rate': None,
+            'bucket': bucket,
+            'affected_shards': aff,
+            'total_shards': total_sh,
+            'blast_radius': len(max_blast_names),
+            'blocked_downstream': max_blast_names,
+        }
+
+    return cands
 
 
-def _anomaly_event_key(anom):
-    return _anomaly_event_keys_and_items(anom)[0]
+def _format_lockscreen_card(watch, snap, *, card_type, incidents=None, deep_link='', extra=None):
+    """Render capability-honest 4~5 line plain-text lockscreen notice. Read-only companions NEVER print '回暂停'."""
+    title = watch.get('title') or '实验课题'
+    owner = watch.get('owner') or ''
+    owner_tag = f' (@{owner})' if owner else ''
+    ref = _short_companion_ref(watch['id'])
+    ns = (snap or {}).get('north_star') or {}
+    bo = ns.get('batch_output') or {}
+    extra = extra or {}
+
+    if card_type in ('p0', 'snapshot'):
+        incs = list(incidents or [])
+        vr_inc = next((i for i in incs if i['kind'] == 'valid_rate'), None)
+        cr_inc = next((i for i in incs if i['kind'] in ('crash', 'loss_degraded', 'zero_rows')), None)
+        st_inc = next((i for i in incs if i['kind'] == 'stalled'), None)
+        max_blast = max((i.get('blast_radius', 0) for i in incs), default=0)
+        ds_names = []
+        for i in incs:
+            for dn in (i.get('blocked_downstream') or []):
+                if dn not in ds_names:
+                    ds_names.append(dn)
+
+        if card_type == 'snapshot' and len(incs) >= 2:
+            head_tag = f'🚨 [未解卡点 {len(incs)}项]'
+            tail_bit = ' · 补绑飞书现状汇总'
+        elif vr_inc:
+            vr_pct = round((vr_inc.get('valid_rate') or 0) * 100, 1)
+            fb_pct = round(100.0 - vr_pct, 1)
+            head_tag = f'🟠 [质量退化 {vr_pct}%]'
+            tail_bit = f' · {fb_pct}% 格式回退'
+        elif cr_inc:
+            stop_txt = _fmt_duration(cr_inc.get('stopped_seconds'))
+            badge_num = f' {stop_txt}' if stop_txt else ''
+            head_tag = f'🔴 [报错停摆{badge_num}]' if cr_inc['kind'] == 'crash' else '🟠 [静默退化]'
+            tail_bit = f" · {cr_inc.get('bottom_error_class') or '执行异常'}"
+        else:
+            st0 = st_inc or incs[0]
+            stop_txt = _fmt_duration(st0.get('stopped_seconds'))
+            if snap.get('mode') == 'batch_shards' and st0.get('total_shards', 0) > 1:
+                head_tag = f"🔴 [停滞 {len(st0.get('affected_shards') or [1])}/{st0['total_shards']}分片]"
+            else:
+                head_tag = f"🔴 [已停摆 {stop_txt or '超时'}]"
+            tail_bit = ' · 超时无新写入'
+
+        line1 = f'{head_tag} {title}{owner_tag}{tail_bit}'
+        posture_bits = [i.get('root_cause') or i.get('summary', '') for i in incs[:2] if (i.get('root_cause') or i.get('summary'))]
+        if bo.get('total_shards'):
+            posture_bits.append(f"进度 {bo.get('done_shards', 0)}/{bo['total_shards']} ({bo.get('processed_rows', 0):,}条)")
+        line2 = '根因与态势：' + '；'.join(posture_bits)[:160]
+
+        lines = [line1, line2]
+        latest_c = ns.get('latest_completion') or {}
+        if max_blast > 0 or vr_inc or ns.get('latest_is_regressed'):
+            risk_bits = []
+            if max_blast > 0:
+                risk_bits.append(f"阻塞下游 {max_blast} 项 ({', '.join(ds_names[:2])})")
+            if vr_inc:
+                risk_bits.append('下游消费存在脏数据污染风险')
+            if ns.get('latest_is_regressed') and latest_c.get('name'):
+                risk_bits.append(f"勿拉取掉点最新轮 {latest_c['name']}")
+            lines.append('爆炸半径：' + '；'.join(risk_bits))
+        lines.append(f'直达诊断：{deep_link}')
+        lines.append(f'💬 原地回复：回「查日志」取栈底与补跑命令｜回「休眠」静默本事故 [ref:{ref}]')
+
+        group_lines = [line1, line2]
+        if len(lines) == 5:
+            group_lines.append(lines[2])
+        group_lines.append(f'直达诊断：{deep_link}')
+        return '\n'.join(lines), '\n'.join(group_lines)
+
+    if card_type == 'recovery':
+        rec_names = extra.get('recovered_summaries') or ['指标与文件写入已恢复正常']
+        lines = [
+            f'🟢 [故障已恢复] {title}{owner_tag} · 解除止损告警',
+            f"恢复态势：{'；'.join(rec_names[:2])[:140]}",
+            f"当前进度：{ns.get('summary_text') or snap.get('headline') or '健康推进中'}",
+            f'直达看板：{deep_link}',
+        ]
+        return '\n'.join(lines), '\n'.join(lines)
+
+    if card_type == 'champion':
+        champ = ns.get('champion') or {}
+        delta_short = (champ.get('delta_vs_baseline') or '').split(' ')[0] or '刷新最优'
+        rcp_txt = ', '.join(champ.get('recipe_diff') or [])
+        latest_c = ns.get('latest_completion') or {}
+        reg_warn = f"（注：最新轮 {latest_c['name']} 掉点勿用）" if (ns.get('latest_is_regressed') and latest_c.get('name')) else ''
+        lines = [
+            f"🏆 [新擂主 {delta_short}] {title}{owner_tag} · {champ.get('name')} 刷新 {champ.get('metric')}={champ.get('value')}",
+            f"关键增益：{champ.get('delta_vs_baseline') or '护栏达标'}" + (f' · 配方 Δ: {rcp_txt}' if rcp_txt else ' · 护栏 ✓'),
+            f"🏆 最优产物：{champ.get('output_path') or watch['path']}{reg_warn}",
+            f'直达对比：{deep_link}',
+        ]
+        return '\n'.join(lines), '\n'.join(lines)
+
+    if card_type == 'complete':
+        out_path = ns.get('primary_copy_path') or ((snap.get('latest_completion') or {}).get('output_path')) or watch['path']
+        first_out = str(out_path).splitlines()[0]
+        lines = [
+            f'✅ [全部收官 100%] {title}{owner_tag} · 实验任务已完结',
+            f"收官结论：{ns.get('summary_text') or snap.get('headline') or '全部完成'}",
+            f'交付路径：{first_out}',
+            f'直达课题：{deep_link}',
+        ]
+        return '\n'.join(lines), '\n'.join(lines)
+
+    if card_type == 'prepared_idle':
+        un = (snap or {}).get('up_next') or {}
+        idle_txt = un.get('idle_text') or '>2h'
+        lines = [
+            f'⏳ [待上卡 {idle_txt}] {title}{owner_tag} · {un.get("title", "待启动任务")} 就绪静置',
+            f"准备就绪：{un.get('rationale') or '配置与脚本检查完毕，尚未启动训练'}",
+            f"启动脚本：{un.get('launcher_path') or watch['path']}",
+            f'直达审阅：{deep_link}',
+            f'💬 原地回复：回「休眠」静默本提醒 [ref:{ref}]',
+        ]
+        return '\n'.join(lines), '\n'.join(lines[:-1])
+
+    if card_type == 'cluster_jitter':
+        topics = extra.get('topics') or []
+        names = '、'.join(t['title'] for t in topics[:3]) + (f' 等 {len(topics)} 课题' if len(topics) > 3 else '')
+        lines = [
+            f'🌩️ [集群/存储抖动 {len(topics)}课题] 10m 内多课题同报停滞或 IO 异常',
+            f'受影响课题：{names}',
+            '初步研判：共享存储或调度队列可能出现瞬时抖动，已自动折叠防刷屏',
+            f'直达巡检台：{deep_link}',
+        ]
+        return '\n'.join(lines), '\n'.join(lines)
+
+    lines = [
+        f'📊 [巡检快照] {title}{owner_tag}',
+        f"当前态势：{ns.get('summary_text') or snap.get('headline') or '无异常'}",
+        f"实验路径：{ns.get('primary_copy_path', watch['path']).splitlines()[0]}",
+        f'直达课题：{deep_link}',
+    ]
+    return '\n'.join(lines), '\n'.join(lines)
 
 
-def _format_completion_lines(items):
-    lines = []
-    for item in items[:5]:
-        rows_bit = f"：{item['row_count']:,} 条" if type(item.get('row_count')) is int else ''
-        vr_bit = f"（valid {round(item['valid_rate'] * 100, 1)}%）" if item.get('valid_rate') is not None else ''
-        lines.append(f"✅ {item['name']}{rows_bit}{vr_bit}")
-        if item.get('output_path'):
-            lines.append(f"结果路径：{item['output_path']}")
-    if len(items) > 5:
-        lines.append(f"…另有 {len(items) - 5} 项新完成")
-    return '\n'.join(lines)
+def _check_and_update_cluster_jitter(db, route, watch, has_stall_or_io, now):
+    """Fold >=3 topics reporting stall/IO on the same route within 10m into 1 cluster jitter card."""
+    if not has_stall_or_io or not route or route == 'workspace':
+        return 'normal', []
+    jid = 'jitter-' + digest(route)[:16]
+    try:
+        win = work.get(db, 'outlet_jitter_window', jid)
+    except Invalid:
+        win = {'id': jid, 'route': route, 'topics': {}, 'last_folded_at': 0.0}
+    topics = {
+        cid: info for cid, info in (win.get('topics') or {}).items()
+        if isinstance(info, dict) and (now - float(info.get('at') or 0.0)) <= 600.0
+    }
+    topics[watch['id']] = {'id': watch['id'], 'title': watch['title'], 'owner': watch.get('owner', ''), 'at': now}
+    win['topics'] = topics
+    mode = 'normal'
+    if len(topics) >= 3:
+        if (now - float(win.get('last_folded_at') or 0.0)) >= 600.0:
+            win['last_folded_at'] = now
+            mode = 'emit_folded'
+        else:
+            mode = 'absorb_folded'
+    work.put(db, 'outlet_jitter_window', win)
+    return mode, list(topics.values())
 
 
-def _detect_events(watch, prev_snap, snap, *, initial=False, completed_seen=None):
-    events = []
-    title = watch['title']
-    owner_prefix = f"[{watch['owner']}] " if watch.get('owner') else ''
-    mono_done = set(completed_seen) if completed_seen is not None else _completed_item_names(prev_snap)
+def _deliver_companion_spec(store, watch, spec, *, engine=None, base_url=''):
+    sub = watch.get('subscription') or _normalize_subscription_config(store, {}, owner=watch.get('owner', ''))
+    route = sub.get('route') or ''
+    if not route or route == 'workspace':
+        return {
+            'id': spec.get('id') or uid('cnotice'),
+            'key': spec.get('key', ''),
+            'kind': spec.get('kind', 'p0'),
+            'status': 'sent' if route == 'workspace' else 'skipped',
+            'delivered': route == 'workspace',
+            'retryable_not_sent': False,
+            'notified_routes': [],
+            'message': spec['message'],
+            'route': route,
+            'at': time.time(),
+        }
+
+    topic_meta = {
+        'topic_kind': 'companion',
+        'source_kind': 'companion',
+        'timeline_id': watch['timeline_id'],
+        'companion_id': watch['id'],
+        'run_id': None,
+        'title': watch['title'],
+        'owner': watch.get('owner', ''),
+        'tags': watch.get('tags', []),
+        'subscription': sub,
+    }
+    receipt = notifications.deliver_topic_notice(store, topic_meta, spec, engine=engine, base_url=base_url)
+    rec_status = 'sent' if receipt.get('delivered') or receipt.get('status') in ('sent', 'delivered') else receipt.get('status', 'failed')
+    locked_routes = list(receipt.get('notified_routes') or [])
+    for d_item in (receipt.get('deliveries') or []):
+        if isinstance(d_item, dict) and d_item.get('route') and d_item.get('status') in ('sent', 'delivered', 'delivery_unknown'):
+            if d_item['route'] not in locked_routes:
+                locked_routes.append(d_item['route'])
+    if not locked_routes and (receipt.get('delivered') or rec_status in ('sent', 'delivered', 'delivery_unknown')):
+        locked_routes = [route]
+    return {
+        'id': receipt.get('id') or spec.get('id') or uid('cnotice'),
+        'key': spec.get('key', ''),
+        'kind': spec.get('kind', 'p0'),
+        'message': spec['message'],
+        'route': route,
+        'status': rec_status,
+        'delivered': bool(receipt.get('delivered') or receipt.get('status') in ('sent', 'delivered')),
+        'retryable_not_sent': bool(receipt.get('retryable_not_sent', False)),
+        'notified_routes': locked_routes,
+        'error': receipt.get('error'),
+        'at': time.time(),
+    }
+
+
+def _step_incidents_and_build_notices(
+    db, store, watch, prev_snap, snap, *, now, initial=False,
+    debounce_seconds=None, hysteresis_seconds=None, prepared_idle_seconds=None,
+    engine=None, base_url='',
+):
+    """Advance the 4-layer active_incidents state machine, digest folding, and P0/P1 lockscreen queue."""
+    sub = watch.get('subscription') or _normalize_subscription_config(store, {}, owner=watch.get('owner', ''))
+    watch['subscription'] = sub
+    route = sub.get('route') or ''
+    is_subscribed = bool(sub.get('subscribed'))
+    min_vr = float(watch.get('min_valid_rate', 0.80))
+    deb_sec = float(watch.get('debounce_seconds', DEFAULT_DEBOUNCE_SECONDS) if debounce_seconds is None else debounce_seconds)
+    hys_sec = float(DEFAULT_HYSTERESIS_SECONDS if hysteresis_seconds is None else hysteresis_seconds)
+    prep_sec = float(DEFAULT_PREPARED_IDLE_SECONDS if prepared_idle_seconds is None else prepared_idle_seconds)
+
+    active_incidents = copy.deepcopy(watch.get('active_incidents') or {})
+    digest_events = [e for e in (watch.get('digest_events') or []) if (now - float(e.get('at') or 0)) <= 48 * 3600]
+    timeline_notes = []
+    notice_specs = []
+
+    # 0. 48h dead directory auto-dormant & auto-wake on new file writes
+    last_act = float(snap.get('last_activity_at') or 0.0)
+    if watch.get('dormant'):
+        if last_act > float(watch.get('dormant_at_mtime') or 0.0) + 1.0:
+            watch['dormant'] = False
+            watch.pop('dormant_at_mtime', None)
+            for inc in active_incidents.values():
+                if inc.get('status') == 'dormant' and inc.get('auto_dormant'):
+                    inc['status'] = 'open'
+                    inc.pop('auto_dormant', None)
+    elif last_act > 0 and (now - last_act) >= DORMANT_AFTER_SECONDS and snap.get('overall_status') in ('stalled', 'failed', 'incomplete'):
+        watch['dormant'] = True
+        watch['dormant_at_mtime'] = last_act
+        for inc in active_incidents.values():
+            if inc.get('status') == 'open':
+                inc['status'] = 'dormant'
+                inc['auto_dormant'] = True
+
+    # 1. Reconcile raw P0 candidates into active_incidents (never swallow keys when unsubscribed!)
+    cands = _extract_raw_p0_candidates(snap, min_valid_rate=min_vr)
+    cur_done_set = _completed_item_names(snap)
+    prev_done_set = set(watch.get('completed_seen') or _completed_item_names(prev_snap))
+    cur_vr = snap.get('valid_rate')
+    if cur_vr is None:
+        cur_vr = ((snap.get('north_star') or {}).get('batch_output') or {}).get('valid_rate')
+    cur_progress_marker = (
+        len(cur_done_set),
+        int((snap.get('metrics') or {}).get('processed_rows') or 0),
+        max(((u.get('progress') or {}).get('step') or 0 for u in (snap.get('vitals') or [])), default=0),
+    )
+
+    recovered_for_routes = {}
+    for inc_id, inc in list(active_incidents.items()):
+        if inc.get('status') == 'snoozed' and inc.get('snooze_until') and now >= float(inc['snooze_until']):
+            inc['status'] = 'open'
+            inc['snooze_until'] = None
+
+        if inc_id in cands:
+            cand = cands[inc_id]
+            inc.update(
+                summary=cand['summary'],
+                root_cause=cand['root_cause'],
+                bottom_error_class=cand['bottom_error_class'],
+                stopped_seconds=cand['stopped_seconds'],
+                valid_rate=cand['valid_rate'],
+                bucket=cand['bucket'],
+                affected_shards=cand['affected_shards'],
+                total_shards=cand['total_shards'],
+                blast_radius=cand['blast_radius'],
+                blocked_downstream=cand['blocked_downstream'],
+                updated_at=now,
+                recovery_since=None,
+            )
+            if watch.get('dormant') and inc.get('status') == 'open':
+                inc['status'] = 'dormant'
+                inc['auto_dormant'] = True
+        else:
+            # Candidate disappeared -> apply paired hysteresis recovery check
+            if inc.get('kind') == 'valid_rate':
+                hyst_target = min(0.98, max(0.85, min_vr + 0.05))
+                if cur_vr is not None and cur_vr < hyst_target:
+                    # Inside [min_valid_rate, 85%) deadband: keep open, reset recovery timer!
+                    inc['valid_rate'] = cur_vr
+                    inc['recovery_since'] = None
+                    continue
+                if inc.get('recovery_since') is None:
+                    inc['recovery_since'] = now
+                if (now - float(inc['recovery_since'])) < hys_sec:
+                    continue
+            else:
+                # Stalled / Crash recovery requires real progress or healthy running/completed state
+                init_marker = tuple(inc.get('progress_marker') or (0, 0, 0))
+                has_real_progress = (
+                    cur_progress_marker > init_marker
+                    or snap.get('overall_status') in ('completed', 'running')
+                )
+                if not has_real_progress:
+                    continue
+
+            for n_rt in (inc.get('notified_routes') or []):
+                recovered_for_routes.setdefault(n_rt, []).append(inc.get('root_cause') or inc.get('summary') or inc_id)
+            active_incidents.pop(inc_id, None)
+
+    for inc_id, cand in cands.items():
+        if inc_id not in active_incidents:
+            active_incidents[inc_id] = {
+                **cand,
+                'status': 'dormant' if watch.get('dormant') else 'open',
+                **({'auto_dormant': True} if watch.get('dormant') else {}),
+                'first_seen_at': now,
+                'updated_at': now,
+                'pending_notify_after': now + deb_sec,
+                'last_notified_at': None,
+                'last_notified_bucket': 0,
+                'notified_routes': [],
+                'snooze_until': None,
+                'recovery_since': None,
+                'progress_marker': list(cur_progress_marker),
+            }
+
+    watch['active_incidents'] = active_incidents
 
     if initial:
-        latest_c = snap.get('latest_completion')
-        path_tail = f"\n最新完成：{latest_c['name']} -> {latest_c['output_path']}" if (latest_c and latest_c.get('output_path')) else ''
-        events.append({
-            'key': f"init:{digest(snap['headline'])[:12]}",
+        champ = snap.get('champion')
+        if champ and champ.get('name'):
+            watch['last_champion_name'] = champ['name']
+        if snap.get('overall_status') == 'completed':
+            watch['last_completed_sig'] = ','.join(sorted(cur_done_set)) or snap.get('structure_fingerprint') or 'done'
+        timeline_notes.append({
+            'key': f"init:{digest(_human_projection_summary(snap, active_incidents))[:12]}",
             'kind': 'init',
-            'notify': False,
-            'message': f"{owner_prefix}已接入外部实验伴随：{snap['headline']}{path_tail}",
-        })
-        return events
-
-    # 0. Recovery notice when a previously stalled directory resumes active writing
-    if (prev_snap or {}).get('overall_status') == 'stalled' and snap.get('overall_status') == 'running':
-        act_ts = int(snap.get('last_activity_at') or time.time())
-        events.append({
-            'key': f'recovered:{act_ts // 60}',
-            'kind': 'milestone',
-            'notify': True,
-            'message': f"{owner_prefix}{title} · 已恢复活跃写入（{snap['headline']}）",
+            'message': f"已接入课题观察：{_human_projection_summary(snap, active_incidents)}",
         })
 
-    # 1. Batch shard milestones — strictly monotonic against completed_seen so NAS hiccups never re-notify old shards!
-    if snap['mode'] == 'batch_shards':
-        prim = snap['primary_stage']
-        cur_done = snap['stage_summary'][prim]['completed']
-        total = len(snap['shards'])
-        newly_done = [
-            sh for sh in (snap.get('shards') or [])
-            if sh['name'] not in mono_done and ((sh.get('stages') or {}).get(prim) or {}).get('status') == 'completed'
-        ]
-        if newly_done and cur_done < total:
-            detail_block = _format_completion_lines(newly_done)
-            key_sig = ','.join(sorted(sh['name'] for sh in newly_done))
-            events.append({
-                'key': f"shard_done:{prim}:{digest(key_sig)[:12]}",
-                'kind': 'milestone',
-                'notify': True,
-                'message': f"{owner_prefix}{title} · 新完成 {len(newly_done)} 项 {prim} 任务（总进度 {cur_done}/{total} · 累计 {snap['stage_summary'][prim]['rows']:,} 条）\n{detail_block}",
-            })
-        for fam in snap['stages']:
-            if fam == prim:
-                continue
-            f_done = snap['stage_summary'][fam]['completed']
-            p_f_done = ((prev_snap or {}).get('stage_summary') or {}).get(fam, {}).get('completed', 0)
-            if f_done == total and p_f_done < total and total > 0:
-                events.append({
-                    'key': f'stage_all_done:{fam}:{total}',
-                    'kind': 'milestone',
-                    'notify': True,
-                    'message': f"{owner_prefix}{title} · {fam} 阶段已全部完成 ({total}/{total})",
+    # 2. Record mid-batch single shard completions & regressed ablations ONLY into 24h digest_events (0 instant push!)
+    newly_done_names = sorted(cur_done_set - prev_done_set) if not initial else []
+    if newly_done_names:
+        if snap['mode'] == 'batch_shards':
+            total_sh = len(snap.get('shards') or [])
+            cur_done_cnt = len(cur_done_set)
+            if cur_done_cnt < total_sh:
+                digest_events.append({
+                    'at': now,
+                    'kind': 'shard_done',
+                    'count': len(newly_done_names),
+                    'names': newly_done_names[:6],
+                    'summary': f"新完成 {len(newly_done_names)} 个分片 ({cur_done_cnt}/{total_sh})",
                 })
-    else:
-        cur_rounds = [r for r in (snap.get('rounds') or []) if r.get('status') == 'completed']
-        newly_rounds = [r for r in cur_rounds if r['name'] not in mono_done]
-        newly_round_names = {r['name'] for r in newly_rounds}
-        if newly_rounds:
-            detail_block = _format_completion_lines(newly_rounds)
-            key_sig = ','.join(sorted(r['name'] for r in newly_rounds))
-            events.append({
-                'key': f"round_done:{digest(key_sig)[:12]}",
-                'kind': 'milestone',
-                'notify': True,
-                'message': f"{owner_prefix}{title} · 新完成 {len(newly_rounds)} 个实验阶段（累计 {len(cur_rounds)} 项 · {snap['headline']}）\n{detail_block}",
-            })
-        cur_nested = [s for s in (snap.get('nested_shards') or []) if s.get('status') == 'completed']
-        newly_nested = [
-            dict(s, name=s.get('qualified_name') or s['name'])
-            for s in cur_nested
-            if (s.get('qualified_name') or s['name']) not in mono_done
-            and s.get('parent_experiment') not in newly_round_names
-        ]
-        if newly_nested:
-            detail_block = _format_completion_lines(newly_nested)
-            key_sig = ','.join(sorted(s['name'] for s in newly_nested))
-            events.append({
-                'key': f"nested_shard_done:{digest(key_sig)[:12]}",
-                'kind': 'milestone',
-                'notify': True,
-                'message': f"{owner_prefix}{title} · 新完成 {len(newly_nested)} 个子分片任务（累计完成分片 {len(cur_nested)}/{len(snap.get('nested_shards') or [])}）\n{detail_block}",
-            })
-        for mk, mv in (snap.get('metrics') or {}).items():
-            if not mk.startswith('best_'):
-                continue
-            pv = ((prev_snap or {}).get('metrics') or {}).get(mk)
-            if pv is not None and mv != pv:
-                lower_better = 'loss' in mk.lower() or 'err' in mk.lower()
-                improved = (mv < pv) if lower_better else (mv > pv)
-                if improved:
-                    events.append({
-                        'key': f'sota:{mk}:{mv}',
-                        'kind': 'milestone',
-                        'notify': True,
-                        'message': f"{owner_prefix}{title} · 指标刷新最优 {mk.removeprefix('best_')}：{pv} → {mv}",
+                timeline_notes.append({
+                    'key': f"shard_done:{digest(','.join(newly_done_names))[:12]}",
+                    'kind': 'progress',
+                    'message': f"分片推进：新完成 {', '.join(newly_done_names[:3])}（总进度 {cur_done_cnt}/{total_sh}）",
+                })
+        else:
+            wave_by_name = {it['name']: it for it in ((snap.get('recent_wave') or {}).get('items') or [])}
+            for rname in newly_done_names:
+                w_it = wave_by_name.get(rname) or {}
+                if w_it.get('is_regressed'):
+                    digest_events.append({
+                        'at': now,
+                        'kind': 'regressed_ablation',
+                        'count': 1,
+                        'names': [rname],
+                        'summary': f"{rname} 跑完掉点已归档证伪 ({w_it.get('metric_text', '')})",
+                    })
+                    timeline_notes.append({
+                        'key': f"ablation_falsified:{digest(rname)[:12]}",
+                        'kind': 'progress',
+                        'message': f"× 假设已证伪：{rname}（{w_it.get('metric_text') or '未超当前最优'}）",
                     })
 
-    # 2. Full Completion — key tied to exact completed item set so headline text tweaks never re-fire!
-    if snap['overall_status'] == 'completed' and (prev_snap or {}).get('overall_status') != 'completed':
-        all_done_sig = ','.join(sorted(_completed_item_names(snap))) or snap.get('structure_fingerprint') or 'done'
-        newly_done = []
-        if snap['mode'] == 'batch_shards':
-            newly_done = [sh for sh in (snap.get('shards') or []) if sh['name'] not in mono_done and sh.get('status') == 'completed']
-        if not newly_done and snap.get('latest_completion'):
-            newly_done = [snap['latest_completion']]
-        detail_block = ('\n' + _format_completion_lines(newly_done)) if newly_done else ''
-        events.append({
-            'key': f"all_completed:{digest(all_done_sig)[:12]}",
-            'kind': 'complete',
-            'notify': True,
-            'message': f"{owner_prefix}{title} · 实验已全部完成！（{snap['headline']}）\n根目录：{watch['path']}{detail_block}",
+    watch['digest_events'] = digest_events[-200:]
+
+    # 3. Paired Recovery Notice (ONLY to routes that previously received the P0 alert!)
+    if recovered_for_routes and is_subscribed and route in recovered_for_routes:
+        rec_list = recovered_for_routes[route]
+        dlink = _resolve_topic_deep_link(store, watch['timeline_id'], focus='diagnosis', engine=engine, base_url=base_url)
+        msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='recovery', deep_link=dlink, extra={'recovered_summaries': rec_list})
+        notice_specs.append({
+            'id': uid('cnotice'),
+            'key': f"recovery:{int(now // 60)}:{digest(','.join(rec_list))[:8]}",
+            'kind': 'recovery',
+            'level': 'P0',
+            'event_type': 'recovered',
+            'focus': 'diagnosis',
+            'message': msg,
+            'group_message': grp_msg,
+            'target_incidents': [],
+        })
+        timeline_notes.append({
+            'key': f"recovered:{int(now // 60)}:{digest(','.join(rec_list))[:8]}",
+            'kind': 'progress',
+            'message': f"🟢 故障已恢复：{'；'.join(rec_list[:2])}",
         })
 
-    # 3. Anomalies & Stalls — deduplicated per shard/item, and prepared_unstarted kept quiet from IM push
-    seen_map = watch.get('notified_at') if isinstance(watch.get('notified_at'), dict) else {k: 0 for k in (watch.get('notified_keys') or [])}
-    for anom in snap.get('anomalies') or []:
-        akind = anom.get('kind', 'anomaly')
-        if akind == 'waiting_primary' and not anom.get('skipped_shards'):
-            continue
-        if akind == 'prepared_unstarted':
-            continue
-        item_keys = _anomaly_event_keys_and_items(anom)
-        unseen_keys = [k for k in item_keys if k not in seen_map]
-        if not unseen_keys:
-            continue
-        ev_kind = 'stall' if akind in ('stalled', 'incomplete_init') else 'anomaly'
-        events.append({
-            'key': unseen_keys[0],
-            'extra_keys': unseen_keys[1:],
-            'kind': ev_kind,
-            'notify': True,
-            'message': f"{owner_prefix}{title} · {anom['message']}",
-        })
+    # 4. Due P0 Incidents -> 90s micro-batch debounce + single merged stop-loss card
+    open_incs = [inc for inc in active_incidents.values() if inc.get('status') == 'open']
+    due_incs = []
+    if is_subscribed and open_incs:
+        for inc in open_incs:
+            never_sent_route = route not in (inc.get('notified_routes') or [])
+            debounced_ready = now >= float(inc.get('pending_notify_after') or 0.0)
+            escalated = int(inc.get('bucket') or 1) > int(inc.get('last_notified_bucket') or 0)
+            cooldown_due = (
+                not never_sent_route
+                and inc.get('last_notified_at')
+                and (now - float(inc['last_notified_at'])) >= STALL_COOLDOWN_SECONDS
+                and snap.get('overall_status') == 'running'
+            )
+            if (never_sent_route and debounced_ready) or (not never_sent_route and (escalated or cooldown_due)):
+                due_incs.append(inc)
 
-    return events
-
-
-def _deliver_companion_notice(store, watch, event, base_url=''):
-    notify = watch.get('notify') or {}
-    route = notify.get('route') or ''
-    if not route:
-        return None
-    kind = event['kind']
-    if kind == 'milestone' and not notify.get('on_milestone', True):
-        return None
-    if kind == 'complete' and not notify.get('on_complete', True):
-        return None
-    if kind == 'anomaly' and not notify.get('on_anomaly', True):
-        return None
-    if kind == 'stall' and not notify.get('on_stall', True):
-        return None
-
-    from urllib.parse import quote
-    clean_base = work.normalize_http_base(base_url)
-    comp_url = f"{clean_base}/#work/companions/{quote(watch['id'], safe='')}" if clean_base else ''
-    tl_url = f"{clean_base}/#work/timelines/{quote(watch['timeline_id'], safe='')}" if clean_base else ''
-    full_message = f"{event['message']}\n实验看板：{comp_url}\nTimeline：{tl_url}" if comp_url else event['message']
-
-    now = time.time()
-    rec = {
-        'id': uid('cnotice'),
-        'key': event['key'],
-        'kind': kind,
-        'message': full_message,
-        'route': route,
-        'at': now,
-    }
-    if route == 'workspace':
-        rec.update(status='sent', channel='workspace')
-        return rec
-
-    try:
-        if route == 'cc_connect' and notify.get('cc_connect'):
-            from loop_anything.runtime.cc_connect import sender as cc_sender
-            adapter = cc_sender(notify['cc_connect'], notify.get('destination', ''))
+    if due_incs:
+        # Merge all currently open P0 incidents on this topic into 1 single stop-loss card!
+        merged_incs = sorted(
+            open_incs,
+            key=lambda x: (0 if x['kind'] in ('valid_rate', 'crash', 'loss_degraded') else 1, -(x.get('blast_radius') or 0), x['id']),
+        )
+        has_stall_or_io = any(
+            i['kind'] == 'stalled' or i.get('bottom_error_class') == 'IOError'
+            for i in merged_incs
+        ) and not any(i['kind'] in ('valid_rate', 'loss_degraded') for i in merged_incs)
+        j_mode, j_topics = _check_and_update_cluster_jitter(db, route, watch, has_stall_or_io, now)
+        max_blast = max((i.get('blast_radius', 0) for i in merged_incs), default=0)
+        is_pub_deg = bool(max_blast > 0)
+        if j_mode == 'absorb_folded':
+            for inc in merged_incs:
+                if route not in inc['notified_routes']:
+                    inc['notified_routes'].append(route)
+                inc['last_notified_at'] = now
+                inc['last_notified_bucket'] = max(int(inc.get('last_notified_bucket') or 0), int(inc.get('bucket') or 1))
+        elif j_mode == 'emit_folded':
+            base_clean = _resolve_topic_deep_link(store, watch['timeline_id'], engine=engine, base_url=base_url).split('#')[0]
+            ov_link = f'{base_clean}#work/overview?filter=attention' if base_clean else '#work/overview?filter=attention'
+            msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='cluster_jitter', deep_link=ov_link, extra={'topics': j_topics})
+            notice_specs.append({
+                'id': uid('cnotice'),
+                'key': f"jitter:{int(now // 600)}:{digest(route)[:8]}",
+                'kind': 'p0',
+                'level': 'P0',
+                'event_type': 'cluster_jitter',
+                'focus': 'diagnosis',
+                'blast_radius': 0,
+                'message': msg,
+                'group_message': grp_msg,
+                'target_incidents': [i['id'] for i in merged_incs],
+            })
         else:
-            cfg = store.notification_channels()['channels'].get(route)
-            if cfg is None:
-                raise Invalid('通知渠道不存在：' + route)
-            adapter = notifications.resolve_outlet(cfg)
-        payload = {
-            'notification_id': rec['id'],
-            'companion_id': watch['id'],
-            'timeline_id': watch['timeline_id'],
-            'title': watch['title'],
-            'owner': watch.get('owner', ''),
-            'message': full_message,
-            'route': route,
-            'identity': adapter.get('identity', ''),
-            'destination': adapter.get('destination', ''),
-            **({'web_url': tl_url} if tl_url else {}),
-        }
-        receipt = notifications.deliver_command(adapter, payload, run_command)
-        rec.update(status='sent', receipt=receipt)
-    except Exception as exc:
-        rec.update(status='failed', error=str(exc)[:500])
-    return rec
+            dlink = _resolve_topic_deep_link(store, watch['timeline_id'], focus='diagnosis', engine=engine, base_url=base_url)
+            msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='p0', incidents=merged_incs, deep_link=dlink)
+            notice_specs.append({
+                'id': uid('cnotice'),
+                'key': f"p0:{digest([(i['id'], i.get('bucket')) for i in merged_incs])[:12]}:{int(now // 60)}",
+                'kind': 'public_degradation' if is_pub_deg else 'p0',
+                'level': 'P0',
+                'event_type': 'public_degradation' if is_pub_deg else 'p0_stop_loss',
+                'focus': 'diagnosis',
+                'blast_radius': max_blast,
+                'message': msg,
+                'group_message': grp_msg,
+                'target_incidents': [i['id'] for i in merged_incs],
+            })
+
+    # 5. P1 Precision Triggers (New Champion, 100% Topic Complete, Prepared Idle >2h)
+    if not initial:
+        champ = snap.get('champion')
+        prev_champ_name = watch.get('last_champion_name') or ''
+        if champ and champ.get('name') and champ['name'] != prev_champ_name:
+            watch['last_champion_name'] = champ['name']
+            # Fire New Champion when beating a prior champion or beating baseline in multi-round workspace
+            if prev_champ_name or (champ.get('baseline_name') and champ['baseline_name'] != champ['name']):
+                timeline_notes.append({
+                    'key': f"champion:{champ['name']}:{champ.get('value')}",
+                    'kind': 'progress',
+                    'message': f"🏆 新擂主：{champ['name']} 刷新 {champ.get('metric')}={champ.get('value')} ({champ.get('delta_vs_baseline')})",
+                })
+                if is_subscribed:
+                    dlink = _resolve_topic_deep_link(store, watch['timeline_id'], focus='champion', engine=engine, base_url=base_url)
+                    msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='champion', deep_link=dlink)
+                    notice_specs.append({
+                        'id': uid('cnotice'),
+                        'key': f"champion:{champ['name']}:{champ.get('value')}",
+                        'kind': 'champion',
+                        'level': 'P1',
+                        'event_type': 'champion',
+                        'focus': 'champion',
+                        'blast_radius': 0,
+                        'message': msg,
+                        'group_message': grp_msg,
+                        'target_incidents': [],
+                    })
+
+        # Full 100% Topic Completion (not degraded, not already notified for this completed set)
+        all_done_sig = ','.join(sorted(cur_done_set)) or snap.get('structure_fingerprint') or 'done'
+        if snap.get('overall_status') == 'completed' and (prev_snap or {}).get('overall_status') != 'completed' and watch.get('last_completed_sig') != all_done_sig:
+            watch['last_completed_sig'] = all_done_sig
+            timeline_notes.append({
+                'key': f"complete:{digest(all_done_sig)[:12]}",
+                'kind': 'complete',
+                'message': f"✅ 课题已全部完成：{_human_projection_summary(snap, active_incidents)}",
+            })
+            # Skip redundant complete push if a champion card is already queued in this exact tick or if group stop_loss
+            already_has_champ = any(s['kind'] == 'champion' for s in notice_specs)
+            if is_subscribed and not already_has_champ and not sub.get('is_group'):
+                dlink = _resolve_topic_deep_link(store, watch['timeline_id'], engine=engine, base_url=base_url)
+                msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='complete', deep_link=dlink)
+                notice_specs.append({
+                    'id': uid('cnotice'),
+                    'key': f"complete:{digest(all_done_sig)[:12]}",
+                    'kind': 'complete',
+                    'level': 'P1',
+                    'event_type': 'completed',
+                    'focus': '',
+                    'blast_radius': 0,
+                    'message': msg,
+                    'group_message': grp_msg,
+                    'target_incidents': [],
+                })
+
+    # Prepared / waiting_primary idle > 2h single reminder (core preset, non-group only)
+    un = snap.get('up_next')
+    if un and un.get('kind') == 'prepared_idle' and int(un.get('idle_seconds') or 0) >= prep_sec:
+        prep_key = str(un.get('title') or '')
+        seen_prep = list(watch.get('notified_prepared_items') or [])
+        if prep_key and prep_key not in seen_prep and is_subscribed and sub.get('preset') == 'core' and not sub.get('is_group'):
+            seen_prep.append(prep_key)
+            watch['notified_prepared_items'] = seen_prep[-50:]
+            dlink = _resolve_topic_deep_link(store, watch['timeline_id'], focus='next-move', engine=engine, base_url=base_url)
+            msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='prepared_idle', deep_link=dlink)
+            notice_specs.append({
+                'id': uid('cnotice'),
+                'key': f"prepared_idle:{digest(prep_key)[:12]}",
+                'kind': 'prepared_idle',
+                'level': 'P1',
+                'event_type': 'prepared_idle',
+                'focus': 'next-move',
+                'blast_radius': 0,
+                'message': msg,
+                'group_message': grp_msg,
+                'target_incidents': [],
+            })
+
+    # 6. Per-topic <= 3 msgs/hour rate limit
+    sent_ts = [float(t) for t in (watch.get('sent_timestamps') or []) if (now - float(t)) < 3600.0]
+    watch['sent_timestamps'] = sent_ts
+    budget = max(0, MAX_NOTICES_PER_HOUR - len(sent_ts))
+    allowed_specs = notice_specs[:budget] if budget > 0 else []
+    return allowed_specs, timeline_notes
+
+
+def _commit_delivery_outcomes(db, companion_id, deliveries, now):
+    current = work.get(db, KIND, companion_id)
+    active_incs = current.get('active_incidents') or {}
+    sent_ts = [float(t) for t in (current.get('sent_timestamps') or []) if (now - float(t)) < 3600.0]
+    for spec, rec in deliveries:
+        if rec is None:
+            continue
+        current.setdefault('notifications', []).append(rec)
+        current['notifications'] = current['notifications'][-50:]
+        # Advance incident notified lock unless adapter explicitly confirmed retryable_not_sent=True or skipped!
+        if not rec.get('retryable_not_sent') and rec.get('status') != 'skipped':
+            if rec.get('delivered') or rec.get('status') in ('sent', 'delivered', 'delivery_unknown'):
+                sent_ts.append(now)
+            routes = rec.get('notified_routes') or ([rec['route']] if rec.get('route') else [])
+            for inc_id in (spec.get('target_incidents') or []):
+                inc = active_incs.get(inc_id)
+                if inc:
+                    for r_id in routes:
+                        if r_id and r_id != 'workspace' and r_id not in inc['notified_routes']:
+                            inc['notified_routes'].append(r_id)
+                    inc['last_notified_at'] = now
+                    inc['last_notified_bucket'] = max(int(inc.get('last_notified_bucket') or 0), int(inc.get('bucket') or 1))
+    current['sent_timestamps'] = sent_ts[-20:]
+    current['active_incidents'] = active_incs
+    work.put(db, KIND, current)
+    return current
 
 
 def _public_watch(watch, *, compact=False):
     snap = watch.get('snapshot') or {}
-    notify = watch.get('notify') or {}
-    has_sub = bool(notify.get('route'))
-    sub_label = ''
-    if has_sub:
-        if notify['route'] == 'cc_connect' and notify.get('cc_connect'):
-            sub_label = f"cc-connect · {notify['cc_connect']['project']}"
-        elif notify['route'] == 'workspace':
-            sub_label = '平台站内通知'
-        else:
-            sub_label = notify['route']
+    sub = watch.get('subscription') or {
+        'route': '',
+        'preset': 'core',
+        'morning_digest': True,
+        'subscribed': False,
+        'label': '',
+        'is_group': False,
+    }
+    route_val = str(sub.get('route') or '')
+    has_sub = bool(route_val and route_val != 'workspace')
+    sub_label = sub.get('label') or (route_val if has_sub else ('仅站内记录' if route_val == 'workspace' else ''))
+    active_incs = list((watch.get('active_incidents') or {}).values())
+    open_incs = [i for i in active_incs if i.get('status') == 'open']
+    top_anom = _top_anomaly_summary(snap, watch.get('active_incidents'))
+    vitals = snap.get('vitals') or []
+    lead_vital = vitals[0] if vitals else None
+    overall_st = snap.get('overall_status', 'pending')
+    is_bare_unsub = bool(not has_sub and (overall_st in ('running', 'stalled', 'failed', 'incomplete') or open_incs))
+
     out = {
         'id': watch['id'],
+        'companion_id': watch['id'],
         'title': watch['title'],
         'owner': watch.get('owner', ''),
         'path': watch['path'],
         'tags': watch.get('tags', []),
         'timeline_id': watch['timeline_id'],
+        'source_kind': 'companion',
+        'topic_kind': 'companion',
+        'source_badge': '外部目录 · 只读',
+        'read_only': True,
         'status': watch['status'],
-        'overall_status': snap.get('overall_status', 'pending'),
+        'dormant': bool(watch.get('dormant', False)),
+        'overall_status': overall_st,
+        'five_state': lead_vital['five_state'] if lead_vital else ('healthy' if overall_st == 'completed' else 'queued'),
+        'state_label': lead_vital['state_label'] if lead_vital else ('✅ 已完成' if overall_st == 'completed' else STATUS_LABELS.get(overall_st, overall_st)),
+        'stopped_seconds': lead_vital.get('stopped_seconds', 0) if lead_vital else 0,
         'mode': snap.get('mode', 'generic'),
         'mode_label': snap.get('mode_label', '外部目录'),
+        'is_single_leaf': bool(snap.get('is_single_leaf', False)),
+        'suggested_parent_workspace': snap.get('suggested_parent_workspace'),
         'headline': snap.get('headline', ''),
+        'north_star': snap.get('north_star'),
+        'champion': snap.get('champion'),
+        'latest_is_regressed': bool(snap.get('latest_is_regressed', False)),
+        'top_anomaly': top_anom,
+        'blast_radius': max(((u.get('blast_radius') or {}).get('blocked_downstream_count', 0) for u in vitals), default=0),
         'health': snap.get('health'),
         'latest_completion': snap.get('latest_completion'),
         'recent_completions': (snap.get('recent_completions') or [])[:5] if compact else (snap.get('recent_completions') or []),
         'metrics': snap.get('metrics', {}),
         'valid_rate': snap.get('valid_rate'),
+        'min_valid_rate': watch.get('min_valid_rate', 0.80),
         'anomaly_count': len(snap.get('anomalies') or []),
         'anomalies': (snap.get('anomalies') or [])[:5],
+        'active_incidents': active_incs,
+        'open_incident_count': len(open_incs),
         'interval': watch['interval'],
         'stall_minutes': watch['stall_minutes'],
         'subscribed': has_sub,
+        'bare_running_unsubscribed': is_bare_unsub,
         'subscription_label': sub_label,
-        'notify': notify,
+        'subscription': dict(sub, stall_minutes=watch['stall_minutes'], min_valid_rate=watch.get('min_valid_rate', 0.80)),
         'last_synced_at': watch.get('last_synced_at'),
         'last_activity_at': snap.get('last_activity_at'),
         'error': watch.get('error'),
         'notification_count': len(watch.get('notifications') or []),
         'agent_analysis': watch.get('agent_analysis'),
+        'last_log_inspection': watch.get('last_log_inspection'),
     }
     if not compact:
         pub_snap = {k: v for k, v in snap.items() if not k.startswith('_')}
         out['snapshot'] = pub_snap
+        out['vitals'] = vitals
+        out['up_next'] = snap.get('up_next')
+        out['recent_wave'] = snap.get('recent_wave')
+        out['spine'] = snap.get('spine')
         out['notifications'] = list(reversed((watch.get('notifications') or [])[-30:]))
     else:
         if snap.get('stage_summary'):
@@ -4577,6 +6989,34 @@ def read_watch(store, companion_id):
     return _public_watch(w, compact=False)
 
 
+def _resolve_companion_by_id_or_ref(db, *, companion_id='', timeline_id='', ref=''):
+    if companion_id:
+        if companion_id.startswith('timeline-'):
+            timeline_id = companion_id
+        else:
+            return work.get(db, KIND, companion_id)
+    if timeline_id:
+        hit = next((w for w in work.rows(db, KIND) if w.get('timeline_id') == timeline_id), None)
+        if hit is not None:
+            return hit
+        raise Invalid('该课题未关联外部伴随目录：' + timeline_id)
+    clean_ref = str(ref or '').strip().strip('[]')
+    if clean_ref.startswith('ref:'):
+        clean_ref = clean_ref[4:].strip()
+    if clean_ref.startswith('c-'):
+        short_hex = clean_ref[2:].split('/', 1)[0].strip()
+        if short_hex:
+            matches = [w for w in work.rows(db, KIND) if w['id'].removeprefix('companion-').startswith(short_hex)]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                matches.sort(key=lambda w: w.get('last_synced_at') or 0, reverse=True)
+                return matches[0]
+    if clean_ref.startswith('companion-'):
+        return work.get(db, KIND, clean_ref)
+    raise Invalid('未找到匹配的外部伴随课题（请提供 companion_id、timeline_id 或 [ref:c-xxxxxx]）')
+
+
 def _extract_watch_tasks(watch_pub, snap):
     tasks = []
     if snap.get('mode') == 'batch_shards':
@@ -4606,6 +7046,7 @@ def _extract_watch_tasks(watch_pub, snap):
             st = r.get('status', 'completed')
             detail = (
                 r.get('status_detail')
+                or r.get('root_cause')
                 or ' · '.join(f'{k}={v}' for k, v in (r.get('metrics') or {}).items())
                 or r.get('hypothesis')
                 or STATUS_LABELS.get(st, st)
@@ -4624,7 +7065,7 @@ def _extract_watch_tasks(watch_pub, snap):
                 'smoke_row_count': None,
                 'output_path': r.get('output_path', ''),
                 'input_path': r.get('input_path', ''),
-                'valid_rate': None,
+                'valid_rate': r.get('valid_rate'),
                 'started_at': None,
                 'completed_at': r.get('completed_at'),
                 'completed_at_text': _fmt_ts(r.get('completed_at')),
@@ -4689,7 +7130,6 @@ def query_companions(store, *, companion_id=None, query='', status='', limit=60,
         tasks = _extract_watch_tasks(pub, snap)
 
         if tokens:
-            # Match leaf task/shard names first (prioritising nested shards if exact suffix/token matches like "-1m"), avoiding wrapper path pollution!
             name_hits = [t for t in tasks if any(tok in t['name'].lower() for tok in tokens)]
             if name_hits:
                 name_hits.sort(key=lambda t: (
@@ -4723,6 +7163,8 @@ def query_companions(store, *, companion_id=None, query='', status='', limit=60,
             'timeline_id': pub['timeline_id'],
             'overall_status': pub['overall_status'],
             'headline': pub['headline'],
+            'north_star': pub.get('north_star'),
+            'top_anomaly': pub.get('top_anomaly'),
             'health': pub['health'],
             'last_synced_at': pub.get('last_synced_at'),
             'rounds_overview': pub.get('rounds_overview'),
@@ -4740,7 +7182,6 @@ def query_companions(store, *, companion_id=None, query='', status='', limit=60,
         companion_summaries.append(comp_entry)
         all_matched_tasks.extend(matched)
 
-    # Deduplicate parent + nested shard row counts so batch totals never double-count!
     matched_parents = {(t['companion_id'], t['name']) for t in all_matched_tasks if not t.get('is_nested_shard')}
     total_rows = sum(
         t['row_count']
@@ -4783,44 +7224,73 @@ def query_companions(store, *, companion_id=None, query='', status='', limit=60,
     }
 
 
-def available_outlets(store):
-    channels = store.notification_channels()['channels']
-    from loop_anything.runtime import cc_connect
-    cc = cc_connect.read()
-    return {
-        'channels': [
-            {'id': cid, 'label': cfg.get('label') or cid, 'kind': 'cc_connect' if 'cc_connect' in cfg else 'command'}
-            for cid, cfg in sorted(channels.items())
-        ],
-        'cc_connect': {
-            'configured': cc.get('configured', False),
-            'bots': cc.get('bots', []),
-            'error': cc.get('error'),
-        },
+def _push_open_p0_snapshot_if_needed(store, companion_id, *, engine=None, base_url='', now=None):
+    """Immediately push 1 synthesized '当前未解卡点汇总卡' when an external outlet is bound on a topic with open P0 incidents."""
+    with store.connection() as db:
+        watch = work.get(db, KIND, companion_id)
+    now = max(time.time(), float(watch.get('last_synced_at') or 0.0)) if now is None else float(now)
+    sub = watch.get('subscription') or {}
+    route = str(sub.get('route') or '')
+    if not sub.get('subscribed') or not route or route == 'workspace':
+        return None
+    open_incs = [
+        inc for inc in (watch.get('active_incidents') or {}).values()
+        if inc.get('status') == 'open' and route not in (inc.get('notified_routes') or [])
+    ]
+    if not open_incs:
+        return None
+    snap = watch.get('snapshot') or {}
+    dlink = _resolve_topic_deep_link(store, watch['timeline_id'], focus='diagnosis', engine=engine, base_url=base_url)
+    msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='snapshot', incidents=open_incs, deep_link=dlink)
+    max_blast = max((i.get('blast_radius', 0) for i in open_incs), default=0)
+    spec = {
+        'id': uid('cnotice'),
+        'key': f"snapshot:{digest([(i['id'], i.get('bucket')) for i in open_incs])[:12]}:{int(now)}",
+        'kind': 'snapshot',
+        'level': 'P0',
+        'event_type': 'incident_summary',
+        'focus': 'diagnosis',
+        'blast_radius': max_blast,
+        'message': msg,
+        'group_message': grp_msg,
+        'target_incidents': [i['id'] for i in open_incs],
     }
+    rec = _deliver_companion_spec(store, watch, spec, engine=engine, base_url=base_url)
+    with work.transaction(store) as db:
+        _commit_delivery_outcomes(db, companion_id, [(spec, rec)], now)
+    return rec
 
 
-def register_watch(store, body, *, base_url=''):
+def register_watch(store, body, *, base_url='', engine=None):
     path_str = body.get('path')
     stall_minutes = body.get('stall_minutes', 30)
     interval = body.get('interval', 45)
+    min_valid_rate = body.get('min_valid_rate', 0.80)
+    debounce_seconds = body.get('debounce_seconds', DEFAULT_DEBOUNCE_SECONDS)
     if type(stall_minutes) not in (int, float) or not 1 <= stall_minutes <= 1440:
         raise Invalid('停滞阈值须在 1–1440 分钟之间')
     if type(interval) not in (int, float) or not 5 <= interval <= 3600:
         raise Invalid('轮询间隔须在 5–3600 秒之间')
+    if type(min_valid_rate) not in (int, float) or not 0.05 <= float(min_valid_rate) <= 1.0:
+        raise Invalid('质量护栏阈值 min_valid_rate 须在 0.05–1.0 之间')
+    if type(debounce_seconds) not in (int, float) or not 0 <= float(debounce_seconds) <= 3600:
+        raise Invalid('防抖窗口 debounce_seconds 须在 0–3600 秒之间')
 
-    snap = inspect_directory(path_str, stall_minutes=stall_minutes)
+    now = float(body['now']) if type(body.get('now')) in (int, float) else time.time()
+    snap = inspect_directory(path_str, stall_minutes=stall_minutes, min_valid_rate=min_valid_rate, now=now)
     if body.get('preview_only') is True:
         return {'preview': snap}
 
     norm_path = snap['root_path']
     title = (str(body.get('title') or '').strip()) or snap.get('inferred_title') or Path(norm_path).name
-    owner = (str(body.get('owner') or '').strip()) if body.get('owner') is not None else (snap.get('inferred_owner') or '')
+    raw_owner = body.get('owner') if body.get('owner') is not None else body.get('created_by')
+    owner = (str(raw_owner or '').strip()) if raw_owner is not None else (snap.get('inferred_owner') or '')
     if not owner and snap.get('inferred_owner'):
         owner = snap['inferred_owner']
     raw_tags = body.get('tags') if isinstance(body.get('tags'), list) else []
     tags = timelines.normalize_tags(['外部伴随', *([owner] if owner else []), *raw_tags])
-    notify = _validate_notify_config(store, body.get('notify'))
+    chat_context = body.get('chat_context') if isinstance(body.get('chat_context'), dict) else None
+    subscription = _normalize_subscription_config(store, body, owner=owner, chat_context=chat_context)
 
     with work.transaction(store) as db:
         for existing in work.rows(db, KIND):
@@ -4828,12 +7298,7 @@ def register_watch(store, body, *, base_url=''):
                 raise Conflict(f"该目录已在伴随列表中（{existing['title']}）")
         objective = f"只读伴随外部实验目录：{norm_path}"
         tl = timelines.create(db, objective=objective, constraints='平台只读观察目录状态与指标，不修改原目录文件或进程。', title=title, tags=tags)
-        now = time.time()
         init_done = sorted(_completed_item_names(snap))
-        notified_at = {}
-        for anom in snap.get('anomalies') or []:
-            for ak in _anomaly_event_keys_and_items(anom):
-                notified_at[ak] = now
         idle_poll = max(float(interval), 300.0) if snap['overall_status'] == 'completed' else float(interval)
         watch = {
             'id': uid('companion'),
@@ -4843,13 +7308,17 @@ def register_watch(store, body, *, base_url=''):
             'tags': tags,
             'timeline_id': tl['id'],
             'status': 'watching',
+            'dormant': False,
             'interval': float(interval),
             'stall_minutes': float(stall_minutes),
-            'notify': notify,
+            'min_valid_rate': float(min_valid_rate),
+            'debounce_seconds': float(debounce_seconds),
+            'subscription': subscription,
             'snapshot': snap,
             'completed_seen': init_done,
-            'notified_at': notified_at,
-            'notified_keys': list(notified_at.keys()),
+            'active_incidents': {},
+            'digest_events': [],
+            'sent_timestamps': [],
             'notifications': [],
             'created_at': now,
             'last_synced_at': now,
@@ -4859,149 +7328,116 @@ def register_watch(store, body, *, base_url=''):
             'syncing_since': None,
             'error': None,
         }
-        init_events = _detect_events(watch, None, snap, initial=True, completed_seen=init_done)
-        _sync_timeline_projection(db, watch, snap, init_events)
+        due_specs, init_notes = _step_incidents_and_build_notices(
+            db, store, watch, None, snap, now=now, initial=True,
+            debounce_seconds=debounce_seconds, engine=engine, base_url=base_url,
+        )
+        _sync_timeline_projection(db, watch, snap, init_notes)
         work.put(db, KIND, watch)
-    return {'companion': _public_watch(watch, compact=False)}
+        watch_copy = copy.deepcopy(watch)
+
+    if due_specs:
+        deliveries = [(sp, _deliver_companion_spec(store, watch_copy, sp, engine=engine, base_url=base_url)) for sp in due_specs]
+        with work.transaction(store) as db:
+            watch_copy = _commit_delivery_outcomes(db, watch_copy['id'], deliveries, now)
+    return {'companion': _public_watch(watch_copy, compact=False)}
 
 
-def _filter_allowed_events(watch, events):
-    notify = watch.get('notify') or {}
-    if not notify.get('route'):
-        return []
-    allowed = []
-    for ev in events:
-        k = ev['kind']
-        if k == 'milestone' and not notify.get('on_milestone', True):
-            continue
-        if k == 'complete' and not notify.get('on_complete', True):
-            continue
-        if k == 'anomaly' and not notify.get('on_anomaly', True):
-            continue
-        if k == 'stall' and not notify.get('on_stall', True):
-            continue
-        allowed.append(ev)
-    return allowed
-
-
-def sync_watch(store, companion_id, *, base_url=''):
+def sync_watch(store, companion_id, *, base_url='', engine=None, now=None, debounce_seconds=None, hysteresis_seconds=None, prepared_idle_seconds=None):
     with store.connection() as db:
         watch = work.get(db, KIND, companion_id)
     effective_base_url = work.normalize_http_base(base_url) or watch.get('last_base_url', '')
-    t0 = time.time()
+    t0 = time.time() if now is None else float(now)
+    t_wall = time.time()
     try:
-        snap = inspect_directory(watch['path'], stall_minutes=watch['stall_minutes'], prev_snap=watch.get('snapshot'), now=t0)
+        snap = inspect_directory(
+            watch['path'],
+            stall_minutes=watch['stall_minutes'],
+            min_valid_rate=watch.get('min_valid_rate', 0.80),
+            prev_snap=watch.get('snapshot'),
+            now=t0,
+        )
         err = None
     except Exception as exc:
         snap = None
         err = str(exc)
-    scan_elapsed = max(0.0, time.time() - t0)
+    scan_elapsed = max(0.0, time.time() - t_wall)
 
-    pending_events = []
-    added_notice_keys = []
+    due_specs = []
     with work.transaction(store) as db:
         current = work.get(db, KIND, companion_id)
-        now = time.time()
+        eff_now = t0 if now is not None else time.time()
         if effective_base_url:
             current['last_base_url'] = effective_base_url
         prev_snap = current.get('snapshot')
         prev_scanned_at = (prev_snap or {}).get('scanned_at') or 0.0
-        # Guard against slow background scan overwriting a newer manual sync snapshot
-        if snap is not None and snap.get('scanned_at', 0.0) < prev_scanned_at:
+        if snap is not None and now is None and snap.get('scanned_at', 0.0) < prev_scanned_at:
             work.put(db, KIND, current)
             return {'companion': _public_watch(current, compact=False)}
         current['syncing'] = False
         current['syncing_since'] = None
-        current['last_synced_at'] = now
+        current['last_synced_at'] = eff_now
         current['last_scan_ms'] = round(scan_elapsed * 1000, 1)
         adaptive_iv = max(current['interval'], min(600.0, scan_elapsed * 6.0)) if scan_elapsed > 2.0 else current['interval']
         if snap is not None and snap.get('overall_status') == 'completed':
             adaptive_iv = max(adaptive_iv, 300.0)
-        current['next_at'] = now + adaptive_iv
+        current['next_at'] = eff_now + adaptive_iv
         current['error'] = err
         if snap is not None:
             mono_done = set(current.get('completed_seen') or _completed_item_names(prev_snap))
-            notified_at = dict(current.get('notified_at') or {})
-            for legacy_k in (current.get('notified_keys') or []):
-                notified_at.setdefault(legacy_k, 0.0)
-            # Clear per-item stall keys once those items are no longer stalled so repeat future stalls re-notify
-            active_stall_keys = set()
-            for anom in (snap.get('anomalies') or []):
-                if anom.get('kind') == 'stalled':
-                    active_stall_keys.update(_anomaly_event_keys_and_items(anom))
-            for existing_k in list(notified_at):
-                if existing_k.startswith('anom:stalled:') and existing_k not in active_stall_keys:
-                    notified_at.pop(existing_k, None)
-            current['notified_at'] = notified_at
-            events = _detect_events(current, prev_snap, snap, initial=False, completed_seen=mono_done)
-            fresh = [ev for ev in events if ev['key'] not in notified_at]
-            for ev in fresh:
-                notified_at[ev['key']] = now
-                added_notice_keys.append(ev['key'])
-                for ek in (ev.get('extra_keys') or []):
-                    notified_at[ek] = now
-                    added_notice_keys.append(ek)
-            if len(notified_at) > 500:
-                ordered_pairs = sorted(notified_at.items(), key=lambda kv: kv[1])[-500:]
-                notified_at = dict(ordered_pairs)
+            due_specs, tl_notes = _step_incidents_and_build_notices(
+                db, store, current, prev_snap, snap, now=eff_now, initial=False,
+                debounce_seconds=debounce_seconds, hysteresis_seconds=hysteresis_seconds,
+                prepared_idle_seconds=prepared_idle_seconds, engine=engine, base_url=effective_base_url,
+            )
             mono_done.update(_completed_item_names(snap))
             current['completed_seen'] = sorted(mono_done)[-2000:]
-            current['notified_at'] = notified_at
-            current['notified_keys'] = [k for k, _ in sorted(notified_at.items(), key=lambda kv: kv[1])]
             current['snapshot'] = snap
             if current.get('status') not in ('paused', 'watching'):
                 current['status'] = 'watching'
-            _sync_timeline_projection(db, current, snap, fresh)
-            pending_events = [ev for ev in fresh if ev.get('notify')]
+            _sync_timeline_projection(db, current, snap, tl_notes)
         work.put(db, KIND, current)
         watch_copy = copy.deepcopy(current)
 
-    allowed_events = _filter_allowed_events(watch_copy, pending_events)
-    if allowed_events:
-        if len(allowed_events) == 1:
-            merged_ev = allowed_events[0]
-        else:
-            primary_kind = 'complete' if any(e['kind'] == 'complete' for e in allowed_events) else allowed_events[0]['kind']
-            merged_ev = {
-                'key': allowed_events[0]['key'],
-                'kind': primary_kind,
-                'notify': True,
-                'message': '\n\n'.join(e['message'] for e in allowed_events),
-            }
-        rec = _deliver_companion_notice(store, watch_copy, merged_ev, base_url=effective_base_url)
-        if rec is not None:
-            with work.transaction(store) as db:
-                current = work.get(db, KIND, companion_id)
-                current.setdefault('notifications', []).append(rec)
-                current['notifications'] = current['notifications'][-50:]
-                if rec.get('status') == 'failed' and added_notice_keys:
-                    # Roll back anomaly/stall keys on delivery failure so next sync retries delivery
-                    nat = dict(current.get('notified_at') or {})
-                    for rk in added_notice_keys:
-                        if rk.startswith(('anom:', 'all_completed:')):
-                            nat.pop(rk, None)
-                    current['notified_at'] = nat
-                    current['notified_keys'] = [k for k, _ in sorted(nat.items(), key=lambda kv: kv[1])]
-                work.put(db, KIND, current)
-                watch_copy = copy.deepcopy(current)
+    if due_specs:
+        deliveries = [(sp, _deliver_companion_spec(store, watch_copy, sp, engine=engine, base_url=effective_base_url)) for sp in due_specs]
+        with work.transaction(store) as db:
+            watch_copy = _commit_delivery_outcomes(db, companion_id, deliveries, eff_now)
 
     return {'companion': _public_watch(watch_copy, compact=False)}
 
 
-def update_subscription(store, companion_id, body):
-    notify = _validate_notify_config(store, body.get('notify')) if 'notify' in body else None
+def update_subscription(store, companion_id, body, *, engine=None, base_url=''):
+    body = body if isinstance(body, dict) else {}
+    re_inspect_needed = False
     with work.transaction(store) as db:
         current = work.get(db, KIND, companion_id)
         if 'title' in body and isinstance(body['title'], str) and body['title'].strip():
             current['title'] = body['title'].strip()
         if 'owner' in body and isinstance(body['owner'], str):
             current['owner'] = body['owner'].strip()
-        if 'stall_minutes' in body:
+        elif 'created_by' in body and isinstance(body['created_by'], str) and not current.get('owner'):
+            current['owner'] = body['created_by'].strip()
+        if 'stall_minutes' in body and body['stall_minutes'] is not None:
             sm = body['stall_minutes']
             if type(sm) not in (int, float) or not 1 <= sm <= 1440:
                 raise Invalid('停滞阈值须在 1–1440 分钟之间')
-            current['stall_minutes'] = float(sm)
-        if 'interval' in body:
+            if float(sm) != current.get('stall_minutes'):
+                current['stall_minutes'] = float(sm)
+                re_inspect_needed = True
+        if 'min_valid_rate' in body and body['min_valid_rate'] is not None:
+            mvr = body['min_valid_rate']
+            if type(mvr) not in (int, float) or not 0.05 <= float(mvr) <= 1.0:
+                raise Invalid('质量护栏阈值 min_valid_rate 须在 0.05–1.0 之间')
+            if float(mvr) != current.get('min_valid_rate', 0.80):
+                current['min_valid_rate'] = float(mvr)
+                re_inspect_needed = True
+        if 'debounce_seconds' in body and body['debounce_seconds'] is not None:
+            ds = body['debounce_seconds']
+            if type(ds) not in (int, float) or not 0 <= float(ds) <= 3600:
+                raise Invalid('debounce_seconds 须在 0–3600 之间')
+            current['debounce_seconds'] = float(ds)
+        if 'interval' in body and body['interval'] is not None:
             iv = body['interval']
             if type(iv) not in (int, float) or not 5 <= iv <= 3600:
                 raise Invalid('轮询间隔须在 5–3600 秒之间')
@@ -5010,38 +7446,272 @@ def update_subscription(store, companion_id, body):
             if body['status'] not in ('watching', 'paused'):
                 raise Invalid('status 仅支持 watching 或 paused')
             current['status'] = body['status']
-        if notify is not None:
-            current['notify'] = notify
+        if any(k in body for k in ('subscription', 'route', 'preset', 'morning_digest', 'chat_context')):
+            chat_ctx = body.get('chat_context') if isinstance(body.get('chat_context'), dict) else None
+            new_sub = _normalize_subscription_config(
+                store, body, owner=current.get('owner', ''), chat_context=chat_ctx,
+                existing_sub=current.get('subscription'), _db=db,
+            )
+            current['subscription'] = new_sub
+            current.pop('notify', None)
+        if base_url:
+            current['last_base_url'] = work.normalize_http_base(base_url)
+        _sync_timeline_projection(db, current, current.get('snapshot') or {}, [])
+        work.put(db, KIND, current)
+
+    if re_inspect_needed:
+        sync_watch(store, companion_id, base_url=base_url, engine=engine)
+
+    eff_base = work.normalize_http_base(base_url) or current.get('last_base_url', '')
+    snap_receipt = _push_open_p0_snapshot_if_needed(store, companion_id, engine=engine, base_url=eff_base)
+    with store.connection() as db:
+        updated = work.get(db, KIND, companion_id)
+    return {
+        'companion': _public_watch(updated, compact=False),
+        'subscription': dict(updated.get('subscription') or {}, stall_minutes=updated['stall_minutes'], min_valid_rate=updated.get('min_valid_rate', 0.80)),
+        'snapshot_notice': snap_receipt,
+    }
+
+
+def _assert_reroot_parent_boundary(old_path, target_raw):
+    valid_target = _validate_watch_path(target_raw)
+    new_res = valid_target.resolve(strict=False)
+    old_res = Path(old_path).expanduser().resolve(strict=False)
+    try:
+        rel_parts = old_res.relative_to(new_res).parts
+    except ValueError as exc:
+        raise Invalid('切换上级工作区仅允许向上收口至原实验目录的 1～2 层父目录，禁止跨目录越界切换') from exc
+    if not (1 <= len(rel_parts) <= 2):
+        raise Invalid('切换上级工作区仅允许向上 1～2 层父目录（禁止保持原路径或跨越超过 2 层祖先目录）')
+    if _is_public_mount_boundary(valid_target) or _is_public_mount_boundary(new_res):
+        raise Invalid('拒绝切换至系统根目录、用户主目录或公共共享挂载根')
+    return valid_target, new_res
+
+
+def reroot_watch(store, companion_id_or_topic_id, new_path='', *, base_url='', engine=None):
+    """One-click switch of a leaf-mounted watch to its bounded parent workspace."""
+    with store.connection() as db:
+        watch = _resolve_companion_by_id_or_ref(db, companion_id=companion_id_or_topic_id)
+    cid = watch['id']
+    suggested = ((watch.get('snapshot') or {}).get('suggested_parent_workspace') or {}).get('path') or ''
+    target_raw = str(new_path or '').strip() or suggested
+    if not target_raw:
+        raise Invalid('未提供目标上级工作区路径，且当前目录未嗅探到可用的父级工作区')
+    _assert_reroot_parent_boundary(watch['path'], target_raw)
+    now = time.time()
+    snap = inspect_directory(
+        target_raw,
+        stall_minutes=watch['stall_minutes'],
+        min_valid_rate=watch.get('min_valid_rate', 0.80),
+        now=now,
+    )
+    norm_path = snap['root_path']
+    with work.transaction(store) as db:
+        for ex in work.rows(db, KIND):
+            if ex['id'] != cid and ex.get('path') == norm_path:
+                raise Conflict(f"目标上级工作区已在伴随列表中（{ex['title']}）")
+        current = work.get(db, KIND, cid)
+        _assert_reroot_parent_boundary(current['path'], norm_path)
+        old_path = current['path']
+        old_leaf_name = Path(old_path).name
+        if not current.get('title') or current['title'] == old_leaf_name or current['title'].endswith('/ ' + old_leaf_name):
+            current['title'] = snap.get('inferred_title') or Path(norm_path).name
+        if not current.get('owner') and snap.get('inferred_owner'):
+            current['owner'] = snap['inferred_owner']
+        current['path'] = norm_path
+        current['snapshot'] = snap
+        current['completed_seen'] = sorted(_completed_item_names(snap))
+        current['active_incidents'] = {}
+        current['last_synced_at'] = now
+        if base_url:
+            current['last_base_url'] = work.normalize_http_base(base_url)
+        _, notes = _step_incidents_and_build_notices(
+            db, store, current, None, snap, now=now, initial=True,
+            debounce_seconds=current.get('debounce_seconds', DEFAULT_DEBOUNCE_SECONDS),
+            engine=engine, base_url=base_url or current.get('last_base_url', ''),
+        )
+        notes.append({
+            'key': f"reroot:{digest([old_path, norm_path])[:12]}",
+            'kind': 'reroot',
+            'message': f"🧭 已从单子目录 {old_leaf_name} 切换至上级工作区：{norm_path}",
+        })
+        try:
+            tl = timelines.get(db, current['timeline_id'])
+            tl['objective'] = f'只读伴随外部实验目录：{norm_path}'
+            tl['title'] = current['title']
+            timelines.save(db, tl)
+        except Invalid:
+            pass
+        _sync_timeline_projection(db, current, snap, notes)
         work.put(db, KIND, current)
     return {'companion': _public_watch(current, compact=False)}
 
 
-def send_test_digest(store, companion_id, *, base_url=''):
+def companion_incident_action(store, args):
+    """Execute Feishu 3-command loop actions on a companion watch (inspect_logs, snooze/dormant, set_threshold, honest pause guard)."""
+    args = args if isinstance(args, dict) else {}
+    op = str(args.get('operation') or args.get('op') or '').strip()
+    if op not in ('inspect_logs', 'snooze', 'dormant', 'wake', 'set_threshold', 'pause'):
+        raise Invalid('未知的事故操作 operation：' + op)
+
+    with store.connection() as db:
+        watch = _resolve_companion_by_id_or_ref(
+            db,
+            companion_id=str(args.get('companion_id') or ''),
+            timeline_id=str(args.get('timeline_id') or ''),
+            ref=str(args.get('ref') or ''),
+        )
+    cid = watch['id']
+
+    # Strict capability-honesty boundary: read-only companions NEVER fake-pause host GPU processes!
+    if op == 'pause':
+        return {
+            'ok_readonly': True,
+            'applied': False,
+            'paused': False,
+            'read_only': True,
+            'companion_id': cid,
+            'timeline_id': watch['timeline_id'],
+            'error_code': 'readonly_companion_cannot_pause_process',
+            'message': (
+                f"课题「{watch['title']}」为外部目录只读伴随（{watch['path']}），平台不持有宿主机 GPU 进程句柄，"
+                "无法远程暂停或终止外部训练进程（未执行假暂停）。如需静默告警请使用 snooze/dormant，或登录宿主机停止进程。"
+            ),
+        }
+
+    if op == 'inspect_logs':
+        root = Path(watch['path'])
+        hits = _scan_log_errors(root, tail_line_limit=50)
+        snap = watch.get('snapshot') or {}
+        vitals = snap.get('vitals') or []
+        if hits:
+            h0 = hits[0]
+            root_cause = h0['root_cause']
+            log_tail = h0['log_tail'][-50:]
+            rerun_hint = h0['rerun_hint'] or _infer_rerun_hint(root, root_resolved=root.resolve(strict=False), bottom_error_class=h0.get('bottom_error_class', ''))
+            merged_files = h0['merged_files']
+        else:
+            v0 = next((v for v in vitals if v.get('root_cause') or v.get('log_tail')), vitals[0] if vitals else None)
+            root_cause = (v0.get('root_cause') or v0.get('state_label')) if v0 else (_human_projection_summary(snap, watch.get('active_incidents')))
+            log_tail = (v0.get('log_tail') or [])[-50:] if v0 else []
+            rerun_hint = (v0.get('rerun_hint') if v0 else '') or _infer_rerun_hint(root, root_resolved=root.resolve(strict=False))
+            merged_files = (v0.get('merged_log_files') or []) if v0 else []
+            if not log_tail:
+                # Read latest log file tail even when no fatal regex matched
+                log_cands = _bounded_find_files(root, lambda fn: fn.endswith(('.log', '.err', 'stderr.txt', 'stdout.txt')), max_depth=3, max_results=6)
+                if log_cands:
+                    log_cands.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+                    log_tail = _clean_log_lines(_tail_read_text(log_cands[0], tail_bytes=32768))[-50:]
+                    merged_files = [log_cands[0].relative_to(root).as_posix()]
+
+        summary_lines = [
+            f"1. 栈底根因：{root_cause or '未检出异常堆栈'}",
+            f"2. 日志来源：{', '.join(merged_files) if merged_files else '无日志文件'}（尾部 {len(log_tail)} 行）",
+            f"3. 建议补跑：{rerun_hint or '无自动推导脚本，请检查实验目录启动命令'}",
+        ]
+        inspection = {
+            'at': time.time(),
+            'root_cause': root_cause,
+            'merged_files': merged_files,
+            'log_tail': log_tail,
+            'rerun_hint': rerun_hint,
+            'summary_lines': summary_lines,
+        }
+        with work.transaction(store) as db:
+            current = work.get(db, KIND, cid)
+            current['last_log_inspection'] = inspection
+            timelines.append(
+                db, current['timeline_id'], f"inspect_logs:{int(inspection['at'])}:{digest(root_cause)[:8]}",
+                '【查日志诊断】\n' + '\n'.join(summary_lines), 'note',
+                [{'companion_id': cid, 'kind': 'inspect_logs', 'files': merged_files}], actor='agent',
+            )
+            work.put(db, KIND, current)
+        return {
+            'applied': True,
+            'read_only': True,
+            'companion_id': cid,
+            'timeline_id': watch['timeline_id'],
+            **inspection,
+        }
+
+    if op == 'set_threshold':
+        upd = {}
+        if 'stall_minutes' in args and args['stall_minutes'] is not None:
+            upd['stall_minutes'] = args['stall_minutes']
+        if 'min_valid_rate' in args and args['min_valid_rate'] is not None:
+            upd['min_valid_rate'] = args['min_valid_rate']
+        if not upd:
+            raise Invalid('set_threshold 需提供 stall_minutes 或 min_valid_rate')
+        res = update_subscription(store, cid, upd)
+        return {'applied': True, 'operation': 'set_threshold', 'companion_id': cid, 'timeline_id': watch['timeline_id'], **res}
+
+    now = time.time()
+    target_inc_id = str(args.get('incident_id') or '').strip()
+    raw_hours = args.get('snooze_hours') if args.get('snooze_hours') is not None else args.get('hours')
+    snooze_hours = float(raw_hours if raw_hours is not None else 6.0)
+    with work.transaction(store) as db:
+        current = work.get(db, KIND, cid)
+        active_incs = current.get('active_incidents') or {}
+        affected = []
+        if op == 'wake':
+            current['dormant'] = False
+            current.pop('dormant_at_mtime', None)
+            for iid, inc in active_incs.items():
+                if not target_inc_id or iid == target_inc_id:
+                    inc['status'] = 'open'
+                    inc['snooze_until'] = None
+                    inc.pop('auto_dormant', None)
+                    affected.append(iid)
+        else:
+            if op == 'dormant':
+                current['dormant'] = True
+                current['dormant_at_mtime'] = float((current.get('snapshot') or {}).get('last_activity_at') or now)
+            for iid, inc in active_incs.items():
+                if target_inc_id and iid != target_inc_id:
+                    continue
+                if op == 'snooze':
+                    inc['status'] = 'snoozed'
+                    inc['snooze_until'] = now + snooze_hours * 3600.0
+                else:
+                    inc['status'] = 'dormant'
+                    inc['snooze_until'] = None
+                affected.append(iid)
+        current['active_incidents'] = active_incs
+        work.put(db, KIND, current)
+    return {
+        'applied': True,
+        'operation': op,
+        'companion_id': cid,
+        'timeline_id': watch['timeline_id'],
+        'affected_incidents': affected,
+        'snooze_until': (now + snooze_hours * 3600.0) if op == 'snooze' else None,
+        'dormant': bool(current.get('dormant')),
+    }
+
+
+def send_test_digest(store, companion_id, *, base_url='', engine=None):
     with store.connection() as db:
         watch = work.get(db, KIND, companion_id)
-    notify = watch.get('notify') or {}
-    if not notify.get('route'):
-        raise Invalid('请先绑定一个通知出口（cc-connect、通知渠道或平台站内通知）')
+    sub = watch.get('subscription') or _normalize_subscription_config(store, {}, owner=watch.get('owner', ''))
+    if not sub.get('route'):
+        raise Invalid('请先绑定一个通知出口')
     snap = watch.get('snapshot') or {}
-    owner_prefix = f"[{watch['owner']}] " if watch.get('owner') else ''
-    msg_lines = [f"{owner_prefix}{watch['title']} · 当前进度战报", f"总览：{(snap.get('health') or {}).get('summary') or snap.get('headline', '无数据')}"]
-    latest_c = snap.get('latest_completion')
-    if latest_c:
-        rows_bit = f"（{latest_c['row_count']:,} 条 · {latest_c.get('completed_at_text', '')}）" if type(latest_c.get('row_count')) is int else ''
-        msg_lines.append(f"最新完成：{latest_c['name']}{rows_bit}")
-        if latest_c.get('output_path'):
-            msg_lines.append(f"结果路径：{latest_c['output_path']}")
-    for anom in (snap.get('anomalies') or [])[:2]:
-        msg_lines.append(f"⚠ {anom['message']}")
-    ev = {
+    eff_base = work.normalize_http_base(base_url) or watch.get('last_base_url', '')
+    dlink = _resolve_topic_deep_link(store, watch['timeline_id'], engine=engine, base_url=eff_base)
+    open_incs = [i for i in (watch.get('active_incidents') or {}).values() if i.get('status') == 'open']
+    msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='snapshot' if open_incs else 'test', incidents=open_incs, deep_link=dlink)
+    spec = {
+        'id': uid('cnotice'),
         'key': f'digest:{int(time.time())}',
-        'kind': 'milestone',
-        'notify': True,
-        'message': '\n'.join(msg_lines),
+        'kind': 'snapshot' if open_incs else 'digest',
+        'level': 'P1',
+        'event_type': 'test_digest',
+        'focus': 'diagnosis' if open_incs else '',
+        'force': True,
+        'message': msg,
+        'group_message': grp_msg,
     }
-    forced_watch = copy.deepcopy(watch)
-    forced_watch['notify'] = dict(notify, on_milestone=True)
-    rec = _deliver_companion_notice(store, forced_watch, ev, base_url=base_url)
+    rec = _deliver_companion_spec(store, dict(watch, subscription=sub), spec, engine=engine, base_url=eff_base)
     with work.transaction(store) as db:
         current = work.get(db, KIND, companion_id)
         if rec is not None:
@@ -5049,6 +7719,686 @@ def send_test_digest(store, companion_id, *, base_url=''):
             current['notifications'] = current['notifications'][-50:]
         work.put(db, KIND, current)
     return {'receipt': rec, 'companion': _public_watch(current, compact=False)}
+
+
+def _primary_topic_tag(tags, owner=''):
+    skip = {'外部伴随', 'companion', 'external', (owner or '').strip().lower()}
+    for t in (tags or []):
+        if isinstance(t, str) and t.strip() and t.strip().lower() not in skip:
+            return t.strip()
+    return ''
+
+
+def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
+    """Build the same North Star + L1 Vitals + L2 Up Next/Wave + L3 Spine contract for native Loop Runs."""
+    tl_doc = tl_read['timeline']
+    now = time.time()
+    if not active_run_doc:
+        return {
+            'title': tl_doc.get('title') or tl_doc['id'],
+            'owner': tl_doc.get('owner') or '',
+            'tags': tl_doc.get('tags', []),
+            'overall_status': 'pending',
+            'suggested_parent_workspace': None,
+            'north_star': {
+                'mode': 'research',
+                'summary_text': (tl_read.get('progress') or {}).get('text') or tl_doc.get('objective') or '独立课题记录',
+                'champion': None,
+                'latest_completion': None,
+                'latest_is_regressed': False,
+                'batch_output': None,
+                'guardrail': {'ok': True, 'status': 'ok', 'label': '护栏: ✓ 正常'},
+                'primary_copy_path': '',
+                'primary_copy_label': '',
+            },
+            'vitals': [],
+            'up_next': None,
+            'recent_wave': {'total_count': 0, 'items': []},
+            'spine': {'kind': 'research_spine', 'primary_metric': None, 'mainline': [], 'falsified_hypotheses': [], 'engineering_faults': [], 'series': []},
+        }
+
+    from loop_anything.runtime import timeline_compare
+    metrics_map = timeline_compare.extract_metrics(db, tl_doc['id'], active_run_doc.get('loop_definition', {}).get('state'))
+    primary_metric = next((pk for pk in PRIMARY_METRIC_KEYS if pk in metrics_map), next(iter(metrics_map), None))
+    lower_better = _is_lower_better(primary_metric)
+    champion_obj = None
+    if primary_metric and primary_metric in metrics_map:
+        ms = metrics_map[primary_metric]
+        best_pt = ms['min'] if lower_better else ms['max']
+        first_val = ms['points'][0][1] if ms.get('points') else None
+        b_val = best_pt['value']
+        delta_txt = _format_delta_vs_ref(b_val, first_val, '基线', lower_better) if (first_val is not None and first_val != b_val) else ''
+        champion_obj = {
+            'name': best_pt.get('label') or best_pt.get('task_id') or active_run_doc['title'],
+            'metric': primary_metric,
+            'metric_name': primary_metric,
+            'value': b_val,
+            'metric_value': b_val,
+            'delta_vs_baseline': delta_txt,
+            'guardrail_ok': True,
+            'guardrail_text': '✓ 达标',
+            'output_path': best_pt.get('ref') or '',
+        }
+
+    exec_by_id = {e['id']: e for e in (active_run_doc.get('executions') or [])}
+    nodes_def = (active_run_doc.get('loop_definition') or {}).get('nodes') or {}
+    vitals = []
+    wave_items = []
+    mainline = []
+    engineering_faults = []
+    for tid, task in (active_run_doc.get('tasks') or {}).items():
+        tst = task.get('status', 'planned')
+        node_id = (task.get('spec') or {}).get('node', '')
+        node_lbl = (nodes_def.get(node_id) or {}).get('label') or (task.get('spec') or {}).get('ref') or tid
+        att = exec_by_id.get(task.get('execution_id')) or {}
+        err_txt = str(att.get('error') or att.get('observation_error') or task.get('budget_error') or '').strip()
+        if err_txt:
+            _, parsed_rc = _reverse_extract_root_cause(_clean_log_lines(err_txt))
+            err_txt = parsed_rc or err_txt.splitlines()[-1][:180]
+        attempts_cnt = int(task.get('attempts') or att.get('attempt') or 1)
+        if tst in ('fault', 'stale'):
+            f_state, f_lbl = 'stopped', f'🔴 节点异常 ({node_lbl})'
+        elif tst == 'retrying':
+            f_state, f_lbl = 'slow', f'🔄 第 {attempts_cnt} 次自动重试中'
+        elif tst in ('executing', 'waiting', 'decision'):
+            f_state, f_lbl = 'healthy', '🟢 健康推进'
+        elif tst in ('held', 'approval', 'waiting_user'):
+            f_state, f_lbl = 'queued', '⏳ 等待放行/确认'
+        else:
+            f_state, f_lbl = ('healthy' if tst == 'completed' else 'queued'), STATUS_LABELS.get(tst, tst)
+
+        act_prog = att.get('activity_progress') if isinstance(att.get('activity_progress'), dict) else {}
+        p_pct = act_prog.get('progress') if type(act_prog.get('progress')) in (int, float) else None
+        p_txt = str(act_prog.get('phase') or '')
+        if tst in ('executing', 'waiting', 'decision', 'fault', 'stale', 'retrying', 'held', 'approval', 'waiting_user'):
+            vitals.append({
+                'id': tid,
+                'name': node_lbl,
+                'five_state': f_state,
+                'state_label': f_lbl,
+                'stopped_seconds': round(max(0.0, now - (att.get('completed_at') or att.get('started_at') or now))) if tst in ('fault', 'stale') else 0,
+                'progress_pct': round(float(p_pct) * (100.0 if float(p_pct) <= 1.0 else 1.0), 1) if p_pct is not None else None,
+                'progress_text': p_txt,
+                'eta_text': '',
+                'root_cause': err_txt,
+                'blast_radius': {'blocked_downstream_count': 0, 'downstream_names': [], 'blocked_downstream': []},
+                'auto_retry': {'attempt': attempts_cnt, 'max_attempts': 3, 'label': f'第 {attempts_cnt} 次尝试'} if attempts_cnt > 1 else None,
+                'log_tail': _clean_log_lines(str(att.get('error') or ''))[-30:] if att.get('error') else [],
+                'rerun_hint': '',
+            })
+        params = (task.get('spec') or {}).get('parameters') or {}
+        rcp_diff = [f'{k}={_shorten_recipe_val(v)}' for k, v in list(params.items())[:2] if isinstance(v, (str, int, float))]
+        _native_task_labels = {
+            'held': '待放行确认',
+            'executing': '运行中',
+            'waiting': '等待信号',
+            'waiting_user': '待人工确认',
+            'decision': '决策中',
+            'planned': '待执行',
+            'paused': '已暂停',
+            'completed': '已完成',
+            'fault': '执行异常',
+            'stale': '状态超时',
+            'cancelled': '已取消',
+        }
+        wave_items.append({
+            'name': node_lbl,
+            'task_id': tid,
+            'status': tst,
+            'five_state': f_state,
+            'state_label': '✅ 已完成' if tst == 'completed' else f_lbl,
+            'metric_text': p_txt or _native_task_labels.get(tst, tst),
+            'row_count': None,
+            'recipe_diff': rcp_diff,
+            'output_path': '',
+            'updated_at': att.get('completed_at') or att.get('started_at') or task.get('created_at') or 0.0,
+        })
+        if tst == 'completed':
+            mainline.append({'name': node_lbl, 'role': 'promoted', 'label': node_lbl, 'metric_text': p_txt or '已完成', 'recipe_diff': rcp_diff, 'output_path': '', 'status': 'completed'})
+        elif tst in ('fault', 'stale'):
+            engineering_faults.append({'name': node_lbl, 'root_cause': err_txt or '节点执行异常', 'stopped_text': '', 'rerun_hint': ''})
+        elif tst in ('executing', 'waiting', 'decision', 'held'):
+            mainline.append({'name': node_lbl, 'role': 'in_flight', 'label': node_lbl, 'metric_text': f_lbl, 'recipe_diff': rcp_diff, 'output_path': '', 'status': tst})
+
+    wave_items.sort(key=lambda x: -(x.get('updated_at') or 0.0))
+
+    # Native Run 15m soft gate / held before-hook -> up_next
+    up_next = None
+    soft_gate = timelines.active_soft_gate(active_run_doc, now=now)
+    if soft_gate:
+        is_gate_paused = bool(soft_gate.get('paused'))
+        up_next = {
+            'kind': 'native_gate',
+            'title': soft_gate.get('title') or '即将启动下一轮节点',
+            'rationale': soft_gate.get('why_pivoted') or ('已暂停拦截自动放行，确认无误后可点击立即放行继续运行' if is_gate_paused else '处于烧卡前 15m 软闸门审阅窗口，无操作将自动放行'),
+            'why_pivoted': soft_gate.get('why_pivoted') or '',
+            'recipe_diff': soft_gate.get('recipe_diff') or [],
+            'launcher_path': '',
+            'idle_seconds': 0,
+            'gate': {
+                'run_id': active_run_doc['id'],
+                'hook_firing': soft_gate.get('hook_firing'),
+                'ref': soft_gate.get('ref', ''),
+                'remaining_seconds': soft_gate.get('remaining_seconds'),
+                'paused': is_gate_paused,
+                'can_release': True,
+                'can_pause': not is_gate_paused,
+            },
+        }
+    else:
+        held_firing = next((f for f in (active_run_doc.get('hook_firings') or []) if f.get('status') == 'held'), None)
+        if held_firing:
+            rem = max(0, round(float(held_firing['expires_at']) - now)) if held_firing.get('expires_at') else None
+            up_next = {
+                'kind': 'native_gate',
+                'title': f"待放行节点：{held_firing.get('tasks', '')}",
+                'rationale': '运行处于前置闸门等待状态',
+                'why_pivoted': '',
+                'recipe_diff': [],
+                'launcher_path': '',
+                'idle_seconds': 0,
+                'gate': {
+                    'run_id': active_run_doc['id'],
+                    'hook_firing': held_firing['id'],
+                    'remaining_seconds': rem,
+                    'can_release': True,
+                    'can_pause': True,
+                },
+            }
+
+    run_pub_st = timelines.public_status(active_run_doc)
+    _run_st_zh = {'running': '运行中', 'paused': '已暂停', 'completed': '已完成', 'terminated': '已终止', 'continued': '已接续'}
+    run_st_text = ('已暂停拦截' if (up_next or {}).get('gate', {}).get('paused') else '烧卡前软闸门待确认') if (up_next or {}).get('gate') else _run_st_zh.get(run_pub_st, run_pub_st)
+    ns_sum = (
+        f"🏆 当前最优: {champion_obj['name']} ({primary_metric} {champion_obj['value']}{', ' + champion_obj['delta_vs_baseline'] if champion_obj['delta_vs_baseline'] else ''})"
+        if champion_obj
+        else ((tl_read.get('progress') or {}).get('text') or f"托管 Loop Run · {run_st_text}")
+    )
+    obs_series = []
+    for v in ((tl_read.get('observations') or {}).get('views') or []):
+        for s in ((v.get('view') or {}).get('series') or []):
+            obs_series.append({'name': s.get('label') or v.get('name', 'metric'), 'points': s.get('points') or []})
+
+    return {
+        'title': tl_doc.get('title') or active_run_doc.get('title') or tl_doc['id'],
+        'owner': active_run_doc.get('created_by') or tl_doc.get('owner') or '',
+        'tags': tl_doc.get('tags', []),
+        'overall_status': 'failed' if any(v['five_state'] == 'stopped' for v in vitals) else run_pub_st,
+        'suggested_parent_workspace': None,
+        'north_star': {
+            'mode': 'research',
+            'summary_text': ns_sum,
+            'champion': champion_obj,
+            'latest_completion': None,
+            'latest_is_regressed': False,
+            'batch_output': None,
+            'guardrail': {'ok': not bool(engineering_faults), 'status': 'degraded' if engineering_faults else 'ok', 'label': '护栏: ✓ 达标' if not engineering_faults else '🔴 存在异常节点'},
+            'primary_copy_path': (champion_obj or {}).get('output_path', ''),
+            'primary_copy_label': '复制 🏆 最佳达标产物' if (champion_obj or {}).get('output_path') else '',
+        },
+        'vitals': vitals,
+        'up_next': up_next,
+        'recent_wave': {'total_count': len(wave_items), 'items': wave_items},
+        'spine': {
+            'kind': 'research_spine',
+            'primary_metric': primary_metric,
+            'mainline': mainline,
+            'falsified_hypotheses': [],
+            'engineering_faults': engineering_faults,
+            'series': obs_series,
+        },
+    }
+
+
+def read_unified_topic(store, ident, *, engine=None):
+    """Bidirectional canonical topic resolver accepting timeline-*, companion-*, or run-* IDs."""
+    ident = str(ident or '').strip()
+    if not ident:
+        raise Invalid('请提供课题 ID')
+
+    watch_raw = None
+    timeline_id = ''
+    with store.connection() as db:
+        db.execute('BEGIN')
+        if ident.startswith('companion-'):
+            watch_raw = work.get(db, KIND, ident)
+            timeline_id = watch_raw['timeline_id']
+        elif ident.startswith('run-'):
+            r_row = db.execute("SELECT json_extract(document,'$.timeline_id') FROM runs WHERE id=?", (ident,)).fetchone()
+            if r_row is None:
+                raise Invalid('Unknown Run: ' + ident)
+            timeline_id = r_row[0]
+        else:
+            # Try timeline first, then companion fallback
+            try:
+                tl_probe = timelines.get(db, ident)
+                timeline_id = tl_probe['id']
+            except Invalid:
+                watch_raw = work.get(db, KIND, ident)
+                timeline_id = watch_raw['timeline_id']
+        if watch_raw is None:
+            watch_raw = next((w for w in work.rows(db, KIND) if w.get('timeline_id') == timeline_id), None)
+
+    tl_read = timelines.read(store, timeline_id, after=0, limit=100, newest_first=True)
+    tl_doc = dict(tl_read['timeline'])
+    # Embed entries, progress, observations, business_state, results on timeline as well as top-level for 1-fetch rendering
+    for extra_k in ('progress', 'recent_entries', 'observations', 'entries', 'business_state', 'results', 'cursor', 'has_more', 'dependencies'):
+        tl_doc[extra_k] = tl_read.get(extra_k)
+
+    outlets = available_outlets(store)
+    comp_pub = _public_watch(watch_raw, compact=False) if watch_raw is not None else None
+
+    active_run_doc = None
+    active_run_view = None
+    target_run_id = tl_doc.get('active_run_id') or (tl_read['runs'][0]['id'] if tl_read.get('runs') else None)
+    if target_run_id:
+        try:
+            with store.connection() as db:
+                active_run_doc = store._load(db, target_run_id, include_history=False, include_arrangements=False)
+            if engine is not None and getattr(engine, 'timeline_runtime', None) is not None:
+                from loop_anything.interfaces.run_workspace import read_workspace
+                active_run_view = read_workspace(store, engine.timeline_runtime, target_run_id, {})
+            else:
+                active_run_view = {
+                    'id': active_run_doc['id'],
+                    'title': active_run_doc.get('title', ''),
+                    'status': timelines.public_status(active_run_doc),
+                    'timeline_id': timeline_id,
+                    'created_by': active_run_doc.get('created_by', ''),
+                    'settings': active_run_doc.get('settings', {}),
+                }
+        except Exception:
+            active_run_doc = None
+
+    if comp_pub is not None:
+        topic_kind = 'companion'
+        source_badge = '外部目录 · 只读'
+        read_only = True
+        owner = comp_pub.get('owner') or tl_doc.get('owner') or ''
+        sub = comp_pub['subscription']
+        snap = comp_pub.get('snapshot') or {}
+        vitals = snap.get('vitals') or []
+        canonical_view = {
+            'title': comp_pub['title'],
+            'owner': owner,
+            'path': comp_pub['path'],
+            'tags': comp_pub.get('tags', []),
+            'overall_status': comp_pub['overall_status'],
+            'suggested_parent_workspace': snap.get('suggested_parent_workspace'),
+            'north_star': snap.get('north_star'),
+            'vitals': vitals,
+            'l1_vitals': {'collapsed': len(vitals) == 0, 'units': vitals, 'active_incidents': comp_pub.get('active_incidents', [])},
+            'active_incidents': comp_pub.get('active_incidents', []),
+            'up_next': snap.get('up_next'),
+            'recent_wave': snap.get('recent_wave') or {'total_count': 0, 'items': []},
+            'recent_tasks': ((snap.get('recent_wave') or {}).get('items') or [])[:5],
+            'all_tasks': (snap.get('recent_wave') or {}).get('items') or [],
+            'total_task_count': (snap.get('recent_wave') or {}).get('total_count') or 0,
+            'spine': snap.get('spine'),
+        }
+    else:
+        topic_kind = 'native_run' if active_run_doc is not None else 'timeline'
+        source_badge = '托管 Loop Run' if active_run_doc is not None else '独立课题'
+        read_only = False
+        owner = (active_run_doc.get('created_by') if active_run_doc else '') or tl_doc.get('owner') or ''
+        raw_tl_sub = tl_doc.get('subscription')
+        if not raw_tl_sub and active_run_doc:
+            n_rt = (active_run_doc.get('settings') or {}).get('notification_route', '')
+            if active_run_doc.get('notification_conversation_id'):
+                n_rt = f"conversation:{active_run_doc['notification_conversation_id']}"
+            elif n_rt in ('default', 'user'):
+                n_rt = ''
+            raw_tl_sub = {'route': n_rt, 'preset': 'core', 'morning_digest': True}
+        sub = _normalize_subscription_config(store, {'subscription': raw_tl_sub} if raw_tl_sub else {}, owner=owner)
+        with store.connection() as db:
+            canonical_view = _build_native_run_canonical_view(db, store, tl_read, active_run_doc)
+        v_list = canonical_view['vitals']
+        canonical_view['l1_vitals'] = {'collapsed': len(v_list) == 0, 'units': v_list, 'active_incidents': []}
+        canonical_view['recent_tasks'] = canonical_view['recent_wave']['items'][:5]
+        canonical_view['all_tasks'] = canonical_view['recent_wave']['items']
+        canonical_view['total_task_count'] = canonical_view['recent_wave']['total_count']
+
+    # Discover same-owner + same-primary-tag series peers for cross-round evolution pill
+    tags = tl_doc.get('tags') or (comp_pub.get('tags') if comp_pub else []) or []
+    p_tag = _primary_topic_tag(tags, owner=owner)
+    series_peers = []
+    topic_group = None
+    if p_tag:
+        with store.connection() as db:
+            comp_by_tl = {w.get('timeline_id'): w for w in work.rows(db, KIND)}
+            peer_rows = db.execute(
+                "SELECT id, document FROM work_timelines WHERE EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(document,'$.tags'),'[]')) WHERE value=?) ORDER BY json_extract(document,'$.created_at') ASC",
+                (p_tag,),
+            ).fetchall()
+            for prow in peer_rows:
+                pdoc = json.loads(prow['document'])
+                pw = comp_by_tl.get(prow['id'])
+                p_owner = (pw.get('owner') if pw else None) or pdoc.get('owner') or ''
+                if owner and p_owner and p_owner != owner:
+                    continue
+                p_champ = ((pw.get('snapshot') or {}).get('champion')) if pw else None
+                series_peers.append({
+                    'timeline_id': prow['id'],
+                    'companion_id': pw['id'] if pw else pdoc.get('companion_id'),
+                    'title': (pw.get('title') if pw else None) or pdoc.get('title') or prow['id'],
+                    'status': ((pw.get('snapshot') or {}).get('overall_status')) if pw else ('running' if pdoc.get('active_run_id') else 'completed'),
+                    'primary_metric': p_champ.get('metric') if p_champ else None,
+                    'primary_value': p_champ.get('value') if p_champ else None,
+                    'is_current': prow['id'] == timeline_id,
+                    'tag': p_tag,
+                    'owner': p_owner,
+                })
+        if len(series_peers) >= 2:
+            cur_idx = next((i + 1 for i, sp in enumerate(series_peers) if sp['is_current']), len(series_peers))
+            topic_group = {
+                'group_key': f"{owner or '_'}::{p_tag}",
+                'owner': owner,
+                'tag': p_tag,
+                'index': cur_idx,
+                'total': len(series_peers),
+            }
+
+    return {
+        'topic_kind': topic_kind,
+        'topic_id': timeline_id,
+        'timeline_id': timeline_id,
+        'companion_id': comp_pub['id'] if comp_pub else tl_doc.get('companion_id'),
+        'active_run_id': target_run_id,
+        'source_badge': source_badge,
+        'read_only': read_only,
+        'timeline': tl_doc,
+        'companion': comp_pub,
+        'active_run': active_run_view,
+        'runs': tl_read.get('runs', []),
+        'goals': tl_read.get('goals', []),
+        'outlets': outlets,
+        'subscription': sub,
+        'series_peers': series_peers,
+        'sibling_topics': series_peers,
+        'topic_group': topic_group,
+        'canonical_view': canonical_view,
+    }
+
+
+def subscribe_unified_topic(store, ident, body, *, engine=None, base_url=''):
+    """Unified subscription updater for companion-*, timeline-*, or run-* IDs."""
+    body = body if isinstance(body, dict) else {}
+    ident = str(ident or '').strip()
+    watch_raw = None
+    timeline_id = ''
+    with store.connection() as db:
+        if ident.startswith('companion-'):
+            watch_raw = work.get(db, KIND, ident)
+            timeline_id = watch_raw['timeline_id']
+        elif ident.startswith('run-'):
+            r_row = db.execute("SELECT json_extract(document,'$.timeline_id') FROM runs WHERE id=?", (ident,)).fetchone()
+            if r_row is None:
+                raise Invalid('Unknown Run: ' + ident)
+            timeline_id = r_row[0]
+        else:
+            try:
+                timeline_id = timelines.get(db, ident)['id']
+            except Invalid:
+                watch_raw = work.get(db, KIND, ident)
+                timeline_id = watch_raw['timeline_id']
+        if watch_raw is None:
+            watch_raw = next((w for w in work.rows(db, KIND) if w.get('timeline_id') == timeline_id), None)
+
+    if watch_raw is not None:
+        res = update_subscription(store, watch_raw['id'], body, engine=engine, base_url=base_url)
+        topic = read_unified_topic(store, timeline_id, engine=engine)
+        return {
+            'subscription': res['subscription'],
+            'companion': res['companion'],
+            'topic': topic,
+            'snapshot_notice': res.get('snapshot_notice'),
+        }
+
+    # Native Run / Timeline subscription
+    with work.transaction(store) as db:
+        tl = timelines.get(db, timeline_id)
+        active_run_id = tl.get('active_run_id')
+        run_owner = ''
+        if active_run_id:
+            try:
+                r_doc = store._load(db, active_run_id, include_history=False, include_arrangements=False)
+                run_owner = r_doc.get('created_by', '')
+            except Exception:
+                r_doc = None
+        else:
+            r_doc = None
+        owner = str(body.get('owner') or body.get('created_by') or tl.get('owner') or run_owner or '').strip()
+        chat_ctx = body.get('chat_context') if isinstance(body.get('chat_context'), dict) else None
+        sub = _normalize_subscription_config(store, body, owner=owner, chat_context=chat_ctx, existing_sub=tl.get('subscription'), _db=db)
+        timelines.set_subscription(db, timeline_id, sub, owner=owner)
+        if active_run_id and r_doc is not None:
+            with store.edit(active_run_id, _db=db) as editable_run:
+                route_val = sub.get('route') or 'workspace'
+                if route_val.startswith('conversation:'):
+                    editable_run['notification_conversation_id'] = route_val.split(':', 1)[1]
+                    editable_run['settings']['notification_route'] = 'user'
+                else:
+                    editable_run.pop('notification_conversation_id', None)
+                    editable_run['settings']['notification_route'] = route_val
+
+    snap_notice = _push_native_run_open_p0_snapshot_if_needed(store, timeline_id, sub, engine=engine, base_url=base_url)
+    topic = read_unified_topic(store, timeline_id, engine=engine)
+    return {
+        'subscription': sub,
+        'companion': None,
+        'topic': topic,
+        'snapshot_notice': snap_notice,
+    }
+
+
+def _push_native_run_open_p0_snapshot_if_needed(store, timeline_id, sub, *, engine=None, base_url=''):
+    """Push 1 synthesized open-fault status card when an external outlet is bound on a faulted native Loop Run."""
+    route = str((sub or {}).get('route') or '').strip()
+    if not (sub or {}).get('subscribed') or not route or route == 'workspace':
+        return None
+    with store.connection() as db:
+        tl = timelines.get(db, timeline_id)
+        active_run_id = tl.get('active_run_id')
+        if not active_run_id:
+            return None
+        try:
+            run_doc = store._load(db, active_run_id, include_history=False, include_arrangements=False)
+        except Exception:
+            return None
+    pub_status = timelines.public_status(run_doc)
+    if pub_status in ('completed', 'terminated', 'continued'):
+        return None
+
+    exec_by_id = {e['id']: e for e in (run_doc.get('executions') or [])}
+    nodes_def = (run_doc.get('loop_definition') or {}).get('nodes') or {}
+    fault_items = []
+    for tid, task in (run_doc.get('tasks') or {}).items():
+        if task.get('status') in ('fault', 'stale'):
+            node_id = (task.get('spec') or {}).get('node', '')
+            node_lbl = (nodes_def.get(node_id) or {}).get('label') or tid
+            att = exec_by_id.get(task.get('execution_id')) or {}
+            err_raw = str(att.get('error') or att.get('observation_error') or task.get('budget_error') or '').strip()
+            if err_raw:
+                _, parsed_rc = _reverse_extract_root_cause(_clean_log_lines(err_raw))
+                err_txt = parsed_rc or err_raw.splitlines()[-1][:160]
+            else:
+                err_txt = '状态超时停滞' if task.get('status') == 'stale' else '节点执行异常'
+            fault_items.append({
+                'task_id': tid,
+                'label': node_lbl,
+                'status': task.get('status'),
+                'root_cause': err_txt,
+                'revision': task.get('revision', 1),
+            })
+
+    attention_err = str(run_doc.get('attention_error') or '').strip()
+    agent_paused_fault = pub_status == 'paused' and int(run_doc.get('agent_failures') or 0) >= 3
+    if not fault_items and not attention_err and not agent_paused_fault:
+        return None
+
+    fault_sig = digest([
+        active_run_id,
+        [(f['task_id'], f['status'], f['revision']) for f in fault_items],
+        attention_err,
+        agent_paused_fault,
+    ])[:16]
+    locks = tl.get('fault_snapshot_locks') if isinstance(tl.get('fault_snapshot_locks'), dict) else {}
+    if route in (locks.get(fault_sig) or []):
+        return None
+
+    short_ref = 'r-' + str(active_run_id).removeprefix('run-')[:6]
+    title = tl.get('title') or run_doc.get('title') or timeline_id
+    owner_val = str(run_doc.get('created_by') or tl.get('owner') or '').strip()
+    owner_tag = f' (@{owner_val})' if owner_val else ''
+    dlink = _resolve_topic_deep_link(store, timeline_id, focus='diagnosis', engine=engine, base_url=base_url)
+    if fault_items:
+        lead = fault_items[0]
+        extra_cnt = f' 等 {len(fault_items)} 个节点' if len(fault_items) > 1 else ''
+        summary_line = f"节点 {lead['label']}{extra_cnt} 异常：{lead['root_cause']}"
+    elif attention_err:
+        summary_line = f'运行卡点：{attention_err[:160]}'
+    else:
+        summary_line = '路由/流程 Agent 连续失败，运行已自动暂停等待介入'
+
+    lines = [
+        f'🔴 [绑定现状汇总] {title}{owner_tag} · 存在未解故障待介入',
+        f'卡点根因：{summary_line}',
+        f'运行状态：托管 Loop Run ({pub_status})',
+        f'直达诊断：{dlink}',
+        f'💬 原地回复：回「暂停」拦截调度 ｜ 回「查日志」提取根因 [ref:{short_ref}]',
+    ]
+    topic_meta = {
+        'topic_kind': 'native_run',
+        'source_kind': 'native_run',
+        'timeline_id': timeline_id,
+        'companion_id': None,
+        'run_id': active_run_id,
+        'title': title,
+        'owner': owner_val,
+        'tags': tl.get('tags', []),
+        'subscription': sub,
+    }
+    spec = {
+        'id': uid('cnotice'),
+        'key': f'run-snapshot:{fault_sig}:{int(time.time())}',
+        'kind': 'snapshot',
+        'level': 'P0',
+        'event_type': 'incident_summary',
+        'focus': 'diagnosis',
+        'message': '\n'.join(lines),
+        'group_message': '\n'.join(lines[:-1]),
+    }
+    receipt = notifications.deliver_topic_notice(store, topic_meta, spec, engine=engine, base_url=base_url)
+    if not receipt.get('retryable_not_sent') and receipt.get('status') != 'skipped':
+        locked_routes = list(receipt.get('notified_routes') or [route])
+        with work.transaction(store) as db:
+            cur_tl = timelines.get(db, timeline_id)
+            cur_locks = dict(cur_tl.get('fault_snapshot_locks') or {})
+            seen_routes = list(cur_locks.get(fault_sig) or [])
+            for r_id in locked_routes:
+                if r_id and r_id != 'workspace' and r_id not in seen_routes:
+                    seen_routes.append(r_id)
+            cur_locks[fault_sig] = seen_routes
+            cur_tl['fault_snapshot_locks'] = cur_locks
+            timelines.save(db, cur_tl)
+    return receipt
+
+
+def bind_owner_chat(store, body, *, engine=None, base_url=''):
+    """Bind a user's Feishu chat session and immediately protect & backfill open P0 alerts on their unsubscribed topics."""
+    body = body if isinstance(body, dict) else {}
+    chat_ctx = body.get('chat_context')
+    if not isinstance(chat_ctx, dict) or not chat_ctx:
+        raise Invalid('绑定飞书出口需要合法的 chat_context（请在飞书会话中对机器人发送「绑定」）')
+    owner = str(body.get('owner') or body.get('created_by') or '').strip()
+    binding = _remember_chat_session(store, chat_ctx, owner=owner)
+    if not binding:
+        raise Invalid('无法识别飞书会话上下文（需包含 feishu/lark 平台标识、entry_project 与 session_key）')
+
+    is_p2p = binding.get('chat_type') != 'group'
+    bound_topics = []
+    pushed_notices = []
+    native_candidates = []
+    with store.connection() as db:
+        all_watches = work.rows(db, KIND)
+        comp_tl_ids = {w.get('timeline_id') for w in all_watches if w.get('timeline_id')}
+        if is_p2p:
+            tl_rows = [json.loads(r[0]) for r in db.execute('SELECT document FROM work_timelines ORDER BY rowid')]
+            for tl in tl_rows:
+                if tl['id'] in comp_tl_ids or tl.get('companion_id'):
+                    continue
+                run_id = tl.get('active_run_id')
+                if not run_id:
+                    continue
+                try:
+                    run_doc = store._load(db, run_id, include_history=False, include_arrangements=False)
+                except Exception:
+                    continue
+                if timelines.public_status(run_doc) not in ('running', 'paused'):
+                    continue
+                tl_owners = {
+                    x for x in (str(tl.get('owner') or '').strip(), str(run_doc.get('created_by') or '').strip()) if x
+                }
+                if owner:
+                    if owner not in tl_owners:
+                        continue
+                elif tl_owners:
+                    continue
+                raw_sub = tl.get('subscription')
+                if not isinstance(raw_sub, dict):
+                    conv_id = run_doc.get('notification_conversation_id')
+                    r_route = (run_doc.get('settings') or {}).get('notification_route', '')
+                    if conv_id and r_route in ('', 'user', 'default'):
+                        raw_sub = {'route': f'conversation:{conv_id}'}
+                    elif r_route and r_route not in ('user', 'default'):
+                        raw_sub = {'route': r_route}
+                    else:
+                        raw_sub = {}
+                if notifications.outlet_info(store, raw_sub.get('route', ''), _db=db).get('subscribed'):
+                    continue
+                if (run_doc.get('settings') or {}).get('notification_command') and (run_doc.get('settings') or {}).get('notification_route', 'user') in ('', 'user', 'default'):
+                    continue
+                native_candidates.append((tl['id'], run_id, tl.get('title') or run_doc.get('title') or tl['id']))
+
+    for w in all_watches:
+        w_owner = str(w.get('owner') or '').strip()
+        if owner and w_owner and w_owner != owner:
+            continue
+        if not owner and w_owner:
+            continue
+        cur_sub = w.get('subscription') or {}
+        if cur_sub.get('subscribed'):
+            continue
+        # Only auto-bind unsubscribed topics on p2p DM (never auto-bind personal topics to a group chat!)
+        if not is_p2p:
+            continue
+        res = update_subscription(
+            store, w['id'],
+            {'route': binding['route'], 'preset': 'core', 'morning_digest': True, **({'owner': owner} if owner else {})},
+            engine=engine, base_url=base_url,
+        )
+        bound_topics.append({'timeline_id': w['timeline_id'], 'companion_id': w['id'], 'title': w['title']})
+        if res.get('snapshot_notice'):
+            pushed_notices.append(res['snapshot_notice'])
+
+    for tl_id, run_id, title in native_candidates:
+        res = subscribe_unified_topic(
+            store, tl_id,
+            {'route': binding['route'], 'preset': 'core', 'morning_digest': True, **({'owner': owner} if owner else {})},
+            engine=engine, base_url=base_url,
+        )
+        bound_topics.append({'timeline_id': tl_id, 'companion_id': None, 'run_id': run_id, 'title': title})
+        if res.get('snapshot_notice'):
+            pushed_notices.append(res['snapshot_notice'])
+
+    return {
+        'bound': True,
+        'binding': binding,
+        'owner': owner,
+        'route': binding['route'],
+        'bound_topics': bound_topics,
+        'pushed_notices': pushed_notices,
+    }
 
 
 def collect_semantic_evidence(path_str, *, max_items=24, prev_snap=None):
@@ -5166,7 +8516,7 @@ def _synthesize_content_evidence_analysis(snap, evidence):
         rg = snap.get('research_graph') or {}
         semantic_summary = rg.get('summary') or snap.get('headline') or '已完成目录结构与阶段内容解析。'
         anoms = snap.get('anomalies') or []
-        bottleneck = '；'.join(a['message'] for a in anoms[:3]) if anoms else '未检测到启动异常或停滞分片。'
+        bottleneck = '；'.join((a.get('root_cause') or a['message']) for a in anoms[:3]) if anoms else '未检测到启动异常或停滞分片。'
         next_act = '检查高亮的问题节点并补跑中断分片。' if anoms else '保持只读伴随监控，等待后续分片完成推送。'
 
     return {
@@ -5212,7 +8562,12 @@ def analyze_watch_with_agent(store, companion_id, body=None, *, timeout_seconds=
         if isinstance(existing, dict) and existing.get('structure_fingerprint') == fp and not force:
             return {'analysis': existing, 'cached': True, 'companion': _public_watch(watch, compact=False)}
 
-        snap = inspect_directory(watch['path'], stall_minutes=watch['stall_minutes'], prev_snap=prev_snap)
+        snap = inspect_directory(
+            watch['path'],
+            stall_minutes=watch['stall_minutes'],
+            min_valid_rate=watch.get('min_valid_rate', 0.80),
+            prev_snap=prev_snap,
+        )
         analysis = _synthesize_content_evidence_analysis(snap, evidence)
         analysis['structure_fingerprint'] = fp
         analysis['analyzed_at'] = time.time()
@@ -5235,6 +8590,12 @@ def delete_watch(store, companion_id):
         watch = work.get(db, KIND, companion_id)
         db.execute('DELETE FROM work_objects WHERE kind=? AND id=?', (KIND, companion_id))
         db.execute('DELETE FROM observation_views WHERE run_id=?', (companion_id,))
+        try:
+            tl = timelines.get(db, watch['timeline_id'])
+            tl.pop('companion_id', None)
+            timelines.save(db, tl)
+        except Invalid:
+            pass
         timelines.append(
             db, watch['timeline_id'], f"unwatch:{companion_id}",
             '已解除对该外部实验目录的伴随观察；原目录文件未做任何改动，已同步的 Timeline 记录保留。',
@@ -5257,7 +8618,7 @@ def tick(engine):
             is_busy = bool(item.get('syncing') and (now - (item.get('syncing_since') or 0.0)) < lease_timeout)
             if not is_busy and (item.get('next_at') or 0) <= now:
                 due_ids.append(item['id'])
-    base_url = work.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''))
+    base_url = work.resolve_shareable_web_url(engine.store, engine=engine, shareable_only=False)
     pool = getattr(engine, 'companion_pool', engine.pool)
     for cid in due_ids:
         if getattr(engine, 'stopping', None) is not None and engine.stopping.is_set():
@@ -5272,7 +8633,7 @@ def tick(engine):
             cur['syncing_since'] = now
             work.put(db, KIND, cur)
         try:
-            engine.futures.add(pool.submit(sync_watch, engine.store, cid, base_url=base_url))
+            engine.futures.add(pool.submit(sync_watch, engine.store, cid, base_url=base_url, engine=engine))
         except RuntimeError:
             with work.transaction(engine.store) as db:
                 cur = work.get(db, KIND, cid)

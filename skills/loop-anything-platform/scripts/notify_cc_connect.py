@@ -49,41 +49,68 @@ def main():
     checked=None
     try:
         notice = json.load(sys.stdin)
-        outlet=notice.get('outlet',{})
-        project=outlet.get('identity') or args.project
-        session=outlet.get('destination') or args.session
-        conversation=notice.get('conversation')
-        if conversation:session=conversation['session_key']
-        directory=args.data_dir
-        if not all(isinstance(v,str) and v.strip() for v in (project,session)):
-            raise ValueError('The project/identity and session/destination must be explicit')
-        executable=args.executable
+        if not isinstance(notice, dict):
+            raise ValueError('Notification payload must be a JSON object')
+        notice_id = str(notice.get('id') or notice.get('notification_id') or '')
+        outlet = notice.get('outlet') if isinstance(notice.get('outlet'), dict) else {}
+        project = outlet.get('identity') or notice.get('identity') or args.project
+        if 'destination' in outlet:
+            session = outlet.get('destination') or args.session
+        else:
+            session = notice.get('destination') or args.session
+        conversation = notice.get('conversation')
+        if isinstance(conversation, dict) and conversation.get('session_key'):
+            session = conversation['session_key']
+        directory = args.data_dir
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError('The project/identity must be explicit')
+        if not isinstance(session, str) or not session.strip():
+            raise ValueError('Empty destination session; bind a Feishu conversation before sending')
+        executable = args.executable
         from cc_connect_context import prepare_delivery
-        prepared=prepare_delivery(session,conversation)
-        session,checked=prepared['session'],prepared['conversation']
-        title=str(notice.get('title') or '任务通知')
-        body_text=str(notice['message'])
-        lines = [title, body_text]
-        if notice.get('task_label') and not notice.get('request_id'):
-            labels = {'completed': '已完成', 'executing': '执行中', 'fault': '失败', 'ready': '就绪', 'held': '等待放行', 'waiting_user': '等你处理'}
-            lines.append('当前节点：' + notice['task_label'] + '（' + labels.get(notice.get('task_status'), notice.get('task_status', '')) + '）')
-        if notice.get('reason'):
-            lines.append(str(notice['reason']))
-        if notice.get('reply'):
-            if notice.get('web_url'):
-                lines.append('需要你确认：可直接回复本对话，或打开下方链接在网页中处理。')
-            else:
-                lines.append('需要你确认：请直接回复本对话。')
-        if notice.get('web_url') and str(notice['web_url']) not in body_text:
-            lines.append('查看进展：' + str(notice['web_url']))
-        if notice.get('compare_url') and str(notice['compare_url']) not in body_text:
-            lines.append('专题对比：' + str(notice['compare_url']))
-        if notice.get('reply'):
-            refs = [f"{k}={notice[k]}" for k in ('run_id', 'id') if notice.get(k)]
-            if refs:
-                lines.append('回复索引：' + ' · '.join(refs))
-        if notice.get('request_id') and str(notice['request_id']) not in body_text:
-            lines.append('请求：' + str(notice['request_id']))
+        prepared = prepare_delivery(session, conversation if isinstance(conversation, dict) else None)
+        session, checked = prepared['session'], prepared['conversation']
+        body_text = str(notice.get('message') or '').strip()
+        if not body_text:
+            raise ValueError('Notification message must be nonempty')
+        lockscreen_mode = bool(notice.get('lockscreen_text')) or notice.get('format') == 'lockscreen'
+        if lockscreen_mode:
+            lines = [ln for ln in body_text.splitlines() if ln.strip()]
+            has_url = ('http://' in body_text or 'https://' in body_text
+                       or '/#work/' in body_text or '/#run/' in body_text)
+            if notice.get('web_url') and not has_url:
+                link_line = '直达看板：' + str(notice['web_url'])
+                if lines and lines[-1].lstrip().startswith('💬'):
+                    lines.insert(len(lines) - 1, link_line)
+                else:
+                    lines.append(link_line)
+        else:
+            title = str(notice.get('title') or '任务通知')
+            lines = [title, body_text]
+            if notice.get('task_label') and not notice.get('request_id'):
+                labels = {'completed': '已完成', 'executing': '执行中', 'fault': '失败', 'ready': '就绪', 'held': '等待放行', 'waiting_user': '等你处理'}
+                lines.append('当前节点：' + notice['task_label'] + '（' + labels.get(notice.get('task_status'), notice.get('task_status', '')) + '）')
+            if notice.get('reason'):
+                lines.append(str(notice['reason']))
+            if notice.get('reply'):
+                if notice.get('web_url'):
+                    lines.append('需要你确认：可直接回复本对话，或打开下方链接在网页中处理。')
+                else:
+                    lines.append('需要你确认：请直接回复本对话。')
+            if notice.get('web_url') and str(notice['web_url']) not in body_text:
+                lines.append('查看进展：' + str(notice['web_url']))
+            if notice.get('compare_url') and str(notice['compare_url']) not in body_text:
+                lines.append('专题对比：' + str(notice['compare_url']))
+            if notice.get('reply'):
+                refs = []
+                if notice.get('run_id'):
+                    refs.append(f"run_id={notice['run_id']}")
+                if notice_id:
+                    refs.append(f"id={notice_id}")
+                if refs:
+                    lines.append('回复索引：' + ' · '.join(refs))
+            if notice.get('request_id') and str(notice['request_id']) not in body_text:
+                lines.append('请求：' + str(notice['request_id']))
         send_attempted=True
         try:
             result = subprocess.run([executable, 'send', '--project', project, '--session', session,
@@ -96,7 +123,7 @@ def main():
             error=result.stderr.strip()
             if definitely_not_sent(error):send_attempted=False
             raise ValueError('cc-connect send failed: ' + (error or str(result.returncode)))
-        print(json.dumps({'delivered': True, 'channel': 'cc-connect', 'reference': notice['id'], 'delivery_session_key':session, **({'conversation':checked} if checked else {})}, ensure_ascii=False))
+        print(json.dumps({'delivered': True, 'channel': 'cc-connect', 'reference': notice_id, 'delivery_session_key':session, **({'conversation':checked} if checked else {})}, ensure_ascii=False))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({'delivered': False, 'not_sent':not send_attempted, 'error': str(exc)}, ensure_ascii=False))
         raise SystemExit(2)

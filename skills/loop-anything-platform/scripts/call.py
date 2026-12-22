@@ -227,7 +227,7 @@ def main():
         parser.error('--notification-command is only for start_run or control_run(action=change_settings)')
     profile_path = Path(os.environ.get('LOOP_ANYTHING_PROFILE') or Path.home()/'.config/loop-anything/profile.json')
     profile = {}
-    if args.tool in ('profile','start_run','collaborate'):
+    if args.tool in ('profile','start_run','collaborate','manage_monitor','manage_timeline'):
         try:
             saved=json.loads(profile_path.read_text(encoding='utf-8')) if profile_path.exists() else {}
             name=saved.get('user_name','') if isinstance(saved,dict) else None
@@ -250,8 +250,12 @@ def main():
         return
     if args.name is not None and args.tool != 'list':parser.error('--name is for list or profile')
     creates_attributed = args.tool == 'start_run' or (args.tool == 'collaborate' and values.get('action') in ('start', 'request'))
-    if args.created_by is not None and not creates_attributed:
-        parser.error('--created-by is only for start_run or collaborate(action=start|request)')
+    carries_owner_and_chat = (
+        (args.tool == 'manage_monitor' and values.get('action') in ('watch_dir', 'subscribe_dir'))
+        or (args.tool == 'manage_timeline' and values.get('action') in ('subscribe', 'bind_chat'))
+    )
+    if args.created_by is not None and not (creates_attributed or carries_owner_and_chat):
+        parser.error('--created-by is only for start_run, collaborate(action=start|request), manage_monitor(action=watch_dir|subscribe_dir) or manage_timeline(action=subscribe|bind_chat)')
     if args.tool == 'list' and args.name is not None:
         values['name'] = args.name
     bindings = {}
@@ -304,19 +308,31 @@ def main():
             values = {**defaults, **values}
     if args.if_changed and (args.tool!='list_runs' or 'known_revisions' not in values):
         parser.error('--if-changed needs list_runs with known_revisions')
-    if args.created_by is not None:values['created_by']=args.created_by
+    if args.created_by is not None and creates_attributed:
+        values['created_by']=args.created_by
     if creates_attributed and 'created_by' not in values:
         author=args.created_by if args.created_by is not None else os.environ.get('LOOP_ANYTHING_USER_NAME',profile.get('user_name',''))
         if author:values['created_by']=author
+    if carries_owner_and_chat:
+        if args.created_by is not None:
+            values['owner'] = args.created_by
+        elif not values.get('owner'):
+            author = os.environ.get('LOOP_ANYTHING_USER_NAME', profile.get('user_name', '')).strip()
+            if author:
+                values['owner'] = author
     if args.notification_command is not None:
         target = values if args.tool == 'start_run' else values.setdefault('change', {})
         if 'notification_command' in target:
             parser.error('Supply notification_command once, in arguments or --notification-command')
         target['notification_command'] = load_json(args.notification_command)
-    carries_chat_context = creates_attributed
-    if carries_chat_context and not any(k in values for k in ('notification_route','notification_command')) and not values.get('source',{}).get('run_id') and os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'):
-        # Carry bridge provenance only; platform adapters resolve and deliver later.
-        if 'chat_context' not in values:
+    has_feishu_env = bool(os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'))
+    if has_feishu_env and 'chat_context' not in values:
+        inject_chat = (
+            carries_owner_and_chat
+            or (creates_attributed and not any(k in values for k in ('notification_route','notification_command')) and not values.get('source',{}).get('run_id'))
+        )
+        if inject_chat:
+            # Carry bridge provenance only; platform adapters resolve and deliver later.
             values['chat_context']={'platform':os.environ['CC_SESSION_KEY'].split(':')[0],
                                     'entry_project':os.environ['CC_PROJECT'],
                                     'session_key':os.environ['CC_SESSION_KEY']}

@@ -135,7 +135,7 @@ function showPage() {
   $('workbench-header').hidden=!inWork;
   $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs'||((page==='goals'||page==='needs')&&Boolean(activeRoute.id)));
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=page==='companion'?'overview':['timelines','timeline','runs','run-list'].includes(page)?'tasks':page==='needs'?'goals':page;
+  const tab=['companion','timelines','timeline','runs','run-list'].includes(page)?'tasks':page==='needs'?'goals':page;
   document.querySelectorAll('[data-work-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.workTab===tab);if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
   if(typeof syncGoalsWorkTab==='function')syncGoalsWorkTab();
   $('plans-page').hidden=page!=='plans';$('plans-nav')?.classList.toggle('active',page==='plans');

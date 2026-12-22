@@ -102,6 +102,9 @@ def register_session(store, a):
 
 
 def start_run(store, a):
+    if a.get('chat_context'):
+        from loop_anything.runtime.communication_conversations import remember_owner_session
+        remember_owner_session(store, a['chat_context'], owner=str(a.get('created_by') or '').strip())
     with transaction(store) as db:
         session=session_auth(db,a.get('session_id'),a.get('session_token')) if 'session_id' in a or 'session_token' in a else None
         fingerprint=digest({k:v for k,v in a.items() if k!='session_token'})
@@ -133,6 +136,10 @@ def start_run(store, a):
             has_exec_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executors'").fetchone()
             if not has_exec_table or not db.execute('SELECT 1 FROM executors WHERE id=? LIMIT 1', (agent_exec,)).fetchone():
                 raise Invalid(f'Unknown executor: {agent_exec}; register a receiver on this platform first (see executors(action=list))')
+        owner = str(a.get('created_by') or '').strip()
+        if a.get('chat_context'):
+            from loop_anything.runtime.communication_conversations import remember_owner_session
+            remember_owner_session(store, a['chat_context'], owner=owner, _db=db)
         fields={k:a[k] for k in ('inputs','bindings','created_by','notification_route','notification_command','chat_context') if k in a}
         if 'config' in a:
             fields['run_config'] = a['config']
@@ -140,6 +147,8 @@ def start_run(store, a):
             fields['agent_executor'] = a['agent_executor']
         run=store.create(a['key'],a['title'],authorization=a.get('constraints',''),timeline_id=timeline_id,
                          continue_run_id=source,_db=db,**fields)
+        if 'pre_burn_gate' in a and a['pre_burn_gate'] is not None:
+            run['settings']['pre_burn_gate'] = copy.deepcopy(a['pre_burn_gate'])
         if not timeline_id and a.get('objective'):
             value=timelines.get(db,run['timeline_id'])
             timelines.update(db,value['id'],value['revision'],{'objective':a['objective']})
@@ -147,7 +156,32 @@ def start_run(store, a):
         if not timeline_id and a.get('tags'):
             timelines.set_tags(db,run['timeline_id'],a['tags'])
         current_timeline=timelines.get(db,run['timeline_id'])
-        current_timeline['active_run_id']=run['id'];timelines.save(db,current_timeline)
+        current_timeline['active_run_id']=run['id']
+        if owner and not current_timeline.get('owner'):
+            current_timeline['owner'] = owner
+        from loop_anything.runtime.notifications import normalize_topic_subscription
+        explicit_sub = a.get('subscription') if isinstance(a.get('subscription'), dict) else None
+        if explicit_sub is not None or not isinstance(current_timeline.get('subscription'), dict) or a.get('chat_context') or a.get('notification_route'):
+            seed_sub = dict(explicit_sub or {})
+            if a.get('notification_route') and 'route' not in seed_sub:
+                seed_sub['route'] = a['notification_route']
+            sub = normalize_topic_subscription(
+                store,
+                seed_sub if seed_sub else None,
+                owner=current_timeline.get('owner') or owner,
+                chat_context=a.get('chat_context') if not a.get('notification_route') else None,
+                _db=db,
+            )
+            current_timeline['subscription'] = {k: sub[k] for k in ('route', 'preset', 'morning_digest')}
+            if (
+                sub['route']
+                and sub['route'] != 'workspace'
+                and 'notification_route' not in a
+                and 'notification_command' not in a
+                and not run.get('notification_conversation_id')
+            ):
+                run['settings']['notification_route'] = sub['route']
+        timelines.save(db,current_timeline)
         timelines.project(run,current_timeline)
         if a.get('goal_id'):
             from loop_anything.runtime import work_goals
@@ -243,8 +277,77 @@ def validate_host_header(raw, scheme='http'):
     return candidate
 
 
+def observed_web_base(store, *, _db=None):
+    if store is None:
+        return ''
+    from contextlib import nullcontext
+    with (nullcontext(_db) if _db is not None else store.connection()) as db:
+        has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
+        row = db.execute("SELECT document FROM work_objects WHERE kind='platform_meta' AND id='web_origin'").fetchone() if has_work else None
+    if not row:
+        return ''
+    try:
+        doc = json.loads(row[0])
+    except (ValueError, TypeError):
+        return ''
+    return preferred_http_base(doc.get('base_url', '') if isinstance(doc, dict) else '', shareable_only=True)
+
+
+def record_observed_web_base(store, base_url):
+    base = preferred_http_base(base_url, shareable_only=True)
+    if not base or store is None:
+        return ''
+    if observed_web_base(store) == base:
+        return base
+    with transaction(store) as db:
+        put(db, 'platform_meta', {'id': 'web_origin', 'base_url': base, 'updated_at': time.time()})
+    return base
+
+
+def _configured_team_web_bases():
+    try:
+        from loop_anything.runtime.tool_client import module
+        cfg = module('spaces').read()
+    except Exception:
+        return ('', '')
+    if not isinstance(cfg, dict):
+        return ('', '')
+    return (cfg.get('team_web_url') or '', cfg.get('team_url') or '')
+
+
+def resolve_shareable_web_url(store, engine=None, request_base='', *, shareable_only=True):
+    platform_url = getattr(engine, 'platform_url', '') if engine is not None else ''
+    web_url = getattr(engine, 'web_url', '') if engine is not None else ''
+    team_web_url, team_url = _configured_team_web_bases()
+    observed = observed_web_base(store) if store is not None else ''
+    shareable = preferred_http_base(
+        platform_url,
+        team_web_url,
+        team_url,
+        observed,
+        request_base,
+        shareable_only=True,
+    )
+    if shareable or shareable_only:
+        return shareable
+    return preferred_http_base(request_base, platform_url, web_url, shareable_only=False)
+
+
+def topic_deep_link(store, timeline_id, focus='', engine=None, request_base='', *, shareable_only=True):
+    if not isinstance(timeline_id, str) or not timeline_id.strip():
+        return ''
+    base = resolve_shareable_web_url(store, engine=engine, request_base=request_base, shareable_only=shareable_only)
+    if not base:
+        return ''
+    from urllib.parse import quote
+    link = f"{base}/#work/timelines/{quote(timeline_id.strip(), safe='')}"
+    if isinstance(focus, str) and focus.strip():
+        link += f"?focus={quote(focus.strip(), safe='')}"
+    return link
+
+
 def attach_run_urls(store, result, base_url):
-    base = normalize_http_base(base_url)
+    base = resolve_shareable_web_url(store, request_base=base_url, shareable_only=True) or normalize_http_base(base_url)
     tid = result.get('timeline_id') if isinstance(result, dict) else None
     if not result.get('ok') or not isinstance(tid, str) or not tid or not base:
         return result
@@ -533,6 +636,7 @@ class WorkRuntime:
             self.wake(session['id'],queued=session['state']=='queued')
         from loop_anything.runtime import companion_watch
         companion_watch.tick(self.engine)
+        dispatch_morning_digests(self.engine)
 
     def monitor(self,value):
         from loop_anything.runtime.host_runtime import run_command,CommandNotStopped
@@ -661,3 +765,340 @@ class WorkRuntime:
                 current.pop('reply_sequence',None)
                 current.pop('reply_after_stop',None)
             put(db,'session',current)
+
+
+def _morning_timezone(timezone_name=None):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    local_tz = getattr(datetime.now().astimezone().tzinfo, 'key', None)
+    for cand in (timezone_name, os.environ.get('LOOP_ANYTHING_TIMEZONE'), os.environ.get('TZ'), local_tz, 'Asia/Shanghai', 'UTC'):
+        if isinstance(cand, str) and cand.strip():
+            try:
+                ZoneInfo(cand.strip())
+                return cand.strip()
+            except ZoneInfoNotFoundError:
+                continue
+    return 'UTC'
+
+
+def _collect_morning_digest_buckets(store, current_now):
+    from loop_anything.runtime.notifications import outlet_info
+    window_start = current_now - 86400.0
+    buckets = {}
+
+    def bucket_for(route):
+        return buckets.setdefault(route, {
+            'active_count': 0,
+            'attention_items': [],
+            'progress_items': [],
+            'waiting_items': [],
+            'folded_count': 0,
+            'topic_count': 0,
+        })
+
+    with store.connection() as db:
+        db.execute('BEGIN')
+        companions = {c['id']: c for c in rows(db, 'companion') if c.get('status') != 'paused'}
+        comp_by_tl = {c['timeline_id']: c for c in companions.values() if c.get('timeline_id')}
+        tl_rows = [json.loads(r[0]) for r in db.execute('SELECT document FROM work_timelines')]
+        handled_companions = set()
+
+        def process_companion(comp, tl_doc=None):
+            handled_companions.add(comp['id'])
+            raw_sub = (
+                comp.get('subscription')
+                if isinstance(comp.get('subscription'), dict)
+                else ((tl_doc or {}).get('subscription') if isinstance((tl_doc or {}).get('subscription'), dict) else None)
+            )
+            if not isinstance(raw_sub, dict) or not raw_sub.get('morning_digest', True):
+                return
+            info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+            if not info['subscribed']:
+                return
+            b = bucket_for(info['route'])
+            b['topic_count'] += 1
+            title = str(comp.get('title') or (tl_doc or {}).get('title') or comp['id']).strip()
+            snap = comp.get('snapshot') or {}
+            overall = snap.get('overall_status', '')
+            health_counts = (snap.get('health') or {}).get('counts') if isinstance(snap.get('health'), dict) else None
+            counts = snap.get('counts') if isinstance(snap.get('counts'), dict) else (health_counts if isinstance(health_counts, dict) else {})
+            is_dormant = bool(comp.get('dormant'))
+            if not is_dormant and (overall == 'running' or int(counts.get('running') or 0) > 0):
+                b['active_count'] += 1
+
+            # 1) Unresolved P0 incidents / silent degradations (skipping snoozed/dormant)
+            incidents = comp.get('active_incidents')
+            inc_list = list(incidents.values()) if isinstance(incidents, dict) else (incidents if isinstance(incidents, list) else None)
+            if inc_list is not None:
+                open_inc = [inc for inc in inc_list if isinstance(inc, dict) and inc.get('status', 'open') == 'open']
+                if open_inc and not is_dormant:
+                    summary = str(open_inc[0].get('summary') or open_inc[0].get('root_cause') or open_inc[0].get('message') or '异常待止损').strip()
+                    b['attention_items'].append(f'{title} {summary}'[:90])
+            elif not is_dormant:
+                last_act = float(snap.get('last_activity_at') or comp.get('created_at') or 0.0)
+                not_dormant = (last_act <= 0.0) or ((current_now - last_act) < 48 * 3600)
+                anoms = snap.get('anomalies') or []
+                v_rate = snap.get('valid_rate')
+                min_vr = float(comp.get('min_valid_rate') or 0.80)
+                if not_dormant and anoms:
+                    msg = str(anoms[0].get('root_cause') or anoms[0].get('message') or '停摆/异常').strip()
+                    b['attention_items'].append(f'{title} {msg}'[:90])
+                elif not_dormant and isinstance(v_rate, (int, float)) and v_rate < min_vr:
+                    b['attention_items'].append(f'🟠 {title} valid {v_rate * 100:.1f}%')
+
+            # 2) Past-24h folded events & champion / milestone completions
+            digest_evs = [ev for ev in (comp.get('digest_events') or []) if isinstance(ev, dict) and float(ev.get('at') or 0.0) >= window_start]
+            b['folded_count'] += len(digest_evs)
+            ns = snap.get('north_star') if isinstance(snap.get('north_star'), dict) else {}
+            champ = ns.get('champion') or snap.get('champion')
+            recent_done = [r for r in (snap.get('recent_completions') or []) if isinstance(r, dict) and float(r.get('completed_at') or 0.0) >= window_start]
+            if recent_done:
+                b['folded_count'] = max(b['folded_count'], len(recent_done))
+            if isinstance(champ, dict):
+                raw_champ_at = champ['completed_at'] if 'completed_at' in champ else snap.get('last_activity_at')
+                champ_at = float(raw_champ_at or 0.0)
+            else:
+                champ_at = 0.0
+            if isinstance(champ, dict) and champ.get('name') and champ_at >= window_start:
+                metric_bit = f" {champ.get('metric') or champ.get('metric_name') or ''} {champ.get('value') or champ.get('metric_value') or ''}".strip()
+                delta_bit = f" ({champ['delta_vs_baseline']})" if champ.get('delta_vs_baseline') else ''
+                b['progress_items'].append(f"{title} {champ['name']} {metric_bit}{delta_bit}".strip()[:90])
+            elif recent_done:
+                latest_name = recent_done[0].get('name', '新阶段')
+                b['progress_items'].append(f'{title} 完成 {latest_name} 等 {len(recent_done)} 项'[:90])
+            elif digest_evs:
+                ev_sum = str(digest_evs[-1].get('summary') or f'推进 {len(digest_evs)} 项').strip()
+                b['progress_items'].append(f'{title} {ev_sum}'[:90])
+
+            # 3) Prepared / waiting_primary idle > 2h (skipping dormant topics)
+            if not is_dormant:
+                up_next = snap.get('up_next') if isinstance(snap.get('up_next'), dict) else {}
+                if float(up_next.get('idle_seconds') or 0.0) >= 7200:
+                    b['waiting_items'].append(f"{title} ({up_next.get('title') or '待启动'}) 已就绪静置 >2h"[:90])
+                elif overall in ('prepared', 'waiting_primary'):
+                    ref_ts = float(snap.get('last_activity_at') or comp.get('created_at') or current_now)
+                    if current_now - ref_ts >= 7200:
+                        b['waiting_items'].append(f'{title} 已就绪静置 >2h 待启动'[:90])
+
+        for tl in tl_rows:
+            comp = companions.get(tl.get('companion_id')) or comp_by_tl.get(tl['id'])
+            if comp is not None:
+                process_companion(comp, tl)
+                continue
+            run_id = tl.get('active_run_id')
+            run_row = db.execute('SELECT document FROM runs WHERE id=?', (run_id,)).fetchone() if run_id else None
+            run_doc = json.loads(run_row[0]) if run_row else None
+            raw_sub = tl.get('subscription')
+            if not isinstance(raw_sub, dict) and run_doc:
+                conv_id = run_doc.get('notification_conversation_id')
+                r_route = (run_doc.get('settings') or {}).get('notification_route', '')
+                if conv_id and r_route in ('', 'user', 'default'):
+                    raw_sub = {'route': f'conversation:{conv_id}', 'preset': 'core', 'morning_digest': True}
+                elif r_route and r_route not in ('user', 'default'):
+                    raw_sub = {'route': r_route, 'preset': 'core', 'morning_digest': True}
+            if not isinstance(raw_sub, dict) or not raw_sub.get('morning_digest', True):
+                continue
+            info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+            if not info['subscribed']:
+                continue
+            b = bucket_for(info['route'])
+            b['topic_count'] += 1
+            title = str(tl.get('title') or (run_doc or {}).get('title') or tl['id']).strip()
+            if run_doc and run_doc.get('status') == 'running' and not run_doc.get('superseded_by'):
+                b['active_count'] += 1
+
+            # Check native Run unresolved P0
+            fault_tasks = []
+            if run_id:
+                fault_tasks = [
+                    json.loads(r[0]) for r in db.execute(
+                        "SELECT document FROM timeline_parts WHERE run_id=? AND section='tasks' AND json_extract(document,'$.status')='fault'",
+                        (run_id,),
+                    )
+                ]
+            if run_doc and run_doc.get('attention_error'):
+                b['attention_items'].append(f"{title} {run_doc['attention_error']}"[:90])
+            elif fault_tasks:
+                b['attention_items'].append(f"{title} 节点 {fault_tasks[0]['id']} 故障停摆"[:90])
+            elif run_doc and run_doc.get('status') == 'paused' and int(run_doc.get('agent_failures') or 0) >= 3:
+                b['attention_items'].append(f'{title} Agent 连续失败已暂停'[:90])
+
+            # Check native Run 24h results / entries
+            recent_results = db.execute(
+                "SELECT count(*), coalesce(max(json_extract(document,'$.summary')), '') FROM work_results WHERE timeline_id=? AND json_extract(document,'$.at')>=?",
+                (tl['id'], window_start),
+            ).fetchone()
+            res_cnt = int(recent_results[0] or 0) if recent_results else 0
+            recent_entries = db.execute(
+                """SELECT count(*), coalesce(max(json_extract(document,'$.text')), '') FROM work_entries
+                   WHERE timeline_id=? AND json_extract(document,'$.at')>=?
+                   AND json_extract(document,'$.kind') IN ('progress','decision','note')""",
+                (tl['id'], window_start),
+            ).fetchone()
+            ent_cnt = int(recent_entries[0] or 0) if recent_entries else 0
+            if res_cnt > 0 or ent_cnt > 0:
+                b['folded_count'] += res_cnt + ent_cnt
+                summary_txt = (recent_results[1] if res_cnt and recent_results[1] else (recent_entries[1] if ent_cnt else '')) or f'提交 {res_cnt} 项结果'
+                b['progress_items'].append(f'{title} {summary_txt.splitlines()[0]}'[:90])
+            elif run_doc and isinstance(run_doc.get('completion'), dict) and float(run_doc['completion'].get('at') or 0.0) >= window_start:
+                b['progress_items'].append(f'{title} 已完成运行'[:90])
+
+        for cid, comp in companions.items():
+            if cid not in handled_companions:
+                process_companion(comp, None)
+
+    return buckets
+
+
+def dispatch_morning_digests(engine, now=None, *, timezone_name=None, force=False, runner=None):
+    """Zero-subprocess in-memory 09:30 cross-topic morning digest aggregator."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from loop_anything.runtime.host_runtime import run_command
+    from loop_anything.runtime.notifications import (
+        NotificationConfigurationError,
+        NotificationNotSent,
+        RETRY_BACKOFF_SECONDS,
+        deliver_command,
+        resolve_route_sender,
+    )
+
+    store = engine.store
+    current_now = time.time() if now is None else float(now)
+    tz = _morning_timezone(timezone_name)
+    schedule_cfg = {'daily': '09:30', 'timezone': tz}
+    local_dt = datetime.fromtimestamp(current_now, ZoneInfo(tz))
+    today_0930_ts = local_dt.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+
+    buckets = _collect_morning_digest_buckets(store, current_now)
+    if not buckets:
+        return []
+
+    with store.connection() as db:
+        saved_states = {s['id']: s for s in rows(db, 'morning_digest_state')}
+
+    outcomes = []
+    exec_runner = runner or run_command
+
+    for route, summary in sorted(buckets.items()):
+        state = saved_states.get(route)
+        if not force:
+            if state is None:
+                if not (today_0930_ts <= current_now < today_0930_ts + 900):
+                    init_state = {
+                        'id': route,
+                        'route': route,
+                        'timezone': tz,
+                        'next_due_at': observations.next_due(schedule_cfg, current_now),
+                        'last_checked_at': current_now,
+                        'last_sent_at': None,
+                        'retry_attempt': 0,
+                    }
+                    with transaction(store) as db:
+                        put(db, 'morning_digest_state', init_state)
+                    continue
+            else:
+                due_at = state.get('next_due_at')
+                if isinstance(due_at, (int, float)) and current_now < due_at:
+                    continue
+
+        has_attention = bool(summary['attention_items'])
+        has_progress = bool(summary['progress_items']) or summary['folded_count'] > 0
+        has_waiting = bool(summary['waiting_items'])
+
+        if not (has_attention or has_progress or has_waiting):
+            silent_state = dict(
+                state or {'id': route, 'route': route, 'last_sent_at': None},
+                timezone=tz,
+                last_checked_at=current_now,
+                next_due_at=observations.next_due(schedule_cfg, current_now),
+                retry_attempt=0,
+                last_outcome='silent_no_changes',
+            )
+            with transaction(store) as db:
+                put(db, 'morning_digest_state', silent_state)
+            outcomes.append({'route': route, 'status': 'silent', 'delivered': False})
+            continue
+
+        date_str = local_dt.strftime('%m/%d')
+        fold_bit = f"（已折叠 {summary['folded_count']} 条分片/消融动态）" if summary['folded_count'] > 0 else ''
+        lines = [
+            f"🌅 [早间巡检 {date_str}] 活跃 {summary['active_count']} · 🔴/🟠 待止损 {len(summary['attention_items'])} · 夜间推进 {len(summary['progress_items'])} 课题{fold_bit}"
+        ]
+        if summary['attention_items']:
+            lines.append('🔴 待介入：' + '；'.join(summary['attention_items'][:2]))
+        if summary['progress_items']:
+            lines.append('🏆 夜间推进：' + '；'.join(summary['progress_items'][:2]))
+        if summary['waiting_items']:
+            lines.append('⏳ 待上卡：' + '；'.join(summary['waiting_items'][:2]))
+        base = resolve_shareable_web_url(store, engine=engine, shareable_only=True)
+        overview_link = f'{base}/#work/overview?filter=attention' if base else '#work/overview?filter=attention'
+        lines.append(f'直达巡检台：{overview_link} [回「查 <课题名>」看详情]')
+        message = '\n'.join(lines[:5])
+        digest_id = f"morning-digest:{local_dt.strftime('%Y-%m-%d')}:{digest(route)[:10]}"
+
+        attempt = int((state or {}).get('retry_attempt') or 0)
+        try:
+            resolved_route, sender, meta = resolve_route_sender(store, route)
+            payload = {
+                'id': digest_id,
+                'notification_id': digest_id,
+                'title': f'早间巡检 {date_str}',
+                'message': message,
+                'route': resolved_route,
+                'format': 'lockscreen',
+                'lockscreen_text': True,
+                'outlet': {k: sender[k] for k in ('channel', 'identity', 'destination') if k in sender},
+                **({'conversation': meta['conversation']} if meta.get('conversation') else {}),
+            }
+            receipt = deliver_command(sender, payload, exec_runner)
+            new_state = {
+                'id': route,
+                'route': resolved_route,
+                'timezone': tz,
+                'last_checked_at': current_now,
+                'last_sent_at': current_now,
+                'next_due_at': observations.next_due(schedule_cfg, current_now),
+                'retry_attempt': 0,
+                'last_outcome': 'sent',
+                'last_message': message,
+            }
+            with transaction(store) as db:
+                put(db, 'morning_digest_state', new_state)
+            outcomes.append({'route': resolved_route, 'status': 'sent', 'delivered': True, 'message': message, 'receipt': receipt})
+        except (NotificationNotSent, NotificationConfigurationError) as exc:
+            if attempt < len(RETRY_BACKOFF_SECONDS):
+                next_due = current_now + RETRY_BACKOFF_SECONDS[attempt]
+                retry_cnt = attempt + 1
+                outcome_tag = 'retry_pending'
+            else:
+                next_due = observations.next_due(schedule_cfg, current_now)
+                retry_cnt = 0
+                outcome_tag = 'not_sent_exhausted'
+            err_state = dict(
+                state or {'id': route, 'route': route, 'last_sent_at': None},
+                timezone=tz,
+                last_checked_at=current_now,
+                next_due_at=next_due,
+                retry_attempt=retry_cnt,
+                last_outcome=outcome_tag,
+                last_error=str(exc)[:500],
+            )
+            with transaction(store) as db:
+                put(db, 'morning_digest_state', err_state)
+            outcomes.append({'route': route, 'status': 'failed', 'delivered': False, 'retryable_not_sent': attempt < len(RETRY_BACKOFF_SECONDS), 'error': str(exc)})
+        except Exception as exc:
+            unk_state = dict(
+                state or {'id': route, 'route': route, 'last_sent_at': None},
+                timezone=tz,
+                last_checked_at=current_now,
+                next_due_at=observations.next_due(schedule_cfg, current_now),
+                retry_attempt=0,
+                last_outcome='delivery_unknown',
+                last_error=str(exc)[:500],
+            )
+            with transaction(store) as db:
+                put(db, 'morning_digest_state', unk_state)
+            outcomes.append({'route': route, 'status': 'delivery_unknown', 'delivered': False, 'retryable_not_sent': False, 'error': str(exc)})
+
+    return outcomes

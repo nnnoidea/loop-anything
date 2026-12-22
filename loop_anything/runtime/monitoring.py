@@ -57,25 +57,219 @@ def charts_for_run(store, run_id):
 
 
 WORKBENCH_EXTRA = """,coalesce(json_extract(runs.document,'$.created_by'),'') AS created_by,
+    coalesce(json_extract(runs.document,'$.attention_error'),'') AS attention_error,
+    coalesce(json_extract(runs.document,'$.agent_failures'),0) AS agent_failures,
+    json_extract(runs.document,'$.notification_conversation_id') AS notification_conversation_id,
+    coalesce(json_extract(runs.document,'$.settings.notification_route'),'') AS notification_route,
     (SELECT coalesce(nullif(json_extract(document,'$.name'),''),json_extract(document,'$.id'))
      FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS loop_name,
     (SELECT json_extract(document,'$.state')
      FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS state_def"""
 
 
+def _primary_triage_tag(tags, owner=''):
+    skip = {'外部伴随', 'companion', 'external', str(owner or '').strip().lower()}
+    for t in (tags or []):
+        if isinstance(t, str) and t.strip() and t.strip().lower() not in skip:
+            return t.strip()
+    return ''
+
+
+def _topic_group_key(owner, tags):
+    ptag = _primary_triage_tag(tags, owner=owner)
+    if not ptag:
+        return '', ''
+    return f"{(str(owner or '').strip() or '_unsigned_').lower()}::{ptag.lower()}", ptag
+
+
+def _companion_triage_item(c):
+    top_anom_obj = c.get('top_anomaly') if isinstance(c.get('top_anomaly'), dict) else None
+    top_anom_str = (
+        str(top_anom_obj.get('root_cause') or top_anom_obj.get('message') or '').strip()
+        if top_anom_obj
+        else (str(c.get('top_anomaly') or '').strip())
+    )
+    vr = c.get('valid_rate')
+    min_vr = c.get('min_valid_rate', 0.80)
+    is_degraded = bool(vr is not None and float(vr) < float(min_vr))
+    if not top_anom_str and is_degraded:
+        top_anom_str = f"质量护栏越界: valid {round(float(vr) * 100, 1)}%"
+    st = c.get('overall_status', 'pending')
+    fs = c.get('five_state') or ('degraded' if is_degraded else ('completed' if st == 'completed' else 'healthy'))
+    has_issue = bool(
+        c.get('open_incident_count', 0) > 0
+        or top_anom_str
+        or is_degraded
+        or fs in ('stopped', 'degraded', 'slow')
+        or st in ('failed', 'incomplete', 'stalled')
+        or (isinstance(c.get('health'), dict) and c['health'].get('normal') is False and st != 'waiting_primary')
+    )
+    if has_issue:
+        bucket = 'attention'
+    elif st == 'completed':
+        bucket = 'completed'
+    else:
+        bucket = 'active'
+
+    owner = c.get('owner', '')
+    tags = c.get('tags') or []
+    grp_key, ptag = _topic_group_key(owner, tags)
+    subscribed = bool(c.get('subscribed'))
+    blast_cnt = int(c.get('blast_radius') or 0)
+    return {
+        'id': c.get('timeline_id') or c['id'],
+        'timeline_id': c.get('timeline_id') or '',
+        'companion_id': c['id'],
+        'active_run_id': None,
+        'run_id': None,
+        'source_kind': 'companion',
+        'topic_kind': 'companion',
+        'source_badge': '外部目录 · 只读',
+        'read_only': True,
+        'title': c.get('title') or c['id'],
+        'loop_name': c.get('mode_label', '外部目录'),
+        'owner': owner,
+        'tags': tags,
+        'primary_tag': ptag,
+        'topic_group_key': grp_key,
+        'urgency_bucket': bucket,
+        'status': st,
+        'overall_status': st,
+        'five_state': fs,
+        'state_label': c.get('state_label', ''),
+        'stopped_seconds': int(c.get('stopped_seconds') or 0),
+        'valid_rate': vr,
+        'min_valid_rate': min_vr,
+        'top_anomaly': top_anom_str,
+        'blast_radius': {'blocked_downstream_count': blast_cnt, 'downstream_names': []},
+        'north_star': c.get('north_star'),
+        'latest_completion': c.get('latest_completion'),
+        'progress_text': c.get('headline') or ((c.get('north_star') or {}).get('summary_text') or ''),
+        'subscribed': subscribed,
+        'bare_running_unsubscribed': bool(not subscribed and bucket in ('attention', 'active')),
+        'subscription_label': c.get('subscription_label', ''),
+        'subscription': c.get('subscription'),
+        'last_activity_at': c.get('last_activity_at') or 0.0,
+    }
+
+
+def _native_run_triage_item(store, db, row, tl_doc):
+    from loop_anything.runtime.notifications import outlet_info
+    tl_doc = tl_doc or {}
+    owner = str(tl_doc.get('owner') or row.get('created_by') or '').strip()
+    tags = list(tl_doc.get('tags') or [])
+    grp_key, ptag = _topic_group_key(owner, tags)
+
+    raw_sub = tl_doc.get('subscription')
+    if not isinstance(raw_sub, dict):
+        conv_id = row.get('notification_conversation_id')
+        n_rt = row.get('notification_route') or ''
+        if conv_id and n_rt in ('', 'user', 'default'):
+            raw_sub = {'route': f'conversation:{conv_id}', 'preset': 'core', 'morning_digest': True}
+        elif n_rt and n_rt not in ('user', 'default'):
+            raw_sub = {'route': n_rt, 'preset': 'core', 'morning_digest': True}
+        else:
+            raw_sub = {'route': '', 'preset': 'core', 'morning_digest': True}
+
+    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+    subscribed = bool(o_info.get('subscribed'))
+    preset = 'stop_loss' if o_info.get('is_group') else ('stop_loss' if raw_sub.get('preset') == 'stop_loss' else 'core')
+    sub_obj = {
+        'route': o_info['route'],
+        'preset': preset,
+        'morning_digest': bool(raw_sub.get('morning_digest', True)),
+        'subscribed': subscribed,
+        'label': o_info.get('label', ''),
+    }
+
+    att_cnt = int(row.get('attention_count') or 0)
+    att_err = str(row.get('attention_error') or '').strip()
+    st = 'continued' if row.get('superseded_by') else row.get('status', 'running')
+    top_anom = att_err or (f'{att_cnt} 项节点待排障或确认' if att_cnt > 0 else '')
+    if not top_anom and st == 'paused' and int(row.get('agent_failures') or 0) >= 3:
+        top_anom = 'Agent 连续异常已暂停'
+
+    if top_anom or att_cnt > 0 or st in ('fault', 'unresolved'):
+        bucket = 'attention'
+        fs = 'stopped'
+        st_lbl = '🔴 需介入排障'
+    elif st in ('completed', 'terminated', 'continued'):
+        bucket = 'completed'
+        fs = 'completed'
+        st_lbl = '✅ 已完成'
+    else:
+        bucket = 'active'
+        fs = 'queued' if st == 'paused' else 'healthy'
+        st_lbl = '⏳ 已暂停' if st == 'paused' else '🟢 健康推进'
+
+    prog = str(row.get('latest_progress') or '').strip()
+    row.update(
+        owner=owner,
+        tags=tags,
+        topic_group_key=grp_key,
+        urgency_bucket=bucket,
+        subscribed=subscribed,
+        subscription_label=o_info.get('label', ''),
+        top_anomaly=top_anom,
+    )
+    return {
+        'id': row.get('timeline_id') or row['id'],
+        'timeline_id': row.get('timeline_id') or '',
+        'companion_id': None,
+        'active_run_id': row['id'],
+        'run_id': row['id'],
+        'source_kind': 'native_run',
+        'topic_kind': 'native_run',
+        'source_badge': '托管 Loop',
+        'read_only': False,
+        'title': row.get('title') or tl_doc.get('title') or row['id'],
+        'loop_name': row.get('loop_name') or '',
+        'owner': owner,
+        'tags': tags,
+        'primary_tag': ptag,
+        'topic_group_key': grp_key,
+        'urgency_bucket': bucket,
+        'status': st,
+        'overall_status': st,
+        'five_state': fs,
+        'state_label': st_lbl,
+        'stopped_seconds': 0,
+        'valid_rate': None,
+        'min_valid_rate': 0.80,
+        'top_anomaly': top_anom,
+        'blast_radius': {'blocked_downstream_count': 0, 'downstream_names': []},
+        'north_star': {'mode': 'research', 'summary_text': prog or (row.get('loop_name') or '托管 Loop 运行')} if prog else None,
+        'progress_text': prog,
+        'subscribed': subscribed,
+        'bare_running_unsubscribed': bool(not subscribed and bucket in ('attention', 'active')),
+        'subscription_label': o_info.get('label', ''),
+        'subscription': sub_obj,
+        'last_activity_at': row.get('last_activity_at') or 0.0,
+    }
+
+
 def workbench_runs(store):
     active=VISIBLE_RUNS+" AND ("+RUN_STATUS+") IN "+RUN_GROUPS['active']
-    finished=VISIBLE_RUNS+" AND ("+RUN_STATUS+") IN "+RUN_GROUPS['finished']
+    finished=VISIBLE_RUNS+" AND ("+RUN_STATUS+") IN "+RUN_GROUPS['finished']+" AND json_extract(runs.document,'$.superseded_by') IS NULL"
     with store.connection() as db:
         db.execute('BEGIN')
         header=RUN_HEADER+','+ATTENTION_COUNT+WORKBENCH_EXTRA
         total=db.execute("SELECT count(*)"+active).fetchone()[0]
-        current=[dict(r) for r in db.execute(header+active+" ORDER BY last_activity_at DESC,id LIMIT 5")]
+        all_active=[dict(r) for r in db.execute(header+active+" ORDER BY last_activity_at DESC,id LIMIT 30")]
         attention=[dict(r) for r in db.execute(header+active+
-            " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 4")]
-        recent=[dict(r) for r in db.execute(RUN_HEADER+WORKBENCH_EXTRA+finished+" ORDER BY last_activity_at DESC,id LIMIT 4")]
-        from loop_anything.runtime import timelines
-        for row in current+recent:
+            " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 8")]
+        all_recent=[dict(r) for r in db.execute(RUN_HEADER+',0 AS attention_count'+WORKBENCH_EXTRA+finished+" ORDER BY last_activity_at DESC,id LIMIT 24")]
+        from loop_anything.runtime import timelines, companion_watch
+        tl_ids = {r['timeline_id'] for r in (all_active + attention + all_recent) if r.get('timeline_id')}
+        tl_docs = {}
+        if tl_ids:
+            for trow in db.execute(
+                "SELECT id, document FROM work_timelines WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(tl_ids)),),
+            ):
+                tl_docs[trow[0]] = json.loads(trow[1])
+
+        for row in all_active + all_recent:
             state_def = row.pop('state_def', None)
             if row.get('timeline_id'):
                 definition = json.loads(state_def) if isinstance(state_def, str) and state_def else None
@@ -84,6 +278,32 @@ def workbench_runs(store):
                     row['latest_progress']=str(progress.get('text') or '')[:300]
         for row in attention:
             row.pop('state_def', None)
+
+        companions = companion_watch.list_watches(store, compact=True, db=db)
+        companion_tl_ids = {c['timeline_id'] for c in companions if c.get('timeline_id')}
+
+        triage_items = [_companion_triage_item(c) for c in companions]
+        seen_run_or_tl = set(companion_tl_ids)
+        for row in all_active + all_recent:
+            tl_id = row.get('timeline_id')
+            item = _native_run_triage_item(store, db, row, tl_docs.get(tl_id))
+            dedup_key = tl_id or row['id']
+            if dedup_key not in seen_run_or_tl:
+                seen_run_or_tl.add(dedup_key)
+                triage_items.append(item)
+        for row in attention:
+            _native_run_triage_item(store, db, row, tl_docs.get(row.get('timeline_id')))
+            for k in ('notification_conversation_id', 'notification_route', 'agent_failures'):
+                row.pop(k, None)
+        for row in all_active + all_recent:
+            for k in ('notification_conversation_id', 'notification_route', 'agent_failures'):
+                row.pop(k, None)
+
+        bucket_rank = {'attention': 0, 'active': 1, 'completed': 2}
+        triage_items.sort(key=lambda it: (bucket_rank.get(it['urgency_bucket'], 1), -(float(it.get('last_activity_at') or 0.0)), it['id']))
+
+        current = all_active[:5]
+        recent = all_recent[:4]
         active_charts=[]
         for row in current:
             for chart in run_charts(db,row):
@@ -93,11 +313,19 @@ def workbench_runs(store):
             if len(active_charts)>=4:
                 break
         from loop_anything.runtime.work_goals import need_summaries
-        from loop_anything.runtime import companion_watch
         goal_count=db.execute("SELECT count(*) FROM work_objects WHERE kind='goal'").fetchone()[0]
-        return dict(active=current,active_total=total,attention=attention,recent=recent,
-                    active_charts=active_charts,goal_count=goal_count,goal_needs=need_summaries(db,limit=5),
-                    companions=companion_watch.list_watches(store,compact=True,db=db))
+        return dict(
+            active=current,
+            active_total=total,
+            attention=attention[:4],
+            recent=recent,
+            active_charts=active_charts,
+            goal_count=goal_count,
+            goal_needs=need_summaries(db,limit=5),
+            companions=companions,
+            topics_triage=triage_items,
+            outlets=companion_watch.available_outlets(store),
+        )
 
 
 def overview(store, offset=0, limit=20, run_group='', charts_only=False, include_charts=True, dashboard_only=False):

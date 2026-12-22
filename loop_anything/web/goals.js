@@ -48,8 +48,53 @@ function goalLink(route, label, cls = '') {
   return `<a${cls ? ` class="${esc(cls)}"` : ''} href="${esc(href)}" data-route-link>${esc(label)}</a>`;
 }
 
+let goalsOutletsCache = null;
+
+function collectGoalUnifiedOutlets(payload) {
+  if (typeof unifiedNotificationOutlets === 'function' && payload) {
+    return unifiedNotificationOutlets(payload);
+  }
+  const list = [];
+  const seen = new Set();
+  const isBlankCc = c => Boolean(
+    (c?.cc_connect || c?.kind === 'cc_connect' || c?.adapter_kind === 'cc_connect')
+    && !String(c?.destination ?? '').trim()
+  );
+  const push = item => {
+    if (!item?.id || seen.has(item.id) || isBlankCc(item)) return;
+    seen.add(item.id);
+    list.push({
+      id: String(item.id),
+      label: String(item.label || item.id),
+      is_group: Boolean(item.is_group || item.chat_type === 'group'),
+      kind: item.kind || (String(item.id).startsWith('conversation:') ? 'conversation' : 'channel'),
+    });
+  };
+  if (Array.isArray(payload?.outlets)) {
+    for (const o of payload.outlets) push(o);
+    return list;
+  }
+  const ch = payload?.channel_configs && typeof payload.channel_configs === 'object'
+    ? payload.channel_configs
+    : payload?.channels;
+  if (Array.isArray(ch)) {
+    for (const c of ch) {
+      if (!isBlankCc(c)) push(c);
+    }
+  } else if (ch && typeof ch === 'object') {
+    for (const [id, c] of Object.entries(ch)) {
+      if (!isBlankCc(c)) push({ id, label: c?.label || id, is_group: Boolean(c?.is_group) });
+    }
+  }
+  return list;
+}
+
 function goalChannelLabel(routeId) {
   if (!routeId || routeId === 'workspace') return '仅在平台提醒';
+  if (goalsOutletsCache) {
+    const hit = collectGoalUnifiedOutlets(goalsOutletsCache).find(o => o.id === routeId);
+    if (hit) return hit.label;
+  }
   if (typeof outletLabel === 'function') return outletLabel(routeId);
   return routeId;
 }
@@ -986,12 +1031,23 @@ async function populateTimelinePicker(form, selectedIds = []) {
 async function openRootGoalModal(isNew) {
   const goal = isNew ? {} : (goalView?.goal || {});
   const outlets = typeof loadNotificationChannels === 'function'
-    ? await loadNotificationChannels().catch(() => ({ channels: {} }))
-    : { channels: {} };
+    ? await loadNotificationChannels().catch(() => ({ channels: {}, outlets: [] }))
+    : (typeof api === 'function'
+        ? await api('notification-channels').catch(() => ({ channels: {}, outlets: [] }))
+        : { channels: {}, outlets: [] });
+  goalsOutletsCache = outlets;
+  const unifiedList = collectGoalUnifiedOutlets(outlets);
+  // Sort group/topic outlets first for collaborative goals while keeping captured sessions accessible
+  const sortedOutlets = [...unifiedList].sort((a, b) => Number(b.is_group) - Number(a.is_group));
+  const hasSavedMissing = Boolean(goal.group_route && goal.group_route !== 'workspace' && !sortedOutlets.some(o => o.id === goal.group_route));
   const routeOptions = [
     `<option value="" ${!goal.group_route || goal.group_route === 'workspace' ? 'selected' : ''}>仅在平台提醒</option>`,
-    ...Object.entries(outlets.channels || {}).map(([id, c]) => `<option value="${esc(id)}" ${id === goal.group_route ? 'selected' : ''}>${esc(c.label || id)}</option>`),
+    ...sortedOutlets.map(o => `<option value="${esc(o.id)}" ${o.id === goal.group_route ? 'selected' : ''}>${esc(o.label)}</option>`),
+    ...(hasSavedMissing ? [`<option value="${esc(goal.group_route)}" selected>${esc(goal.group_route)}（已保存）</option>`] : []),
   ].join('');
+  const bindHintHTML = sortedOutlets.length === 0
+    ? `<p class="field-note">💡 在飞书对机器人发一句「绑定」，即自动记住会话出口并可在此直接绑定目标通知渠道。</p>`
+    : '';
   const existingMembers = (goal.members || []).map(m => m?.name || m).filter(Boolean).join('、');
   const key = nextGoalKey();
 
@@ -1000,7 +1056,7 @@ async function openRootGoalModal(isNew) {
     `<label>目标名称<input name="title" required value="${esc(goal.title || '')}" placeholder="例如：2026-12 检索模型月度合版"></label>
      <label>目标说明<textarea name="objective" rows="3" required placeholder="一句话说明核心交付指标与收敛方向…">${esc(goal.objective || '')}</textarea></label>
      <label>适用限制与准入标准（可选）<textarea name="constraints" rows="2" placeholder="例如：截止时间、单垂类回退红线、共享产物目录…">${esc(goal.constraints || '')}</textarea></label>
-     <label>群通知渠道<select name="group_route">${routeOptions}</select></label>
+     <label>群通知渠道<select name="group_route">${routeOptions}</select>${bindHintHTML}</label>
      <label>参与者署名（可选，逗号或顿号分隔）<input name="members" value="${esc(existingMembers)}" placeholder="例如：陈铭、张伟、李娜"></label>`,
     async fd => {
       const names = String(fd.get('members') || '').split(/[,，、]+/).map(s => s.trim()).filter(Boolean);

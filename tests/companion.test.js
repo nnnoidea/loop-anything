@@ -4,23 +4,30 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function createContext() {
+function createContext(extra = {}) {
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const ctx = vm.createContext({
-    document: {addEventListener() {}},
-    $: () => ({}),
+    document: {addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; }},
+    $: () => null,
     page: 'overview',
     esc,
     runDate: v => String(v),
-    routeHash: r => `#work/timelines/${r.id}`,
+    routeHash: r => {
+      if (r.type === 'timeline') return `#work/timelines/${encodeURIComponent(r.id)}${r.focus ? '?focus=' + encodeURIComponent(r.focus) : ''}`;
+      if (r.type === 'compare') return `#work/compare${r.tag ? '?tag=' + encodeURIComponent(r.tag) : ''}`;
+      if (r.type === 'goals') return `#work/goals/${encodeURIComponent(r.id)}`;
+      if (r.type === 'run') return `#run/${encodeURIComponent(r.id)}`;
+      return `#${r.type}`;
+    },
     toast() {},
     safely: fn => fn(),
+    ...extra,
   });
   vm.runInContext(fs.readFileSync('loop_anything/web/companion.js', 'utf8'), ctx);
   return ctx;
 }
 
-test('companionOverviewPanelHTML and companionDetailHTML render latest completions, paths, filters, and path/volume summaries', () => {
+test('Unified batch topic renders North Star valid-rate warning, L1 silent degradation, L2 Top-5 wave, L3 throughput funnel without hypothesis placeholders, and never hides anomalies behind round strips', () => {
   const ctx = createContext();
   ctx.item = {
     id: 'companion-1',
@@ -31,10 +38,14 @@ test('companionOverviewPanelHTML and companionDetailHTML render latest completio
     overall_status: 'running',
     mode_label: '多任务批处理 (14 项)',
     headline: 'smoke 14/14 · full 5/14 · 已产出 1,000,000 条',
+    rounds_overview: {
+      kind: 'batch_rounds',
+      rounds: [{id: 'r1', title: '第 1 批 · 12/14', status: 'attention', badge_text: '5/14', has_issue: true}],
+    },
     health: {
       status: 'attention',
       normal: false,
-      summary: 'full 5/14 完成（1,000,000 条） · 3 项进行中 · 1 项启动异常 · 3 项仅完冒烟未起全量',
+      summary: 'full 5/14 完成（1,000,000 条） · 3 项进行中 · 1 项启动异常',
       counts: {total: 14, completed: 5, running: 3, stalled: 2, incomplete: 1, waiting_primary: 3, pending: 0},
     },
     latest_completion: {
@@ -44,33 +55,23 @@ test('companionOverviewPanelHTML and companionDetailHTML render latest completio
       completed_at: '2026-12-14 13:00:02',
     },
     subscribed: true,
-    subscription_label: 'cc-connect · research-bot',
-    interval: 20,
-    stall_minutes: 30,
+    subscription_label: '👤 alice 飞书私聊',
     stage_summary: {
       smoke: {completed: 14, running: 0, stalled: 0, pending: 0},
       full: {completed: 5, running: 2, stalled: 3, pending: 4},
     },
-    anomalies: [{kind: 'format_fallback', message: '格式回退偏高 33.9%'}],
+    anomalies: [{kind: 'format_fallback', message: '格式回退偏高 32.4%'}],
     snapshot: {
       mode: 'batch_shards',
       primary_stage: 'full',
       stages: ['smoke', 'full'],
-      latest_completion: {
-        name: 'slice-20261101-sample200k',
-        row_count: 200000,
-        output_path: '/mnt/nas/vol/alice/distill/1m/slice-20261101-sample200k/full-v1/predictions.schema-v2.jsonl.gz',
-        completed_at: '2026-12-14 13:00:02',
-      },
+      valid_rate: 0.676,
+      metrics: {completion_pct: 35.7, processed_rows: 3400000},
       stage_summary: {
         smoke: {completed: 14, running: 0, stalled: 0, pending: 0},
         full: {completed: 5, running: 2, stalled: 3, pending: 4},
       },
-      valid_rate: 0.661,
-      metrics: {completion_pct: 35.7, processed_rows: 1000000},
-      format_distribution: {valid: 661000, fallback: 339000},
-      error_distribution: {none: 999998, truncated_image: 2},
-      anomalies: [{kind: 'format_fallback', message: '格式回退偏高 33.9%'}],
+      anomalies: [{kind: 'format_fallback', message: '格式回退偏高 32.4%'}],
       shards: [
         {
           name: 'slice-20261101-sample200k',
@@ -95,27 +96,34 @@ test('companionOverviewPanelHTML and companionDetailHTML render latest completio
         },
       ],
     },
-    notifications: [{status: 'sent', route: 'cc_connect', at: 101, message: '战报测试'}],
   };
 
+  // Overview card: escapes HTML, never renders split "Timeline →" button, and NEVER hides 67.6% degradation behind roundStrip!
   const panelHtml = vm.runInContext('companionOverviewPanelHTML([item])', ctx);
   assert.match(panelHtml, /Distill &lt;Teacher&gt; 1M/);
   assert.doesNotMatch(panelHtml, /Distill <Teacher> 1M/);
-  assert.match(panelHtml, /外部伴随 · 只读/);
-  assert.match(panelHtml, /已订阅 · cc-connect · research-bot/);
-  assert.match(panelHtml, /最新完成/);
-  assert.match(panelHtml, /predictions\.schema-v2\.jsonl\.gz/);
-  assert.match(panelHtml, /复制结果路径/);
-  assert.match(panelHtml, /5\/14 \(3 停滞\)/);
-  assert.match(panelHtml, /格式回退偏高 33\.9%/);
+  assert.match(panelHtml, /外部目录 · 只读/);
+  assert.match(panelHtml, /👤 alice 飞书私聊/);
+  assert.match(panelHtml, /valid 67\.6%/);
+  assert.match(panelHtml, /格式回退偏高 32\.4%/);
+  assert.doesNotMatch(panelHtml, /Timeline →/);
 
+  // 3-Layer Unified Detail: North Star bar + L1 Vitals + L2 Wave + L3 Throughput Funnel (zero hypothesis placeholders!)
   const detailHtml = vm.runInContext('companionDetailHTML(item)', ctx);
-  assert.match(detailHtml, /任务与路径清单/);
+  assert.match(detailHtml, /id="topic-north-star"/);
+  assert.match(detailHtml, /📦 有效产出: <strong>340万条<\/strong>/);
+  assert.match(detailHtml, /🟠 质量护栏: valid 67\.6%/);
+  assert.match(detailHtml, /复制可用分片路径/);
+  assert.match(detailHtml, /id="topic-l1-vitals"/);
+  assert.match(detailHtml, /🟠 静默退化/);
+  assert.match(detailHtml, /id="topic-l2-section"/);
   assert.match(detailHtml, /重试修复/);
-  assert.match(detailHtml, /200,000/);
-  assert.match(detailHtml, /predictions\.schema-v2\.jsonl\.gz/);
+  assert.match(detailHtml, /id="topic-l3-section"/);
+  assert.match(detailHtml, /阶段吞吐漏斗/);
+  assert.match(detailHtml, /下游就绪/);
+  assert.doesNotMatch(detailHtml, /假设/);
 
-  // Filter by "1m" and verify multi-task summary generation
+  // Multi-task search & summary generation
   const summary1m = vm.runInContext(`
     companionCache.uiState.query = '1m';
     const tasks = filterCompanionTasks(normalizeCompanionTasks(item), companionCache.uiState);
@@ -126,359 +134,432 @@ test('companionOverviewPanelHTML and companionDetailHTML render latest completio
   assert.match(summary1m, /冒烟 16 条/);
 });
 
-test('companionResearchGraphSectionHTML renders Run-style round frames, SVG Bezier edges, and side-by-side baseline comparison', () => {
+test('Research topic separates Champion vs regressed Latest, extracts bottom-of-stack root cause (no Traceback header), collapses L1 when healthy completed, and dichotomizes falsified hypotheses vs engineering faults', () => {
+  const ctx = createContext();
+
+  // 1. Reverse bottom-of-stack root cause extraction never outputs "Traceback (most recent call last)"
+  const pyTrace = [
+    'Traceback (most recent call last):',
+    '  File "/workspace/train.py", line 142, in main',
+    '    model = load_weights(cfg.init_ckpt)',
+    '  File "/workspace/loader.py", line 58, in load_weights',
+    '    raise FileNotFoundError("Missing checkpoint: /mnt/shared/base/ckpt-31250/model.safetensors")',
+    'FileNotFoundError: Missing checkpoint: /mnt/shared/base/ckpt-31250/model.safetensors',
+  ].join('\n');
+  const rootCause = ctx.extractBottomRootCause('Traceback (most recent call last):', pyTrace);
+  assert.doesNotMatch(rootCause, /Traceback \(most recent call last\)/i);
+  assert.match(rootCause, /\[FileNotFoundError\] Missing checkpoint/);
+
+  // 2. Full research canonical_view with Champion vs regressed Latest, L1 blast radius + auto-retry + secondary drawer, L2 native 15m gate, L3 research_spine
+  ctx.researchTopic = {
+    topic_kind: 'native_run',
+    timeline_id: 'timeline-res-1',
+    timeline: {id: 'timeline-res-1', title: 'Dual-Path Ranking Optimization', tags: ['ranking-v2']},
+    active_run: {id: 'run-r7', title: 'R7 Training', status: 'running', created_by: 'dana'},
+    runs: [{id: 'run-r7', title: 'R7 Training', status: 'running'}],
+    goals: [{id: 'goal-dec', title: '月度检索合版'}],
+    topic_group: {tag: 'ranking-v2', index: 4, total: 5},
+    subscription: {route: '', subscribed: false, preset: 'core', morning_digest: true},
+    canonical_view: {
+      owner: 'dana',
+      north_star: {
+        mode: 'research',
+        champion: {
+          name: 'coverage_first',
+          metric_name: 'F1',
+          metric_value: '0.842',
+          delta_vs_baseline: '+2.8% vs baseline',
+          guardrail_ok: true,
+          guardrail_text: '✓ 达标',
+          output_path: '/mnt/shared/ranking/coverage_first/ckpt-best',
+        },
+        latest_completion: {name: 'r5_high_temp_ablation', latest_is_regressed: true},
+        latest_is_regressed: true,
+      },
+      vitals: [
+        {
+          name: 'r6_distill_worker',
+          five_state: 'stopped',
+          stopped_seconds: 23880, // 6h38m
+          root_cause: 'Traceback (most recent call last):',
+          log_tail: pyTrace,
+          rerun_hint: "cd '/mnt/shared/ranking/r6' && bash 'run_8gpu.sh'",
+          blast_radius: {blocked_downstream_count: 2},
+          auto_retry: {attempt: 2, max_attempts: 3},
+        },
+      ],
+      up_next: {
+        kind: 'native_gate',
+        title: 'R7 · lv1cap_nested_1.2m',
+        rationale: 'R6 F1 0.842 (+2.8%) 长尾召回见顶，放弃纯扩 lr 分支',
+        recipe_diff: ['data=600k→1.2m', 'lr=2e-5'],
+        gate: {run_id: 'run-r7', hook_firing: 'hf-gate-7', remaining_seconds: 900},
+      },
+      recent_wave: {
+        total_count: 3,
+        items: [
+          {name: 'r6_distill_worker', five_state: 'stopped', stopped_seconds: 23880, metric_text: '未产出', recipe_diff: ['ckpt=student_256v']},
+          {name: 'r5_high_temp_ablation', five_state: 'completed', metric_text: 'F1 0.829 (-1.3%)', recipe_diff: ['temp=1.2'], is_regressed: true},
+          {name: 'coverage_first', five_state: 'completed', metric_text: 'F1 0.842 (+2.8%)', recipe_diff: ['sampling=coverage_first', 'lr=2e-5'], output_path: '/mnt/shared/ranking/coverage_first/ckpt-best', is_champion: true},
+        ],
+      },
+      spine: {
+        kind: 'research_spine',
+        mainline: [
+          {name: 'random_baseline', role: 'baseline', metric_text: 'F1 0.819'},
+          {name: 'hard_neg_v1', role: 'promoted', metric_text: 'F1 0.831', delta_vs_baseline: '+1.5%'},
+          {name: 'coverage_first', role: 'champion', metric_text: 'F1 0.842', delta_vs_baseline: '+2.8%'},
+          {name: 'R7 · lv1cap_nested', role: 'in_flight', metric_text: '待上卡'},
+        ],
+        falsified_hypotheses: [
+          {name: 'r5_high_temp_ablation', metric_text: 'F1 0.829', delta_text: '-1.3% vs champion'},
+        ],
+        engineering_faults: [
+          {name: 'r6_distill_worker', root_cause: pyTrace, stopped_text: '已停摆 6h38m'},
+        ],
+      },
+    },
+  };
+
+  const html = vm.runInContext('unifiedTopicBodyHTML(researchTopic)', ctx);
+  // North Star: Champion + regressed latest caution + copy best artifact
+  assert.match(html, /🏆 当前最优: <code>coverage_first<\/code> \(F1 0\.842, <em class="ns-delta">\+2\.8% vs baseline<\/em>\)/);
+  assert.match(html, /护栏: ✓ 达标/);
+  assert.match(html, /最新轮 r5_high_temp_ablation 掉点已归档/);
+  assert.match(html, /复制 🏆 最佳达标产物/);
+
+  // L1: 6h38m stopped duration, bottom-of-stack root cause, blast radius, auto-retry, secondary drawer (log not bare on top level)
+  assert.match(html, /🔴 已停摆 6h38m/);
+  assert.match(html, /\[FileNotFoundError\] Missing checkpoint/);
+  assert.doesNotMatch(html.split('<details class="vital-drawer">')[0], /Traceback \(most recent call last\)/);
+  assert.match(html, /💥 阻塞下游 2 项/);
+  assert.match(html, /🔄 第 2\/3 次自动重试中/);
+  assert.match(html, /展开日志尾部 \/ 补跑命令 ▾/);
+
+  // L2: Native Run 15m soft gate release & pause buttons + recipe diff chips
+  assert.match(html, /⏭ 下一步待跑/);
+  assert.match(html, /15m 软闸门倒计时/);
+  assert.match(html, /data-topic-gate-release="run-r7"/);
+  assert.match(html, /data-topic-gate-pause="run-r7"/);
+  assert.match(html, /sampling=coverage_first/);
+
+  // L3: Mainline + strict dichotomy between gray "× 假设已证伪" pill and red "🔧 工程故障未测出" card
+  assert.match(html, /spine-falsified-pill[\s\S]*?× r5_high_temp_ablation/);
+  assert.match(html, /spine-fault-card[\s\S]*?🔧 r6_distill_worker[\s\S]*?\[FileNotFoundError\]/);
+
+  // Header badges & amber bare-running subscription alert capsule
+  const model = ctx.buildUnifiedTopicModel(ctx.researchTopic);
+  const badgesHtml = ctx.renderTopicHeaderBadgesHTML(model);
+  const subBtnHtml = ctx.renderTopicSubscribeButtonHTML(model);
+  assert.match(badgesHtml, /托管 Loop Run/);
+  assert.match(badgesHtml, /所属目标：月度检索合版/);
+  assert.match(badgesHtml, /同专题演进 \(第 4\/5 轮 · 横向对比 →\)/);
+  assert.match(subBtnHtml, /🔕 裸跑无飞书告警 · 开启止损/);
+
+  // 3. When topic is 100% healthy & completed, L1 collapses to 0 rows!
+  ctx.healthyCompleted = {
+    id: 'companion-done',
+    title: 'Completed Cleanly',
+    overall_status: 'completed',
+    snapshot: {
+      mode: 'topic_workspace',
+      rounds: [{name: 'exp_r1', status: 'completed', metric_text: 'F1 0.85', output_path: '/mnt/shared/r1'}],
+    },
+  };
+  const cleanHtml = vm.runInContext('companionDetailHTML(healthyCompleted)', ctx);
+  assert.doesNotMatch(cleanHtml, /id="topic-l1-vitals"/);
+});
+
+test('companionResearchGraphSectionHTML renders stage frames, SVG Bezier edges, and bottom inspector comparison', () => {
   const ctx = createContext();
   ctx.graphItem = {
     id: 'companion-g1',
     title: 'Auto Research <Graph>',
     timeline_id: 'tl-g1',
-    rounds_overview: {
-      summary: '2 轮推进',
-      rounds: [
-        {id: 'round-1', index: 1, title: '第 1 轮 · 12/11 批次', status: 'attention', badge_text: '⚠ 2 断链未起', has_issue: true},
-        {id: 'round-2', index: 2, title: '第 2 轮 · 12/14 批次', status: 'attention', badge_text: '🔴 1 启动异常', has_issue: true},
-      ],
-    },
     snapshot: {
       mode: 'batch_shards',
       research_graph: {
         kind: 'batch_rounds',
-        summary: '识别出 2 轮实验推进，问题集中在第 1 轮与第 2 轮',
         reference_lane_id: 'round-2-lane-1',
         rounds: [
           {
             id: 'round-1',
             index: 1,
             title: '第 1 轮 · 12/11 批次',
-            subtitle: '4/6 完成',
             status: 'attention',
             badge_text: '⚠ 2 断链未起',
             has_issue: true,
-            task_names: ['sticker-1028', 'report-oct-1m'],
+            task_names: ['slice-1028', 'report-oct-1m'],
             lanes: [
               {
                 id: 'round-1-lane-1',
                 label: 'report-oct-1m',
-                sublabel: '待起全量',
-                member_count: 1,
-                task_names: ['report-oct-1m'],
                 status: 'waiting_primary',
                 has_issue: true,
                 diagnosis: 'smoke-v1 空产出 0 条后重试 smoke-v2 通过，full 未启动',
                 nodes: [
                   {id: 'n1', col: 0, title: 'smoke-v1', status: 'failed', status_label: '空产出 0 条', metric_text: '0 条', is_issue: true},
                   {id: 'n2', col: 1, title: 'smoke-v2', status: 'completed', status_label: '重试通过', metric_text: '16 条', is_issue: false},
-                  {id: 'n3', col: 2, title: 'full (未启动)', status: 'waiting_primary', status_label: '断链未起', metric_text: '待启动', is_issue: true},
                 ],
-                edges: [
-                  {from: 'n1', to: 'n2', kind: 'retry', label: '重试修复'},
-                  {from: 'n2', to: 'n3', kind: 'blocked', label: '断链未起'},
-                ],
+                edges: [{from: 'n1', to: 'n2', kind: 'retry', label: '重试修复'}],
               },
             ],
-            expanded_lanes: [],
           },
           {
             id: 'round-2',
             index: 2,
             title: '第 2 轮 · 12/14 批次',
-            subtitle: '1/2 完成',
             status: 'attention',
             badge_text: '🔴 1 启动异常',
             has_issue: true,
-            task_names: ['sticker-1101', 'sticker-1110'],
+            task_names: ['slice-1101', 'slice-1110'],
             lanes: [
               {
                 id: 'round-2-lane-1',
-                label: 'sticker-1101',
-                sublabel: '最新完成',
-                member_count: 1,
-                task_names: ['sticker-1101'],
+                label: 'slice-1101',
                 status: 'completed',
                 has_issue: false,
                 is_latest: true,
-                output_path: '/mnt/nas/vol/1101/predictions.schema-v2.jsonl.gz',
+                output_path: '/mnt/nas/vol/1101/predictions.jsonl.gz',
                 diagnosis: 'full-v1 已完成 · 200,000 条',
-                nodes: [
-                  {id: 'r2n1', col: 0, title: 'smoke-v1', status: 'completed', status_label: '已完成', metric_text: '16 条', is_issue: false},
-                  {id: 'r2n2', col: 1, title: 'full-v1', status: 'completed', status_label: '最新完成', metric_text: '200,000 条', is_issue: false, is_latest: true},
-                ],
-                edges: [{from: 'r2n1', to: 'r2n2', kind: 'normal', label: ''}],
+                nodes: [{id: 'r2n2', col: 0, title: 'full-v1', status: 'completed', status_label: '最新完成', metric_text: '200,000 条', is_latest: true}],
+                edges: [],
               },
               {
                 id: 'round-2-lane-2',
-                label: 'sticker-1110',
-                sublabel: '启动异常',
-                member_count: 1,
-                task_names: ['sticker-1110'],
+                label: 'slice-1110',
                 status: 'incomplete',
                 has_issue: true,
                 diagnosis: 'full-v1 缺少 state.sqlite',
-                nodes: [
-                  {id: 'r2b1', col: 0, title: 'smoke-v1', status: 'completed', status_label: '已完成', metric_text: '16 条', is_issue: false},
-                  {id: 'r2b2', col: 1, title: 'full-v1', status: 'incomplete', status_label: '缺 state.sqlite', metric_text: '启动异常', is_issue: true},
-                ],
-                edges: [{from: 'r2b1', to: 'r2b2', kind: 'fault', label: '启动中断'}],
+                nodes: [{id: 'r2b2', col: 0, title: 'full-v1', status: 'incomplete', status_label: '缺 state.sqlite', metric_text: '启动异常', is_issue: true}],
+                edges: [],
               },
             ],
-            expanded_lanes: [],
           },
         ],
         cross_edges: [
-          {from_round: 'round-1', to_round: 'round-2', from_lane: 'round-1-lane-1', to_lane: 'round-2-lane-1', kind: 'progression', label: '推进第 2 轮'},
+          {from_round: 'round-1', to_round: 'round-2', from_lane: 'round-1-lane-1', to_lane: 'round-2-lane-1', kind: 'progression'},
         ],
       },
       shards: [],
     },
   };
 
-  const cardHtml = vm.runInContext('companionCardHTML(graphItem)', ctx);
-  assert.match(cardHtml, /轮次推进：/);
-  assert.match(cardHtml, /第 1 轮 · 12\/11 批次/);
-  assert.match(cardHtml, /🔴 1 启动异常/);
-
   const graphHtml = vm.runInContext('companionResearchGraphSectionHTML(graphItem)', ctx);
   assert.match(graphHtml, /<svg /);
   assert.match(graphHtml, /20万条/);
-  // No floating edge text pills cluttering the canvas
-  assert.doesNotMatch(graphHtml, /推进第 2 轮/);
-  // Auto-selects the urgent incomplete lane (sticker-1110) in the compact bottom inspector bar and compares in 1 line against sticker-1101
   assert.match(graphHtml, /companion-inspector-bar is-problem/);
-  assert.match(graphHtml, /sticker-1110/);
+  assert.match(graphHtml, /slice-1110/);
   assert.match(graphHtml, /full-v1 缺少 state\.sqlite/);
-  assert.match(graphHtml, /对比正常参照：<code>sticker-1101<\/code>/);
+  assert.match(graphHtml, /对比正常参照：<code>slice-1101<\/code>/);
 });
 
-test('companionResearchGraphSectionHTML renders topic_pipeline tracks, same-stage vertical edges, prepared status, and AI semantic banner', () => {
-  const ctx = createContext();
-  const track1m = {
-    track_id: 'track_1m',
-    summary: '基于 README、data_recipe.yaml 解析出 4 个研发阶段',
-    reference_lane_id: 'stage-1-lane-1',
-    rounds: [
-      {
-        id: 'stage-1',
-        index: 1,
-        title: '第 1 阶段 · 基座 SFT',
-        subtitle: '2 项',
-        status: 'completed',
-        badge_text: '✅ 2/2 完成',
-        has_issue: false,
-        task_names: ['random_1m_sft', 'random_1m_9b_sft'],
-        lanes: [
-          {
-            id: 'stage-1-lane-1',
-            label: 'random_1m_sft',
-            sublabel: '十表随机 100 万条 SFT',
-            member_count: 1,
-            task_names: ['random_1m_sft'],
-            status: 'completed',
-            has_issue: false,
-            diagnosis: '已产出 checkpoint-31250',
-            evidence_files: ['README.md', 'exp_dir/data_recipe.yaml'],
-            nodes: [{id: 's1n1', col: 0, title: 'random_1m_sft', status: 'completed', status_label: 'checkpoint-31250', metric_text: '1,000,000 条'}],
-            edges: [],
-          },
-          {
-            id: 'stage-1-lane-2',
-            label: 'random_1m_9b_sft',
-            sublabel: '9B 原始答案 SFT',
-            member_count: 1,
-            task_names: ['random_1m_9b_sft'],
-            status: 'completed',
-            has_issue: false,
-            diagnosis: '复用 1M key，产出 checkpoint-7500',
-            evidence_files: ['README.md'],
-            nodes: [{id: 's1n2', col: 0, title: 'random_1m_9b_sft', status: 'completed', status_label: 'checkpoint-7500', metric_text: '1,000,000 条'}],
-            edges: [],
-          },
-        ],
-        expanded_lanes: [],
-      },
-      {
-        id: 'stage-4',
-        index: 2,
-        title: '第 4 阶段 · 下游训练 / 对齐蒸馏',
-        subtitle: '1 项',
-        status: 'prepared',
-        badge_text: '🔵 1 项待启动 473万行',
-        has_issue: false,
-        task_names: ['kd_1m_9bteacher_1m_student_merged_20261214'],
-        lanes: [
-          {
-            id: 'stage-4-lane-1',
-            label: 'kd_1m_9bteacher_1m_student_merged_20261214',
-            sublabel: '合并伪标签蒸馏',
-            member_count: 1,
-            task_names: ['kd_1m_9bteacher_1m_student_merged_20261214'],
-            status: 'prepared',
-            is_prepared: true,
-            has_issue: false,
-            diagnosis: 'README 明确标注尚未启动训练（29 张表 · 4,730,000 行）',
-            evidence_files: ['README.md', 'exp_dir/data_recipe.yaml', 'run_8gpu.sh'],
-            nodes: [{id: 's4n1', col: 0, title: 'kd_1m_9bteacher_1m_student_merged_20261214', status: 'prepared', status_label: '待上 GPU 启动', metric_text: '29 表 · 4,730,000 条', is_prepared: true}],
-            edges: [],
-          },
-        ],
-        expanded_lanes: [],
-      },
-    ],
-    cross_edges: [
-      {from_round: 'stage-1', to_round: 'stage-1', from_lane: 'stage-1-lane-1', to_lane: 'stage-1-lane-2', kind: 'progression', label: '复用选样 key', same_stage: true},
-      {from_round: 'stage-1', to_round: 'stage-4', from_lane: 'stage-1-lane-1', to_lane: 'stage-4-lane-1', kind: 'normal', label: 'checkpoint-31250'},
-    ],
-  };
-
-  ctx.topicItem = {
-    id: 'companion-topic',
-    title: 'Vision_202605 / Distill',
-    timeline_id: 'tl-topic',
-    overall_status: 'running',
-    mode_label: '多阶段专题工作区 (86 项实验)',
-    interval: 20,
-    stall_minutes: 30,
-    agent_analysis: {
-      provider_label: '平台连接 Agent 深度梳理',
-      semantic_summary: '1M 主线从十表 SFT 推进到 29 表全量伪标签蒸馏。',
-      bottleneck_diagnosis: 'infer_teacher_batch_20261211 尚有 7 个分片未完。',
-      next_action: '在 8-GPU 节点启动 merged_20261214/run_8gpu.sh。',
-      lane_notes: {kd_1m_9bteacher_1m_student_merged_20261214: '清单核对完毕，可直接上卡'},
-    },
-    rounds_overview: {
-      kind: 'topic_pipeline',
-      rounds: track1m.rounds.map(r => ({id: r.id, title: r.title, status: r.status, badge_text: r.badge_text, has_issue: r.has_issue})),
-    },
-    snapshot: {
-      mode: 'topic_workspace',
-      metrics: {total_experiments: 86, completed_experiments: 38, prepared_experiments: 8, materialized_tables: 29, latest_recipe_rows: 4730000, attention_experiments: 1},
-      rounds: [
-        {name: 'kd_1m_9bteacher_1m_student_merged_20261214', status: 'prepared', status_detail: '尚未启动训练', row_count: 4730000},
-      ],
-      nested_shards: [
-        {name: 'slice-20261101-sample200k', qualified_name: 'infer_teacher_batch_20261211/1m/slice-20261101-sample200k', status: 'completed', is_latest_completion: true, row_count: 200000, output_path: '/mnt/nas/vol/1101/out.gz'},
-      ],
-      research_graph: {
-        kind: 'topic_pipeline',
-        basis_label: '基于 README / data_recipe.yaml / summary.json 内容交叉推导',
-        default_track: 'track_1m',
-        tracks: [
-          {id: 'track_1m', label: '1M 当前主线 (10)', count: 10, has_issue: true},
-          {id: 'all', label: '全部实验 (86)', count: 86, has_issue: true},
-        ],
-        track_views: {track_1m: track1m, all: track1m},
-        ...track1m,
-      },
-    },
-  };
-
-  const cardHtml = vm.runInContext('companionCardHTML(topicItem)', ctx);
-  assert.match(cardHtml, /研究阶段脉络：/);
-  assert.match(cardHtml, /🔵 1 项待启动 473万行/);
-  assert.match(cardHtml, /查任务与路径/);
-
-  // Default Tab 1: Graph view ONLY (no stacked table, no AI prose wall, minimalist 2-line nodes, label-free edges)
-  const graphTabHtml = vm.runInContext('companionCache.activeTab = "graph"; companionDetailHTML(topicItem)', ctx);
-  assert.match(graphTabHtml, /1M 当前主线 \(10\)/);
-  assert.match(graphTabHtml, /kd_1m_9bteac…_20261214/);
-  assert.match(graphTabHtml, /29表 · 473万条/);
-  assert.match(graphTabHtml, /ckpt-31250/);
-  assert.match(graphTabHtml, /复制启动命令/);
-  assert.doesNotMatch(graphTabHtml, /平台连接 Agent 深度梳理/);
-  assert.doesNotMatch(graphTabHtml, /复用选样 key/);
-  assert.doesNotMatch(graphTabHtml, /companion-shard-table/);
-
-  // Tab 2: Task & deliverable path list ONLY
-  const tasksTabHtml = vm.runInContext('companionCache.activeTab = "tasks"; companionDetailHTML(topicItem)', ctx);
-  assert.match(tasksTabHtml, /companion-shard-table/);
-  assert.match(tasksTabHtml, /待启动 \(1\)/);
-  assert.match(tasksTabHtml, /slice-20261101-sample200k/);
-  assert.doesNotMatch(tasksTabHtml, /<svg /);
-});
-
-test('showCompanionPage and applyCompanionRoute drive full-page SPA navigation without modal dialogs', async () => {
+test('Single-leaf self-healing reroot banner, ?focus deep-link highlighting, and app.js unified tasks tab attribution', async () => {
+  const focusedTargets = [];
   const dom = {
     'companion-page-title': {textContent: ''},
     'companion-page-meta': {innerHTML: ''},
     'companion-page-toolbar': {innerHTML: ''},
+    'companion-reroot-slot': {innerHTML: ''},
     'companion-detail-content': {innerHTML: '', clientWidth: 1280},
   };
-  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-  const sample = {
-    id: 'companion-page-1',
-    title: 'Distill Page Watch',
-    owner: 'dana',
-    path: '/mnt/nas/vol/dana/distill',
-    timeline_id: 'tl-page-1',
-    overall_status: 'running',
-    mode_label: '多阶段专题工作区 (10 项实验)',
-    subscribed: true,
-    subscription_label: 'cc-connect · team-bot',
-    rounds_overview: {
-      kind: 'topic_pipeline',
-      rounds: [{id: 'stage-1', title: '第 1 阶段 · 基座 SFT', status: 'completed', badge_text: '✅ 1/1', has_issue: false}],
-    },
-    snapshot: {
-      mode: 'topic_workspace',
-      rounds: [{name: 'random_1m_sft', status: 'completed', row_count: 1000000, output_path: '/mnt/nas/vol/sft/checkpoint-31250'}],
-      research_graph: {
-        kind: 'topic_pipeline',
-        rounds: [{
-          id: 'stage-1',
-          index: 1,
-          title: '第 1 阶段 · 基座 SFT',
-          status: 'completed',
-          badge_text: '✅ 1/1',
-          task_names: ['random_1m_sft'],
-          lanes: [{
-            id: 'stage-1-lane-1',
-            label: 'random_1m_sft',
-            status: 'completed',
-            task_names: ['random_1m_sft'],
-            diagnosis: '已产出 checkpoint-31250',
-            nodes: [{id: 'n1', col: 0, title: 'random_1m_sft', status: 'completed', status_label: 'checkpoint-31250', metric_text: '1,000,000 条'}],
-            edges: [],
-          }],
-        }],
+  const sampleTopic = {
+    topic_kind: 'companion',
+    timeline_id: 'timeline-leaf-1',
+    companion_id: 'companion-leaf-1',
+    companion: {
+      id: 'companion-leaf-1',
+      title: '1M Student Leaf Output',
+      owner: 'alice',
+      path: '/mnt/shared/distill/outputs/1m_student_with256v',
+      timeline_id: 'timeline-leaf-1',
+      overall_status: 'failed',
+      suggested_parent_workspace: {
+        path: '/mnt/shared/distill/outputs',
+        sibling_count: 6,
+        label: 'outputs 工作区',
+      },
+      snapshot: {
+        mode: 'training_dir',
+        summary_line: 'step 400 / 2000',
+        metrics: {global_step: 400, max_steps: 2000, latest_loss: 0.62},
+        root_cause: 'RuntimeError: size mismatch for embed_tokens.weight',
       },
     },
-  };
-  const ctx = vm.createContext({
-    document: {addEventListener() {}},
-    $: id => dom[id] || null,
-    page: 'companion',
-    esc,
-    runDate: v => String(v),
-    api: async url => {
-      assert.equal(url, 'companions/companion-page-1');
-      return {companion: sample, outlets: {channels: [], cc_connect: {configured: false, bots: []}}};
+    subscription: {
+      route: 'conversation:bind-alice',
+      preset: 'core',
+      morning_digest: true,
+      subscribed: true,
+      label: '👤 alice 飞书私聊',
     },
-    toast() {},
-    safely: fn => fn(),
+    outlets: {
+      outlets: [{id: 'conversation:bind-alice', kind: 'conversation', label: '👤 alice 飞书私聊', is_group: false, owner: 'alice'}],
+      owner_defaults: {alice: {route: 'conversation:bind-alice', preset: 'core', label: '👤 alice 飞书私聊'}},
+    },
+  };
+
+  const apiCalls = [];
+  const ctx = createContext({
+    page: 'companion',
+    $: id => dom[id] || null,
+    document: {
+      addEventListener() {},
+      querySelectorAll: () => [],
+      querySelector: sel => ({
+        sel,
+        classList: {add(cls) { focusedTargets.push({sel, cls}); }},
+        scrollIntoView() {},
+        focus() {},
+      }),
+    },
+    api: async (url, body) => {
+      apiCalls.push({url, body});
+      if (url === 'topics/companion-leaf-1') return sampleTopic;
+      return {};
+    },
   });
-  vm.runInContext(fs.readFileSync('loop_anything/web/companion.js', 'utf8'), ctx);
-  ctx.sample = sample;
 
-  // Overview card emits direct #work/companions/... route links for graph, tasks, and stage pills
-  const cardHtml = vm.runInContext('companionCardHTML(sample)', ctx);
-  assert.match(cardHtml, /href="#work\/companions\/companion-page-1" data-route-link/);
-  assert.match(cardHtml, /href="#work\/companions\/companion-page-1\/tasks" data-route-link/);
-  assert.match(cardHtml, /href="#work\/companions\/companion-page-1\?round=stage-1" data-route-link/);
+  await ctx.showCompanionPage({type: 'companion', id: 'companion-leaf-1', focus: 'diagnosis'});
+  assert.equal(apiCalls[0].url, 'topics/companion-leaf-1');
+  assert.equal(dom['companion-page-title'].textContent, '1M Student Leaf Output');
+  assert.match(dom['companion-reroot-slot'].innerHTML, /🧭 当前仅挂载单子目录，发现上级工作区含 <strong>6<\/strong> 项同组实验/);
+  assert.match(dom['companion-reroot-slot'].innerHTML, /data-companion-reroot="companion-leaf-1"/);
+  assert.match(dom['companion-reroot-slot'].innerHTML, /一键切换至上级工作区/);
+  assert.match(dom['companion-page-toolbar'].innerHTML, /🔔 核心看护 · 👤 alice 飞书私聊/);
+  assert.doesNotMatch(dom['companion-page-toolbar'].innerHTML, /Timeline →/);
+  assert.equal(focusedTargets[0].cls, 'is-focus-target');
+  assert.match(focusedTargets[0].sel, /#topic-l1-vitals/);
 
-  await vm.runInContext('showCompanionPage({type: "companion", id: "companion-page-1"})', ctx);
-  assert.equal(dom['companion-page-title'].textContent, 'Distill Page Watch');
-  assert.match(dom['companion-page-meta'].innerHTML, /dana/);
-  assert.match(dom['companion-page-meta'].innerHTML, /\/mnt\/nas\/vol\/dana\/distill/);
-  assert.match(dom['companion-page-toolbar'].innerHTML, /发战报/);
-  assert.match(dom['companion-detail-content'].innerHTML, /<svg /);
-
-  // Intra-companion tab switch via applyCompanionRoute updates to tasks view without re-fetching
-  const switched = vm.runInContext('applyCompanionRoute({type: "companion", id: "companion-page-1", tab: "tasks"})', ctx);
-  assert.equal(switched, true);
-  assert.match(dom['companion-detail-content'].innerHTML, /companion-shard-table/);
-  assert.doesNotMatch(dom['companion-detail-content'].innerHTML, /<svg /);
+  // Verify app.js maps both companion and timeline pages to the 'tasks' workbench tab!
+  const appSource = fs.readFileSync('loop_anything/web/app.js', 'utf8');
+  assert.match(appSource, /\['companion','timelines','timeline','runs','run-list'\]\.includes\(page\)\?'tasks'/);
+  assert.doesNotMatch(appSource, /page==='companion'\?'overview'/);
 });
 
-test('dedupCompanionRowStats prevents parent + nested shard double counting, disambiguates 1m search, and builds rerun checklists', () => {
+test('Minimalist 2-preset + 09:30 morning digest subscription modal auto-preselects owner DM, auto-locks group outlets to stop_loss, and blocks empty destination when unbound', async () => {
+  const listeners = new Map();
+  const makeRadio = checked => ({checked, disabled: false});
+  const elements = {
+    'companion-sub-dialog': {open: false, showModal() { this.open = true; }, close() { this.open = false; }},
+    'companion-sub-id': {value: ''},
+    'companion-sub-companion-id': {value: ''},
+    'companion-sub-heading': {textContent: ''},
+    'companion-sub-owner': {value: ''},
+    'companion-sub-stall': {value: '30'},
+    'companion-sub-valid-rate': {value: '80'},
+    'companion-sub-outlet': {innerHTML: '', value: '', selectedOptions: []},
+    'companion-sub-preset-core': makeRadio(true),
+    'companion-sub-preset-stoploss': makeRadio(false),
+    'companion-sub-digest': {checked: true},
+    'companion-sub-bind-guide': {hidden: true},
+    'companion-sub-group-hint': {hidden: true},
+    'companion-sub-presets': {querySelectorAll: () => []},
+    'companion-sub-error': {hidden: true, textContent: ''},
+  };
+
+  let outletsPayload = {
+    outlets: [
+      {id: 'conversation:dm-alice', kind: 'conversation', label: '👤 alice 飞书私聊', is_group: false, owner: 'alice', chat_type: 'p2p'},
+      {id: 'channel:team-group', kind: 'channel', label: '📢 检索研究团队群', is_group: true},
+    ],
+    owner_defaults: {
+      alice: {route: 'conversation:dm-alice', preset: 'core', label: '👤 alice 飞书私聊'},
+    },
+  };
+
+  const submitted = [];
+  const ctx = createContext({
+    $: id => elements[id] || null,
+    document: {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    },
+    api: async (url, body) => {
+      if (url === 'topics/tl-alice-1') {
+        return {
+          topic_kind: 'companion',
+          timeline_id: 'tl-alice-1',
+          companion_id: 'comp-alice-1',
+          companion: {id: 'comp-alice-1', title: 'Alice Distill', owner: 'alice', timeline_id: 'tl-alice-1', overall_status: 'running'},
+          subscription: {route: '', subscribed: false},
+          outlets: outletsPayload,
+        };
+      }
+      if (url === 'topics/tl-alice-1/subscribe') {
+        submitted.push(body);
+        return {ok: true, subscription: body};
+      }
+      return {};
+    },
+  });
+
+  // 1. Opening modal for unsubscribed Alice topic auto-preselects Alice's DM + core preset + 09:30 digest!
+  await ctx.openTopicSubscribeDialog('tl-alice-1');
+  assert.equal(elements['companion-sub-dialog'].open, true);
+  assert.equal(elements['companion-sub-bind-guide'].hidden, true);
+  assert.match(elements['companion-sub-outlet'].innerHTML, /value="conversation:dm-alice"[^>]*selected/);
+  assert.doesNotMatch(elements['companion-sub-outlet'].innerHTML, /^<option value="" selected>暂不主动推送/);
+  assert.equal(elements['companion-sub-preset-core'].checked, true);
+  assert.equal(elements['companion-sub-digest'].checked, true);
+
+  // 2. Switching outlet to a team group auto-locks preset to stop_loss and disables core!
+  elements['companion-sub-outlet'].value = 'channel:team-group';
+  ctx.syncSubscriptionDialogState('companion-sub', outletsPayload);
+  assert.equal(elements['companion-sub-preset-stoploss'].checked, true);
+  assert.equal(elements['companion-sub-preset-core'].disabled, true);
+  assert.equal(elements['companion-sub-group-hint'].hidden, false);
+
+  // Submit group subscription -> posts preset: 'stop_loss' with no empty destination field
+  for (const fn of listeners.get('submit') || []) {
+    fn({target: {id: 'companion-sub-form', querySelector: () => ({disabled: false})}, preventDefault() {}});
+  }
+  await new Promise(r => setImmediate(r));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].route, 'channel:team-group');
+  assert.equal(submitted[0].preset, 'stop_loss');
+  assert.equal(submitted[0].morning_digest, true);
+  assert.equal(Object.hasOwn(submitted[0], 'destination'), false);
+
+  // 3. When NO Feishu sessions are captured yet — EVEN IF a cc_connect Agent Bot channel with destination="" exists in channels/channel_configs —
+  //    buildUnifiedOutletsPool respects authoritative outlets: [], never re-adds blank cc_connect channel, shows "绑定" guide, and rejects empty submission!
+  outletsPayload = {
+    outlets: [],
+    owner_defaults: {},
+    channels: [{id: 'agent-bot-map', label: 'Agent Bot 映射', kind: 'cc_connect', is_group: false, destination: ''}],
+    channel_configs: {
+      'agent-bot-map': {label: 'Agent Bot 映射', destination: '', cc_connect: {project: 'research-bot', platform: 'feishu'}},
+    },
+  };
+  assert.deepEqual(Array.from(ctx.buildUnifiedOutletsPool(outletsPayload)), []);
+  assert.equal(ctx.pickSmartSubscriptionDefault(outletsPayload, 'alice', null).route, '');
+  assert.equal(ctx.pickSmartSubscriptionDefault(outletsPayload, 'alice', null).hasOutlets, false);
+  // Fallback when outlets array is omitted also skips blank cc_connect channels while keeping valid command channels!
+  const fallbackPool = Array.from(ctx.buildUnifiedOutletsPool({
+    channel_configs: {
+      'agent-bot-map': {label: 'Agent Bot 映射', destination: '', cc_connect: {project: 'research-bot', platform: 'feishu'}},
+      'webhook-team': {label: 'Webhook 告警群', is_group: true, command: ['send-hook']},
+    },
+  }));
+  assert.equal(fallbackPool.length, 1);
+  assert.equal(fallbackPool[0].id, 'webhook-team');
+
+  elements['companion-sub-outlet'].value = '';
+  await ctx.openTopicSubscribeDialog('tl-alice-1');
+  assert.equal(elements['companion-sub-bind-guide'].hidden, false);
+  assert.doesNotMatch(elements['companion-sub-outlet'].innerHTML, /agent-bot-map/);
+  for (const fn of listeners.get('submit') || []) {
+    fn({target: {id: 'companion-sub-form', querySelector: () => ({disabled: false})}, preventDefault() {}});
+  }
+  await new Promise(r => setImmediate(r));
+  assert.equal(submitted.length, 1); // Did NOT submit a second bogus empty subscription!
+  assert.equal(elements['companion-sub-error'].hidden, false);
+  assert.match(elements['companion-sub-error'].textContent, /绑定/);
+});
+
+test('dedupCompanionRowStats prevents parent + nested shard double counting, disambiguates 1m search, and quotes shell rerun paths', () => {
   const ctx = createContext();
   const shards14 = Array.from({length: 14}, (_, i) => {
     const idx = i + 1;
@@ -492,7 +573,6 @@ test('dedupCompanionRowStats prevents parent + nested shard double counting, dis
       name,
       qualified_name: `infer_teacher_batch_20261211/1m/${name}`,
       status: done ? 'completed' : (inc ? 'incomplete' : 'waiting_primary'),
-      status_label: done ? '已完成' : (inc ? '启动异常' : '待起全量'),
       status_detail: done ? '200,000 条' : (inc ? '缺少 state.sqlite' : '仅完冒烟'),
       is_latest_completion: idx === 1,
       row_count: done ? 200000 : null,
@@ -502,148 +582,145 @@ test('dedupCompanionRowStats prevents parent + nested shard double counting, dis
   ctx.batchTopic = {
     id: 'comp-dedup',
     title: 'Dedup Test',
-    path: '/mnt/nas/vol/distill',
+    path: '/mnt/nas/my team/distill',
     timeline_id: 'tl-dedup',
     snapshot: {
       mode: 'topic_workspace',
       rounds: [
-        {name: 'infer_teacher_batch_20261211', is_batch_parent: true, status: 'incomplete', row_count: 1000000, output_path: '/mnt/nas/vol/distill/infer_teacher_batch_20261211'},
-        {name: 'random_1m_sft', is_batch_parent: false, status: 'completed', row_count: 1000000, output_path: '/mnt/nas/vol/distill/random_1m_sft'},
-        {name: 'dpo_next_exp', is_batch_parent: false, status: 'prepared', launcher_script: 'run_dpo.sh', row_count: 500000, output_path: '/mnt/nas/vol/distill/dpo_next_exp'},
+        {name: 'infer_teacher_batch_20261211', is_batch_parent: true, status: 'incomplete', row_count: 1000000, output_path: '/mnt/nas/my team/distill/infer_teacher_batch_20261211'},
+        {name: 'random_1m_sft', is_batch_parent: false, status: 'completed', row_count: 1000000, output_path: '/mnt/nas/my team/distill/random_1m_sft'},
+        {name: 'dpo_next_exp', is_batch_parent: false, status: 'prepared', launcher_script: 'scripts/run dpo.sh', row_count: 500000, output_path: '/mnt/nas/my team/distill/dpo_next_exp'},
       ],
       nested_shards: shards14,
-      research_graph: {
-        kind: 'topic_pipeline',
-        rounds: [{
-          id: 'stage-1',
-          index: 1,
-          title: '第 1 阶段 · 批量推理',
-          status: 'attention',
-          badge_text: '🔴 1 异常',
-          task_names: ['infer_teacher_batch_20261211'],
-          lanes: [{
-            id: 's1-l1',
-            label: 'infer_teacher_batch_20261211',
-            status: 'incomplete',
-            has_issue: true,
-            task_names: ['infer_teacher_batch_20261211'],
-            diagnosis: '5/14 完成',
-            inner_shards_digest: shards14.map(s => ({name: s.name, qualified_name: s.qualified_name, status: s.status, status_label: s.status_label, detail: s.status_detail, is_latest: s.is_latest_completion, output_path: s.output_path})),
-            nodes: [{id: 'n1', col: 0, title: 'infer_teacher_batch_20261211', status: 'incomplete', status_label: '异常', metric_text: '5/14 · 100万条', is_issue: true}],
-            edges: [],
-          }],
-        }],
-      },
     },
   };
 
-  // 1. Filtering by parent experiment includes 1 parent + 14 children, and row sum stays 1,000,000 (never 2,000,000!)
-  const parentFilterSummary = vm.runInContext(`
+  const parsed = JSON.parse(vm.runInContext(`
     companionCache.uiState = {query: 'infer_teacher_batch_20261211', filter: 'all', selectedNames: new Set(), showSummaryBox: false};
     const all = normalizeCompanionTasks(batchTopic);
     const filtered = filterCompanionTasks(all, companionCache.uiState);
     const stats = dedupCompanionRowStats(filtered);
-    JSON.stringify({len: filtered.length, totalRows: stats.totalRows, countLabel: stats.countLabel, text: buildCompanionTasksSummaryText(batchTopic, filtered, null)});
-  `, ctx);
-  const parsed = JSON.parse(parentFilterSummary);
+    JSON.stringify({len: filtered.length, totalRows: stats.totalRows, countLabel: stats.countLabel});
+  `, ctx));
   assert.equal(parsed.len, 15);
   assert.equal(parsed.totalRows, 1000000);
   assert.equal(parsed.countLabel, '1 实验 + 14 子分片');
-  assert.match(parsed.text, /累计有效数据量 1,000,000 条/);
 
-  // 2. Searching "1m" does NOT match the 12 sample200k shards via their "/1m/" wrapper path, and ranks the 2 "*-1m" shards first!
   const hits1m = JSON.parse(vm.runInContext(`
     companionCache.uiState.query = '1m';
     JSON.stringify(filterCompanionTasks(normalizeCompanionTasks(batchTopic), companionCache.uiState).map(t => t.short_shard_name));
   `, ctx));
   assert.deepEqual(hits1m, ['eval-corpus-1m', 'hard-neg-extra1m', 'random_1m_sft']);
 
-  // 3. All 14 shards render in the bottom inspector bar + rerun checklist lists the 9 unfinished shards
-  const graphHtml = vm.runInContext('companionResearchGraphSectionHTML(batchTopic)', ctx);
-  assert.match(graphHtml, /全部分片状态（共 14 项）/);
-  assert.match(graphHtml, /slice-20261112-sample200k/);
-  assert.match(graphHtml, /复制补跑清单/);
-  const rerunTxt = vm.runInContext('buildCompanionRerunChecklist(batchTopic, null)', ctx);
-  assert.match(rerunTxt, /slice-20261106-sample200k/);
-  assert.match(rerunTxt, /bash '?run_dpo\.sh'?/);
+  const rerunTxt = ctx.buildCompanionRerunChecklist(ctx.batchTopic, null);
+  assert.match(rerunTxt, /cd '\/mnt\/nas\/my team\/distill\/dpo_next_exp' && bash 'scripts\/run dpo\.sh'/);
 });
 
-test('route reset on omitted params, cross-search checked summary, batch paths expansion, and single training_dir detail view', () => {
+test('Backend Python canonical_view contract: array log_tail, spine mainline role labels, guardrail prefix dedup, and paused 15m soft-gate state', () => {
   const ctx = createContext();
-
-  // 1. Navigating from filtered URL back to bare companion route resets query, filter, track, and lane
-  const resetState = JSON.parse(vm.runInContext(`
-    applyCompanionRouteParams(null, {tab: 'tasks', q: '1m', f: 'attention', track: 'all', lane: 's1-l1'});
-    applyCompanionRouteParams(null, {});
-    JSON.stringify({
-      tab: companionCache.activeTab,
-      q: companionCache.uiState.query,
-      f: companionCache.uiState.filter,
-      track: companionCache.graphState.track,
-      lane: companionCache.graphState.selectedLaneId,
-    });
-  `, ctx));
-  assert.deepEqual(resetState, {tab: 'graph', q: '', f: 'all', track: '', lane: ''});
-
-  // 2. Cross-search checked items are preserved from allTasks, default paths copy expands batch child shards, and shell paths are quoted
-  ctx.crossTopic = {
-    id: 'comp-cross',
-    title: 'Cross Search & Shell Quote',
-    path: '/mnt/nas/my team/exp root',
-    snapshot: {
-      mode: 'topic_workspace',
-      rounds: [
-        {name: 'batch_parent', is_batch_parent: true, status: 'incomplete', row_count: 400000, output_path: '/mnt/nas/my team/exp root/batch_parent'},
-        {name: 'sft_alpha', is_batch_parent: false, status: 'completed', row_count: 100000, output_path: '/mnt/nas/my team/exp root/sft_alpha/ckpt'},
-        {name: 'dpo_beta', is_batch_parent: false, status: 'prepared', launcher_script: 'scripts/run dpo.sh', row_count: 250000, output_path: '/mnt/nas/my team/exp root/dpo_beta'},
+  ctx.backendPayload = {
+    topic_kind: 'companion',
+    timeline_id: 'tl-contract-1',
+    companion_id: 'companion-contract-1',
+    companion: {id: 'companion-contract-1', timeline_id: 'tl-contract-1', title: 'Contract Verification', path: '/mnt/shared/exp'},
+    subscription: {route: 'feishu-dm', preset: 'core', morning_digest: true, subscribed: true, label: '核心看护 · 👤 alice 飞书私聊'},
+    canonical_view: {
+      owner: 'alice',
+      north_star: {
+        mode: 'research',
+        champion: {name: 'round_1_best', metric: 'eval_f1', value: 0.854, delta_vs_baseline: '+3.1%'},
+        guardrail: {ok: true, status: 'ok', label: '护栏: ✓ 达标'},
+      },
+      vitals: [
+        // Healthy unit with Python empty list log_tail: [] -> must NOT render an empty vital-drawer!
+        {name: 'round_3_healthy', five_state: 'healthy', progress_pct: 45, progress_text: 'step 450/1000', log_tail: [], rerun_hint: ''},
+        // Crashed unit with Python list[str] log_tail -> must join with newlines (no comma joining)
+        {
+          name: 'round_2_crash',
+          five_state: 'stopped',
+          stopped_seconds: 5400,
+          root_cause: 'Traceback (most recent call last):',
+          log_tail: ['Traceback (most recent call last):', '  File "train.py", line 88, in step', 'RuntimeError: NCCL watchdog collective timeout'],
+          rerun_hint: "cd '/mnt/shared/exp/round_2_crash' && bash 'run_train.sh'",
+        },
       ],
-      nested_shards: [
-        {name: 'shard-a', qualified_name: 'batch_parent/1m/shard-a', parent_experiment: 'batch_parent', wrapper_prefix: '1m', status: 'completed', is_latest_completion: false, row_count: 200000, output_path: '/mnt/nas/my team/exp root/batch_parent/1m/shard-a/out.gz'},
-        {name: 'shard-b', qualified_name: 'batch_parent/1m/shard-b', parent_experiment: 'batch_parent', wrapper_prefix: '1m', status: 'completed', is_latest_completion: true, row_count: 200000, output_path: '/mnt/nas/my team/exp root/batch_parent/1m/shard-b/out.gz'},
-        {name: 'shard-c', qualified_name: 'batch_parent/1m/shard-c', parent_experiment: 'batch_parent', wrapper_prefix: '1m', status: 'incomplete', is_latest_completion: false, row_count: 0, output_path: ''},
-      ],
+      up_next: {
+        kind: 'prepared_idle',
+        title: 'round_4_next',
+        launcher_path: '/mnt/shared/exp/round_4_next/run_8gpu.sh',
+        launcher_script: 'run_8gpu.sh',
+        idle_seconds: 8100,
+      },
+      recent_wave: {total_count: 2, items: [{name: 'round_1_best', five_state: 'completed', metric_text: 'eval_f1=0.854', is_champion: true}]},
+      spine: {
+        kind: 'research_spine',
+        mainline: [
+          {name: 'round_0_baseline', role: 'baseline', label: '⚓ round_0_baseline', metric_text: 'eval_f1=0.823'},
+          {name: 'round_1_best', role: 'champion', label: '🏆 round_1_best', metric_text: 'eval_f1=0.854'},
+        ],
+        falsified_hypotheses: [],
+        engineering_faults: [],
+        series: [
+          {
+            name: 'eval_f1',
+            points: [
+              {x: 0, y: 0.823, label: 'round_0_baseline'},
+              {x: 'round_1_best', y: 0.854, label: 'round_1_best'},
+            ],
+          },
+        ],
+      },
     },
   };
-  const crossRes = JSON.parse(vm.runInContext(`
-    companionCache.activeTab = 'tasks';
-    companionCache.uiState = {
-      query: 'dpo',
-      filter: 'all',
-      selectedNames: new Set(['sft_alpha', 'dpo_beta']),
-      showSummaryBox: true,
-    };
-    const all = normalizeCompanionTasks(crossTopic);
-    const defaultVisible = filterCompanionTasks(all, {query: '', filter: 'all'});
-    JSON.stringify({
-      detailHtml: companionDetailHTML(crossTopic),
-      defaultPaths: buildCompanionPathsOnlyText(defaultVisible, new Set(), all),
-      rerun: buildCompanionRerunChecklist(crossTopic, null),
-    });
-  `, ctx));
-  // Both sft_alpha (100k) and dpo_beta (250k) are included in the summary box even while query='dpo' hides sft_alpha!
-  assert.match(crossRes.detailHtml, /350,000 条/);
-  // Default view expands collapsed shard-a AND latest shard-b deliverable paths (without raw parent folder directory replacing shard-a)
-  assert.match(crossRes.defaultPaths, /shard-a\/out\.gz/);
-  assert.match(crossRes.defaultPaths, /shard-b\/out\.gz/);
-  // Shell command quotes paths with spaces and checklist includes wrapper_prefix '1m'
-  assert.match(crossRes.rerun, /cd '\/mnt\/nas\/my team\/exp root\/dpo_beta' && bash 'scripts\/run dpo\.sh'/);
-  assert.match(crossRes.rerun, /\/batch_parent\/1m\/shard-c/);
+  ctx.observationFigure = series => {
+    for (const line of series) {
+      assert.equal(typeof line.label, 'string');
+      assert.ok(line.label.length > 0);
+      for (const [x, y] of line.points) {
+        assert.ok(Number.isFinite(x) && Number.isFinite(y));
+      }
+    }
+    return `<svg data-test-series="${series[0].label}"></svg>`;
+  };
 
-  // 3. Single training_dir renders dedicated single-job detail view instead of empty blank page
-  ctx.singleJob = {
-    id: 'comp-single',
-    title: 'Single SFT Job',
-    path: '/mnt/nas/vol/single_sft',
-    overall_status: 'running',
-    snapshot: {
-      mode: 'training_dir',
-      summary_line: 'step 800 / 1000 · loss 0.48',
-      metrics: {global_step: 800, max_steps: 1000, latest_checkpoint: 'checkpoint-800', latest_loss: 0.48},
-      deliverables: [{label: 'checkpoint-800', path: '/mnt/nas/vol/single_sft/checkpoints/checkpoint-800'}],
+  const html = vm.runInContext('unifiedTopicBodyHTML(backendPayload)', ctx);
+  assert.match(html, /data-test-series="eval_f1"/);
+  // No double "护栏: 护栏:"
+  assert.doesNotMatch(html, /护栏:\s*护栏:/);
+  assert.match(html, /护栏: ✓ 达标/);
+  // Only 1 vital-drawer (for round_2_crash, NOT for round_3_healthy with log_tail: [])
+  assert.equal((html.match(/class="vital-drawer"/g) || []).length, 1);
+  // Log lines joined by newline rather than comma
+  assert.match(html, /File &quot;train\.py&quot;, line 88, in step\nRuntimeError: NCCL watchdog collective timeout/);
+  // Up-next launcher command cds into unit directory rather than workspace root with full path
+  assert.match(html, /cd &#39;\/mnt\/shared\/exp\/round_4_next&#39; &amp;&amp; bash &#39;run_8gpu\.sh&#39;/);
+  // Spine mainline role tag renders role title rather than repeating directory name twice
+  assert.match(html, /⚓ 基线 Baseline/);
+  assert.match(html, /🏆 当前擂主/);
+  // Subscription button deduplicates preset prefix
+  const model = ctx.buildUnifiedTopicModel(ctx.backendPayload);
+  assert.equal(model.subscription.buttonText, '🔔 核心看护 · 👤 alice 飞书私聊');
+
+  // Native Run paused at 15m soft gate hides [暂停拦截] and shows paused pill
+  ctx.pausedNative = {
+    topic_kind: 'native_run',
+    timeline_id: 'tl-paused-gate',
+    active_run: {id: 'run-g9', title: 'Gated Run', status: 'paused'},
+    runs: [{id: 'run-g9', title: 'Gated Run', status: 'paused'}],
+    canonical_view: {
+      up_next: {
+        kind: 'native_gate',
+        title: 'r2',
+        rationale: '已暂停拦截自动放行',
+        gate: {run_id: 'run-g9', hook_firing: 'pre_burn_gate:r2:r1', paused: true, can_release: true, can_pause: false, remaining_seconds: null},
+      },
+      vitals: [],
+      recent_wave: {total_count: 0, items: []},
+      spine: {kind: 'research_spine', mainline: [], falsified_hypotheses: [], engineering_faults: []},
     },
   };
-  const singleHtml = vm.runInContext('companionCache.activeTab = "graph"; companionDetailHTML(singleJob)', ctx);
-  assert.match(singleHtml, /已接入单实验\/训练目录/);
-  assert.match(singleHtml, /checkpoint-800/);
-  assert.equal(vm.runInContext('companionCache.activeTab', ctx), 'tasks');
+  const pausedHtml = vm.runInContext('unifiedTopicBodyHTML(pausedNative)', ctx);
+  assert.match(pausedHtml, /⏸ 已暂停拦截（待手动放行）/);
+  assert.match(pausedHtml, /data-topic-gate-release="run-g9"/);
+  assert.doesNotMatch(pausedHtml, /data-topic-gate-pause/);
 });

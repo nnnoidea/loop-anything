@@ -19,8 +19,8 @@
   <div id="needs-page" class="work-content" hidden></div>
 </section>
 <section id="timelines-page" class="work-page" hidden><div class="page-heading"><div><h2>任务</h2><p class="muted">每条任务保存独立的目标、约束、标签与完整进展（支持跨 Run 接续与导出交接）。</p></div><div class="toolbar"><a class="button" href="#work/runs" data-route-link>按执行记录 (Run) 查看</a><button id="timelines-refresh" class="btn-ghost">刷新</button><button id="companion-add-from-tasks" class="btn-ghost">+ 接入外部目录</button><button id="timeline-import" class="primary">导入 Timeline</button></div></div><div class="work-content"><div class="timeline-search-bar"><input id="timelines-query" type="search" placeholder="搜索任务名称、目标、约束或标签…"></div><div id="timelines-list"></div></div></section>
-<section id="timeline-page" class="work-page" hidden><div class="page-heading"><div><a class="back-link" href="#work/timelines" data-route-link>← 全部任务</a><h2 id="timeline-title">任务详情</h2><div id="timeline-goals" class="timeline-goals-bar" hidden></div><div id="timeline-tags" class="timeline-tags-bar"></div></div><div class="toolbar"><button id="timeline-refresh" class="btn-ghost">刷新</button><button id="timeline-download">下载 Timeline</button></div></div><div id="timeline-mode-switch" class="task-view-bar"></div><div id="timeline-content" class="work-content"></div></section>
-<section id="companion-page" class="work-page" hidden><div class="page-heading"><div><a class="back-link" href="#work/overview" data-route-link>← 返回总览</a><h2 id="companion-page-title">外部实验伴随</h2><div id="companion-page-meta" class="companion-meta-line"></div></div><div id="companion-page-toolbar" class="toolbar"></div></div><div id="companion-detail-content" class="work-content"></div></section>
+<section id="timeline-page" class="work-page" hidden><div class="page-heading topic-page-heading"><div><a class="back-link" href="#work/timelines" data-route-link>← 全部任务</a><div class="topic-title-row"><h2 id="timeline-title">任务详情</h2><div id="timeline-header-badges" class="topic-header-badges"></div></div><div id="timeline-goals" class="timeline-goals-bar" hidden></div><div id="timeline-tags" class="timeline-tags-bar"></div></div><div id="timeline-toolbar" class="toolbar"><button id="timeline-refresh" class="btn-ghost">刷新</button><button id="timeline-download" class="btn-ghost">下载 Timeline</button></div></div><div id="timeline-reroot-slot" class="work-content-slot"></div><div id="timeline-mode-switch" class="task-view-bar" hidden></div><div id="timeline-content" class="work-content"></div></section>
+<section id="companion-page" class="work-page" hidden><div class="page-heading topic-page-heading"><div><a class="back-link" href="#work/timelines" data-route-link>← 全部任务</a><div class="topic-title-row"><h2 id="companion-page-title">课题详情</h2></div><div id="companion-page-meta" class="companion-meta-line"></div></div><div id="companion-page-toolbar" class="toolbar"></div></div><div id="companion-reroot-slot" class="work-content-slot"></div><div id="companion-detail-content" class="work-content"></div></section>
 <section id="compare-page" class="work-page" hidden><div class="page-heading"><div><h2 id="compare-title">横向对比</h2><p id="compare-subtitle" class="muted">按标签或勾选多条任务，并排对比指标走势与结论。</p></div><div class="toolbar"><button id="compare-refresh" class="btn-ghost">刷新</button><button id="compare-copy-link">复制链接</button><button id="compare-pick-btn" class="primary">选择任务</button></div></div><div class="work-content"><div id="compare-scope-bar" class="compare-scope-bar"></div><div id="compare-content" aria-live="polite"></div></div></section>
 <dialog id="compare-picker-dialog" class="timeline-transfer-dialog" aria-labelledby="compare-picker-title"><form id="compare-picker-form"><div class="dialog-heading"><h2 id="compare-picker-title">选择要对比的任务</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div><input id="compare-picker-search" type="search" placeholder="搜索标题、目标、Loop 或标签…"><div id="compare-picker-list" class="compare-picker-list"></div><div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">开始对比</button></div></form></dialog>
 <section id="runs-page" class="work-page" hidden><div class="page-heading"><div><h2>执行记录 (Run)</h2><p class="muted">查看每次具体执行的推进过程与子 Run，默认按发起人分组。</p></div><div class="toolbar"><a class="button" href="#work/timelines" data-route-link>← 返回任务列表</a></div></div><div class="work-content"><div class="run-filters run-primary-filters"><label class="run-search-field"><span class="sr-only">搜索</span><input id="runs-query" type="search" placeholder="搜索名称、目标或 Run ID"></label><label><span class="sr-only">状态</span><select id="runs-status" aria-label="状态"><option value="">全部状态</option><option value="running">运行中</option><option value="paused">已暂停</option><option value="completed">已完成</option><option value="terminated">已终止</option><option value="continued">已接续</option></select></label><label><span class="sr-only">Loop</span><select id="runs-loop" aria-label="Loop"><option value="">全部 Loop</option></select></label><label><span class="sr-only">发起人</span><select id="runs-person" aria-label="发起人"><option value="*">全部人</option></select></label></div><details class="run-filters"><summary>更多筛选</summary><div class="run-filter-fields"><label>排序<select id="runs-sort"><option value="last_activity_at">最近活跃</option><option value="created_at">启动日期</option></select></label><label>顺序<select id="runs-order"><option value="desc">最新在前</option><option value="asc">最早在前</option></select></label><label>启动日期从<input id="runs-created-from" type="date"></label><label>启动日期至<input id="runs-created-to" type="date"></label><label>活跃日期从<input id="runs-active-from" type="date"></label><label>活跃日期至<input id="runs-active-to" type="date"></label><label>归档<select id="runs-archived"><option value="exclude">未归档</option><option value="only">已归档</option><option value="include">全部</option></select></label><label>类型<select id="runs-kind"><option value="">全部类型</option><option value="workflow">Loop 运行</option><option value="collaboration">临时协作</option></select></label></div></details><div id="run-compare-bar" class="compare-select-bar" hidden></div><div id="run-list" aria-live="polite"></div><div class="run-pagination"><button id="runs-prev" aria-label="上一页 Run">← 上一页</button><span id="runs-page-number"></span><button id="runs-next" aria-label="下一页 Run">下一页 →</button></div></div></section>
@@ -101,41 +101,62 @@
 </dialog>
 <dialog id="companion-add-dialog" class="timeline-transfer-dialog" aria-labelledby="companion-add-heading"><form id="companion-add-form">
   <div class="dialog-heading"><h2 id="companion-add-heading">接入外部 / NAS 实验目录</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
-  <p class="timeline-transfer-intro">平台只读扫描该目录下的分片状态、manifest、训练曲线与日志心跳，绝不修改原目录文件或干预进程，并自动同步生成 Timeline。</p>
-  <label for="companion-add-path">实验目录绝对路径（共用 NAS 或本机目录）</label>
+  <p class="timeline-transfer-intro">只读扫描目录下的分片进度、训练指标与异常栈底，绝不修改原目录或干预宿主机进程，并自动归一为课题看板。</p>
+  <label for="companion-add-path">实验目录绝对路径（共享 NAS 或本机目录）</label>
   <div style="display:flex;gap:8px"><input id="companion-add-path" required placeholder="/mnt/shared/research/experiment_dir" style="flex:1"><button type="button" id="companion-preview-btn">识别预览</button></div>
   <div id="companion-add-preview" class="companion-preview-box" hidden></div>
   <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px">
-    <div><label for="companion-add-title">展示标题（留空自动推断）</label><input id="companion-add-title" placeholder="例如：多阶段蒸馏推理 1M"></div>
+    <div><label for="companion-add-title">课题标题（留空自动推断）</label><input id="companion-add-title" placeholder="例如：多阶段蒸馏推理 1M"></div>
     <div><label for="companion-add-owner">负责人署名</label><input id="companion-add-owner" placeholder="自动识别或填写"></div>
     <div><label for="companion-add-stall">停滞阈值（分钟）</label><input id="companion-add-stall" type="number" min="1" max="1440" value="30"></div>
   </div>
-  <label for="companion-add-outlet">通知订阅（支持 cc-connect，也可上墙后随时绑定）</label>
+  <label for="companion-add-outlet">飞书 / 通知出口</label>
   <select id="companion-add-outlet"></select>
-  <label for="companion-add-dest">会话 / 群目标标识（可选，cc-connect 默认发最近会话）</label>
-  <input id="companion-add-dest" placeholder="留空则使用所选 Bot 默认会话">
+  <div id="companion-add-bind-guide" class="topic-bind-guide" hidden>💡 在飞书对机器人发一句「绑定」，即自动记住你的私聊出口</div>
+  <div id="companion-add-presets" class="topic-preset-grid" role="radiogroup" aria-label="通知看护档位">
+    <label class="topic-preset-card is-selected" data-preset-card="core">
+      <input type="radio" name="companion-add-preset" id="companion-add-preset-core" value="core" checked>
+      <div><strong>🎯 核心看护（P0 止损 + P1 烧卡前与新擂主）</strong><small>致命报错/停滞/退化 90s 止损 + 烧卡前预警 + 🏆 新擂主 + 100% 收官</small></div>
+    </label>
+    <label class="topic-preset-card" data-preset-card="stop_loss">
+      <input type="radio" name="companion-add-preset" id="companion-add-preset-stoploss" value="stop_loss">
+      <div><strong>🛡️ 仅止损与里程碑（保护群聊免打扰）</strong><small>仅推送阻塞级 P0 故障/质量退化与 🏆 新擂主捷报</small></div>
+    </label>
+  </div>
+  <p id="companion-add-group-hint" class="topic-group-lock-hint" hidden>已选择群聊/话题出口，自动锁定「仅止损与里程碑」保护群聊免打扰。</p>
+  <label class="topic-digest-check"><input type="checkbox" id="companion-add-digest" checked><span>🌅 每日 09:30 巡检早报（跨课题合成一卡，无变动免打扰）</span></label>
   <p id="companion-add-error" class="timeline-transfer-error" role="alert" hidden></p>
-  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">接入并生成看板</button></div>
+  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">接入并打开课题</button></div>
 </form></dialog>
 <dialog id="companion-sub-dialog" class="timeline-transfer-dialog" aria-labelledby="companion-sub-heading"><form id="companion-sub-form">
-  <div class="dialog-heading"><h2 id="companion-sub-heading">通知与伴随设置</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
+  <div class="dialog-heading"><h2 id="companion-sub-heading">课题通知订阅</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
   <input id="companion-sub-id" type="hidden">
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-    <div><label for="companion-sub-owner">负责人署名</label><input id="companion-sub-owner"></div>
-    <div><label for="companion-sub-stall">无更新判停滞阈值（分钟）</label><input id="companion-sub-stall" type="number" min="1" max="1440" value="30"></div>
-  </div>
-  <label for="companion-sub-outlet">通知出口（cc-connect / 已配置渠道）</label>
+  <input id="companion-sub-companion-id" type="hidden">
+  <label for="companion-sub-outlet">飞书 / 通知出口</label>
   <select id="companion-sub-outlet"></select>
-  <label for="companion-sub-dest">目标会话 / 群标识（可选）</label>
-  <input id="companion-sub-dest" placeholder="留空则使用所选渠道默认目标">
-  <div class="companion-check-grid">
-    <label><input type="checkbox" id="companion-sub-milestone" checked>分片 / 轮次推进与破 SOTA</label>
-    <label><input type="checkbox" id="companion-sub-anomaly" checked>格式回退偏高 / 报错异常</label>
-    <label><input type="checkbox" id="companion-sub-stall-chk" checked>长时间无文件更新（停滞）</label>
-    <label><input type="checkbox" id="companion-sub-complete" checked>整批实验全部完成</label>
+  <div id="companion-sub-bind-guide" class="topic-bind-guide" hidden>💡 在飞书对机器人发一句「绑定」，即自动记住你的私聊出口</div>
+  <div id="companion-sub-presets" class="topic-preset-grid" role="radiogroup" aria-label="订阅看护档位">
+    <label class="topic-preset-card is-selected" data-preset-card="core">
+      <input type="radio" name="companion-sub-preset" id="companion-sub-preset-core" value="core" checked>
+      <div><strong>🎯 核心看护（P0 止损 + P1 烧卡前与新擂主）</strong><small>致命停摆/静默退化 90s 止损 + 烧卡前预警 + 🏆 新擂主 + 100% 收官（中途分片与掉点消融不打扰）</small></div>
+    </label>
+    <label class="topic-preset-card" data-preset-card="stop_loss">
+      <input type="radio" name="companion-sub-preset" id="companion-sub-preset-stoploss" value="stop_loss">
+      <div><strong>🛡️ 仅止损与里程碑（保护群聊免打扰）</strong><small>仅推送公共 P0 止损/质量预警与 🏆 新擂主捷报（群聊自动锁定）</small></div>
+    </label>
   </div>
+  <p id="companion-sub-group-hint" class="topic-group-lock-hint" hidden>已选择群聊/话题出口，自动锁定「仅止损与里程碑」保护群聊免打扰。</p>
+  <label class="topic-digest-check"><input type="checkbox" id="companion-sub-digest" checked><span>🌅 每日 09:30 巡检早报（跨课题合成一卡，无变动免打扰）</span></label>
+  <details class="topic-sub-advanced">
+    <summary>负责人与判定阈值（可选）</summary>
+    <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:10px;margin-top:8px">
+      <div><label for="companion-sub-owner">负责人署名</label><input id="companion-sub-owner" placeholder="负责人"></div>
+      <div><label for="companion-sub-stall">停滞阈值（分钟）</label><input id="companion-sub-stall" type="number" min="1" max="1440" value="30"></div>
+      <div><label for="companion-sub-valid-rate">质量护栏有效率 (%)</label><input id="companion-sub-valid-rate" type="number" min="1" max="100" value="80"></div>
+    </div>
+  </details>
   <p id="companion-sub-error" class="timeline-transfer-error" role="alert" hidden></p>
-  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存设置</button></div>
+  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存订阅</button></div>
 </form></dialog>
 <dialog id="goal-dialog" class="timeline-transfer-dialog" aria-label="协作目标操作"></dialog>
 <div id="toast" role="status" aria-live="polite"></div><script src="/app.js" defer></script>

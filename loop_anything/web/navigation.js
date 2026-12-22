@@ -6,15 +6,15 @@ const editorSessions=new Map(),runReturns=new Map(),routeScroll=new Map();
 function routeHash(route){
   if(route.type==='settings')return '#settings/'+(route.tab||'general');
   if(route.type==='communication')return '#communication/'+(route.tab||'agents');
-  if(route.type==='overview'||route.type==='home')return '#work/overview';
+  if(route.type==='overview'||route.type==='home')return '#work/overview'+(route.filter?'?filter='+encodeURIComponent(route.filter):'');
   if(route.type==='needs')return routeHash({type:'goals',id:route.id})+'/needs';
   if(route.type==='goals')return '#work/goals'+[route.id,route.need].filter(Boolean).map(v=>'/'+encodeURIComponent(v)).join('');
   if(route.type==='timelines')return '#work/timelines'+(route.tag?'?tag='+encodeURIComponent(route.tag):'');
-  if(route.type==='timeline')return '#work/timelines/'+encodeURIComponent(route.id);
+  if(route.type==='timeline')return '#work/timelines/'+encodeURIComponent(route.id)+(route.focus?'?focus='+encodeURIComponent(route.focus):'');
   if(route.type==='companion'){
     const base='#work/companions/'+encodeURIComponent(route.id)+(route.tab==='tasks'?'/tasks':'');
     const pairs=[];
-    for(const k of ['round','track','lane','q','f'])if(route[k])pairs.push(k+'='+encodeURIComponent(route[k]));
+    for(const k of ['round','track','lane','q','f','focus'])if(route[k])pairs.push(k+'='+encodeURIComponent(route[k]));
     return base+(pairs.length?'?'+pairs.join('&'):'');
   }
   if(route.type==='compare'){
@@ -22,6 +22,7 @@ function routeHash(route){
     if(route.tag)pairs.push('tag='+encodeURIComponent(route.tag));
     if(route.loopId)pairs.push('loop='+encodeURIComponent(route.loopId));
     if(route.timelines?.length)pairs.push('timelines='+route.timelines.map(encodeURIComponent).join(','));
+    if(route.focus)pairs.push('focus='+encodeURIComponent(route.focus));
     return '#work/compare'+(pairs.length?'?'+pairs.join('&'):'');
   }
   if(route.type==='run-list')return '#work/runs'+(route.loopId?'/'+encodeURIComponent(route.loopId):'');
@@ -75,18 +76,19 @@ function parseRoute(hash){
       const id=decodeURIComponent(parts[2]);
       const tab=parts[3]==='tasks'||query.tab==='tasks'?'tasks':'';
       const extra={};
-      for(const k of ['round','track','lane','q','f'])if(query[k])extra[k]=query[k];
+      for(const k of ['round','track','lane','q','f','focus'])if(query[k])extra[k]=query[k];
       return {type:'companion',id,...(tab?{tab}:{}),...extra};
     }
-    if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2])};
+    if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
     if(parts[1]==='timelines'){const tag=query.tag||'';return tag?{type:'timelines',tag}:{type:'timelines'};}
     if(parts[1]==='compare'){
-      const tag=query.tag||'',loopId=query.loop||'',timelines=(query.timelines||'').split(',').filter(Boolean);
-      return {type:'compare',...(tag?{tag}:{}),...(loopId?{loopId}:{}),...(timelines.length?{timelines}:{})};
+      const tag=query.tag||'',loopId=query.loop||'',timelines=(query.timelines||'').split(',').filter(Boolean),focus=query.focus||'';
+      return {type:'compare',...(tag?{tag}:{}),...(loopId?{loopId}:{}),...(timelines.length?{timelines}:{}),...(focus?{focus}:{})};
     }
     if(parts[1]==='runs'&&parts[2])return {type:'run-list',loopId:decodeURIComponent(parts[2])};
     if(parts[1]==='monitors'&&parts[2]==='finished')return {type:'monitors',group:'finished'};
-    const type={overview:'overview',runs:'run-list',monitors:'monitors',schedules:'schedules'}[parts[1]];
+    if(parts[1]==='overview')return query.filter?{type:'overview',filter:query.filter}:{type:'overview'};
+    const type={runs:'run-list',monitors:'monitors',schedules:'schedules'}[parts[1]];
     if(type)return {type};
   }
   if(!parts[0])return {type:'home'};
@@ -148,7 +150,14 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
   }
   if(page==='companion'&&route.type==='companion'&&route.id===previous.id&&typeof applyCompanionRoute==='function'&&applyCompanionRoute(route)){
     if(!external)history[replace?'replaceState':'pushState'](null,'',routeHash(route));
-    activeRoute=structuredClone(route);updateNavigationUI();window.scrollTo(0,routeScroll.get(routeHash(route))||0);return true;
+    activeRoute=structuredClone(route);updateNavigationUI();
+    if(route.focus&&typeof applyTopicFocus==='function')applyTopicFocus(route.focus);
+    else window.scrollTo(0,routeScroll.get(routeHash(route))||0);
+    return true;
+  }
+  if(page==='timeline'&&route.type==='timeline'&&route.id===previous.id&&route.focus&&typeof applyTopicFocus==='function'){
+    if(!external)history[replace?'replaceState':'pushState'](null,'',routeHash(route));
+    activeRoute=structuredClone(route);updateNavigationUI();applyTopicFocus(route.focus);return true;
   }
   // Reading another node or switching tabs preserves the authored iframe and never writes the definition.
   if(capture&&page==='editor'&&route.type==='editor'&&route.id===previous.id&&route.id===editor?.routeId){
@@ -224,7 +233,8 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
     if(serial!==navigationSerial)return false;
     showPage();
     updateNavigationUI();
-    window.scrollTo(0,routeScroll.get(routeHash(route))||0);
+    if((page==='timeline'||page==='companion')&&route.focus&&typeof applyTopicFocus==='function')applyTopicFocus(route.focus);
+    else window.scrollTo(0,routeScroll.get(routeHash(route))||0);
     if(page==='runs')requestAnimationFrame(()=>{
       if(serial!==navigationSerial)return;
       sizeTaskGraph();
@@ -274,7 +284,7 @@ function updateNavigationUI(){
   else if(page==='timelines'){crumbs.push(activeRoute.tag?'任务 · #'+esc(activeRoute.tag):'任务');}
   else if(page==='compare'){crumbs.push(activeRoute.tag?'对比 · #'+esc(activeRoute.tag):'横向对比');}
   else if(page==='overview'){crumbs.push('总览');}
-  else if(page==='companion'){crumbs.push(navLink({type:'overview'},'总览'));crumbs.push(esc($('companion-page-title')?.textContent||activeRoute.id));}
+  else if(page==='companion'){crumbs.push(navLink({type:'timelines'},'任务'));crumbs.push(esc($('companion-page-title')?.textContent||activeRoute.id));}
   else if(page==='timeline'){crumbs.push(navLink({type:'timelines'},'任务'));crumbs.push(esc($('timeline-title').textContent));}
   else if(page==='run-list'){crumbs.push(navLink({type:'timelines'},'任务'));crumbs.push('执行记录 (Run)');}
   else if(page==='monitors'){crumbs.push('监控');}

@@ -801,3 +801,69 @@ test('standalone root goal without child items renders linked timeline and direc
   // No right candidate side column when 0 results exist
   assert.doesNotMatch(html, /goal-candidate-side/);
 });
+
+test('goals.js and notifications.js share the unified outlets pool (captured Feishu conversations + team group channels)', async () => {
+  const unifiedPayload = {
+    revision: 2,
+    outlets: [
+      { id: 'conversation:topic-rel12', kind: 'conversation', label: '💬 原发起话题 (research-bot)', is_group: true, chat_type: 'group' },
+      { id: 'channel:team-feishu', kind: 'channel', label: '📢 检索月度合版群', is_group: true },
+      { id: 'conversation:dm-chen', kind: 'conversation', label: '👤 陈铭 飞书私聊', is_group: false, owner: '陈铭', chat_type: 'p2p' },
+    ],
+    channels: [
+      { id: 'channel:team-feishu', label: '📢 检索月度合版群', is_group: true },
+      { id: 'agent-bot-empty', label: 'Agent Bot 映射', kind: 'cc_connect', is_group: false, destination: '' },
+    ],
+    channel_configs: {
+      'channel:team-feishu': { label: '📢 检索月度合版群', is_group: true, command: ['send-hook'] },
+      'agent-bot-empty': { label: 'Agent Bot 映射', destination: '', cc_connect: { project: 'research-bot', platform: 'feishu' } },
+    },
+    owner_defaults: { '陈铭': { route: 'conversation:dm-chen', preset: 'core', label: '👤 陈铭 飞书私聊' } },
+  };
+
+  // 1. goals.js openRootGoalModal displays captured conversations & group channels directly without leaking blank cc_connect channels
+  const { ctx, $ } = createGoalsEnv({
+    page: 'goals',
+    activeRoute: { type: 'goals', id: '', need: '' },
+    onApi: path => {
+      assert.equal(path, 'notification-channels');
+      return unifiedPayload;
+    },
+  });
+  $('goal-dialog').querySelector = sel => (sel === 'form' ? { onsubmit: null, querySelector: () => ({ hidden: true, disabled: false }) } : null);
+  await ctx.openRootGoalModal(true);
+  const modalHtml = $('goal-dialog').innerHTML;
+  assert.match(modalHtml, /value="conversation:topic-rel12"[^>]*>💬 原发起话题 \(research-bot\)</);
+  assert.match(modalHtml, /value="channel:team-feishu"[^>]*>📢 检索月度合版群</);
+  assert.match(modalHtml, /value="conversation:dm-chen"[^>]*>👤 陈铭 飞书私聊</);
+  assert.doesNotMatch(modalHtml, /agent-bot-empty/);
+  assert.equal(ctx.goalChannelLabel('conversation:topic-rel12'), '💬 原发起话题 (research-bot)');
+  assert.deepEqual(
+    Array.from(ctx.collectGoalUnifiedOutlets({ outlets: [], channels: unifiedPayload.channels, channel_configs: unifiedPayload.channel_configs })),
+    [],
+  );
+
+  // 2. notifications.js outletOptions & outletLabel also expose the unified outlets pool for native Runs and exclude blank cc_connect channels
+  const notifCtx = vm.createContext({
+    esc,
+    $: () => ({ before() {}, innerHTML: '', value: '' }),
+    document: {
+      addEventListener() {},
+      querySelectorAll: () => [],
+      createElement: () => ({ id: '', innerHTML: '' }),
+      body: { append() {} },
+    },
+    api: async () => unifiedPayload,
+  });
+  vm.runInContext(fs.readFileSync('loop_anything/web/notifications.js', 'utf8'), notifCtx);
+  await notifCtx.loadNotificationChannels();
+  const runSelectHtml = notifCtx.outletOptions('conversation:dm-chen', false, false);
+  assert.match(runSelectHtml, /value="conversation:dm-chen" selected>👤 陈铭 飞书私聊</);
+  assert.match(runSelectHtml, /value="conversation:topic-rel12" >💬 原发起话题 \(research-bot\)</);
+  assert.doesNotMatch(runSelectHtml, /agent-bot-empty/);
+  assert.equal(notifCtx.outletLabel('conversation:dm-chen'), '👤 陈铭 飞书私聊');
+  assert.deepEqual(
+    Array.from(notifCtx.unifiedNotificationOutlets({ outlets: [], channels: unifiedPayload.channels, channel_configs: unifiedPayload.channel_configs })),
+    [],
+  );
+});

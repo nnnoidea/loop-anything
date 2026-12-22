@@ -1,37 +1,39 @@
 # Built-in flow agent: start with a Skill, stabilize over time
 
-Configure the decision Agent in the Loop definition with `edit_loop(action="set_loop", flow_agent={...})`. The implementation uses the normal Agent command or dispatch configuration. The recipient can override its execution settings in the Loop configuration file.
+Configure a Loop's built-in decision Agent with `edit_loop(action="set_loop", flow_agent={...})`, using the standard Agent `command` or `dispatch` settings. Recipients can override its execution configuration locally in their Loop configuration file.
 
 ## Explicit event decision points
 
-At build time, choose the triggering event. In the routing Agent’s section or reference, identify the route and write the question, evidence to consider and choices the Agent may make. For a semantic fallback alongside a fixed plan, give the plan the known condition and the decision route its complement. Without a `when`, the decision route matches every accepted event of the declared type, even when a plan also matches.
+At build time, pick the lifecycle event that requires situational judgment. In the routing Agent's handbook section or bound Skill reference, identify the route and specify the decision question, the evidence to evaluate, and the actions the Agent may take.
 
-Declare a decision point on the business node with `edit_loop(action="put_node", routes=...)`:
+Declare the decision point on the source business node via `edit_loop(action="put_node", routes=...)`:
 
 ```json
 {"routes":[{"id":"review_next","event":"completed","flow_agent":true,"instructions":"Choose the next investigator using the signed result and current authorization."}]}
 ```
 
-Optional `when` reuses event-route expressions and `inputs/outputs/parameters/settings/detail/attempt/task/transition` context. For example, trigger when an aggregation node finishes with the round's results. **No flow-agent business node, extra ports, or intermediary plan is needed.** No matching declaration means no decision invocation. Uncovered events follow the existing lifecycle; this is not an implicit fallback.
-
-Deterministic progression continues through `routes.plan/values`, dependencies, and lifecycle rules. A route uses either `flow_agent:true` or `plan/values`; a node can use different mechanisms for different events/conditions. Every explicitly matching route executes. Use mutually exclusive conditions for alternatives; the platform does not infer priority. Do not invoke an agent on every progress report unless the user needs judgment on every report. Duplicate reports do not duplicate decisions.
-
-A route receipt reports `fired` or `skipped`. A skipped decision route creates no decision Task. The Run history and task details distinguish it from a requested decision.
+**How decision routes interact with deterministic routes:**
+- **Zero extra graph boilerplate:** No dedicated flow-agent business node, dummy ports, or intermediary plan is required.
+- **Optional `when` filtering:** Reuses standard event-route boolean expressions over `inputs`, `outputs`, `parameters`, `settings`, `detail`, `attempt`, `task`, and `transition` (for example, triggering only when an aggregation node completes a round).
+- **Mutually exclusive alternatives:** Deterministic progression continues to use `routes.plan` / `values`, dependencies, and lifecycle transitions. Each route specifies either `flow_agent: true` or `plan` / `values`, and a node can mix mechanisms across events or conditions. Because **every matching route fires** (the platform never infers priority), omitting `when` on a decision route causes it to fire on **every** accepted event of that type—even if a deterministic plan route also matched. When pairing a fixed plan with a semantic fallback, give the plan route its known condition and the `flow_agent` route its mutually exclusive complement.
+- **Explicit opt-in & deduplication:** Unmatched events follow the node's normal lifecycle with no implicit flow-agent fallback. Avoid triggering `flow_agent` on every `progress` report unless runtime judgment is genuinely required on each update. Duplicate submissions of the same report are deduplicated and never spawn duplicate decisions.
+- **Receipts and history:** Route receipts report `fired` or `skipped`. A `skipped` decision route creates zero decision Tasks, and Run history / task details clearly distinguish a skipped condition from an executed decision.
 
 ## Complete a decision
 
-A matching route creates an internal decision Task using existing execution, session, retry, and assistance wait/resume mechanisms. It is absent from the author's business-node definition. Decisions can arrange work across the current Run, but thinking never exclusively occupies the Timeline; submissions check execution identity, scope and required outputs. Separate triggers remain separate records rather than being automatically merged.
+When a `flow_agent` route fires, the platform creates an internal decision Task backed by standard execution, session, retry, and interactive assistance (`collaborate`) mechanisms—kept out of the author's business-node graph:
 
-Use the dispatched handbook, the triggered route’s inline `flow_trigger.instructions` or bound `skill_path` policy, `flow_trigger`, `source_records`, existing tasks and route receipts. Each source result carries the committed record ID and revision. Use `read_timeline_data` for additional evidence and refresh mutable arrangements when needed.
-
-Choose the next work by its business purpose and the evidence in this decision. Reuse a declared plan with `edit_tasks(action="build_plan")`, or use `edit_tasks(action="add_task")` for a single task. Report the decision and rationale through `report_task` and call `finish` after acceptance. To commit a task edit together with the decision, include the existing operation in the completion envelope. If this route owns Run closure, its policy specifies the completion action.
-
-Assistance waits use the captured session with `collaborate(action="wait")`. Manually register its ID when the CLI cannot expose it to the host. Training and other external waits remain external/event/timer work. Decision failure, pause, retry, and process exit use ordinary execution mechanisms, without long agent polling or another workflow-state store.
+- **Scope and concurrency:** Decisions can inspect state and schedule work across the entire Run, while "thinking" never holds an exclusive lock on the Timeline. Submissions enforce execution identity, scope, and output checks, and separate route triggers remain separate decision records rather than auto-merging.
+- **Evidence at dispatch:** Read the dispatched handbook, the triggered route's inline `flow_trigger.instructions` or bound `skill_path` policy, `flow_trigger` metadata, `source_records` (each carrying its committed record ID and revision), existing Tasks, and route receipts. Call `read_timeline_data` when additional historical evidence is needed or to refresh mutable task state before editing.
+- **Scheduling and reporting:** Choose the next step based on business purpose and current evidence—expand a reusable template with `edit_tasks(action="build_plan")` or add a single task with `edit_tasks(action="add_task")`. Submit the decision and rationale via `report_task` (embed the `edit_tasks` operation in the completion envelope to commit task arrangements atomically alongside the decision; if the route owns Run closure, apply the policy's completion settings update), then call `finish` once accepted.
+- **Waits and lifecycle recovery:** For interactive user questions, pause on the captured session via `collaborate(action="wait")` (manually registering the session ID when the CLI cannot expose it automatically to the host). Model long external waits (such as training jobs or webhook replies) as `external`, `event`, or `timer` Tasks—never long-poll inside an Agent or maintain a sidecar workflow-state store. Decision failures, pauses, retries, and process exits use ordinary platform execution mechanics.
 
 ## Inspect, illustrate, and stabilize
 
-`read_task(source_task)` returns `flow_decisions`; follow Task, execution, and output references to complete results and sessions. The web interface attaches decisions to the source business node; chronological history retains every decision execution. These records support later stabilization, but the platform does not automatically learn or compile rules and has no specialized evidence tool.
+`read_task(source_task)` returns `flow_decisions`—follow its Task, execution, and output references to inspect full decision rationales and session transcripts. In the web UI, decisions attach directly to their triggering business node while chronological Run history preserves every decision execution. You can review accumulated decision records over time to turn stabilized judgment patterns into deterministic `plan` routes (the platform does not auto-compile rules from history or provide a dedicated evidence-mining tool).
 
-Show **who executes, who decides progression, and runtime status** separately: execution shapes/icons, progression borders/text, and status badges. Expand actual events and conditions as needed. Follow [diagram guidance](flow-diagram.md) for static definitions; do not invent fixed destinations for undecided work or depict templates as running.
+When illustrating workflows (see [diagram guidance](flow-diagram.md)):
+- Represent **who executes**, **who decides progression**, and **runtime status** as three separate visual dimensions (execution shapes/icons, progression edge styles/labels, and status badges), expanding concrete events and conditions where helpful.
+- On static Loop diagrams, never invent fixed destination arrows for open runtime decisions or depict static templates as actively running.
 
-Existing author-defined ordinary flow-agent nodes, plans/routes, and `global_agent_node` continue without automatic migration. Use the built-in mechanism for new designs. Existing Runs retain their definition; changes apply to subsequent Runs.
+Existing Loops that use author-defined flow-agent business nodes, standard plans/routes, or `global_agent_node` continue to run without automatic migration; prefer built-in `flow_agent` routes for new designs. Active Runs always keep their snapshotted definition while published edits apply to subsequent Runs.

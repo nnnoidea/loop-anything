@@ -1,10 +1,14 @@
 # Observe work without changing its business graph
 
-A Loop can declare a map of named observations with `edit_loop(action="set_loop", observations=...)`. A running Loop can acquire an observation even if its author did not declare one. Read the Timeline via `observations(action="read", timeline_id=...)`; the Timeline page shows the same saved view and its arrangements. Imported business progress does not start any commands.
+Observations compute derived charts, metric tables, or status summaries over a Timeline without adding nodes or side effects to the Loop's business Task graph:
+
+- Declare default named observations on a Loop via `edit_loop(action="set_loop", observations=...)`, or attach/override one dynamically on a running Run even if the Loop author never declared any.
+- Read rendered views via `observations(action="read", timeline_id=...)` (the Timeline web page renders this same saved view and its configuration).
+- Reading a Timeline or importing a `.timeline.json` archive never auto-starts observation commands.
 
 ## Example: score comparison
 
-With an authorized Run editing scope, call `control_run(action="update_method")` with the run_id, execution token and the following observations patch. For a Loop default, use the same named definition on the draft, add the script as a package asset and publish it. For a new Run-local script use a path accessible on the executing machine.
+With an authorized Run editing scope, call `control_run(action="update_method")` passing `run_id`, your operation `token`, and an `observations` patch (using a script path accessible on the executing machine). To publish the observation as a reusable Loop default instead, add the same named definition to the Loop draft, bundle the script as a package asset, and publish the Loop.
 
 ~~~json
 {
@@ -19,7 +23,7 @@ With an authorized Run editing scope, call `control_run(action="update_method")`
 }
 ~~~
 
-Define the extraction script for the user's question. It can live in the Loop package or belong to the current Run. A single platform step can both select data and return a view. To render or analyze it on another machine, use the same observation with two steps. For example:
+Write the extraction script for the user's specific question (either inside the Loop package or local to the current Run). A single local platform step (no `executor`) can both query records and return the final view. When rendering or heavy analysis needs to run on another machine, chain two steps inside the same observation:
 
 ~~~json
 {
@@ -30,7 +34,9 @@ Define the extraction script for the user's question. It can live in the Loop pa
 }
 ~~~
 
-These script names illustrate a user-authored arrangement. The platform step (no executor) receives the Timeline intent, trigger reference and a bound platform_client on stdin. Its script calls the service for the records it needs. For example, to select trial records:
+How steps exchange data and package assets:
+
+- **Local platform step (no `executor`)**: Receives the Timeline intent, trigger reference, and a bound `platform_client` script path in its `stdin` JSON, then queries the platform for the records it needs. For example, to page through `trial` state records:
 
 ~~~python
 import json, subprocess, sys
@@ -49,31 +55,40 @@ while True:
 print(json.dumps({"points": points}))
 ~~~
 
-Use `read_timeline_data(collection="results", ...)` to page through formal result versions, or supply `id` (and optional `revision`) for a known result ID. A result/state trigger carries subject and revision (and type); request that exact revision to handle each event individually.
+- **Reading formal results**: Call `read_timeline_data(collection="results", ...)` to page through committed result revisions, or pass `id` (and optional `revision`) for a specific result ID. Because `result` and `state` triggers include `subject` and `revision` (plus `type`), fetch that exact `revision` whenever you want to process each event individually.
+- **Remote executor assets**: A remote step automatically receives package files referenced directly in its `command` arguments. Declare extra helper modules or data directories in the remote step's `asset_manifest` (as package-relative paths), or fetch an optional package file on demand from the receiver via `read_loop(key, asset_path)` through `platform_client`.
+- **Chaining & checkpoint resumption**: Each step prints a single JSON object to `stdout` (an Agent step can embed the input JSON into its prompt via `{{context}}`). The next step receives the prior step's JSON output under `previous`, alongside metadata identifying the originating Run, Timeline, Loop, platform, and trigger reason (`initial` / `manual` / `event` / `schedule`, plus the package path when applicable)—the full platform snapshot stays on the platform. Placing a remote step *first* sends it only execution metadata so it can read data local to its own host. Trigger `condition` expressions always evaluate on the platform, and across remote receipts or restarts the workflow resumes from its last saved step output.
 
-The executor receives package files referenced directly by command arguments. Declare additional imports or resources in the remote step's asset_manifest as package-relative files or directories. For a file needed conditionally, call read_loop(key, asset_path) through platform_client on the receiver. This requests one named file from the original platform.
-
-The remote command or Agent reads that object under previous. Its other input fields identify the original Run, Timeline, Loop, platform and trigger reason (initial/manual/event/schedule); the receiver also supplies the package path when applicable. The full snapshot stays on the platform. A remote step placed first receives only execution metadata and can use data available on its own machine. Conditions run on the platform. On receipt or restart the workflow continues from its saved step output.
-
-Each step writes one JSON object. An Agent step can use a prompt containing {{context}}. The final step returns the view:
+The final step returns the rendered view payload:
 
 ~~~json
 {"summary":"The candidate improved on dataset A. Dataset B is still pending.","series":[{"label":"A · candidate","points":[[1,72.1],[2,75.4]]}]}
 ~~~
 
-Each point is [numeric x,numeric y]. Alternatively return image_png containing the base64 bytes of your own PNG, and/or summary text. Use the script to group comparable measurements. The platform imposes no research metric. Return notify=false to suppress an otherwise requested alert for this result.
+- Each chart point is `[numeric_x, numeric_y]`, grouped however your domain requires (the platform imposes no built-in research metric).
+- Alternatively (or additionally), return `image_png` containing base64-encoded PNG bytes alongside `summary` text.
+- Include `"notify": false` in the returned JSON to suppress a notification that would otherwise fire for this update.
 
 ## Triggers and delivery
 
-- on matches fields of a committed fact. Omit it to watch result commits or use null for manual/time-only operation. Available kinds: result (node, type, subject=result ID, revision), state (type, subject=business ID, revision), task (node, subject=Task ID, status, previous), run (status, previous), current_run, run_deleted, monitor (subject=monitor ID), signal (subject=Hook name). A monitor may be explicitly selected from outside this Timeline on the same platform. A signal Hook uses action=signal, name, target, phase and frequency. The existing send_event is the directed input for a waiting Task.
-- Use every (seconds) or daily plus timezone for scheduled refreshes. Event, schedule and manual triggers share the same steps. condition optionally uses the existing deterministic expression syntax against the observation input. each=true processes each matching event individually; by default outstanding event refreshes can be combined.
-- notify_on selects event and/or schedule. The optional route field selects an existing notification outlet, such as a configured team Feishu channel. The default is the Run outlet. It sends the summary and, when configured, the Timeline web link. Set web_url to a team-accessible platform web address if the service has no public web URL. Initial generation and manual refresh do not send.
-- Use `observations(action="refresh", run_id=..., token=..., name=...)` or the current-arrangement button to generate now. A failed generation leaves the last good view in place. Reading a Timeline never launches an observation.
+- **Event filters (`on`)**: Matches fields on a committed platform fact. Omit `on` to watch formal result commits by default, or pass `"on": null` for manual/schedule-only operation. Supported `on.kind` values:
+  - `result` (`node`, `type`, `subject` = result ID, `revision`)
+  - `state` (`type`, `subject` = business ID, `revision`)
+  - `task` (`node`, `subject` = Task ID, `status`, `previous`)
+  - `run` (`status`, `previous`), `current_run`, `run_deleted`
+  - `monitor` (`subject` = monitor ID; may reference a monitor outside this Timeline on the same platform)
+  - `signal` (`subject` = Hook name, emitted by a Loop Hook with `action="signal"`, `name`, `target`, `phase`, and `frequency`; note that directed events meant to wake a waiting business Task use `send_event`).
+- **Schedules, conditions, and coalescing**: Configure `every` (seconds) or `daily` (`"HH:MM"`) + `timezone` for periodic refreshes (event, schedule, and manual triggers all run the same `steps`). Optionally gate execution with `condition` (using the deterministic expression syntax against the observation input). Set `each=true` to process every matching event individually; by default, queued event refreshes may coalesce.
+- **Notifications (`notify_on` and `route`)**: Set `notify_on` to `"event"` and/or `"schedule"` (initial generation and manual refreshes never send notifications). `route` optionally selects a configured notification channel (such as a team Feishu outlet), defaulting to the Run's outlet. Alerts send `summary` and, when configured, the Timeline web link (set `web_url` to a team-accessible platform URL if the server lacks a public web address).
+- **Manual refresh**: Trigger an immediate run via `observations(action="refresh", run_id=..., token=..., name=...)` or the Timeline UI refresh button. A failed generation leaves the last good view intact.
 
 ## Update scope
 
-`control_run(action="update_method", run_id=..., token=..., observations={name: patch})` changes just this Run. A field patch overrides that field of the Loop default. An interval replaces a daily schedule and vice versa. If a published Loop removes a default arrangement, a Run still keeps its own arrangement when it has its own steps. Pass null for a name to stop that arrangement; inherit=[name] restores the Loop default. Publish reusable defaults with `edit_loop(action="set_loop")` and `manage_loop(action="publish")`. Use key to apply an installed version of the same Loop once; follow=true opts into future explicit publications and follow=false pins the version. All preserve the Run ID. Existing tasks keep their original output contracts and routes; newly arranged business tasks use the effective method. To apply draft business changes only to this Run, export the draft, import the package on the original platform, then apply its key to this Run. Publishing is the step that also updates followers.
-
-Publishing a metadata-only change keeps an observation's cursor, pending work and next scheduled time. When its steps or bundled assets change, the new view can render immediately. Deliveries already triggered for that arrangement finish with their original steps and notification route, even if the original executor replies late. Only the current generation updates the view. Explicitly disabling or removing the arrangement cancels its remaining generation work. A Run's disabled fallback or global Agent node stays disabled across method updates.
-
-For an authorized Run-local edit, use `acquire_run` and call `control_run(action="update_method")` with its token. Finish after the edit.
+- **Run-local overrides (`update_method`)**: `control_run(action="update_method", run_id=..., token=..., observations={name: patch})` modifies *only* that Run while preserving its `run_id` (to perform an authorized Run-local edit manually, obtain a token via `acquire_run`, call `control_run(action="update_method")`, and call `finish`):
+  - A field patch overrides just that field on the Loop default; setting an interval (`every`) replaces a `daily` schedule and vice versa.
+  - Passing `null` for an observation name stops and disables it; `inherit=[name]` restores the Loop default. If a newly published Loop removes a default observation, a Run that defined its own custom `steps` keeps its arrangement.
+- **Publishing and applying Loop versions**: Publish reusable defaults via `edit_loop(action="set_loop")` and `manage_loop(action="publish")`. Pass `key` to `update_method` to apply an installed version of the same Loop to a Run (`follow=true` opts into future explicit publications; `follow=false` pins that version). To test draft business changes on a single Run without updating `follow=true` Runs, export the draft package, import it onto the platform as an installed key, and apply that `key` only to the target Run.
+- **In-flight stability across method updates**:
+  - Existing business Tasks keep their original output contracts and routes; newly scheduled business Tasks use the updated effective method, and a Run's disabled fallback or `global_agent_node` stays disabled across method updates.
+  - Publishing a metadata-only change preserves an observation's event cursor, queued work, and next scheduled time; changing `steps` or bundled assets lets the updated view render immediately.
+  - Observation runs already triggered before an update finish with their original `steps` and notification `route` (even if a remote executor replies late), though only the active generation updates the saved view. Explicitly disabling or removing an observation cancels its remaining pending generation work.

@@ -59,15 +59,22 @@ def call(store, name, a):
                 elif op == 'command':
                     tools = RunTools(store,run_id)
                     schema = object_schema({
-                        'action': {'type': 'string', 'enum': ['pause', 'resume', 'terminate', 'release_gate', 'retry_notification']},
-                        'hook_firing': {'type': 'string', 'minLength': 1}, 'notification_id': {'type': 'string', 'minLength': 1},
+                        'action': {'type': 'string', 'enum': ['pause', 'resume', 'terminate', 'release_gate', 'adjust_gate', 'retry_notification']},
+                        'hook_firing': {'type': 'string', 'minLength': 1},
+                        'ref': {'type': 'string', 'minLength': 1},
+                        'parameters': {'type': 'object'},
+                        'notification_id': {'type': 'string', 'minLength': 1},
                     }, ['action'])
                     contract(args,schema,'arguments')
-                    if args['action'] == 'release_gate' and 'hook_firing' not in args:
-                        raise Invalid('release_gate requires hook_firing')
                     if args['action'] == 'retry_notification' and 'notification_id' not in args:
                         raise Invalid('retry_notification requires notification_id')
-                    tools.runtime.command_in_run(run,**args)
+                    tools.runtime.command_in_run(
+                        run,
+                        args['action'],
+                        hook_firing=args.get('hook_firing') or args.get('ref') or None,
+                        notification_id=args.get('notification_id'),
+                        parameters=args.get('parameters'),
+                    )
                     result = {'status':run['status']}
                 else:
                     raise Invalid('Unknown Run operation')

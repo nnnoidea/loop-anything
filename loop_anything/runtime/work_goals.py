@@ -338,6 +338,16 @@ def new_key(db, kind, args, scope=''):
 
 
 def set_fields(db, store, goal, fields):
+    if 'group_route' in fields:
+        grp_route = str(fields.get('group_route') or '').strip()
+        if grp_route and grp_route != 'workspace':
+            from loop_anything.runtime import notifications
+            info = notifications.outlet_info(store, grp_route, _db=db)
+            if grp_route == 'cc_connect' or info.get('empty_destination'):
+                raise Invalid('所选通知渠道未配置有效 destination；' + notifications.BIND_CHAT_HINT)
+            if not info.get('exists'):
+                raise Invalid('未知或未捕获的协作目标通知出口：' + grp_route)
+        fields = dict(fields, group_route=grp_route)
     for key in ('title', 'objective', 'constraints', 'group_route', 'timeline_ids', 'members'):
         if key in fields:
             goal[key] = fields[key]

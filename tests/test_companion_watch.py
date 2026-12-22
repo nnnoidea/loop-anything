@@ -6,6 +6,8 @@ import tempfile
 import time
 import unittest
 
+from unittest.mock import patch
+
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.runtime import companion_watch, timeline_compare
 from loop_anything.runtime.store import Store
@@ -15,9 +17,12 @@ class CompanionWatchTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
+        self._env.start()
         self.store = Store(self.root / 'platform.sqlite3')
 
     def tearDown(self):
+        self._env.stop()
         self.tmp.cleanup()
 
     def test_batch_shards_adaptive_inspection_timeline_projection_and_notifications(self):
@@ -72,7 +77,7 @@ class CompanionWatchTests(unittest.TestCase):
 
         reg = companion_watch.register_watch(
             self.store,
-            {'path': str(exp), 'stall_minutes': 30, 'notify': {'route': 'team-bot'}},
+            {'path': str(exp), 'stall_minutes': 30, 'subscription': {'route': 'team-bot'}},
             base_url='http://127.0.0.1:8768',
         )['companion']
         self.assertEqual(reg['owner'], 'alice')
@@ -93,7 +98,7 @@ class CompanionWatchTests(unittest.TestCase):
         delivered = [json.loads(line) for line in outbox_file.read_text(encoding='utf-8').splitlines() if line.strip()]
         self.assertGreaterEqual(len(delivered), 1)
         self.assertIn(s2_out, delivered[-1]['message'])
-        self.assertIn('#work/companions/' + reg['id'], delivered[-1]['message'])
+        self.assertNotIn('#work/companions/', delivered[-1]['message'])
         self.assertIn('#work/timelines/' + reg['timeline_id'], delivered[-1]['message'])
 
         comp = timeline_compare.compare_timelines(self.store, timeline_ids=[reg['timeline_id']])
@@ -493,7 +498,7 @@ class CompanionWatchTests(unittest.TestCase):
         )
         self.store.notification_channels({'bot': {'label': 'Bot', 'command': [sys.executable, str(sink_py)]}})
 
-        reg = companion_watch.register_watch(self.store, {'path': str(tdir), 'stall_minutes': 30, 'notify': {'route': 'bot'}})['companion']
+        reg = companion_watch.register_watch(self.store, {'path': str(tdir), 'stall_minutes': 30, 'subscription': {'route': 'bot'}})['companion']
         self.assertEqual(reg['overall_status'], 'stalled')
         self.assertEqual(reg['status'], 'watching')
 
