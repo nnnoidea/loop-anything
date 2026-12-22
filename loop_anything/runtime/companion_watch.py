@@ -6894,6 +6894,7 @@ def _public_watch(watch, *, compact=False):
         'path': watch['path'],
         'tags': watch.get('tags', []),
         'timeline_id': watch['timeline_id'],
+        'origin_route': str(watch.get('origin_route') or ''),
         'source_kind': 'companion',
         'topic_kind': 'companion',
         'source_badge': '外部目录 · 只读',
@@ -7290,6 +7291,8 @@ def register_watch(store, body, *, base_url='', engine=None):
     raw_tags = body.get('tags') if isinstance(body.get('tags'), list) else []
     tags = timelines.normalize_tags(['外部伴随', *([owner] if owner else []), *raw_tags])
     chat_context = body.get('chat_context') if isinstance(body.get('chat_context'), dict) else None
+    remembered_origin = _remember_chat_session(store, chat_context, owner=owner) if chat_context else None
+    origin_route = str((remembered_origin or {}).get('route') or '')
     subscription = _normalize_subscription_config(store, body, owner=owner, chat_context=chat_context)
 
     with work.transaction(store) as db:
@@ -7298,6 +7301,9 @@ def register_watch(store, body, *, base_url='', engine=None):
                 raise Conflict(f"该目录已在伴随列表中（{existing['title']}）")
         objective = f"只读伴随外部实验目录：{norm_path}"
         tl = timelines.create(db, objective=objective, constraints='平台只读观察目录状态与指标，不修改原目录文件或进程。', title=title, tags=tags)
+        if origin_route:
+            tl['origin_route'] = origin_route
+            timelines.save(db, tl)
         init_done = sorted(_completed_item_names(snap))
         idle_poll = max(float(interval), 300.0) if snap['overall_status'] == 'completed' else float(interval)
         watch = {
@@ -7307,6 +7313,7 @@ def register_watch(store, body, *, base_url='', engine=None):
             'path': norm_path,
             'tags': tags,
             'timeline_id': tl['id'],
+            'origin_route': origin_route,
             'status': 'watching',
             'dormant': False,
             'interval': float(interval),
@@ -7689,36 +7696,159 @@ def companion_incident_action(store, args):
     }
 
 
-def send_test_digest(store, companion_id, *, base_url='', engine=None):
-    with store.connection() as db:
-        watch = work.get(db, KIND, companion_id)
-    sub = watch.get('subscription') or _normalize_subscription_config(store, {}, owner=watch.get('owner', ''))
-    if not sub.get('route'):
-        raise Invalid('请先绑定一个通知出口')
-    snap = watch.get('snapshot') or {}
-    eff_base = work.normalize_http_base(base_url) or watch.get('last_base_url', '')
-    dlink = _resolve_topic_deep_link(store, watch['timeline_id'], engine=engine, base_url=eff_base)
-    open_incs = [i for i in (watch.get('active_incidents') or {}).values() if i.get('status') == 'open']
-    msg, grp_msg = _format_lockscreen_card(watch, snap, card_type='snapshot' if open_incs else 'test', incidents=open_incs, deep_link=dlink)
+def _format_origin_outlet_label(store, origin_route, *, _db=None):
+    clean = str(origin_route or '').strip()
+    if not clean or clean == 'workspace':
+        return ''
+    info = notifications.outlet_info(store, clean, _db=_db)
+    raw_lbl = str(info.get('label') or '').strip()
+    if raw_lbl and raw_lbl != clean:
+        return raw_lbl
+    return '💬 飞书原发起会话'
+
+
+def send_topic_test_notice(store, ident, body=None, *, engine=None, base_url=''):
+    """Send a 4-line connectivity test card for any topic (timeline-*, companion-*, or run-*) to an explicit or saved outlet."""
+    body = body if isinstance(body, dict) else {}
+    topic = read_unified_topic(store, ident, engine=engine)
+    timeline_id = topic['timeline_id']
+    companion_id = topic.get('companion_id')
+    saved_sub = topic.get('subscription') or {}
+    sub_in_body = body.get('subscription') if isinstance(body.get('subscription'), dict) else {}
+
+    if 'route' in body and body['route'] is not None:
+        raw_route = str(body['route']).strip()
+    elif 'route' in sub_in_body and sub_in_body['route'] is not None:
+        raw_route = str(sub_in_body['route']).strip()
+    else:
+        raw_route = str(saved_sub.get('route') or '').strip()
+
+    if not raw_route or raw_route in ('workspace', '__mute__'):
+        raise Invalid('请先选择或配置一个飞书通知出口')
+
+    info = notifications.outlet_info(store, raw_route)
+    if info.get('empty_destination'):
+        raise Invalid('所选通知出口未配置有效的飞书接收目标')
+    if not info.get('exists'):
+        raise Invalid('通知出口不存在或尚未捕获：' + raw_route)
+
+    target_route = info['route']
+    raw_lbl = str(info.get('label') or target_route).strip()
+    if not raw_lbl.startswith(('👤', '💬', '📢')):
+        if info.get('kind') == 'conversation' and info.get('is_group'):
+            outlet_label = f'💬 {raw_lbl}'
+        elif info.get('is_group'):
+            outlet_label = f'📢 {raw_lbl}'
+        else:
+            outlet_label = f'👤 {raw_lbl}'
+    else:
+        outlet_label = raw_lbl
+    raw_preset = body.get('preset') if body.get('preset') in ('core', 'stop_loss') else (sub_in_body.get('preset') if sub_in_body.get('preset') in ('core', 'stop_loss') else saved_sub.get('preset'))
+    preset = 'stop_loss' if info.get('is_group') else (raw_preset if raw_preset in ('core', 'stop_loss') else 'core')
+
+    eff_base = work.normalize_http_base(base_url)
+    if not eff_base and companion_id:
+        with store.connection() as db:
+            try:
+                eff_base = work.get(db, KIND, companion_id).get('last_base_url', '')
+            except Invalid:
+                eff_base = ''
+    dlink = _resolve_topic_deep_link(store, timeline_id, engine=engine, base_url=eff_base)
+
+    cv = topic.get('canonical_view') or {}
+    title = str(cv.get('title') or (topic.get('timeline') or {}).get('title') or timeline_id).strip()
+    owner = str(cv.get('owner') or '').strip()
+    owner_tag = f' (@{owner})' if owner else ''
+    status_summary = (
+        str((cv.get('north_star') or {}).get('summary_text') or '').strip()
+        or str(((topic.get('timeline') or {}).get('progress') or {}).get('text') or '').strip()
+        or ('外部目录只读观察中' if topic.get('topic_kind') == 'companion' else '课题运行观察中')
+    ).splitlines()[0][:180]
+
+    lines = [
+        f'🔔 [通知连通测试] {title}{owner_tag}',
+        f'当前状态：{status_summary}',
+        f'接收出口：{outlet_label}',
+        f'直达课题：{dlink}',
+    ]
+    msg = '\n'.join(lines)
+    topic_meta = {
+        'topic_kind': topic['topic_kind'],
+        'source_kind': topic['topic_kind'],
+        'timeline_id': timeline_id,
+        'companion_id': companion_id,
+        'run_id': topic.get('active_run_id'),
+        'title': title,
+        'owner': owner,
+        'tags': (topic.get('timeline') or {}).get('tags', []),
+        'subscription': {'route': target_route, 'preset': preset, 'morning_digest': True},
+    }
     spec = {
-        'id': uid('cnotice'),
-        'key': f'digest:{int(time.time())}',
-        'kind': 'snapshot' if open_incs else 'digest',
+        'id': uid('tnotice'),
+        'key': f'test:{int(time.time() * 1000)}:{uid("k")[-4:]}',
+        'kind': 'test',
         'level': 'P1',
         'event_type': 'test_digest',
-        'focus': 'diagnosis' if open_incs else '',
+        'focus': '',
         'force': True,
         'message': msg,
-        'group_message': grp_msg,
+        'group_message': msg,
     }
-    rec = _deliver_companion_spec(store, dict(watch, subscription=sub), spec, engine=engine, base_url=eff_base)
-    with work.transaction(store) as db:
-        current = work.get(db, KIND, companion_id)
-        if rec is not None:
-            current.setdefault('notifications', []).append(rec)
-            current['notifications'] = current['notifications'][-50:]
-        work.put(db, KIND, current)
-    return {'receipt': rec, 'companion': _public_watch(current, compact=False)}
+    raw_rec = notifications.deliver_topic_notice(store, topic_meta, spec, engine=engine, base_url=eff_base)
+    delivered = bool(raw_rec.get('delivered') or raw_rec.get('status') in ('sent', 'delivered'))
+    rec = {
+        'id': raw_rec.get('id') or spec['id'],
+        'key': spec['key'],
+        'kind': 'test',
+        'route': target_route,
+        'outlet_label': outlet_label,
+        'message': msg,
+        'status': 'sent' if delivered else str(raw_rec.get('status') or 'failed'),
+        'delivered': delivered,
+        'retryable_not_sent': bool(raw_rec.get('retryable_not_sent', False)),
+        'notified_routes': list(raw_rec.get('notified_routes') or ([target_route] if delivered else [])),
+        'deliveries': raw_rec.get('deliveries', []),
+        'error': raw_rec.get('error'),
+        'at': raw_rec.get('at') or time.time(),
+    }
+
+    pub_comp = None
+    if companion_id:
+        with work.transaction(store) as db:
+            try:
+                current = work.get(db, KIND, companion_id)
+                current.setdefault('notifications', []).append(rec)
+                current['notifications'] = current['notifications'][-50:]
+                work.put(db, KIND, current)
+                pub_comp = _public_watch(current, compact=False)
+            except Invalid:
+                pub_comp = None
+
+    if delivered:
+        res = {
+            'ok': True,
+            'delivered': True,
+            'route': target_route,
+            'outlet_label': outlet_label,
+            'receipt': rec,
+        }
+    else:
+        err_msg = str(raw_rec.get('error') or '通知发送未确认送达，请检查本机 cc-connect 服务状态与飞书机器人会话权限')
+        res = {
+            'ok': False,
+            'delivered': False,
+            'route': target_route,
+            'outlet_label': outlet_label,
+            'error': err_msg,
+            'receipt': rec,
+        }
+    if pub_comp is not None:
+        res['companion'] = pub_comp
+    return res
+
+
+def send_test_digest(store, companion_id, body=None, *, base_url='', engine=None):
+    return send_topic_test_notice(store, companion_id, body=body, engine=engine, base_url=base_url)
 
 
 def _primary_topic_tag(tags, owner=''):
@@ -7729,11 +7859,73 @@ def _primary_topic_tag(tags, owner=''):
     return ''
 
 
+def _extract_native_eval_aux_records(db, timeline_id, primary_metric, source_kind, state_def=None):
+    """Collect ordered per-point metadata (task_id, label, artifact ref, recipe, hypothesis, at) matching timeline_compare.extract_metrics."""
+    from loop_anything.runtime import timeline_compare
+    records = []
+    if source_kind == 'state':
+        types_def = (state_def or {}).get('types', {}) if isinstance(state_def, dict) else {}
+        rows = db.execute(
+            """SELECT s.document FROM work_state s
+               WHERE s.timeline_id=?
+                 AND NOT EXISTS (SELECT 1 FROM work_state n WHERE n.timeline_id=s.timeline_id
+                                 AND n.type=s.type AND n.id=s.id AND n.revision>s.revision)
+               ORDER BY json_extract(s.document,'$.at') ASC, s.rowid ASC""",
+            (timeline_id,),
+        ).fetchall()
+        for row in rows:
+            doc = json.loads(row[0])
+            spec = types_def.get(doc.get('type', ''), {})
+            vals = timeline_compare._record_metrics(doc.get('value'), spec.get('summary') if isinstance(spec, dict) else None)
+            if primary_metric not in vals:
+                continue
+            v_obj = doc.get('value') if isinstance(doc.get('value'), dict) else {}
+            records.append({
+                'task_id': str(doc.get('task_id') or '').strip(),
+                'label': timeline_compare._first_string(v_obj, ('action_id', 'label', 'name', 'stage')) or str(doc.get('id') or ''),
+                'output_path': timeline_compare._first_string(v_obj, (*timeline_compare._ARTIFACT_KEYS, 'output_path', 'output', 'checkpoint', 'model_path')),
+                'hypothesis': timeline_compare._first_string(v_obj, ('hypothesis', 'rationale', 'note', 'summary')),
+                'recipe': _extract_whitelist_recipe(None, extra_doc=v_obj),
+                'at': doc.get('at'),
+            })
+    elif source_kind == 'result':
+        rows = db.execute(
+            """SELECT document FROM work_results
+               WHERE timeline_id=?
+                 AND (json_type(document,'$.value.metrics')='object'
+                      OR json_type(document,'$.value.scores')='object'
+                      OR json_type(document,'$.value.eval')='object'
+                      OR json_type(document,'$.value.measurements')='object')
+               ORDER BY json_extract(document,'$.at') ASC, rowid ASC""",
+            (timeline_id,),
+        ).fetchall()
+        for row in rows:
+            doc = json.loads(row[0])
+            vals = timeline_compare._record_metrics(doc.get('value'))
+            if primary_metric not in vals:
+                continue
+            v_obj = doc.get('value') if isinstance(doc.get('value'), dict) else {}
+            records.append({
+                'task_id': str(doc.get('tasks') or '').strip(),
+                'label': timeline_compare._first_string(v_obj, ('action_id', 'label', 'name', 'stage')),
+                'output_path': timeline_compare._first_string(v_obj, (*timeline_compare._ARTIFACT_KEYS, 'output_path', 'output', 'checkpoint', 'model_path')),
+                'hypothesis': timeline_compare._first_string(v_obj, ('hypothesis', 'rationale', 'note', 'summary')),
+                'recipe': _extract_whitelist_recipe(None, extra_doc=v_obj),
+                'at': doc.get('at'),
+            })
+    return records
+
+
 def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
     """Build the same North Star + L1 Vitals + L2 Up Next/Wave + L3 Spine contract for native Loop Runs."""
     tl_doc = tl_read['timeline']
     now = time.time()
-    if not active_run_doc:
+    from loop_anything.runtime import timeline_compare
+    state_def = (active_run_doc.get('loop_definition') or {}).get('state') if active_run_doc else tl_doc.get('state_definition')
+    metrics_map = timeline_compare.extract_metrics(db, tl_doc['id'], state_def)
+    primary_metric = next((pk for pk in PRIMARY_METRIC_KEYS if pk in metrics_map), next(iter(metrics_map), None))
+
+    if not active_run_doc and not primary_metric:
         return {
             'title': tl_doc.get('title') or tl_doc['id'],
             'owner': tl_doc.get('owner') or '',
@@ -7757,39 +7949,253 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
             'spine': {'kind': 'research_spine', 'primary_metric': None, 'mainline': [], 'falsified_hypotheses': [], 'engineering_faults': [], 'series': []},
         }
 
-    from loop_anything.runtime import timeline_compare
-    metrics_map = timeline_compare.extract_metrics(db, tl_doc['id'], active_run_doc.get('loop_definition', {}).get('state'))
-    primary_metric = next((pk for pk in PRIMARY_METRIC_KEYS if pk in metrics_map), next(iter(metrics_map), None))
     lower_better = _is_lower_better(primary_metric)
-    champion_obj = None
+    exec_by_id = {e['id']: e for e in ((active_run_doc or {}).get('executions') or [])}
+    nodes_def = ((active_run_doc or {}).get('loop_definition') or {}).get('nodes') or {}
+    tasks_map = (active_run_doc or {}).get('tasks') or {}
+    node_usage_counts = {}
+    for t in tasks_map.values():
+        nid = (t.get('spec') or {}).get('node', '')
+        node_usage_counts[nid] = node_usage_counts.get(nid, 0) + 1
+
+    task_meta_by_id = {}
+    completed_tasks_chrono = []
+    for tid, task in tasks_map.items():
+        spec = task.get('spec') or {}
+        node_id = spec.get('node', '')
+        node_lbl = (nodes_def.get(node_id) or {}).get('label') or ''
+        ref_or_round = str(spec.get('ref') or spec.get('round') or '').strip()
+        if node_usage_counts.get(node_id, 0) > 1:
+            display_name = ref_or_round or tid
+        else:
+            display_name = ref_or_round or node_lbl or tid
+        att = exec_by_id.get(task.get('execution_id')) or {}
+        params = spec.get('parameters') if isinstance(spec.get('parameters'), dict) else {}
+        rcp = _extract_whitelist_recipe(None, extra_doc=params)
+        if not rcp:
+            for pk, pv in params.items():
+                if pk not in ('hypothesis', 'rationale', 'note', 'description') and isinstance(pv, (str, int, float)) and not isinstance(pv, bool):
+                    rcp[pk] = _shorten_recipe_val(pv)
+                    if len(rcp) >= 2:
+                        break
+        hyp = str(params.get('hypothesis') or params.get('rationale') or params.get('note') or '').strip()
+        out_path = ''
+        if isinstance(att.get('outputs'), dict):
+            for port_val in att['outputs'].values():
+                if isinstance(port_val, dict):
+                    cand_p = timeline_compare._first_string(port_val, (*timeline_compare._ARTIFACT_KEYS, 'output_path', 'output', 'checkpoint', 'model_path'))
+                    if cand_p:
+                        out_path = cand_p
+                        break
+        t_up = att.get('completed_at') or att.get('started_at') or task.get('created_at') or 0.0
+        meta_entry = {
+            'task_id': tid,
+            'display_name': display_name,
+            'node_label': node_lbl or display_name,
+            'recipe': rcp,
+            'hypothesis': hyp,
+            'output_path': out_path,
+            'updated_at': t_up,
+            'status': task.get('status', 'planned'),
+        }
+        task_meta_by_id[tid] = meta_entry
+        if task.get('status') == 'completed':
+            completed_tasks_chrono.append(meta_entry)
+    completed_tasks_chrono.sort(key=lambda x: (x['updated_at'], x['task_id']))
+
+    eval_points = []
     if primary_metric and primary_metric in metrics_map:
         ms = metrics_map[primary_metric]
-        best_pt = ms['min'] if lower_better else ms['max']
-        first_val = ms['points'][0][1] if ms.get('points') else None
-        b_val = best_pt['value']
-        delta_txt = _format_delta_vs_ref(b_val, first_val, '基线', lower_better) if (first_val is not None and first_val != b_val) else ''
+        raw_pts = ms.get('points') or []
+        aux_list = _extract_native_eval_aux_records(db, tl_doc['id'], primary_metric, ms.get('source'), state_def=state_def)
+        if len(aux_list) > len(raw_pts):
+            aux_list = aux_list[-len(raw_pts):]
+        raw_labels = [str(pt[2]).strip() if len(pt) >= 3 and pt[2] else '' for pt in raw_pts]
+        dup_record_label = len(raw_pts) > 1 and len(set(raw_labels)) == 1 and bool(raw_labels[0])
+        seen_pt_names = set()
+        prev_anchor_rcp = None
+
+        for idx, pt in enumerate(raw_pts):
+            x_val, y_val = pt[0], float(pt[1])
+            aux = aux_list[idx] if idx < len(aux_list) else {}
+            linked_tid = aux.get('task_id') or (
+                completed_tasks_chrono[idx]['task_id']
+                if len(completed_tasks_chrono) == len(raw_pts)
+                else ''
+            )
+            t_meta = task_meta_by_id.get(linked_tid) or {}
+            cand_name = (
+                (raw_labels[idx] if not dup_record_label else '')
+                or aux.get('label')
+                or t_meta.get('display_name')
+                or linked_tid
+            )
+            if not cand_name:
+                if isinstance(x_val, (int, float)) and float(x_val).is_integer() and int(x_val) >= 0:
+                    cand_name = f'round_{int(x_val)}'
+                else:
+                    cand_name = f'round_{idx + 1}'
+            if cand_name in seen_pt_names:
+                cand_name = f'{cand_name}_r{idx + 1}'
+            seen_pt_names.add(cand_name)
+
+            cur_rcp = dict(t_meta.get('recipe') or {})
+            for rk, rv in (aux.get('recipe') or {}).items():
+                cur_rcp.setdefault(rk, rv)
+            if idx == 0:
+                rcp_diff = [f'{k}={v}' for k, v in list(cur_rcp.items())[:2]] if len(raw_pts) == 1 else []
+            elif prev_anchor_rcp:
+                rcp_diff = _diff_recipes(cur_rcp, prev_anchor_rcp, top_k=2)
+                if not rcp_diff and cur_rcp != prev_anchor_rcp:
+                    rcp_diff = [f'{k}={v}' for k, v in cur_rcp.items() if prev_anchor_rcp.get(k) != v][:2]
+            else:
+                rcp_diff = [f'{k}={v}' for k, v in list(cur_rcp.items())[:2]]
+
+            eval_points.append({
+                'index': idx,
+                'x': x_val,
+                'value': y_val,
+                'name': cand_name,
+                'task_id': linked_tid,
+                'recipe': cur_rcp,
+                'recipe_diff': rcp_diff,
+                'hypothesis': aux.get('hypothesis') or t_meta.get('hypothesis') or '',
+                'output_path': aux.get('output_path') or t_meta.get('output_path') or '',
+                'completed_at': aux.get('at') or t_meta.get('updated_at') or 0.0,
+            })
+            if cur_rcp and prev_anchor_rcp is None:
+                prev_anchor_rcp = cur_rcp
+
+    champion_obj = None
+    latest_completion = None
+    latest_is_regressed = False
+    eval_mainline = []
+    falsified_hypotheses = []
+    eval_by_tid = {}
+
+    if eval_points:
+        baseline_pt = eval_points[0]
+        base_val = baseline_pt['value']
+        base_name = baseline_pt['name']
+        champ_idx = 0
+        for idx, pt in enumerate(eval_points[1:], start=1):
+            best_so_far = eval_points[champ_idx]['value']
+            if (pt['value'] < best_so_far - 1e-9) if lower_better else (pt['value'] > best_so_far + 1e-9):
+                champ_idx = idx
+        champ_pt = eval_points[champ_idx]
+        champ_val = champ_pt['value']
+
+        # Recompute recipe_diff along actual promoted anchors
+        anchor_rcp = baseline_pt['recipe']
+        running_best_val = None
+        running_best_name = ''
+        for idx, pt in enumerate(eval_points):
+            val = pt['value']
+            is_champ = (idx == champ_idx)
+            if idx > 0 and anchor_rcp and pt['recipe']:
+                diff_vs_anchor = _diff_recipes(pt['recipe'], anchor_rcp, top_k=2)
+                if not diff_vs_anchor and pt['recipe'] != anchor_rcp:
+                    diff_vs_anchor = [f'{k}={v}' for k, v in pt['recipe'].items() if anchor_rcp.get(k) != v][:2]
+                if diff_vs_anchor:
+                    pt['recipe_diff'] = diff_vs_anchor
+
+            if idx == 0:
+                running_best_val = val
+                running_best_name = pt['name']
+                m_txt = f'{primary_metric}={val}'
+                role = 'champion' if (is_champ and len(eval_points) == 1) else ('champion' if is_champ else 'baseline')
+                pt.update(is_champion=is_champ, is_regressed=False, metric_text=m_txt, delta_text='')
+                eval_mainline.append({
+                    'name': pt['name'],
+                    'role': role,
+                    'label': ('🏆 ' if role == 'champion' else '⚓ ') + pt['name'],
+                    'metric_text': m_txt,
+                    'delta_vs_baseline': '基线锚点',
+                    'recipe_diff': pt['recipe_diff'],
+                    'output_path': pt['output_path'],
+                    'status': 'completed',
+                })
+                if pt['recipe']:
+                    anchor_rcp = pt['recipe']
+            else:
+                d_prev = _format_delta_vs_ref(val, running_best_val, running_best_name, lower_better)
+                d_base = _format_delta_vs_ref(val, base_val, base_name, lower_better)
+                m_txt = f'{primary_metric}={val}' + (f' ({d_prev})' if d_prev else '')
+                improved = (val < running_best_val - 1e-6) if lower_better else (val > running_best_val + 1e-6)
+                if improved or is_champ:
+                    running_best_val = min(running_best_val, val) if lower_better else max(running_best_val, val)
+                    running_best_name = pt['name']
+                    if pt['recipe']:
+                        anchor_rcp = pt['recipe']
+                    pt.update(is_champion=is_champ, is_regressed=False, metric_text=m_txt, delta_text=d_prev)
+                    eval_mainline.append({
+                        'name': pt['name'],
+                        'role': 'champion' if is_champ else 'promoted',
+                        'label': ('🏆 ' if is_champ else '') + pt['name'],
+                        'metric_text': m_txt,
+                        'delta_vs_baseline': d_base,
+                        'recipe_diff': pt['recipe_diff'],
+                        'output_path': pt['output_path'],
+                        'status': 'completed',
+                    })
+                else:
+                    pt.update(is_champion=False, is_regressed=True, metric_text=m_txt, delta_text=d_prev)
+                    falsified_hypotheses.append({
+                        'name': pt['name'],
+                        'hypothesis': pt['hypothesis'] or (' / '.join(pt['recipe_diff']) if pt['recipe_diff'] else '× 掉点归档（指标未超历史最优锚点）'),
+                        'metric_text': m_txt,
+                        'delta_text': d_prev or '× 掉点归档',
+                        'recipe_diff': pt['recipe_diff'],
+                    })
+            if pt.get('task_id'):
+                eval_by_tid[pt['task_id']] = pt
+
+        delta_vs_base = (
+            '基线锚点'
+            if champ_idx == 0 and len(eval_points) > 1
+            else (_format_delta_vs_ref(champ_val, base_val, base_name, lower_better) if champ_idx > 0 else '')
+        )
         champion_obj = {
-            'name': best_pt.get('label') or best_pt.get('task_id') or active_run_doc['title'],
+            'name': champ_pt['name'],
             'metric': primary_metric,
             'metric_name': primary_metric,
-            'value': b_val,
-            'metric_value': b_val,
-            'delta_vs_baseline': delta_txt,
+            'value': champ_val,
+            'metric_value': champ_val,
+            'delta_vs_baseline': delta_vs_base,
+            'baseline_name': base_name,
+            'baseline_value': base_val,
             'guardrail_ok': True,
             'guardrail_text': '✓ 达标',
-            'output_path': best_pt.get('ref') or '',
+            'output_path': champ_pt['output_path'],
+            'recipe_diff': champ_pt['recipe_diff'],
+        }
+        latest_pt = eval_points[-1]
+        latest_is_regressed = bool(
+            len(eval_points) >= 2
+            and champ_idx != (len(eval_points) - 1)
+            and ((latest_pt['value'] > champ_val + 1e-6) if lower_better else (latest_pt['value'] < champ_val - 1e-6))
+        )
+        latest_completion = {
+            'name': latest_pt['name'],
+            'metric': primary_metric,
+            'metric_name': primary_metric,
+            'value': latest_pt['value'],
+            'metric_value': latest_pt['value'],
+            'output_path': latest_pt['output_path'],
+            'completed_at': latest_pt['completed_at'],
+            'latest_is_regressed': latest_is_regressed,
         }
 
-    exec_by_id = {e['id']: e for e in (active_run_doc.get('executions') or [])}
-    nodes_def = (active_run_doc.get('loop_definition') or {}).get('nodes') or {}
     vitals = []
     wave_items = []
-    mainline = []
+    mainline = list(eval_mainline)
     engineering_faults = []
-    for tid, task in (active_run_doc.get('tasks') or {}).items():
+    represented_eval_indices = set()
+
+    for tid, task in tasks_map.items():
         tst = task.get('status', 'planned')
-        node_id = (task.get('spec') or {}).get('node', '')
-        node_lbl = (nodes_def.get(node_id) or {}).get('label') or (task.get('spec') or {}).get('ref') or tid
+        t_meta = task_meta_by_id[tid]
+        node_lbl = t_meta['display_name']
         att = exec_by_id.get(task.get('execution_id')) or {}
         err_txt = str(att.get('error') or att.get('observation_error') or task.get('budget_error') or '').strip()
         if err_txt:
@@ -7797,7 +8203,7 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
             err_txt = parsed_rc or err_txt.splitlines()[-1][:180]
         attempts_cnt = int(task.get('attempts') or att.get('attempt') or 1)
         if tst in ('fault', 'stale'):
-            f_state, f_lbl = 'stopped', f'🔴 节点异常 ({node_lbl})'
+            f_state, f_lbl = 'stopped', f"🔴 节点异常 ({t_meta['node_label']})"
         elif tst == 'retrying':
             f_state, f_lbl = 'slow', f'🔄 第 {attempts_cnt} 次自动重试中'
         elif tst in ('executing', 'waiting', 'decision'):
@@ -7826,8 +8232,9 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
                 'log_tail': _clean_log_lines(str(att.get('error') or ''))[-30:] if att.get('error') else [],
                 'rerun_hint': '',
             })
+
         params = (task.get('spec') or {}).get('parameters') or {}
-        rcp_diff = [f'{k}={_shorten_recipe_val(v)}' for k, v in list(params.items())[:2] if isinstance(v, (str, int, float))]
+        rcp_diff = [f'{k}={_shorten_recipe_val(v)}' for k, v in list(params.items())[:2] if k not in ('hypothesis', 'rationale', 'note') and isinstance(v, (str, int, float)) and not isinstance(v, bool)]
         _native_task_labels = {
             'held': '待放行确认',
             'executing': '运行中',
@@ -7841,30 +8248,90 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
             'stale': '状态超时',
             'cancelled': '已取消',
         }
-        wave_items.append({
-            'name': node_lbl,
-            'task_id': tid,
-            'status': tst,
-            'five_state': f_state,
-            'state_label': '✅ 已完成' if tst == 'completed' else f_lbl,
-            'metric_text': p_txt or _native_task_labels.get(tst, tst),
-            'row_count': None,
-            'recipe_diff': rcp_diff,
-            'output_path': '',
-            'updated_at': att.get('completed_at') or att.get('started_at') or task.get('created_at') or 0.0,
-        })
-        if tst == 'completed':
-            mainline.append({'name': node_lbl, 'role': 'promoted', 'label': node_lbl, 'metric_text': p_txt or '已完成', 'recipe_diff': rcp_diff, 'output_path': '', 'status': 'completed'})
+        ev_pt = eval_by_tid.get(tid)
+        if ev_pt is not None:
+            represented_eval_indices.add(ev_pt['index'])
+            is_c = bool(ev_pt.get('is_champion'))
+            is_r = bool(ev_pt.get('is_regressed'))
+            wave_items.append({
+                'name': ev_pt['name'],
+                'task_id': tid,
+                'status': 'regressed' if is_r else tst,
+                'five_state': 'healthy',
+                'state_label': '× 掉点归档' if is_r else ('🏆 当前擂主' if is_c else '✅ 已完成'),
+                'primary_metric': primary_metric,
+                'metric_value': ev_pt['value'],
+                'metric_delta_text': ev_pt.get('delta_text', ''),
+                'metric_text': ev_pt.get('metric_text') or f"{primary_metric}={ev_pt['value']}",
+                'row_count': None,
+                'recipe_diff': ev_pt.get('recipe_diff') or rcp_diff,
+                'output_path': ev_pt.get('output_path', ''),
+                'is_champion': is_c,
+                'is_regressed': is_r,
+                'is_latest_completion': bool(latest_completion and ev_pt['name'] == latest_completion['name']),
+                'updated_at': ev_pt.get('completed_at') or t_meta['updated_at'],
+            })
+        else:
+            wave_items.append({
+                'name': node_lbl,
+                'task_id': tid,
+                'status': tst,
+                'five_state': f_state,
+                'state_label': '✅ 已完成' if tst == 'completed' else f_lbl,
+                'metric_text': p_txt or _native_task_labels.get(tst, tst),
+                'row_count': None,
+                'recipe_diff': rcp_diff,
+                'output_path': t_meta['output_path'],
+                'is_champion': False,
+                'is_regressed': False,
+                'updated_at': t_meta['updated_at'],
+            })
+
+        if tst == 'completed' and not eval_points:
+            role = 'baseline' if not mainline and len(completed_tasks_chrono) > 1 else 'promoted'
+            mainline.append({'name': node_lbl, 'role': role, 'label': node_lbl, 'metric_text': p_txt or '已完成', 'recipe_diff': rcp_diff, 'output_path': t_meta['output_path'], 'status': 'completed'})
         elif tst in ('fault', 'stale'):
             engineering_faults.append({'name': node_lbl, 'root_cause': err_txt or '节点执行异常', 'stopped_text': '', 'rerun_hint': ''})
-        elif tst in ('executing', 'waiting', 'decision', 'held'):
-            mainline.append({'name': node_lbl, 'role': 'in_flight', 'label': node_lbl, 'metric_text': f_lbl, 'recipe_diff': rcp_diff, 'output_path': '', 'status': tst})
+        elif tst in ('executing', 'waiting', 'decision', 'held', 'approval', 'waiting_user', 'retrying'):
+            mainline.append({'name': node_lbl, 'role': 'in_flight', 'label': node_lbl, 'metric_text': p_txt or f_lbl, 'recipe_diff': rcp_diff, 'output_path': '', 'status': tst})
 
-    wave_items.sort(key=lambda x: -(x.get('updated_at') or 0.0))
+    # Include multi-round evaluation points recorded via work_state / observations that lack per-round task rows
+    for pt in eval_points:
+        if pt['index'] in represented_eval_indices:
+            continue
+        is_c = bool(pt.get('is_champion'))
+        is_r = bool(pt.get('is_regressed'))
+        wave_items.append({
+            'name': pt['name'],
+            'task_id': pt.get('task_id') or '',
+            'status': 'regressed' if is_r else 'completed',
+            'five_state': 'healthy',
+            'state_label': '× 掉点归档' if is_r else ('🏆 当前擂主' if is_c else '✅ 已完成'),
+            'primary_metric': primary_metric,
+            'metric_value': pt['value'],
+            'metric_delta_text': pt.get('delta_text', ''),
+            'metric_text': pt.get('metric_text') or f"{primary_metric}={pt['value']}",
+            'row_count': None,
+            'recipe_diff': pt.get('recipe_diff', []),
+            'output_path': pt.get('output_path', ''),
+            'is_champion': is_c,
+            'is_regressed': is_r,
+            'is_latest_completion': bool(latest_completion and pt['name'] == latest_completion['name']),
+            'updated_at': pt.get('completed_at') or float(pt['index'] + 1),
+        })
+
+    if champion_obj and engineering_faults:
+        champion_obj['guardrail_ok'] = False
+        champion_obj['guardrail_text'] = '⚠ 存在异常节点'
+
+    wave_items.sort(key=lambda x: (
+        0 if x['five_state'] in ('stopped', 'degraded', 'slow') else (1 if x['status'] in ('executing', 'waiting', 'decision', 'held', 'running') else 2),
+        -(x.get('updated_at') or 0.0),
+    ))
 
     # Native Run 15m soft gate / held before-hook -> up_next
     up_next = None
-    soft_gate = timelines.active_soft_gate(active_run_doc, now=now)
+    soft_gate = timelines.active_soft_gate(active_run_doc, now=now) if active_run_doc else None
     if soft_gate:
         is_gate_paused = bool(soft_gate.get('paused'))
         up_next = {
@@ -7885,7 +8352,7 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
                 'can_pause': not is_gate_paused,
             },
         }
-    else:
+    elif active_run_doc:
         held_firing = next((f for f in (active_run_doc.get('hook_firings') or []) if f.get('status') == 'held'), None)
         if held_firing:
             rem = max(0, round(float(held_firing['expires_at']) - now)) if held_firing.get('expires_at') else None
@@ -7906,11 +8373,12 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
                 },
             }
 
-    run_pub_st = timelines.public_status(active_run_doc)
+    run_pub_st = timelines.public_status(active_run_doc) if active_run_doc else 'completed'
     _run_st_zh = {'running': '运行中', 'paused': '已暂停', 'completed': '已完成', 'terminated': '已终止', 'continued': '已接续'}
     run_st_text = ('已暂停拦截' if (up_next or {}).get('gate', {}).get('paused') else '烧卡前软闸门待确认') if (up_next or {}).get('gate') else _run_st_zh.get(run_pub_st, run_pub_st)
+    reg_note = f" · 注：最新轮 {latest_completion['name']} 掉点已归档" if (latest_is_regressed and latest_completion) else ''
     ns_sum = (
-        f"🏆 当前最优: {champion_obj['name']} ({primary_metric} {champion_obj['value']}{', ' + champion_obj['delta_vs_baseline'] if champion_obj['delta_vs_baseline'] else ''})"
+        f"🏆 当前最优: {champion_obj['name']} ({primary_metric} {champion_obj['value']}{', ' + champion_obj['delta_vs_baseline'] if champion_obj['delta_vs_baseline'] else ''}){reg_note}"
         if champion_obj
         else ((tl_read.get('progress') or {}).get('text') or f"托管 Loop Run · {run_st_text}")
     )
@@ -7918,10 +8386,15 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
     for v in ((tl_read.get('observations') or {}).get('views') or []):
         for s in ((v.get('view') or {}).get('series') or []):
             obs_series.append({'name': s.get('label') or v.get('name', 'metric'), 'points': s.get('points') or []})
+    if not obs_series and metrics_map:
+        for mk, mv in metrics_map.items():
+            pts = mv.get('points') or []
+            if len(pts) >= 2:
+                obs_series.append({'name': mk, 'points': [[p[0], p[1]] for p in pts]})
 
     return {
-        'title': tl_doc.get('title') or active_run_doc.get('title') or tl_doc['id'],
-        'owner': active_run_doc.get('created_by') or tl_doc.get('owner') or '',
+        'title': tl_doc.get('title') or (active_run_doc.get('title') if active_run_doc else '') or tl_doc['id'],
+        'owner': (active_run_doc.get('created_by') if active_run_doc else '') or tl_doc.get('owner') or '',
         'tags': tl_doc.get('tags', []),
         'overall_status': 'failed' if any(v['five_state'] == 'stopped' for v in vitals) else run_pub_st,
         'suggested_parent_workspace': None,
@@ -7929,8 +8402,8 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
             'mode': 'research',
             'summary_text': ns_sum,
             'champion': champion_obj,
-            'latest_completion': None,
-            'latest_is_regressed': False,
+            'latest_completion': latest_completion,
+            'latest_is_regressed': latest_is_regressed,
             'batch_output': None,
             'guardrail': {'ok': not bool(engineering_faults), 'status': 'degraded' if engineering_faults else 'ok', 'label': '护栏: ✓ 达标' if not engineering_faults else '🔴 存在异常节点'},
             'primary_copy_path': (champion_obj or {}).get('output_path', ''),
@@ -7943,7 +8416,7 @@ def _build_native_run_canonical_view(db, store, tl_read, active_run_doc):
             'kind': 'research_spine',
             'primary_metric': primary_metric,
             'mainline': mainline,
-            'falsified_hypotheses': [],
+            'falsified_hypotheses': falsified_hypotheses,
             'engineering_faults': engineering_faults,
             'series': obs_series,
         },
@@ -8098,6 +8571,30 @@ def read_unified_topic(store, ident, *, engine=None):
                 'total': len(series_peers),
             }
 
+    raw_origin = (
+        str((watch_raw or {}).get('origin_route') or '').strip()
+        or str(tl_doc.get('origin_route') or '').strip()
+    )
+    if not raw_origin and active_run_doc and active_run_doc.get('notification_conversation_id'):
+        raw_origin = f"conversation:{active_run_doc['notification_conversation_id']}"
+    if not raw_origin and tl_read.get('runs'):
+        with store.connection() as db:
+            conv_row = db.execute(
+                """SELECT json_extract(document,'$.notification_conversation_id')
+                   FROM runs WHERE json_extract(document,'$.timeline_id')=?
+                     AND json_extract(document,'$.notification_conversation_id') IS NOT NULL
+                   ORDER BY json_extract(document,'$.created_at') ASC, rowid ASC LIMIT 1""",
+                (timeline_id,),
+            ).fetchone()
+            if conv_row and conv_row[0]:
+                raw_origin = f'conversation:{conv_row[0]}'
+    canon_conv, _ = notifications._canonical_conversation_route(raw_origin)
+    origin_route = canon_conv or raw_origin
+    origin_outlet_label = _format_origin_outlet_label(store, origin_route) if origin_route else ''
+    if comp_pub is not None:
+        comp_pub['origin_route'] = origin_route
+        comp_pub['origin_outlet_label'] = origin_outlet_label
+
     return {
         'topic_kind': topic_kind,
         'topic_id': timeline_id,
@@ -8106,6 +8603,8 @@ def read_unified_topic(store, ident, *, engine=None):
         'active_run_id': target_run_id,
         'source_badge': source_badge,
         'read_only': read_only,
+        'origin_route': origin_route,
+        'origin_outlet_label': origin_outlet_label,
         'timeline': tl_doc,
         'companion': comp_pub,
         'active_run': active_run_view,
@@ -8169,6 +8668,9 @@ def subscribe_unified_topic(store, ident, body, *, engine=None, base_url=''):
             r_doc = None
         owner = str(body.get('owner') or body.get('created_by') or tl.get('owner') or run_owner or '').strip()
         chat_ctx = body.get('chat_context') if isinstance(body.get('chat_context'), dict) else None
+        if not tl.get('origin_route') and r_doc is not None and r_doc.get('notification_conversation_id'):
+            tl['origin_route'] = f"conversation:{r_doc['notification_conversation_id']}"
+            timelines.save(db, tl)
         sub = _normalize_subscription_config(store, body, owner=owner, chat_context=chat_ctx, existing_sub=tl.get('subscription'), _db=db)
         timelines.set_subscription(db, timeline_id, sub, owner=owner)
         if active_run_id and r_doc is not None:
@@ -8309,13 +8811,28 @@ def bind_owner_chat(store, body, *, engine=None, base_url=''):
     body = body if isinstance(body, dict) else {}
     chat_ctx = body.get('chat_context')
     if not isinstance(chat_ctx, dict) or not chat_ctx:
-        raise Invalid('绑定飞书出口需要合法的 chat_context（请在飞书会话中对机器人发送「绑定」）')
-    owner = str(body.get('owner') or body.get('created_by') or '').strip()
+        raise Invalid('绑定飞书出口需要合法的 chat_context（请在飞书会话中对机器人发送「绑定」或「绑定 你的署名」）')
+    raw_owner = str(body.get('owner') or body.get('created_by') or '').strip()
+    m_bind = re.match(r'^绑定(?:[\s:：]+(.+))?$', raw_owner)
+    if m_bind:
+        raw_owner = (m_bind.group(1) or '').strip()
+    owner = raw_owner.lstrip('@').strip()
     binding = _remember_chat_session(store, chat_ctx, owner=owner)
     if not binding:
         raise Invalid('无法识别飞书会话上下文（需包含 feishu/lark 平台标识、entry_project 与 session_key）')
 
     is_p2p = binding.get('chat_type') != 'group'
+    if owner and is_p2p and binding.get('binding_id'):
+        with work.transaction(store) as db:
+            b_row = db.execute("SELECT document FROM work_objects WHERE kind='owner_chat_binding' AND id=?", (binding['binding_id'],)).fetchone()
+            if b_row:
+                b_doc = json.loads(b_row[0])
+                b_doc['owner'] = owner
+                b_doc['owners'] = [owner]
+                b_doc['updated_at'] = time.time()
+                work.put(db, 'owner_chat_binding', b_doc)
+                binding = b_doc
+
     bound_topics = []
     pushed_notices = []
     native_candidates = []
@@ -8336,13 +8853,13 @@ def bind_owner_chat(store, body, *, engine=None, base_url=''):
                     continue
                 if timelines.public_status(run_doc) not in ('running', 'paused'):
                     continue
-                tl_owners = {
-                    x for x in (str(tl.get('owner') or '').strip(), str(run_doc.get('created_by') or '').strip()) if x
+                tl_owners_low = {
+                    x.lower() for x in (str(tl.get('owner') or '').strip(), str(run_doc.get('created_by') or '').strip()) if x
                 }
                 if owner:
-                    if owner not in tl_owners:
+                    if owner.lower() not in tl_owners_low:
                         continue
-                elif tl_owners:
+                elif tl_owners_low:
                     continue
                 raw_sub = tl.get('subscription')
                 if not isinstance(raw_sub, dict):
@@ -8362,9 +8879,10 @@ def bind_owner_chat(store, body, *, engine=None, base_url=''):
 
     for w in all_watches:
         w_owner = str(w.get('owner') or '').strip()
-        if owner and w_owner and w_owner != owner:
-            continue
-        if not owner and w_owner:
+        if owner:
+            if not w_owner or w_owner.lower() != owner.lower():
+                continue
+        elif w_owner:
             continue
         cur_sub = w.get('subscription') or {}
         if cur_sub.get('subscribed'):

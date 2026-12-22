@@ -4,6 +4,10 @@
 let companionCache = {
   items: [],
   outlets: {outlets: [], owner_defaults: {}, channels: [], cc_connect: {configured: false, bots: []}},
+  dialogMeta: {
+    'companion-sub': {originRoute: '', originLabel: '', originIsGroup: false},
+    'companion-add': {originRoute: '', originLabel: '', originIsGroup: false},
+  },
   activeDetail: null,
   activeTopicPayload: null,
   activeTab: 'graph',
@@ -350,10 +354,12 @@ function buildUnifiedOutletsPool(outletsPayload) {
     const isGroup = Boolean(item.is_group || item.chat_type === 'group');
     const kind = item.kind || (id.startsWith('conversation:') ? 'conversation' : 'channel');
     let label = String(item.label || id).trim();
-    if (kind === 'conversation' && !/^[👤💬📢]/.test(label)) {
+    if (kind === 'conversation' && !/^(?:👤|💬|📢)/u.test(label)) {
       label = isGroup ? `💬 ${label}` : `👤 ${label}`;
-    } else if (kind === 'channel' && isGroup && !/^[👤💬📢]/.test(label)) {
+    } else if (isGroup && !/^(?:👤|💬|📢)/u.test(label)) {
       label = `📢 ${label}`;
+    } else if (!isGroup && !/^(?:👤|💬|📢)/u.test(label)) {
+      label = `👤 ${label}`;
     }
     list.push({
       id,
@@ -361,6 +367,7 @@ function buildUnifiedOutletsPool(outletsPayload) {
       label,
       is_group: isGroup,
       owner: String(item.owner || ''),
+      destination: String(item.destination || ''),
       chat_type: item.chat_type || (isGroup ? 'group' : 'p2p'),
       project: item.project || '',
     });
@@ -394,13 +401,39 @@ function buildUnifiedOutletsPool(outletsPayload) {
   return list;
 }
 
+function extractOriginRouteInfo(rawPayload) {
+  const p = normalizePayloadShape(rawPayload);
+  const rawOrigin = String(
+    p.origin_route
+    || p.timeline?.origin_route
+    || p.companion?.origin_route
+    || (p.active_run?.notification_conversation_id ? `conversation:${p.active_run.notification_conversation_id}` : '')
+    || ''
+  ).trim();
+  const originRoute = rawOrigin === 'workspace' ? '' : rawOrigin;
+  const originLabel = String(
+    p.origin_outlet_label
+    || p.timeline?.origin_outlet_label
+    || p.companion?.origin_outlet_label
+    || ''
+  ).trim();
+  const originIsGroup = Boolean(/:oc_|^oc_|:root:|:thread:/.test(originRoute));
+  return {originRoute, originLabel, originIsGroup};
+}
+
 function resolveOutletLabel(routeId, outletsPayload = null, fallbackLabel = '') {
   if (routeId === 'workspace') return '';
-  const cleanFallback = String(fallbackLabel || '').replace(/^(?:核心看护|仅止损与里程碑)\s*·\s*/, '').trim();
+  const cleanFallback = String(fallbackLabel || '')
+    .replace(/^(?:核心看护|仅止损与里程碑|个人全程看护|仅重大异常与最优捷报)\s*·\s*/, '')
+    .trim();
   if (!routeId) return cleanFallback;
   const pool = buildUnifiedOutletsPool(outletsPayload || companionCache.outlets);
   const hit = pool.find(o => o.id === routeId);
   if (hit) return hit.label;
+  const subMeta = companionCache.dialogMeta?.['companion-sub'];
+  if (subMeta?.originRoute && subMeta.originRoute === routeId && subMeta.originLabel) {
+    return subMeta.originLabel;
+  }
   if (cleanFallback) return cleanFallback;
   if (typeof outletLabel === 'function') {
     const lbl = outletLabel(routeId);
@@ -409,22 +442,24 @@ function resolveOutletLabel(routeId, outletsPayload = null, fallbackLabel = '') 
   return routeId;
 }
 
-function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = null) {
+function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = null, opts = {}) {
   const src = outletsPayload || companionCache.outlets || {};
   const pool = buildUnifiedOutletsPool(src);
   const ownerClean = String(owner || '').trim();
   const ownerDefaults = src.owner_defaults && typeof src.owner_defaults === 'object' ? src.owner_defaults : {};
+  const originRoute = opts.originRoute && opts.originRoute !== 'workspace' ? String(opts.originRoute).trim() : '';
+  const hasAnyOutlets = pool.length > 0 || Boolean(originRoute);
 
   // 1. Respect explicit existing active subscription
   if (existingSub && existingSub.route && existingSub.route !== 'workspace') {
     const matched = pool.find(o => o.id === existingSub.route);
-    const isGroup = Boolean(matched ? matched.is_group : existingSub.is_group);
+    const isGroup = Boolean(matched ? matched.is_group : (existingSub.is_group || (originRoute === existingSub.route && opts.originIsGroup) || /:oc_|^oc_|:root:|:thread:/.test(existingSub.route)));
     return {
       route: existingSub.route,
       preset: isGroup ? 'stop_loss' : (existingSub.preset === 'stop_loss' ? 'stop_loss' : 'core'),
       morning_digest: existingSub.morning_digest !== false,
       isGroup,
-      hasOutlets: pool.length > 0,
+      hasOutlets: true,
     };
   }
 
@@ -432,8 +467,24 @@ function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = 
   const ownerDef = (ownerClean && ownerDefaults[ownerClean])
     || (ownerClean && Object.entries(ownerDefaults).find(([k]) => k.toLowerCase() === ownerClean.toLowerCase())?.[1]);
   if (ownerDef && ownerDef.route) {
+    const defHit = pool.find(o => o.id === ownerDef.route);
+    const isGroup = Boolean(defHit?.is_group);
     return {
       route: ownerDef.route,
+      preset: isGroup ? 'stop_loss' : 'core',
+      morning_digest: existingSub?.morning_digest !== false,
+      isGroup,
+      hasOutlets: true,
+    };
+  }
+
+  // 3. Match owner's p2p conversation/channel in unified outlets pool
+  const ownerDm = ownerClean
+    ? pool.find(o => !o.is_group && o.owner && o.owner.toLowerCase() === ownerClean.toLowerCase())
+    : null;
+  if (ownerDm) {
+    return {
+      route: ownerDm.id,
       preset: 'core',
       morning_digest: existingSub?.morning_digest !== false,
       isGroup: false,
@@ -441,11 +492,21 @@ function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = 
     };
   }
 
-  // 3. Match owner's p2p conversation in unified outlets pool, or any p2p conversation
-  const ownerDm = ownerClean
-    ? pool.find(o => !o.is_group && o.owner && o.owner.toLowerCase() === ownerClean.toLowerCase())
-    : null;
-  const firstDm = ownerDm || pool.find(o => !o.is_group);
+  // 4. If topic carries an origin_route (the Feishu chat where it was initiated), default to it
+  if (originRoute) {
+    const origHit = pool.find(o => o.id === originRoute);
+    const isGroup = Boolean(origHit ? origHit.is_group : (opts.originIsGroup || /:oc_|^oc_|:root:|:thread:/.test(originRoute)));
+    return {
+      route: originRoute,
+      preset: isGroup ? 'stop_loss' : 'core',
+      morning_digest: existingSub?.morning_digest !== false,
+      isGroup,
+      hasOutlets: true,
+    };
+  }
+
+  // 5. Any available p2p DM in unified outlets pool
+  const firstDm = pool.find(o => !o.is_group);
   if (firstDm) {
     return {
       route: firstDm.id,
@@ -456,7 +517,7 @@ function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = 
     };
   }
 
-  // 4. First available group/channel outlet (auto-locked to stop_loss!)
+  // 6. First available group/channel outlet (auto-locked to stop_loss!)
   if (pool.length > 0) {
     return {
       route: pool[0].id,
@@ -467,39 +528,112 @@ function pickSmartSubscriptionDefault(outletsPayload, owner = '', existingSub = 
     };
   }
 
-  // 5. No captured Feishu session or configured channel yet — NEVER invent blank destination=""!
+  // 7. No captured Feishu session or configured channel yet — NEVER invent blank destination=""!
   return {
     route: '',
     preset: 'core',
     morning_digest: true,
     isGroup: false,
-    hasOutlets: false,
+    hasOutlets: hasAnyOutlets,
   };
 }
 
-function renderUnifiedOutletOptionsHTML(outletsPayload, selectedRoute = '', allowMuteOption = true) {
+function renderUnifiedOutletOptionsHTML(outletsPayload, selectedRoute = '', allowMuteOption = true, opts = {}) {
   const pool = buildUnifiedOutletsPool(outletsPayload);
-  const opts = [];
-  if (!pool.length) {
-    opts.push(`<option value="" selected disabled>尚未捕获飞书会话（请先在飞书发「绑定」）</option>`);
-    if (allowMuteOption) {
-      opts.push(`<option value="__mute__">暂不推送飞书（仅网页看板）</option>`);
-    }
-    return opts.join('');
+  const originRoute = opts.originRoute && opts.originRoute !== 'workspace' ? String(opts.originRoute).trim() : '';
+  const options = [];
+
+  if (originRoute) {
+    const originHit = pool.find(o => o.id === originRoute);
+    const originIsGroup = Boolean(originHit ? originHit.is_group : (opts.originIsGroup || /:oc_|^oc_|:root:|:thread:/.test(originRoute)));
+    const rawDesc = String(opts.originLabel || originHit?.label || '')
+      .replace(/^(?:💬|👤|📢)\s*/u, '')
+      .replace(/^原发起会话(?:（.*?）)?\s*(?:·\s*)?/, '')
+      .trim();
+    const originText = (rawDesc && rawDesc !== originRoute)
+      ? `💬 原发起会话（原出口 · ${rawDesc}）`
+      : '💬 原发起会话（原出口）';
+    const sel = selectedRoute === originRoute ? ' selected' : '';
+    options.push(`<option value="${esc(originRoute)}" data-is-group="${originIsGroup ? 'true' : 'false'}"${sel}>${esc(originText)}</option>`);
   }
-  const hasSelected = pool.some(o => o.id === selectedRoute);
+
+  if (!pool.length && !originRoute) {
+    const emptySel = selectedRoute === '__mute__' ? '' : ' selected';
+    options.push(`<option value=""${emptySel} disabled>暂无可用飞书出口（请点击右侧配置新出口或发「绑定」）</option>`);
+    if (allowMuteOption) {
+      const muteSel = selectedRoute === '__mute__' ? ' selected' : '';
+      options.push(`<option value="__mute__"${muteSel}>关闭飞书推送（仅在网页看板查看）</option>`);
+    }
+    return options.join('');
+  }
+
+  const hasSelected = selectedRoute === originRoute || pool.some(o => o.id === selectedRoute);
   for (const o of pool) {
+    if (o.id === originRoute) continue;
     const sel = o.id === selectedRoute ? ' selected' : '';
-    opts.push(`<option value="${esc(o.id)}" data-is-group="${o.is_group ? 'true' : 'false'}"${sel}>${esc(o.label)}</option>`);
+    options.push(`<option value="${esc(o.id)}" data-is-group="${o.is_group ? 'true' : 'false'}"${sel}>${esc(o.label)}</option>`);
   }
   if (selectedRoute && selectedRoute !== '__mute__' && selectedRoute !== 'workspace' && !hasSelected) {
-    opts.push(`<option value="${esc(selectedRoute)}" data-is-group="false" selected>${esc(selectedRoute)}（已保存出口）</option>`);
+    const savedIsGroup = /:oc_|^oc_|:root:|:thread:/.test(selectedRoute);
+    options.push(`<option value="${esc(selectedRoute)}" data-is-group="${savedIsGroup ? 'true' : 'false'}" selected>${esc(selectedRoute)}（已保存出口）</option>`);
   }
   if (allowMuteOption) {
     const muteSel = selectedRoute === '__mute__' ? ' selected' : '';
-    opts.push(`<option value="__mute__"${muteSel}>关闭飞书推送（仅网页看板观察）</option>`);
+    options.push(`<option value="__mute__"${muteSel}>关闭飞书推送（仅在网页看板查看）</option>`);
   }
-  return opts.join('');
+  return options.join('');
+}
+
+function renderOutletBuilderBots(prefix, outletsPayload = null) {
+  const src = outletsPayload || companionCache.outlets || {};
+  const bots = Array.isArray(src.cc_connect?.bots) ? src.cc_connect.bots : [];
+  const feishuFirst = [...bots].sort((a, b) => {
+    const aFeishu = ['feishu', 'lark'].includes(String(a?.platform || '').toLowerCase()) ? 0 : 1;
+    const bFeishu = ['feishu', 'lark'].includes(String(b?.platform || '').toLowerCase()) ? 0 : 1;
+    if (aFeishu !== bFeishu) return aFeishu - bFeishu;
+    return (a?.selectable === false ? 1 : 0) - (b?.selectable === false ? 1 : 0);
+  });
+  const primaryBot = feishuFirst.find(b => b && b.selectable !== false) || feishuFirst[0] || null;
+  const botHintEl = $(`${prefix}-bot-hint`);
+  if (botHintEl) {
+    botHintEl.textContent = primaryBot ? (primaryBot.project || primaryBot.label || 'research-bot') : '本机飞书机器人';
+  }
+  const noCcEl = $(`${prefix}-no-cc-hint`);
+  const botSelect = $(`${prefix}-new-bot`);
+  const hasSelectableBot = feishuFirst.some(b => b && b.selectable !== false);
+  if (noCcEl) {
+    noCcEl.hidden = hasSelectableBot || Boolean(src.cc_connect?.configured && bots.length > 0);
+  }
+  if (botSelect) {
+    if (!feishuFirst.length) {
+      botSelect.innerHTML = `<option value="">未检测到已接入的 cc-connect 机器人</option>`;
+    } else {
+      const primaryKey = primaryBot && primaryBot.selectable !== false
+        ? JSON.stringify({project: primaryBot.project, platform: primaryBot.platform})
+        : '';
+      botSelect.innerHTML = feishuFirst.map(b => {
+        const key = JSON.stringify({project: b.project, platform: b.platform});
+        const sel = key === primaryKey ? ' selected' : '';
+        const dis = b.selectable === false ? ' disabled' : '';
+        const lbl = b.label || `${b.project} (${b.platform})`;
+        return `<option value="${esc(key)}"${sel}${dis}>${esc(lbl)}${b.selectable === false ? '（重复歧义）' : ''}</option>`;
+      }).join('');
+    }
+  }
+}
+
+function setDialogStatusBanner(prefix, kind, message = '') {
+  const el = prefix === 'companion-sub' ? $('companion-sub-test-status') : $(`${prefix}-outlet-status`);
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'topic-test-status';
+    return;
+  }
+  el.className = `topic-test-status ${kind === 'success' ? 'is-success' : 'is-error'}`;
+  el.textContent = message;
+  el.hidden = false;
 }
 
 function syncSubscriptionDialogState(prefix, outletsPayload = null) {
@@ -510,22 +644,32 @@ function syncSubscriptionDialogState(prefix, outletsPayload = null) {
   const bindGuide = $(`${prefix}-bind-guide`);
   const presetsBox = $(`${prefix}-presets`);
   const pool = buildUnifiedOutletsPool(outletsPayload || companionCache.outlets);
-  if (bindGuide) bindGuide.hidden = pool.length > 0;
+  const meta = companionCache.dialogMeta?.[prefix] || {};
+  const hasAnyOutlets = pool.length > 0 || Boolean(meta.originRoute);
+  if (bindGuide) bindGuide.hidden = hasAnyOutlets;
   if (!selectEl) return;
 
   const val = selectEl.value;
   const matched = pool.find(o => o.id === val);
   const selectedOpt = selectEl.selectedOptions?.[0];
-  const isGroup = Boolean(matched ? matched.is_group : selectedOpt?.dataset?.isGroup === 'true');
+  const isOriginGroup = Boolean(meta.originRoute && val === meta.originRoute && meta.originIsGroup);
+  const isGroup = Boolean(
+    matched
+      ? matched.is_group
+      : (selectedOpt?.dataset?.isGroup === 'true' || isOriginGroup || /:oc_|^oc_|:root:|:thread:/.test(val))
+  );
   const isMuted = !val || val === '__mute__';
 
   if (isGroup) {
-    if (stopRadio) stopRadio.checked = true;
+    if (stopRadio) { stopRadio.disabled = false; stopRadio.checked = true; }
     if (coreRadio) { coreRadio.checked = false; coreRadio.disabled = true; }
     if (groupHint) groupHint.hidden = false;
   } else {
     if (coreRadio) coreRadio.disabled = isMuted;
     if (stopRadio) stopRadio.disabled = isMuted;
+    if (!isMuted && !coreRadio?.checked && !stopRadio?.checked && coreRadio) {
+      coreRadio.checked = true;
+    }
     if (groupHint) groupHint.hidden = true;
   }
 
@@ -1336,7 +1480,7 @@ function companionResearchGraphSectionHTML(c) {
         ? Math.min(1600, window.innerWidth - (window.innerWidth > 900 ? 224 : 0)) - 92
         : 1320);
   const autoZoom = totalCanvasW > availViewportW
-    ? Math.max(0.72, Math.round((availViewportW / totalCanvasW) * 100) / 100)
+    ? Math.max(0.88, Math.round((availViewportW / totalCanvasW) * 100) / 100)
     : 1;
   const zoom = gs.zoom === 'auto' ? autoZoom : Math.max(0.65, Math.min(1.25, Number(gs.zoom) || 1));
   const scaledW = Math.round(totalCanvasW * zoom), scaledH = Math.round(maxCanvasH * zoom);
@@ -2149,7 +2293,7 @@ function renderTopicL3SpineHTML(model) {
           </div>`;
         }).join('')}
       </div>
-      ${graphHTML ? `<details class="spine-graph-fold"><summary>展开批次分片流转图 ▾</summary>${graphHTML}</details>` : ''}
+      ${graphHTML ? `<details class="spine-graph-fold" open><summary>批次分片流转图（框内左右滑动查看） ▾</summary>${graphHTML}</details>` : ''}
     </section>`;
   }
 
@@ -2198,8 +2342,6 @@ function renderTopicL3SpineHTML(model) {
     ? `<details class="spine-trend-fold"><summary>展开实验指标趋势折线图 ▾</summary>${observationFigure(sp.series)}</details>`
     : '';
 
-  const showGraphInline = Boolean(graphHTML && !mainlineHTML);
-
   return `<section id="topic-l3-section" class="topic-layer topic-l3-spine" aria-label="研究主线脊梁">
     <header class="topic-layer-head">
       <h3>研究主线脉络</h3>
@@ -2208,7 +2350,7 @@ function renderTopicL3SpineHTML(model) {
     ${falsifiedHTML}
     ${faultsHTML}
     ${chartHTML}
-    ${showGraphInline ? graphHTML : (graphHTML ? `<details class="spine-graph-fold"><summary>展开完整阶段依赖拓扑图 ▾</summary>${graphHTML}</details>` : '')}
+    ${graphHTML ? `<details class="spine-graph-fold" open><summary>阶段依赖流转图（框内左右滑动查看） ▾</summary>${graphHTML}</details>` : ''}
   </section>`;
 }
 
@@ -2597,14 +2739,146 @@ async function refreshCompanionViews() {
   }
 }
 
-/* ---------- Dialogs: New Directory & 2-Preset + Morning Digest Subscription ---------- */
+/* ---------- Dialogs: New Directory, Custom Shared-Bot Outlets & Test Notice ---------- */
+
+function resetOutletBuilderFields(prefix, defaultOwner = '', autoOpen = false) {
+  const builder = $(`${prefix}-outlet-builder`);
+  if ($(`${prefix}-new-label`)) $(`${prefix}-new-label`).value = '';
+  if ($(`${prefix}-new-dest`)) $(`${prefix}-new-dest`).value = '';
+  if ($(`${prefix}-new-owner`)) $(`${prefix}-new-owner`).value = defaultOwner || '';
+  if ($(`${prefix}-new-type`)) $(`${prefix}-new-type`).value = 'p2p';
+  renderOutletBuilderBots(prefix, companionCache.outlets);
+  if (builder) builder.hidden = !autoOpen;
+}
+
+async function saveNewNamedOutlet(prefix, {silentIfEmpty = false} = {}) {
+  const builder = $(`${prefix}-outlet-builder`);
+  const labelEl = $(`${prefix}-new-label`);
+  const destEl = $(`${prefix}-new-dest`);
+  const ownerEl = $(`${prefix}-new-owner`);
+  const typeEl = $(`${prefix}-new-type`);
+  const botEl = $(`${prefix}-new-bot`);
+
+  const dest = String(destEl?.value || '').trim();
+  let label = String(labelEl?.value || '').trim();
+  const owner = String(ownerEl?.value || '').trim();
+  const isGroup = (typeEl?.value === 'group') || /:oc_|^oc_|:root:|:thread:/.test(dest);
+
+  if (silentIfEmpty && (builder?.hidden || (!dest && !label))) {
+    return null;
+  }
+  if (!dest) {
+    throw new Error('请填写飞书接收目标（如用户 open_id ou_xxx、群 chat_id oc_xxx 或 cc-connect session）');
+  }
+  if (!label) {
+    if (owner) {
+      label = isGroup ? `${owner} 飞书群` : `${owner} 飞书私聊`;
+    } else {
+      throw new Error('请填写出口显示名称（例如：张三 飞书私聊 或 模型训练群）');
+    }
+  }
+
+  let bot = null;
+  const rawBot = String(botEl?.value || '').trim();
+  if (rawBot) {
+    try { bot = JSON.parse(rawBot); } catch {}
+  }
+
+  const res = await api('notification-outlets', {
+    label,
+    destination: dest,
+    ...(bot ? {bot} : {}),
+    is_group: isGroup,
+    ...(owner ? {owner} : {}),
+  });
+
+  if (res?.outlets && typeof res.outlets === 'object') {
+    companionCache.outlets = {
+      ...companionCache.outlets,
+      ...res.outlets,
+      cc_connect: res.outlets.cc_connect || companionCache.outlets?.cc_connect || {configured: false, bots: []},
+    };
+  } else if (res?.outlet || res?.outlet_id) {
+    const newItem = res.outlet || {id: res.outlet_id, label, destination: dest, is_group: isGroup, owner, kind: 'channel'};
+    const prev = Array.isArray(companionCache.outlets?.outlets) ? companionCache.outlets.outlets : buildUnifiedOutletsPool(companionCache.outlets);
+    companionCache.outlets = {
+      ...companionCache.outlets,
+      outlets: [newItem, ...prev.filter(x => x.id !== newItem.id)],
+    };
+  }
+
+  const newId = String(res?.outlet_id || res?.outlet?.id || '').trim();
+  const meta = companionCache.dialogMeta?.[prefix] || {};
+  const selectEl = $(`${prefix}-outlet`);
+  if (selectEl) {
+    selectEl.innerHTML = renderUnifiedOutletOptionsHTML(companionCache.outlets, newId, true, meta);
+    if (newId) selectEl.value = newId;
+  }
+  if (!isGroup && $(`${prefix}-preset-core`) && !$(`${prefix}-preset-stoploss`)?.checked) {
+    $(`${prefix}-preset-core`).checked = true;
+  }
+  syncSubscriptionDialogState(prefix, companionCache.outlets);
+
+  if (labelEl) labelEl.value = '';
+  if (destEl) destEl.value = '';
+  if (builder) builder.hidden = true;
+  if (owner && !$(`${prefix}-owner`)?.value?.trim() && $(`${prefix}-owner`)) {
+    $(`${prefix}-owner`).value = owner;
+  }
+
+  const resolvedLabel = resolveOutletLabel(newId, companionCache.outlets, res?.outlet?.label || label);
+  return {outletId: newId, label: resolvedLabel, isGroup};
+}
+
+async function refreshDialogOutletsList(prefix) {
+  let freshOutlets = null;
+  const meta = companionCache.dialogMeta?.[prefix] || {};
+  if (prefix === 'companion-sub' && $('companion-sub-id')?.value) {
+    const topicData = await fetchUnifiedTopicPayload($('companion-sub-id').value).catch(() => null);
+    if (topicData) {
+      const orig = extractOriginRouteInfo(topicData);
+      if (orig.originRoute) Object.assign(meta, orig);
+      if (topicData.outlets) freshOutlets = topicData.outlets;
+    }
+  }
+  const chData = await api('notification-channels').catch(() => null);
+  if (chData && typeof chData === 'object') {
+    freshOutlets = freshOutlets
+      ? {...chData, ...freshOutlets, cc_connect: freshOutlets.cc_connect?.bots?.length ? freshOutlets.cc_connect : (chData.cc_connect || freshOutlets.cc_connect)}
+      : (chData.outlets ? chData : {...companionCache.outlets, ...chData});
+  }
+  if (freshOutlets) companionCache.outlets = freshOutlets;
+
+  const selectEl = $(`${prefix}-outlet`);
+  const prevRoute = selectEl?.value || '';
+  const pool = buildUnifiedOutletsPool(companionCache.outlets);
+  const ownerVal = ($(`${prefix}-owner`)?.value || '').trim();
+  const stillValid = prevRoute && prevRoute !== '__mute__' && (prevRoute === meta.originRoute || pool.some(o => o.id === prevRoute));
+  const smart = pickSmartSubscriptionDefault(companionCache.outlets, ownerVal, null, meta);
+  const nextRoute = stillValid ? prevRoute : (smart.route || (prevRoute === '__mute__' ? '__mute__' : ''));
+
+  if (selectEl) {
+    selectEl.innerHTML = renderUnifiedOutletOptionsHTML(companionCache.outlets, nextRoute, true, meta);
+    if (nextRoute) selectEl.value = nextRoute;
+  }
+  renderOutletBuilderBots(prefix, companionCache.outlets);
+  syncSubscriptionDialogState(prefix, companionCache.outlets);
+
+  const totalAvail = pool.length + (meta.originRoute && !pool.some(o => o.id === meta.originRoute) ? 1 : 0);
+  if (totalAvail > 0) {
+    setDialogStatusBanner(prefix, 'success', `✓ 已刷新出口列表（共 ${totalAvail} 个可用飞书出口）`);
+  } else {
+    setDialogStatusBanner(prefix, 'error', '暂未发现已绑定飞书会话，请按下方方式一发送「绑定 署名」或直接填写目标保存。');
+  }
+}
 
 async function openNewCompanionDialog() {
   const dlg = $('companion-add-dialog');
   if (!dlg) return;
+  companionCache.dialogMeta['companion-add'] = {originRoute: '', originLabel: '', originIsGroup: false};
   try {
     const data = await api('notification-channels').catch(() => api('companions'));
-    companionCache.outlets = data?.outlets ? data : (data?.outlets || companionCache.outlets);
+    companionCache.outlets = data?.outlets ? data : (data?.outlets || data || companionCache.outlets);
   } catch {}
   $('companion-add-path').value = '';
   $('companion-add-title').value = '';
@@ -2612,9 +2886,12 @@ async function openNewCompanionDialog() {
   $('companion-add-stall').value = '30';
   const smart = pickSmartSubscriptionDefault(companionCache.outlets, '', null);
   $('companion-add-outlet').innerHTML = renderUnifiedOutletOptionsHTML(companionCache.outlets, smart.route, true);
+  if (smart.route) $('companion-add-outlet').value = smart.route;
   if ($('companion-add-preset-core')) $('companion-add-preset-core').checked = smart.preset === 'core';
   if ($('companion-add-preset-stoploss')) $('companion-add-preset-stoploss').checked = smart.preset === 'stop_loss';
   if ($('companion-add-digest')) $('companion-add-digest').checked = true;
+  resetOutletBuilderFields('companion-add', '', !smart.hasOutlets);
+  setDialogStatusBanner('companion-add', '', '');
   syncSubscriptionDialogState('companion-add', companionCache.outlets);
   $('companion-add-preview').hidden = true;
   $('companion-add-preview').innerHTML = '';
@@ -2632,12 +2909,19 @@ async function openTopicSubscribeDialog(topicOrCompanionId, fallbackCompanionId 
 
   const data = await fetchUnifiedTopicPayload(targetId);
   if (data.outlets) companionCache.outlets = data.outlets;
-  else {
+  if (!companionCache.outlets?.cc_connect?.bots?.length) {
     try {
       const ch = await api('notification-channels');
-      if (ch) companionCache.outlets = ch;
+      if (ch && typeof ch === 'object') {
+        companionCache.outlets = data.outlets
+          ? {...ch, ...data.outlets, cc_connect: data.outlets.cc_connect?.bots?.length ? data.outlets.cc_connect : (ch.cc_connect || data.outlets.cc_connect)}
+          : ch;
+      }
     } catch {}
   }
+
+  const orig = extractOriginRouteInfo(data);
+  companionCache.dialogMeta['companion-sub'] = orig;
 
   const model = buildUnifiedTopicModel(data);
   const canonicalId = model.timelineId || model.companionId || targetId;
@@ -2651,12 +2935,16 @@ async function openTopicSubscribeDialog(topicOrCompanionId, fallbackCompanionId 
   const smart = pickSmartSubscriptionDefault(
     companionCache.outlets,
     model.owner,
-    model.subscription.subscribed ? model.subscription : null
+    model.subscription.subscribed ? model.subscription : null,
+    orig
   );
-  $('companion-sub-outlet').innerHTML = renderUnifiedOutletOptionsHTML(companionCache.outlets, smart.route, true);
+  $('companion-sub-outlet').innerHTML = renderUnifiedOutletOptionsHTML(companionCache.outlets, smart.route, true, orig);
+  $('companion-sub-outlet').value = smart.route || '';
   if ($('companion-sub-preset-core')) $('companion-sub-preset-core').checked = smart.preset === 'core';
   if ($('companion-sub-preset-stoploss')) $('companion-sub-preset-stoploss').checked = smart.preset === 'stop_loss';
   if ($('companion-sub-digest')) $('companion-sub-digest').checked = smart.morning_digest !== false;
+  resetOutletBuilderFields('companion-sub', model.owner || '', !smart.hasOutlets);
+  setDialogStatusBanner('companion-sub', '', '');
   syncSubscriptionDialogState('companion-sub', companionCache.outlets);
 
   const err = $('companion-sub-error');
@@ -2677,6 +2965,30 @@ async function submitTopicSubscription(topicId, companionId, payload) {
   }
 }
 
+async function sendTopicTestNotification(topicId, companionId, payload = {}) {
+  try {
+    return await api(`topics/${encodeURIComponent(topicId)}/notify-test`, payload);
+  } catch (err) {
+    if (companionId && (err?.status === 404 || /Unknown|Not found|404/i.test(err?.message || ''))) {
+      return await api(`companions/${encodeURIComponent(companionId)}/notify-test`, payload);
+    }
+    throw err;
+  }
+}
+
+function evaluateNotifyTestResponse(res) {
+  const receiptOk = res?.receipt
+    ? Boolean(res.receipt.delivered || res.receipt.status === 'sent' || res.receipt.ok)
+    : false;
+  const delivered = res?.delivered === true
+    || (res?.delivered !== false && res?.ok === true && (!res?.receipt || res.receipt.delivered !== false))
+    || (res?.delivered === undefined && res?.ok === undefined && receiptOk);
+  const error = delivered
+    ? ''
+    : String(res?.error || res?.receipt?.error || res?.receipt?.stderr || '通知未送达，请检查飞书机器人连接或接收目标 ID');
+  return {delivered, error};
+}
+
 /* ---------- Event Listeners ---------- */
 
 document.addEventListener('input', event => {
@@ -2694,6 +3006,23 @@ document.addEventListener('input', event => {
       if ($('companion-add-preset-stoploss')) $('companion-add-preset-stoploss').checked = smart.preset === 'stop_loss';
       syncSubscriptionDialogState('companion-add', companionCache.outlets);
     }
+  }
+  if (event.target?.id === 'companion-sub-new-dest' || event.target?.id === 'companion-add-new-dest') {
+    const pref = event.target.id.startsWith('companion-sub') ? 'companion-sub' : 'companion-add';
+    const val = event.target.value.trim();
+    if ((/:oc_|^oc_|:root:|:thread:/.test(val)) && $(`${pref}-new-type`)) {
+      $(`${pref}-new-type`).value = 'group';
+    }
+  }
+});
+
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  const id = String(event.target?.id || '');
+  if (/^companion-(?:sub|add)-new-(?:label|owner|dest)$/.test(id)) {
+    event.preventDefault();
+    const pref = id.startsWith('companion-sub') ? 'companion-sub' : 'companion-add';
+    $(`${pref}-save-outlet-btn`)?.click?.();
   }
 });
 
@@ -2727,9 +3056,112 @@ document.addEventListener('change', event => {
 });
 
 document.addEventListener('click', event => {
+  const link = event.target?.closest?.('[data-goto-cc-settings]');
+  if (link) {
+    $('companion-sub-dialog')?.close?.();
+    $('companion-add-dialog')?.close?.();
+    if (typeof navigateTo === 'function') {
+      event.preventDefault();
+      safely(() => navigateTo({type: 'settings', tab: 'notifications'}));
+    }
+    return;
+  }
+
   const btn = event.target?.closest?.('button');
   if (!btn) return;
   const d = btn.dataset || {};
+
+  if (d.toggleOutletBuilder) {
+    const pref = d.toggleOutletBuilder;
+    const builder = $(`${pref}-outlet-builder`);
+    if (builder) {
+      builder.hidden = !builder.hidden;
+      if (!builder.hidden) {
+        renderOutletBuilderBots(pref, companionCache.outlets);
+        $(`${pref}-new-label`)?.focus?.();
+      }
+    }
+    return;
+  }
+
+  if (d.closeOutletBuilder) {
+    const builder = $(`${d.closeOutletBuilder}-outlet-builder`);
+    if (builder) builder.hidden = true;
+    return;
+  }
+
+  if (d.refreshOutlets) {
+    const pref = d.refreshOutlets;
+    btn.disabled = true;
+    safely(async () => {
+      try {
+        await refreshDialogOutletsList(pref);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    return;
+  }
+
+  if (d.saveNewOutlet) {
+    const pref = d.saveNewOutlet;
+    const errEl = $(`${pref}-error`);
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    btn.disabled = true;
+    safely(async () => {
+      try {
+        const saved = await saveNewNamedOutlet(pref, {silentIfEmpty: false});
+        if (saved) {
+          setDialogStatusBanner(pref, 'success', `✓ 已保存并自动选用出口「${saved.label}」`);
+        }
+      } catch (e) {
+        setDialogStatusBanner(pref, 'error', `✕ 保存出口失败：${e.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    return;
+  }
+
+  if (btn.id === 'companion-sub-test-btn') {
+    const topicId = $('companion-sub-id')?.value || '';
+    const companionId = $('companion-sub-companion-id')?.value || '';
+    const errEl = $('companion-sub-error');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    setDialogStatusBanner('companion-sub', '', '');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在发送测试…';
+    safely(async () => {
+      try {
+        await saveNewNamedOutlet('companion-sub', {silentIfEmpty: true});
+        const rawRoute = $('companion-sub-outlet')?.value || '';
+        const route = (rawRoute === '__mute__' || rawRoute === 'workspace') ? '' : rawRoute.trim();
+        if (!route) {
+          setDialogStatusBanner('companion-sub', 'error', '✕ 测试发送失败：请先选择或配置一个飞书通知出口');
+          return;
+        }
+        const pool = buildUnifiedOutletsPool(companionCache.outlets);
+        const matched = pool.find(o => o.id === route);
+        const isGroup = Boolean(matched ? matched.is_group : /:oc_|^oc_|:root:|:thread:/.test(route));
+        const preset = (isGroup || $('companion-sub-preset-stoploss')?.checked) ? 'stop_loss' : 'core';
+        const res = await sendTopicTestNotification(topicId, companionId, {route, preset});
+        const verdict = evaluateNotifyTestResponse(res);
+        if (verdict.delivered) {
+          const lbl = res?.outlet_label || resolveOutletLabel(route, companionCache.outlets, '') || route;
+          setDialogStatusBanner('companion-sub', 'success', `✓ 测试消息已发送至「${lbl}」，请前往飞书确认`);
+        } else {
+          setDialogStatusBanner('companion-sub', 'error', `✕ 测试发送失败：${verdict.error}`);
+        }
+      } catch (e) {
+        setDialogStatusBanner('companion-sub', 'error', `✕ 测试发送失败：${e.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText || '📨 发送测试通知';
+      }
+    });
+    return;
+  }
 
   if (d.companionReroot) {
     const cid = d.companionReroot;
@@ -2937,8 +3369,9 @@ document.addEventListener('click', event => {
     btn.disabled = true;
     safely(async () => {
       try {
-        const {receipt} = await api(`companions/${encodeURIComponent(id)}/notify-test`, {});
-        toast(receipt?.status === 'sent' || receipt?.delivered ? '已发送当前进度快照' : '通知发送失败，请检查渠道配置');
+        const res = await sendTopicTestNotification(id, id, {});
+        const verdict = evaluateNotifyTestResponse(res);
+        toast(verdict.delivered ? '已发送当前进度快照' : `通知发送失败：${verdict.error}`);
         if (page === 'companion') await refreshCompanionPage(true);
       } finally {
         btn.disabled = false;
@@ -3007,6 +3440,7 @@ document.addEventListener('submit', event => {
     if (btn) btn.disabled = true;
     safely(async () => {
       try {
+        await saveNewNamedOutlet('companion-add', {silentIfEmpty: true});
         const rawRoute = $('companion-add-outlet')?.value || '';
         const route = rawRoute === '__mute__' ? '' : rawRoute.trim();
         const preset = $('companion-add-preset-stoploss')?.checked ? 'stop_loss' : 'core';
@@ -3045,14 +3479,18 @@ document.addEventListener('submit', event => {
     if (btn) btn.disabled = true;
     safely(async () => {
       try {
+        await saveNewNamedOutlet('companion-sub', {silentIfEmpty: true});
         const pool = buildUnifiedOutletsPool(companionCache.outlets);
+        const meta = companionCache.dialogMeta?.['companion-sub'] || {};
+        const hasAnyOutlets = pool.length > 0 || Boolean(meta.originRoute);
         const rawRoute = $('companion-sub-outlet')?.value || '';
-        if (!pool.length && rawRoute !== '__mute__') {
-          throw new Error('尚未捕获任何飞书会话：请先在飞书对机器人发一句「绑定」，即自动记住你的私聊出口。');
+        if ((!hasAnyOutlets || !rawRoute) && rawRoute !== '__mute__') {
+          throw new Error('尚未选择可用飞书出口：请让接收人对机器人发「绑定 署名」后刷新，或点击「+ 配置新用户 / 群出口」填写接收目标。');
         }
         const route = rawRoute === '__mute__' ? '' : rawRoute.trim();
         const selectedOutlet = pool.find(o => o.id === route);
-        const preset = (selectedOutlet?.is_group || $('companion-sub-preset-stoploss')?.checked) ? 'stop_loss' : 'core';
+        const isGroup = Boolean(selectedOutlet ? selectedOutlet.is_group : ((meta.originRoute === route && meta.originIsGroup) || /:oc_|^oc_|:root:|:thread:/.test(route)));
+        const preset = (isGroup || $('companion-sub-preset-stoploss')?.checked) ? 'stop_loss' : 'core';
         const morningDigest = $('companion-sub-digest') ? Boolean($('companion-sub-digest').checked) : true;
         const owner = ($('companion-sub-owner')?.value || '').trim();
         const stallMinutes = Number($('companion-sub-stall')?.value) || 30;

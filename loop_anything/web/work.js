@@ -708,21 +708,33 @@ function observationFigure(series){
 
 /* ---------- Unified Topic Detail on #work/timelines/<id> ---------- */
 
-function observationHTML(data,featured){
+function observationHTML(data,featured,opts={}){
   if(!data||(!data.views?.length&&!data.arrangements?.length))return '';
+  const suppressSeries=Boolean(opts.suppressSeries);
   const views=new Map((data.views||[]).map(v=>[v.name,v])),plans=new Map((data.arrangements||[]).map(a=>[a.name,a]));
-  const names=new Set([...(featured?[featured]:[]),...plans.keys(),...views.keys()]);
+  const names=Array.from(new Set([...(featured?[featured]:[]),...plans.keys(),...views.keys()])).filter(name=>{
+    if(!suppressSeries)return true;
+    const view=views.get(name),plan=plans.get(name);
+    return Boolean(plan||view?.view?.image_png);
+  });
+  if(!names.length)return '';
   const triggerLabels={result:'结果提交',state:'业务状态更新',task:'任务状态变化',run:'运行状态变化',current_run:'接续运行变化',run_deleted:'运行删除',monitor:'监控更新',signal:'指定事件发生'};
-  return '<section class="work-history">'+(featured?'':'<h3>工作概览</h3>')+Array.from(names,name=>{
+  const showLead=Boolean(featured&&names.includes(featured));
+  return '<section class="work-history">'+(showLead?'':'<h3>工作概览</h3>')+names.map(name=>{
     const view=views.get(name),plan=plans.get(name);
     const status={pending:'等待生成',claimed:'等待生成',preparing:'正在生成',running:'正在生成',remote:'等待执行端',failed:'生成失败',unknown:'上次状态待确认'}[plan?.status];
-    const lead=name===featured;
+    const lead=showLead&&name===featured;
+    const chartFig=suppressSeries?'':observationFigure(view?.view?.series||[]);
     return (lead?'<article class="progress-focus"><div class="focus-label">'+esc(name)+'<time>'+esc(runDate(view.at))+'</time></div>':'<article class="work-entry"><strong>'+esc(name)+'</strong>')+
       (status?'<p class="small">'+esc(status)+(plan.error?' · '+esc(plan.error):'')+'</p>':'')+
-      (view?(view.view.summary?(lead?'<h3>':'<p>')+esc(view.view.summary)+(lead?'</h3>':'</p>'):'')+observationFigure(view.view.series||[])+(view.view.image_png?'<img class="observation-image" alt="'+esc(name)+'" src="data:image/png;base64,'+esc(view.view.image_png)+'">':'')+(lead?'':'<small class="muted">'+esc(runDate(view.at))+'</small>'):'')+
+      (view?(view.view.summary?(lead?'<h3>':'<p>')+esc(view.view.summary)+(lead?'</h3>':'</p>'):'')+chartFig+(view.view.image_png?'<img class="observation-image" alt="'+esc(name)+'" src="data:image/png;base64,'+esc(view.view.image_png)+'">':'')+(lead?'':'<small class="muted">'+esc(runDate(view.at))+'</small>'):'')+
       (plan?'<details><summary>当前安排</summary><p>'+esc(plan.description||'')+'</p><p class="small muted">'+esc(plan.on?(triggerLabels[plan.on.kind]||plan.on.kind)+'时更新':plan.next_at?'定时生成':'手动生成')+
         (plan.next_at?' · 下次 '+esc(runDate(plan.next_at)):'')+'</p><button data-refresh-observation="'+esc(name)+'" data-observation-run="'+esc(plan.run_id)+'">立即生成</button></details>':'')+'</article>';
   }).join('')+'</section>';
+}
+
+function hasTimelineRichLayers(data){
+  return Boolean(typeof unifiedTopicBodyHTML==='function'&&(data?.companion||data?.canonical_view||data?.runs?.length));
 }
 
 function workEntryHTML(e,id,data){
@@ -743,25 +755,29 @@ function timelineSections(data,id){
   }
   const p=data.progress;
   const featured=p?.kind==='view' && data.observations?.views?.some(v=>v.name===p.name)?p.name:null;
+  const hasRichLayers=hasTimelineRichLayers(data);
   const hasCompanion=Boolean(data.companion||data.timeline?.companion_id||data.canonical_view);
+  const suppressFocus=Boolean(featured||hasRichLayers||hasCompanion);
+  const richModel=(hasRichLayers&&typeof buildUnifiedTopicModel==='function')?buildUnifiedTopicModel(data):null;
+  const hasL3Series=Boolean(hasRichLayers&&richModel?.spine?.series?.length);
 
   // FIXED: Do NOT filter out e.actor === 'platform' — companion & platform diagnostics belong in the live trail!
   const nonCompanionState=(data.business_state?.records||[]).filter(r=>r.type!=='companion_status');
   const trail=nonCompanionState.map(r=>({
     at:r.at,kind:'state',text:stateSummaryText(r),refs:[{type:r.type,id:r.id,revision:r.revision},...(r.refs||[])]
   })).concat((data.recent_entries||data.entries||[]).filter(e=>['note','progress','decision','alert','milestone'].includes(e.kind)&&!isBareMachineKvText(e.text)))
-    .sort((a,b)=>b.at-a.at).filter(e=>e.at!==p?.at || e.kind!==p?.kind).slice(0,4);
+    .sort((a,b)=>b.at-a.at).filter(e=>suppressFocus || e.at!==p?.at || e.kind!==p?.kind).slice(0,4);
 
   const runLabelText=active?(typeof timelineRunLabel==='function'?timelineRunLabel(active.status):'当前执行 Run'):'';
   return {
     'work-intent':(data.timeline?.objective||data.timeline?.constraints)?`<div class="timeline-intent progress-intent"><p>${esc(data.timeline.objective||'尚未记录目标')}</p>${data.timeline.constraints?`<details><summary>约束条件</summary><p>${esc(data.timeline.constraints)}</p></details>`:''}</div>`:'',
     'work-goals':'',
     'work-run-relation':active?`<div class="run-relation"><strong>${esc(runLabelText)}</strong>${runLink(active)}</div>`:'',
-    'work-focus':(featured||hasCompanion)?'':`<section class="progress-focus"><div class="focus-label">${esc(p?workEntryLabels[p.kind]:'当前进展')}${p?.at?`<time>${esc(runDate(p.at))}</time>`:''}</div>
+    'work-focus':suppressFocus?'':`<section class="progress-focus"><div class="focus-label">${esc(p?workEntryLabels[p.kind]:'当前进展')}${p?.at?`<time>${esc(runDate(p.at))}</time>`:''}</div>
       <h3>${esc(cleanHumanSummaryText(p?.text,'尚未提交业务进展'))}</h3>${evidenceHTML(p?.refs,id,data,p?.source_timeline_id)}${p?.evidence?.length?`<details class="focus-evidence"><summary>判断依据 · ${p.evidence.length}</summary>${evidenceHTML(p.evidence,id,data)}</details>`:''}${sourceTaskLink(data,p?.run_id,p?.task_id)}
       </section>`,
     'work-dependencies':'',
-    'timeline-observations':observationHTML(data.observations,featured),
+    'timeline-observations':observationHTML(data.observations,featured,{suppressSeries:hasL3Series}),
     'work-trail':trail.length?`<section class="work-history progress-trail"><h3>近期工作脉络</h3>${trail.map(e=>workEntryHTML(e,id,data)).join('')}</section>`:'',
     'work-state':businessStateCards(data.business_state,id,data),
     'work-results':savedResultsHTML(data,id),
@@ -950,7 +966,7 @@ async function showWorkTimeline(id,after=0){
   }
   const entries=(data.entries||[]).map(e=>workEntryHTML(e,id,data)).join('');
   if(!after){
-    const hasRichLayers=Boolean(typeof unifiedTopicBodyHTML==='function'&&(data.companion||data.canonical_view||data.runs?.length));
+    const hasRichLayers=hasTimelineRichLayers(data);
     const innerLayersHTML=hasRichLayers?unifiedTopicBodyHTML(data):'';
     const topicLayersHTML=hasRichLayers?`<div id="timeline-topic-layers">${innerLayersHTML}</div>`:'';
     const sections=timelineSections(data,id);

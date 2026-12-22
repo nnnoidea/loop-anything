@@ -55,6 +55,7 @@
 /* ---------- Page containers & slim Vercel-style header chrome ---------- */
 #workbench-header, #catalog-page, #loop-parent, #resources-page,
 .work-page, #monitoring-page, #schedules-page, #settings-page { max-width: var(--page-max); margin-inline: auto; }
+.work-page { width: 100%; max-width: min(var(--page-max), 100%); min-width: 0; box-sizing: border-box; }
 .workbench-heading { display: none; }
 .workbench-heading h1, .page-heading h1 { line-height: 1.2; letter-spacing: -.03em; margin-bottom: 0; }
 .workbench-heading p { margin: 0; }
@@ -81,7 +82,7 @@
 }
 .workbench-detail .section-tabs { margin-top: 0; }
 
-.work-content { padding: 0 var(--page-x) 44px; }
+.work-content { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 0 var(--page-x) 44px; }
 .work-page .page-heading, #monitoring-page .page-heading, #schedules-page .page-heading,
 #catalog-page .page-heading, #rsi-page .page-heading, #resources-page .page-heading { padding-top: 26px; padding-bottom: 20px; }
 .work-page .page-heading h2, #monitoring-page .page-heading h1, #schedules-page .page-heading h2,

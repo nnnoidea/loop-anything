@@ -111,42 +111,91 @@
     <div><label for="companion-add-stall">停滞阈值（分钟）</label><input id="companion-add-stall" type="number" min="1" max="1440" value="30"></div>
   </div>
   <label for="companion-add-outlet">飞书 / 通知出口</label>
-  <select id="companion-add-outlet"></select>
-  <div id="companion-add-bind-guide" class="topic-bind-guide" hidden>💡 在飞书对机器人发一句「绑定」，即自动记住你的私聊出口</div>
+  <div class="topic-sub-explainer"><strong>作用：</strong>不用一直开着网页盯进度——开启后，平台在后台巡检到报错卡死、输出质量异常跌落、或跑出新最优结果时，会通过中央机器连接的飞书机器人主动发消息提醒，且支持在飞书消息下直接回复「查日志」获取报错根因与补跑命令。</div>
+  <div class="topic-outlet-picker-row">
+    <select id="companion-add-outlet"></select>
+    <button type="button" class="topic-outlet-action-btn" id="companion-add-toggle-outlet-form" data-toggle-outlet-builder="companion-add">+ 配置新用户 / 群出口</button>
+    <button type="button" class="topic-outlet-action-btn" id="companion-add-refresh-outlets" data-refresh-outlets="companion-add">🔄 刷新列表</button>
+  </div>
+  <div id="companion-add-bind-guide" class="topic-bind-guide" hidden>💡 让接收人在飞书私聊本机机器人发一句「绑定 自己的署名」，再点「🔄 刷新列表」即可自动出现，也可在下方直接配置出口。</div>
+  <div id="companion-add-outlet-builder" class="topic-outlet-builder" hidden>
+    <div class="topic-outlet-builder-head">
+      <strong>新增通知出口（共用中央机器飞书机器人）</strong>
+      <button type="button" class="btn-ghost companion-mini-btn" data-close-outlet-builder="companion-add">收起</button>
+    </div>
+    <div class="topic-outlet-way-a">方式一：让接收人在飞书私聊本机机器人（<code id="companion-add-bot-hint">research-bot</code>）发送「绑定 自己的署名」（例：<code>绑定 zhangsan</code>），再点上方「🔄 刷新列表」即可自动出现。</div>
+    <div id="companion-add-no-cc-hint" class="topic-outlet-no-cc" hidden>当前服务端尚未配置 cc-connect 飞书机器人，请先前往 <a href="#settings/notifications" data-goto-cc-settings>设置 → 通知</a> 接入本机 cc-connect。</div>
+    <div class="topic-outlet-way-b-title">方式二：在网页直接配置接收出口并保存复用</div>
+    <div class="topic-outlet-way-b-grid">
+      <label for="companion-add-new-bot">共用飞书机器人<select id="companion-add-new-bot"></select></label>
+      <label for="companion-add-new-type">出口类型<select id="companion-add-new-type"><option value="p2p">个人私聊</option><option value="group">飞书群聊</option></select></label>
+      <label for="companion-add-new-label">出口显示名称<input id="companion-add-new-label" placeholder="例：张三 飞书私聊 或 模型训练群"></label>
+      <label for="companion-add-new-owner">关联负责人署名（可选）<input id="companion-add-new-owner" placeholder="填后该负责人的课题自动默认选此出口"></label>
+    </div>
+    <label for="companion-add-new-dest">飞书接收目标<input id="companion-add-new-dest" placeholder="填飞书用户 open_id (ou_xxx)、群 chat_id (oc_xxx) 或 cc-connect session"></label>
+    <div class="topic-outlet-builder-actions">
+      <button type="button" class="primary companion-mini-btn" id="companion-add-save-outlet-btn" data-save-new-outlet="companion-add">保存并选用此出口</button>
+    </div>
+  </div>
+  <div id="companion-add-outlet-status" class="topic-test-status" role="status" aria-live="polite" hidden></div>
   <div id="companion-add-presets" class="topic-preset-grid" role="radiogroup" aria-label="通知看护档位">
     <label class="topic-preset-card is-selected" data-preset-card="core">
       <input type="radio" name="companion-add-preset" id="companion-add-preset-core" value="core" checked>
-      <div><strong>🎯 核心看护（P0 止损 + P1 烧卡前与新擂主）</strong><small>致命报错/停滞/退化 90s 止损 + 烧卡前预警 + 🏆 新擂主 + 100% 收官</small></div>
+      <div><strong>🎯 个人全程看护（推荐发给负责人私聊）</strong><small>报错崩溃、长时间停滞或有效率异常跌落时 90 秒内告警；跑出刷新历史最佳的结果、整课题 100% 跑完，以及平台托管任务启动下一轮前 15 分钟提醒。（中途单个分片完成与普通掉点实验不实时打扰）</small></div>
     </label>
     <label class="topic-preset-card" data-preset-card="stop_loss">
       <input type="radio" name="companion-add-preset" id="companion-add-preset-stoploss" value="stop_loss">
-      <div><strong>🛡️ 仅止损与里程碑（保护群聊免打扰）</strong><small>仅推送阻塞级 P0 故障/质量退化与 🏆 新擂主捷报</small></div>
+      <div><strong>🛡️ 仅重大异常与最优捷报（推荐发给团队群）</strong><small>只推送影响下游的异常预警和刷新最佳指标的捷报，不发日常过程动态（选群聊时自动锁定此档）。</small></div>
     </label>
   </div>
-  <p id="companion-add-group-hint" class="topic-group-lock-hint" hidden>已选择群聊/话题出口，自动锁定「仅止损与里程碑」保护群聊免打扰。</p>
-  <label class="topic-digest-check"><input type="checkbox" id="companion-add-digest" checked><span>🌅 每日 09:30 巡检早报（跨课题合成一卡，无变动免打扰）</span></label>
+  <p id="companion-add-group-hint" class="topic-group-lock-hint" hidden>已选择群聊出口，自动锁定「仅重大异常与最优捷报」，避免日常过程消息打扰群成员。</p>
+  <label class="topic-digest-check"><input type="checkbox" id="companion-add-digest" checked><div><strong>🌅 每日 09:30 早间巡检汇总</strong><small>把你订阅的多个课题过去 24 小时的分片进展与未解卡点合成为 1 条早报（无新变化时不发空消息）。</small></div></label>
   <p id="companion-add-error" class="timeline-transfer-error" role="alert" hidden></p>
   <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">接入并打开课题</button></div>
 </form></dialog>
 <dialog id="companion-sub-dialog" class="timeline-transfer-dialog" aria-labelledby="companion-sub-heading"><form id="companion-sub-form">
   <div class="dialog-heading"><h2 id="companion-sub-heading">课题通知订阅</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
+  <div class="topic-sub-explainer"><strong>作用：</strong>不用一直开着网页盯进度——开启后，平台在后台巡检到报错卡死、输出质量异常跌落、或跑出新最优结果时，会通过中央机器连接的飞书机器人主动发消息提醒，且支持在飞书消息下直接回复「查日志」获取报错根因与补跑命令。</div>
   <input id="companion-sub-id" type="hidden">
   <input id="companion-sub-companion-id" type="hidden">
   <label for="companion-sub-outlet">飞书 / 通知出口</label>
-  <select id="companion-sub-outlet"></select>
-  <div id="companion-sub-bind-guide" class="topic-bind-guide" hidden>💡 在飞书对机器人发一句「绑定」，即自动记住你的私聊出口</div>
+  <div class="topic-outlet-picker-row">
+    <select id="companion-sub-outlet"></select>
+    <button type="button" class="topic-outlet-action-btn" id="companion-sub-toggle-outlet-form" data-toggle-outlet-builder="companion-sub">+ 配置新用户 / 群出口</button>
+    <button type="button" class="topic-outlet-action-btn" id="companion-sub-refresh-outlets" data-refresh-outlets="companion-sub">🔄 刷新列表</button>
+  </div>
+  <div id="companion-sub-bind-guide" class="topic-bind-guide" hidden>💡 让接收人在飞书私聊本机机器人发一句「绑定 自己的署名」，再点「🔄 刷新列表」即可自动出现，也可在下方直接配置出口。</div>
+  <div id="companion-sub-outlet-builder" class="topic-outlet-builder" hidden>
+    <div class="topic-outlet-builder-head">
+      <strong>新增通知出口（共用中央机器飞书机器人）</strong>
+      <button type="button" class="btn-ghost companion-mini-btn" data-close-outlet-builder="companion-sub">收起</button>
+    </div>
+    <div class="topic-outlet-way-a">方式一：让接收人在飞书私聊本机机器人（<code id="companion-sub-bot-hint">research-bot</code>）发送「绑定 自己的署名」（例：<code>绑定 zhangsan</code>），再点上方「🔄 刷新列表」即可自动出现。</div>
+    <div id="companion-sub-no-cc-hint" class="topic-outlet-no-cc" hidden>当前服务端尚未配置 cc-connect 飞书机器人，请先前往 <a href="#settings/notifications" data-goto-cc-settings>设置 → 通知</a> 接入本机 cc-connect。</div>
+    <div class="topic-outlet-way-b-title">方式二：在网页直接配置接收出口并保存复用</div>
+    <div class="topic-outlet-way-b-grid">
+      <label for="companion-sub-new-bot">共用飞书机器人<select id="companion-sub-new-bot"></select></label>
+      <label for="companion-sub-new-type">出口类型<select id="companion-sub-new-type"><option value="p2p">个人私聊</option><option value="group">飞书群聊</option></select></label>
+      <label for="companion-sub-new-label">出口显示名称<input id="companion-sub-new-label" placeholder="例：张三 飞书私聊 或 模型训练群"></label>
+      <label for="companion-sub-new-owner">关联负责人署名（可选）<input id="companion-sub-new-owner" placeholder="填后该负责人的课题自动默认选此出口"></label>
+    </div>
+    <label for="companion-sub-new-dest">飞书接收目标<input id="companion-sub-new-dest" placeholder="填飞书用户 open_id (ou_xxx)、群 chat_id (oc_xxx) 或 cc-connect session"></label>
+    <div class="topic-outlet-builder-actions">
+      <button type="button" class="primary companion-mini-btn" id="companion-sub-save-outlet-btn" data-save-new-outlet="companion-sub">保存并选用此出口</button>
+    </div>
+  </div>
   <div id="companion-sub-presets" class="topic-preset-grid" role="radiogroup" aria-label="订阅看护档位">
     <label class="topic-preset-card is-selected" data-preset-card="core">
       <input type="radio" name="companion-sub-preset" id="companion-sub-preset-core" value="core" checked>
-      <div><strong>🎯 核心看护（P0 止损 + P1 烧卡前与新擂主）</strong><small>致命停摆/静默退化 90s 止损 + 烧卡前预警 + 🏆 新擂主 + 100% 收官（中途分片与掉点消融不打扰）</small></div>
+      <div><strong>🎯 个人全程看护（推荐发给负责人私聊）</strong><small>报错崩溃、长时间停滞或有效率异常跌落时 90 秒内告警；跑出刷新历史最佳的结果、整课题 100% 跑完，以及平台托管任务启动下一轮前 15 分钟提醒。（中途单个分片完成与普通掉点实验不实时打扰）</small></div>
     </label>
     <label class="topic-preset-card" data-preset-card="stop_loss">
       <input type="radio" name="companion-sub-preset" id="companion-sub-preset-stoploss" value="stop_loss">
-      <div><strong>🛡️ 仅止损与里程碑（保护群聊免打扰）</strong><small>仅推送公共 P0 止损/质量预警与 🏆 新擂主捷报（群聊自动锁定）</small></div>
+      <div><strong>🛡️ 仅重大异常与最优捷报（推荐发给团队群）</strong><small>只推送影响下游的异常预警和刷新最佳指标的捷报，不发日常过程动态（选群聊时自动锁定此档）。</small></div>
     </label>
   </div>
-  <p id="companion-sub-group-hint" class="topic-group-lock-hint" hidden>已选择群聊/话题出口，自动锁定「仅止损与里程碑」保护群聊免打扰。</p>
-  <label class="topic-digest-check"><input type="checkbox" id="companion-sub-digest" checked><span>🌅 每日 09:30 巡检早报（跨课题合成一卡，无变动免打扰）</span></label>
+  <p id="companion-sub-group-hint" class="topic-group-lock-hint" hidden>已选择群聊出口，自动锁定「仅重大异常与最优捷报」，避免日常过程消息打扰群成员。</p>
+  <label class="topic-digest-check"><input type="checkbox" id="companion-sub-digest" checked><div><strong>🌅 每日 09:30 早间巡检汇总</strong><small>把你订阅的多个课题过去 24 小时的分片进展与未解卡点合成为 1 条早报（无新变化时不发空消息）。</small></div></label>
   <details class="topic-sub-advanced">
     <summary>负责人与判定阈值（可选）</summary>
     <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:10px;margin-top:8px">
@@ -155,8 +204,9 @@
       <div><label for="companion-sub-valid-rate">质量护栏有效率 (%)</label><input id="companion-sub-valid-rate" type="number" min="1" max="100" value="80"></div>
     </div>
   </details>
+  <div id="companion-sub-test-status" class="topic-test-status" role="status" aria-live="polite" hidden></div>
   <p id="companion-sub-error" class="timeline-transfer-error" role="alert" hidden></p>
-  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存订阅</button></div>
+  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="button" id="companion-sub-test-btn">📨 发送测试通知</button><button type="submit" class="primary">保存订阅</button></div>
 </form></dialog>
 <dialog id="goal-dialog" class="timeline-transfer-dialog" aria-label="协作目标操作"></dialog>
 <div id="toast" role="status" aria-live="polite"></div><script src="/app.js" defer></script>

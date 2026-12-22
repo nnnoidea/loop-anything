@@ -389,7 +389,7 @@ pre {
 /* ==========================================================================
    Main shell & headings
    ========================================================================== */
-main { margin-left: var(--sidebar-w); width: calc(100% - var(--sidebar-w)); min-width: 0; }
+main { margin-left: var(--sidebar-w); width: calc(100% - var(--sidebar-w)); max-width: calc(100vw - var(--sidebar-w)); min-width: 0; overflow-x: clip; }
 .topbar {
   position: sticky; top: 0; z-index: 9;
   display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
@@ -669,7 +669,7 @@ dialog::backdrop { background: rgb(15 23 42 / .36); backdrop-filter: blur(2px); 
   .sidebar { position: relative; width: 100%; height: auto; padding: 14px 16px 0; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); }
   .section-label, .side-heading, #run-list, .side-bottom { display: none; }
   .sidebar > .nav { display: none; }
-  main { margin-left: 0; width: 100%; }
+  main { margin-left: 0; width: 100%; max-width: 100vw; }
   .brand { font-size: 16px; padding: 2px 0; }
   .topbar { padding: 0 var(--page-x); min-height: 44px; }
   .topbar > div:last-child { display: none; }

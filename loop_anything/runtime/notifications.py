@@ -8,7 +8,8 @@ from loop_anything.runtime.model import Invalid, Conflict, digest, check_schema
 from loop_anything.runtime.store import Store, uid
 
 RETRY_BACKOFF_SECONDS = (60, 300, 1800)
-BIND_CHAT_HINT = '在飞书对机器人发一句「绑定」，即可自动记住你的私聊出口'
+BIND_CHAT_HINT = '在飞书对机器人发一句「绑定」或「绑定 你的署名」，即可自动记住你的私聊出口'
+_RESERVED_CHANNEL_IDS = frozenset({'workspace', 'default', 'user', 'external', 'cc_connect'})
 
 
 class NotificationConfigurationError(Invalid):
@@ -110,6 +111,22 @@ def _read_channels_doc(store, _db=None):
     return store.notification_channels()
 
 
+def _read_outlet_meta_map(store, _db=None):
+    with (nullcontext(_db) if _db is not None else store.connection()) as db:
+        has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
+        if not has_work:
+            return {}
+        out = {}
+        for r in db.execute("SELECT id, document FROM work_objects WHERE kind='outlet_meta'"):
+            try:
+                doc = json.loads(r[1])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(doc, dict):
+                out[r[0]] = doc
+        return out
+
+
 def _read_owner_bindings(store, _db=None):
     with (nullcontext(_db) if _db is not None else store.connection()) as db:
         has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
@@ -168,28 +185,58 @@ def available_outlets(store, *, _db=None):
     from loop_anything.runtime.communication_conversations import infer_chat_type
     ch_doc = _read_channels_doc(store, _db=_db)
     channels_map = ch_doc.get('channels', {})
+    meta_map = _read_outlet_meta_map(store, _db=_db)
     cc = cc_connect.read()
     channels_list = []
     outlets = []
+    owner_candidates = []
     for cid, cfg in sorted(channels_map.items()):
+        meta = meta_map.get(cid) or {}
         label = cfg.get('label') or cid
         adapter_kind = 'cc_connect' if 'cc_connect' in cfg else 'command'
-        is_group = _channel_is_group(cid, cfg)
+        is_group = meta['is_group'] if type(meta.get('is_group')) is bool else _channel_is_group(cid, cfg)
         dest = str(cfg.get('destination') or '')
-        channels_list.append({'id': cid, 'label': label, 'kind': adapter_kind, 'is_group': is_group, 'destination': dest})
+        owner_val = str(meta.get('owner') or '').strip()
+        cc_bot = cfg.get('cc_connect') if isinstance(cfg.get('cc_connect'), dict) else {}
+        project_val = str(cc_bot.get('project') or cfg.get('identity') or '').strip()
+        platform_val = str(cc_bot.get('platform') or '').strip()
+        updated_at = float(meta.get('updated_at') or meta.get('created_at') or 0.0)
+        channels_list.append({
+            'id': cid,
+            'label': label,
+            'kind': adapter_kind,
+            'is_group': is_group,
+            'destination': dest,
+            'owner': owner_val,
+            'project': project_val,
+        })
         if adapter_kind == 'cc_connect' and not dest.strip():
             continue
-        outlets.append({
+        outlet_entry = {
             'id': cid,
             'kind': 'channel',
             'adapter_kind': adapter_kind,
             'label': label,
             'is_group': is_group,
             'destination': dest,
-        })
+            'owner': owner_val,
+            'project': project_val,
+        }
+        if platform_val:
+            outlet_entry['platform'] = platform_val
+        if updated_at:
+            outlet_entry['updated_at'] = updated_at
+        outlets.append(outlet_entry)
+        if owner_val and not is_group:
+            owner_candidates.append((updated_at, 1, owner_val, {
+                'route': cid,
+                'preset': 'core',
+                'label': label,
+                'project': project_val,
+                'updated_at': updated_at,
+            }))
 
     bindings = _read_owner_bindings(store, _db=_db)
-    owner_defaults = {}
     for item in bindings:
         bid = item['binding_id']
         route_id = f'conversation:{bid}'
@@ -198,6 +245,7 @@ def available_outlets(store, *, _db=None):
         owner = str(item.get('owner') or '').strip()
         project = str(item.get('project') or '').strip()
         label = _conversation_label(owner, project, chat_type)
+        up_at = float(item.get('updated_at') or 0.0)
         outlets.append({
             'id': route_id,
             'binding_id': bid,
@@ -207,19 +255,25 @@ def available_outlets(store, *, _db=None):
             'chat_type': chat_type,
             'project': project,
             'platform': item.get('platform', 'feishu'),
+            'destination': str(item.get('session_key') or ''),
             'is_group': is_group,
-            'updated_at': item.get('updated_at', 0.0),
+            'updated_at': up_at,
         })
         if not is_group:
             candidate_owners = list(dict.fromkeys(x for x in [owner, *(item.get('owners') or [])] if isinstance(x, str) and x.strip()))
             for ow in candidate_owners:
-                owner_defaults.setdefault(ow, {
+                owner_candidates.append((up_at, 0, ow, {
                     'route': route_id,
                     'preset': 'core',
                     'label': _conversation_label(ow, project, 'p2p'),
                     'project': project,
-                    'updated_at': item.get('updated_at', 0.0),
-                })
+                    'updated_at': up_at,
+                }))
+
+    owner_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    owner_defaults = {}
+    for _, _, ow, entry in owner_candidates:
+        owner_defaults.setdefault(ow, entry)
 
     return {
         'revision': ch_doc.get('revision', 0),
@@ -235,6 +289,174 @@ def available_outlets(store, *, _db=None):
             'revision': cc.get('revision', 0),
             'bind_hint': BIND_CHAT_HINT,
         },
+    }
+
+
+def upsert_named_outlet(store, body):
+    """Create or update a named user/group outlet backed by this machine's shared cc-connect Bot."""
+    from loop_anything.runtime import cc_connect
+    if not isinstance(body, dict):
+        raise Invalid('请求参数须为 JSON 对象')
+    allowed = {'label', 'destination', 'bot', 'cc_connect', 'is_group', 'owner', 'channel_id', 'expected_workspace'}
+    extra = set(body) - allowed
+    if extra:
+        raise Invalid('不支持的通知出口字段：' + ', '.join(sorted(extra)))
+
+    label_clean = str(body.get('label') or '').strip()
+    if not label_clean:
+        raise Invalid('请填写出口显示名称')
+    raw_dest = str(body.get('destination') or '').strip()
+    if not raw_dest:
+        raise Invalid('请填写飞书接收目标（如用户 open_id ou_xxx、群 chat_id oc_xxx 或 cc-connect session）')
+    if 'is_group' in body and body['is_group'] is not None and type(body['is_group']) is not bool:
+        raise Invalid('is_group 须为布尔值')
+    owner_clean = str(body.get('owner') or '').strip().lstrip('@').strip()
+
+    raw_bot = body.get('bot') if body.get('bot') is not None else body.get('cc_connect')
+    has_explicit_bot = isinstance(raw_bot, dict) and bool(
+        str(raw_bot.get('project') or '').strip() or str(raw_bot.get('platform') or '').strip()
+    )
+    if raw_bot is not None and not isinstance(raw_bot, dict):
+        raise Invalid('请选择有效的共用飞书机器人（需包含 project 与 platform）')
+
+    if has_explicit_bot:
+        proj = str(raw_bot.get('project') or '').strip()
+        plat = str(raw_bot.get('platform') or '').strip()
+        if not proj or not plat:
+            raise Invalid('请选择有效的共用飞书机器人（需同时包含 project 与 platform）')
+        bot = {'project': proj, 'platform': plat}
+        cc_connect.validate_bot(bot)
+    else:
+        cc_info = cc_connect.read()
+        all_bots = cc_info.get('bots') or []
+        selectable_feishu = [
+            b for b in all_bots
+            if b.get('selectable') and b.get('platform') in ('feishu', 'lark')
+        ]
+        if len(selectable_feishu) == 1:
+            bot = {'project': selectable_feishu[0]['project'], 'platform': selectable_feishu[0]['platform']}
+        elif len(selectable_feishu) > 1:
+            raise Invalid('本机配置了多个飞书/Lark 机器人，请明确选择要使用的机器人')
+        else:
+            if not cc_info.get('configured'):
+                raise Invalid('本机尚未接入 cc-connect 飞书机器人，请先在「设置 → 通知」中配置 cc-connect')
+            if any(b.get('platform') in ('feishu', 'lark') and not b.get('selectable') for b in all_bots):
+                raise Invalid('本机 cc-connect 存在同名同平台的多机器人歧义配置，请明确指定机器人或修正配置')
+            if cc_info.get('error'):
+                raise Invalid('无法读取本机 cc-connect 机器人配置：' + str(cc_info['error']))
+            raise Invalid('本机 cc-connect 配置中未发现可用的飞书/Lark 机器人')
+
+    if bot['platform'] in ('feishu', 'lark') and not raw_dest.startswith(('feishu:', 'lark:')):
+        if raw_dest.startswith(('ou_', 'oc_')):
+            norm_dest = f"{bot['platform']}:{raw_dest}"
+        else:
+            norm_dest = raw_dest
+    else:
+        norm_dest = raw_dest
+
+    is_group = (
+        bool(body.get('is_group'))
+        or ':oc_' in norm_dest
+        or norm_dest.startswith('oc_')
+        or ':root:' in norm_dest
+        or ':thread:' in norm_dest
+    )
+
+    raw_cid = str(body.get('channel_id') or '').strip()
+    if raw_cid:
+        if (
+            not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', raw_cid)
+            or raw_cid in _RESERVED_CHANNEL_IDS
+            or raw_cid.startswith('conversation-')
+        ):
+            raise Invalid('通知出口标识 channel_id 仅允许字母、数字、下划线与连字符，且不可使用系统保留词')
+
+    now_ts = time.time()
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        ch_row = db.execute("SELECT value FROM platform_settings WHERE key='notification_channels'").fetchone()
+        cur_doc = json.loads(ch_row[0]) if ch_row else {'revision': 0, 'channels': {}}
+        channels_map = copy.deepcopy(cur_doc.get('channels') or {})
+        meta_map = _read_outlet_meta_map(store, _db=db)
+
+        if raw_cid:
+            cid = raw_cid
+        else:
+            reused_cid = None
+            for ex_cid, ex_cfg in channels_map.items():
+                ex_meta = meta_map.get(ex_cid) or {}
+                ex_group = ex_meta['is_group'] if type(ex_meta.get('is_group')) is bool else _channel_is_group(ex_cid, ex_cfg)
+                if (
+                    ex_cfg.get('cc_connect') == bot
+                    and ex_cfg.get('destination') == norm_dest
+                    and ex_cfg.get('label') == label_clean
+                    and str(ex_meta.get('owner') or '').strip() == owner_clean
+                    and ex_group == is_group
+                ):
+                    reused_cid = ex_cid
+                    break
+            if reused_cid:
+                cid = reused_cid
+            else:
+                slug_src = f'{owner_clean}-{label_clean}' if owner_clean else label_clean
+                ascii_slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', slug_src).strip('-_').lower()[:28]
+                short_h = digest([bot['project'], bot['platform'], norm_dest, owner_clean, label_clean])[:8]
+                kind_tag = 'grp' if is_group else 'dm'
+                base_cid = f'outlet-{ascii_slug}-{short_h}' if ascii_slug else f'outlet-{kind_tag}-{short_h}'
+                if base_cid in _RESERVED_CHANNEL_IDS or base_cid.startswith('conversation-'):
+                    base_cid = f'outlet-{base_cid}'
+                cid = base_cid
+                suffix = 2
+                while cid in channels_map:
+                    cid = f'{base_cid}-{suffix}'
+                    suffix += 1
+
+        channels_map[cid] = {
+            'label': label_clean,
+            'destination': norm_dest,
+            'cc_connect': {'project': bot['project'], 'platform': bot['platform']},
+            'is_group': is_group,
+        }
+        validate_channels(channels_map)
+        next_doc = {'revision': int(cur_doc.get('revision') or 0) + 1, 'channels': channels_map}
+        db.execute(
+            "INSERT INTO platform_settings VALUES ('notification_channels', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(next_doc, ensure_ascii=False),),
+        )
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS work_objects(kind TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(kind,id))'
+        )
+        prior_meta = meta_map.get(cid) or {}
+        meta_doc = {
+            'id': cid,
+            'owner': owner_clean,
+            'is_group': is_group,
+            'created_at': float(prior_meta.get('created_at') or now_ts),
+            'updated_at': now_ts,
+        }
+        db.execute(
+            "INSERT INTO work_objects VALUES ('outlet_meta', ?, ?) ON CONFLICT(kind,id) DO UPDATE SET document=excluded.document",
+            (cid, json.dumps(meta_doc, ensure_ascii=False)),
+        )
+        db.commit()
+
+    pool = available_outlets(store)
+    outlet_obj = next((o for o in pool['outlets'] if o['id'] == cid), {
+        'id': cid,
+        'kind': 'channel',
+        'adapter_kind': 'cc_connect',
+        'label': label_clean,
+        'is_group': is_group,
+        'destination': norm_dest,
+        'owner': owner_clean,
+        'project': bot['project'],
+        'platform': bot['platform'],
+    })
+    return {
+        'ok': True,
+        'outlet_id': cid,
+        'outlet': outlet_obj,
+        'outlets': pool,
     }
 
 
@@ -270,14 +492,21 @@ def outlet_info(store, route, *, _db=None):
     cfg = channels_map.get(clean)
     if cfg is None:
         return {'route': clean, 'subscribed': False, 'label': clean, 'is_group': False, 'kind': 'channel', 'exists': False}
+    meta = (_read_outlet_meta_map(store, _db=_db).get(clean)) or {}
+    is_group = meta['is_group'] if type(meta.get('is_group')) is bool else _channel_is_group(clean, cfg)
+    owner_val = str(meta.get('owner') or '').strip()
+    cc_bot = cfg.get('cc_connect') if isinstance(cfg.get('cc_connect'), dict) else {}
+    proj_val = str(cc_bot.get('project') or cfg.get('identity') or '').strip()
     if 'cc_connect' in cfg and not str(cfg.get('destination') or '').strip():
-        return {'route': clean, 'subscribed': False, 'label': cfg.get('label') or clean, 'is_group': _channel_is_group(clean, cfg), 'kind': 'channel', 'exists': False, 'empty_destination': True}
+        return {'route': clean, 'subscribed': False, 'label': cfg.get('label') or clean, 'is_group': is_group, 'kind': 'channel', 'owner': owner_val, 'project': proj_val, 'exists': False, 'empty_destination': True}
     return {
         'route': clean,
         'subscribed': True,
         'label': cfg.get('label') or clean,
-        'is_group': _channel_is_group(clean, cfg),
+        'is_group': is_group,
         'kind': 'channel',
+        'owner': owner_val,
+        'project': proj_val,
         'exists': True,
     }
 
@@ -327,7 +556,8 @@ def resolve_route_sender(store, route, *, _db=None):
         raise NotificationConfigurationError(sender['configuration_error'])
     if not sender.get('command'):
         raise NotificationConfigurationError('No notification transport configured')
-    is_group = _channel_is_group(clean, config)
+    meta = (_read_outlet_meta_map(store, _db=_db).get(clean)) or {}
+    is_group = meta['is_group'] if type(meta.get('is_group')) is bool else _channel_is_group(clean, config)
     label = config.get('label') or clean
     sender.setdefault('label', label)
     return clean, sender, {'kind': 'channel', 'label': label, 'is_group': is_group, 'conversation': None, 'binding_id': None}

@@ -406,6 +406,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.communication.settings()['instance_id']:
                 raise Conflict('Request belongs to another platform workspace')
+            if parts == ['api', 'notification-outlets']:
+                from loop_anything.runtime import notifications
+                self.send(notifications.upsert_named_outlet(store, body))
+                return
             if parts == ['api', 'companions']:
                 if self._companion_mount_forbidden():
                     self.send({'error': '非本机访问接入实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
@@ -413,11 +417,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime import companion_watch
                 self.send(companion_watch.register_watch(store, body, base_url=req_base, engine=engine), 200 if body.get('preview_only') else 201)
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident'):
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident', 'notify-test'):
                 from loop_anything.runtime import companion_watch
                 tid, act = parts[2], parts[3]
                 if act == 'subscribe':
                     self.send(companion_watch.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
+                elif act == 'notify-test':
+                    self.send(companion_watch.send_topic_test_notice(store, tid, body, engine=engine, base_url=req_base))
                 elif act == 'reroot':
                     if self._companion_mount_forbidden():
                         self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
@@ -443,7 +449,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 elif act == 'incident':
                     self.send(companion_watch.companion_incident_action(store, dict(body, companion_id=cid)))
                 elif act == 'notify-test':
-                    self.send(companion_watch.send_test_digest(store, cid, base_url=req_base, engine=engine))
+                    self.send(companion_watch.send_topic_test_notice(store, cid, body, engine=engine, base_url=req_base))
                 elif act == 'analyze':
                     self.send(companion_watch.analyze_watch_with_agent(store, cid, body))
                 else:
@@ -532,7 +538,16 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 result['workspace_id'] = engine.communication.settings()['instance_id']
                 result['service_build'] = LOADED_BUILD
                 if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
-                    from loop_anything.runtime import work as work_runtime
+                    from loop_anything.runtime import work as work_runtime, timelines as tl_runtime
+                    if isinstance(tool_args.get('chat_context'), dict) and tool_args['chat_context']:
+                        from loop_anything.runtime.communication_conversations import remember_owner_session
+                        rem = remember_owner_session(store, tool_args['chat_context'], owner=str(tool_args.get('created_by') or '').strip())
+                        if rem and rem.get('route'):
+                            with work_runtime.transaction(store) as db:
+                                tl_doc = tl_runtime.get(db, result['timeline_id'])
+                                if not tl_doc.get('origin_route'):
+                                    tl_doc['origin_route'] = rem['route']
+                                    tl_runtime.save(db, tl_doc)
                     share_base = self._observe_and_resolve_base(shareable_only=True) or req_base
                     work_runtime.attach_run_urls(store, result, share_base)
                 self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400)
@@ -566,7 +581,18 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 document, directory, configuration = installed(store.filename, body['key'])
                 self.send(smoke(document, directory, configuration=configuration['config']))
             elif parts == ['api', 'runs']:
-                self.send(platform_tools.call('start_run', body), 201)
+                res = platform_tools.call('start_run', body)
+                if isinstance(body.get('chat_context'), dict) and body['chat_context'] and res.get('timeline_id'):
+                    from loop_anything.runtime import work as work_runtime, timelines as tl_runtime
+                    from loop_anything.runtime.communication_conversations import remember_owner_session
+                    rem = remember_owner_session(store, body['chat_context'], owner=str(body.get('created_by') or '').strip())
+                    if rem and rem.get('route'):
+                        with work_runtime.transaction(store) as db:
+                            tl_doc = tl_runtime.get(db, res['timeline_id'])
+                            if not tl_doc.get('origin_route'):
+                                tl_doc['origin_route'] = rem['route']
+                                tl_runtime.save(db, tl_doc)
+                self.send(res, 201)
             elif len(parts) == 4 and parts[:2] == ['api', 'runs']:
                 run_id, action = parts[2:]
                 if action == 'request':
