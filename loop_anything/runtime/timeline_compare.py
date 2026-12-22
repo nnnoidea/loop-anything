@@ -95,12 +95,13 @@ def extract_metrics(db, timeline_id, definition=None):
     """Extract numeric metric trajectories from observations and business records."""
     metrics = {}
 
-    # 1. Explicit Run observation series (highest priority when present).
+    # 1. Explicit Run or Companion observation series (highest priority when present).
     obs_rows = db.execute("""
         SELECT v.run_id, v.name, json_extract(v.document,'$.view.series') AS series
         FROM observation_views v
-        JOIN observations o ON o.run_id=v.run_id AND o.name=v.name
+        LEFT JOIN observations o ON o.run_id=v.run_id AND o.name=v.name
         WHERE v.timeline_id=?
+          AND (o.run_id IS NOT NULL OR v.run_id LIKE 'companion-%')
           AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
                       WHERE json_array_length(l.value,'$.points')>0)
         ORDER BY json_extract(v.document,'$.at') ASC, v.name
@@ -111,8 +112,15 @@ def extract_metrics(db, timeline_id, definition=None):
         for line in json.loads(row['series'] or '[]'):
             label = line.get('label')
             raw_points = line.get('points') or []
-            pts = [{'x': pt[0], 'y': pt[1], 'run_id': row['run_id']}
-                   for pt in raw_points if isinstance(pt, list) and len(pt) >= 2 and _is_number(pt[0]) and _is_number(pt[1])]
+            raw_labels = line.get('point_labels') if isinstance(line.get('point_labels'), list) else []
+            pts = []
+            for idx, pt in enumerate(raw_points):
+                if isinstance(pt, list) and len(pt) >= 2 and _is_number(pt[0]) and _is_number(pt[1]):
+                    pt_item = {'x': pt[0], 'y': pt[1], 'run_id': row['run_id']}
+                    pt_lbl = raw_labels[idx] if idx < len(raw_labels) else None
+                    if isinstance(pt_lbl, str) and pt_lbl.strip():
+                        pt_item['label'] = pt_lbl.strip()
+                    pts.append(pt_item)
             if isinstance(label, str) and label and pts:
                 pair = (row['name'], label)
                 label_views.setdefault(label, set()).add(row['name'])
@@ -269,10 +277,19 @@ def _build_entry(db, timeline_id, *, compact=False):
     active_doc = json.loads(active_row['document']) if active_row else None
     definition = (json.loads(active_row['state_def']) if active_row and active_row['state_def'] else None) or value.get('state_definition')
     loop_id = (active_row['loop_id'] if active_row else None) or value.get('loop_id')
-    loop_name = (active_row['loop_name'] if active_row else None) or value.get('loop_name') or loop_id or '临时工作'
+    loop_name = (
+        (active_row['loop_name'] if active_row else None)
+        or value.get('loop_name')
+        or loop_id
+        or ('外部伴随' if (not run_rows and value.get('companion_id')) else '临时工作')
+    )
 
     progress = timelines.latest_progress(db, timeline_id, definition)
     progress_view = {'text': str(progress.get('text') or '')[:300], 'at': progress.get('at'), 'kind': progress.get('kind')} if progress else None
+    if progress_view is None and not run_rows and value.get('companion_id'):
+        ns_text = str(value.get('north_star_summary') or '').strip()
+        if ns_text:
+            progress_view = {'text': ns_text[:300], 'at': value.get('updated_at') or value.get('created_at'), 'kind': 'progress'}
 
     decisions = [
         {'at': e.get('at'), 'kind': e.get('kind'), 'text': str(e.get('text') or '')[:300]}
@@ -353,7 +370,27 @@ def _build_entry(db, timeline_id, *, compact=False):
 
     entry['metrics'] = metrics
     entry['highlights'] = highlights
-    entry['artifacts'] = _extract_artifacts(db, timeline_id)
+    artifacts = _extract_artifacts(db, timeline_id)
+    if not artifacts and value.get('companion_id'):
+        comp_row = db.execute(
+            "SELECT document FROM work_objects WHERE kind='companion' AND id=?",
+            (value['companion_id'],),
+        ).fetchone()
+        if comp_row:
+            comp_doc = json.loads(comp_row[0])
+            ns = ((comp_doc.get('snapshot') or {}).get('north_star') or {})
+            copy_path = str(ns.get('primary_copy_path') or '').strip()
+            if copy_path:
+                champ = ns.get('champion') if isinstance(ns.get('champion'), dict) else None
+                art_label = f"最优产物 · {champ['name']}" if (champ and champ.get('name')) else '最优产物'
+                artifacts.append({
+                    'label': art_label[:120],
+                    'ref': copy_path,
+                    'run_id': None,
+                    'task_id': None,
+                    'at': comp_doc.get('last_synced_at') or comp_doc.get('created_at'),
+                })
+    entry['artifacts'] = artifacts
     return entry
 
 

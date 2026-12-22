@@ -393,6 +393,72 @@ with open(capture, 'a') as f:
         self.assertEqual(root_in_list['counts'], v2_view['goal']['counts'])
         self.assertEqual(root_in_list['child_count'], 3)
 
+    def test_external_companion_timeline_drives_running_goal_status_and_activity_summary(self):
+        from loop_anything.runtime import companion_watch
+
+        exp_dir = self.root / 'goal_companion_training'
+        (exp_dir / 'round_1').mkdir(parents=True)
+        (exp_dir / 'round_1' / 'metrics.json').write_text(json.dumps({'f1': 0.81}), encoding='utf-8')
+        (exp_dir / 'round_2' / 'checkpoint-200').mkdir(parents=True)
+        (exp_dir / 'round_2' / 'checkpoint-200' / 'trainer_state.json').write_text(
+            json.dumps({'global_step': 200, 'max_steps': 400, 'log_history': [{'step': 200, 'loss': 0.55}]}),
+            encoding='utf-8',
+        )
+        comp = companion_watch.register_watch(self.store, {
+            'path': str(exp_dir),
+            'title': '外部蒸馏实验线',
+            'owner': 'alice',
+        })['companion']
+        self.assertEqual(comp['overall_status'], 'running')
+        tl_id = comp['timeline_id']
+
+        root_goal = self.new_goal('Q4 蒸馏合版总目标')
+        sub_goal = work_goals.save_goal(self.store, {
+            'key': 'sub-distill',
+            'title': '外部蒸馏训练分项',
+            'objective': '完成蒸馏模型训练',
+            'parent_goal_id': root_goal['id'],
+            'timeline_ids': [tl_id],
+            'members': [{'name': 'Alice'}],
+        }, True)['goal']
+
+        root_view = work_goals.read_goal(self.store, root_goal['id'])
+        self.assertEqual(root_view['goal']['derived_status'], 'running')
+        self.assertEqual(root_view['goal']['counts'], {'blocked': 0, 'running': 1, 'ready': 0, 'merged': 0, 'todo': 0, 'total': 1})
+        sub_in_view = root_view['goals'][0]
+        self.assertEqual(sub_in_view['id'], sub_goal['id'])
+        self.assertEqual(sub_in_view['derived_status'], 'running')
+        tl_act = sub_in_view['timelines'][0]['activity']
+        self.assertIsNone(tl_act['run_id'])
+        self.assertEqual(tl_act['run_status'], 'running')
+        self.assertIn('0.81', tl_act['progress']['text'])
+
+        sub_view = work_goals.read_goal(self.store, sub_goal['id'])
+        self.assertEqual(sub_view['goal']['derived_status'], 'running')
+        self.assertEqual(sub_view['timelines'][0]['activity']['run_status'], 'running')
+        self.assertIn('0.81', sub_view['timelines'][0]['activity']['progress']['text'])
+
+        listed_by_id = {g['id']: g for g in work_goals.goal_list(self.store)['goals']}
+        self.assertEqual(listed_by_id[root_goal['id']]['derived_status'], 'running')
+        self.assertEqual(listed_by_id[sub_goal['id']]['derived_status'], 'running')
+
+        # Pausing companion watch updates activity.run_status to paused and stops counting as running
+        companion_watch.update_subscription(self.store, comp['id'], {'status': 'paused'})
+        paused_view = work_goals.read_goal(self.store, sub_goal['id'])
+        self.assertEqual(paused_view['goal']['derived_status'], 'todo')
+        self.assertEqual(paused_view['timelines'][0]['activity']['run_status'], 'paused')
+
+        # Resuming and completing all steps transitions activity.run_status to completed
+        companion_watch.update_subscription(self.store, comp['id'], {'status': 'watching'})
+        (exp_dir / 'round_2' / 'checkpoint-400').mkdir(parents=True)
+        (exp_dir / 'round_2' / 'checkpoint-400' / 'trainer_state.json').write_text(
+            json.dumps({'global_step': 400, 'max_steps': 400, 'log_history': [{'step': 400, 'loss': 0.39}]}),
+            encoding='utf-8',
+        )
+        companion_watch.sync_watch(self.store, comp['id'])
+        done_view = work_goals.read_goal(self.store, sub_goal['id'])
+        self.assertEqual(done_view['timelines'][0]['activity']['run_status'], 'completed')
+
 
 if __name__ == '__main__':
     unittest.main()

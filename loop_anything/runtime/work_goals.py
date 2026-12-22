@@ -42,17 +42,35 @@ def latest_composite_result(results, root_id):
     return max(enumerate(composites), key=lambda pair: (pair[1].get('at') or 0, pair[0]))[1]
 
 
+_ACTIVE_COMPANION_STATUSES = frozenset({
+    'running', 'in_progress', 'executing', 'training', 'stalled', 'incomplete',
+})
+
+
 def _timeline_running_map(db, timeline_ids):
     ids = list(dict.fromkeys(t for t in timeline_ids if t))
     if not ids:
         return {}
     rows = db.execute("""SELECT w.id AS timeline_id,
         json_extract(r.document,'$.status') AS run_status,
-        json_extract(r.document,'$.superseded_by') AS superseded_by
+        json_extract(r.document,'$.superseded_by') AS superseded_by,
+        json_extract(c.document,'$.status') AS comp_status,
+        json_extract(c.document,'$.dormant') AS comp_dormant,
+        json_extract(c.document,'$.snapshot.overall_status') AS comp_overall
         FROM work_timelines w
         LEFT JOIN runs r ON r.id=json_extract(w.document,'$.active_run_id')
+        LEFT JOIN work_objects c ON c.kind='companion' AND c.id=json_extract(w.document,'$.companion_id')
         WHERE w.id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),)).fetchall()
-    return {row['timeline_id']: (row['run_status'] == 'running' and row['superseded_by'] is None) for row in rows}
+    out = {}
+    for row in rows:
+        native_running = (row['run_status'] == 'running' and row['superseded_by'] is None)
+        comp_running = (
+            row['comp_status'] == 'watching'
+            and not bool(row['comp_dormant'])
+            and row['comp_overall'] in _ACTIVE_COMPANION_STATUSES
+        )
+        out[row['timeline_id']] = bool(native_running or comp_running)
+    return out
 
 
 def derive_status(goal, *, needs_by_goal, results_by_goal, merged_result_ids, running_timelines):
@@ -233,13 +251,36 @@ def recent_timeline_progress(db, timeline):
         ORDER BY at DESC,rowid DESC LIMIT 1""", (timeline['id'],)).fetchone()
     if posted and (not progress or posted['at']>=(progress['at'] or 0)):
         progress = dict(posted)
+    if not progress and timeline.get('north_star_summary'):
+        ns_text = str(timeline['north_star_summary']).strip()
+        if ns_text:
+            progress = dict(at=timeline.get('updated_at') or timeline.get('created_at'), text=ns_text[:300])
     return dict(progress,scope='timeline') if progress else None
 
 
 def timeline_activity(db, timeline):
     run_id = timeline.get('active_run_id')
-    run = db.execute("SELECT json_extract(document,'$.status') FROM runs WHERE id=?", (run_id,)).fetchone()
-    return dict(run_id=run_id,run_status=run[0] if run else None,progress=recent_timeline_progress(db,timeline))
+    run = db.execute("SELECT json_extract(document,'$.status') FROM runs WHERE id=?", (run_id,)).fetchone() if run_id else None
+    run_status = run[0] if run else None
+    if not run_id and timeline.get('companion_id'):
+        comp_row = db.execute(
+            "SELECT document FROM work_objects WHERE kind='companion' AND id=?",
+            (timeline['companion_id'],),
+        ).fetchone()
+        if comp_row:
+            comp = json.loads(comp_row[0])
+            c_status = comp.get('status')
+            c_dormant = bool(comp.get('dormant'))
+            overall = ((comp.get('snapshot') or {}).get('overall_status'))
+            if c_status == 'paused':
+                run_status = 'paused'
+            elif overall == 'completed':
+                run_status = 'completed'
+            elif c_status == 'watching' and not c_dormant and overall in _ACTIVE_COMPANION_STATUSES:
+                run_status = 'running'
+            elif c_dormant:
+                run_status = 'paused'
+    return dict(run_id=run_id,run_status=run_status,progress=recent_timeline_progress(db,timeline))
 
 
 def current_producer(db, target):

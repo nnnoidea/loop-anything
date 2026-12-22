@@ -7,6 +7,7 @@ modifying a single line of their existing workflow or files.
 """
 import copy
 import datetime
+import functools
 import json
 import math
 import os
@@ -1959,6 +1960,35 @@ def _parse_trainer_state_meta_and_entries(fp):
     return entries, meta
 
 
+def _dir_has_trainer_state(d):
+    if (d / 'trainer_state.json').is_file() and not (d / 'trainer_state.json').is_symlink():
+        return True
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.startswith('checkpoint-') and re.match(r'^checkpoint-\d+$', entry.name) and entry.is_dir(follow_symlinks=False):
+                    ts_p = Path(entry.path) / 'trainer_state.json'
+                    if ts_p.is_file() and not ts_p.is_symlink():
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def _cmp_trainer_state_candidates(a, b):
+    ma, mb = a['meta'], b['meta']
+    mt_a = float(ma.get('mtime') or 0.0)
+    mt_b = float(mb.get('mtime') or 0.0)
+    if abs(mt_a - mt_b) <= 0.05:
+        ka = (ma['global_step'], ma['max_steps'], a['is_checkpoint'])
+        kb = (mb['global_step'], mb['max_steps'], b['is_checkpoint'])
+        if ka != kb:
+            return 1 if ka > kb else -1
+    if mt_a != mt_b:
+        return 1 if mt_a > mt_b else -1
+    return 0
+
+
 def _parse_trainer_series(root):
     """Extract numeric training/eval curves and step completion state from trainer_state.json or logging.jsonl."""
     series_map = {}
@@ -1970,7 +2000,7 @@ def _parse_trainer_series(root):
     ts_files = []
     log_jsonl_files = []
     if (root / 'trainer_state.json').is_file() and not (root / 'trainer_state.json').is_symlink():
-        ts_files.append((10**12, root / 'trainer_state.json'))
+        ts_files.append((0, root / 'trainer_state.json'))
     try:
         sub_dirs = [p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and p.name not in EXCLUDED_DIRS]
     except OSError:
@@ -1984,43 +2014,52 @@ def _parse_trainer_series(root):
         else:
             other_subs.append(p)
     ckpt_subs.sort(key=lambda kv: kv[0], reverse=True)
-    for step_num, p in ckpt_subs[:6]:
+    for _, p in ckpt_subs[:6]:
         if (p / 'trainer_state.json').is_file() and not (p / 'trainer_state.json').is_symlink():
-            ts_files.append((step_num, p / 'trainer_state.json'))
+            ts_files.append((1, p / 'trainer_state.json'))
     for p in [root, *sorted(other_subs)[:12]]:
         for fname in ('logging.jsonl', 'metrics.jsonl'):
             fp = p / fname
             if fp.is_file() and not fp.is_symlink():
                 log_jsonl_files.append(fp)
 
-    # HuggingFace trainer_state.json holds cumulative log_history; read only the highest-step valid state file
-    points_by_key = {}
-    for _, fp in ts_files:
+    valid_cands = []
+    for is_ckpt, fp in ts_files:
         entries, t_meta = _parse_trainer_state_meta_and_entries(fp)
         if entries or t_meta['max_steps'] or t_meta['global_step'] or t_meta['loss_anomaly']:
-            trainer_meta['found'] = True
-            trainer_meta['global_step'] = max(trainer_meta['global_step'], t_meta['global_step'])
-            trainer_meta['max_steps'] = max(trainer_meta['max_steps'], t_meta['max_steps'])
-            trainer_meta['completed'] = trainer_meta['completed'] or t_meta['completed']
-            trainer_meta['mtime'] = max(trainer_meta['mtime'], t_meta.get('mtime') or 0.0)
-            if t_meta.get('loss_anomaly') and not trainer_meta['loss_anomaly']:
-                trainer_meta['loss_anomaly'] = t_meta['loss_anomaly']
-                trainer_meta['loss_anomaly_detail'] = t_meta['loss_anomaly_detail']
-            if t_meta.get('latest_loss') is not None and trainer_meta['latest_loss'] is None:
-                trainer_meta['latest_loss'] = t_meta['latest_loss']
-            if t_meta.get('steps_per_second') and not trainer_meta['steps_per_second']:
-                trainer_meta['steps_per_second'] = t_meta['steps_per_second']
-            for idx, e in enumerate(entries, start=1):
-                step = e.get('step') or e.get('global_step') or e.get('epoch') or idx
-                if type(step) not in (int, float) or not math.isfinite(step):
-                    step = idx
-                x_val = round(float(step), 3)
-                for k in PRIMARY_METRIC_KEYS:
-                    v = e.get(k)
-                    if type(v) in (int, float) and math.isfinite(v):
-                        points_by_key.setdefault(k, {})[x_val] = round(float(v), 6)
-            if entries:
-                break
+            valid_cands.append({'is_checkpoint': is_ckpt, 'fp': fp, 'entries': entries, 'meta': t_meta})
+
+    points_by_key = {}
+    if valid_cands:
+        valid_cands.sort(key=functools.cmp_to_key(_cmp_trainer_state_candidates), reverse=True)
+        winner = valid_cands[0]
+        w_meta = winner['meta']
+        trainer_meta.update({
+            'found': True,
+            'global_step': w_meta['global_step'],
+            'max_steps': w_meta['max_steps'],
+            'completed': bool(w_meta['completed']),
+            'mtime': float(w_meta.get('mtime') or 0.0),
+            'latest_loss': w_meta.get('latest_loss'),
+            'steps_per_second': w_meta.get('steps_per_second'),
+            'loss_anomaly': w_meta.get('loss_anomaly') or '',
+            'loss_anomaly_detail': w_meta.get('loss_anomaly_detail') or '',
+        })
+        curve_entries = winner['entries']
+        if not curve_entries:
+            for fallback_cand in valid_cands[1:]:
+                if fallback_cand['entries']:
+                    curve_entries = fallback_cand['entries']
+                    break
+        for idx, e in enumerate(curve_entries, start=1):
+            step = e.get('step') or e.get('global_step') or e.get('epoch') or idx
+            if type(step) not in (int, float) or not math.isfinite(step):
+                step = idx
+            x_val = round(float(step), 3)
+            for k in PRIMARY_METRIC_KEYS:
+                v = e.get(k)
+                if type(v) in (int, float) and math.isfinite(v):
+                    points_by_key.setdefault(k, {})[x_val] = round(float(v), 6)
 
     if not points_by_key and log_jsonl_files:
         for fp in log_jsonl_files[:4]:
@@ -2035,7 +2074,7 @@ def _parse_trainer_series(root):
                             entries.append(obj)
                     except ValueError:
                         continue
-            if entries:
+            if entries and not valid_cands:
                 trainer_meta['found'] = True
                 try:
                     trainer_meta['mtime'] = max(trainer_meta['mtime'], fp.stat().st_mtime)
@@ -2727,14 +2766,15 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                         break
         except OSError:
             pass
+        has_d_trainer = _dir_has_trainer_state(d)
         d_readme_meta = _parse_readme_metadata(_safe_read_text(d / 'README.md', root_resolved=root_resolved)) if (d / 'README.md').is_file() else None
         is_prepared_dir = bool(
             found_doc is None and not dir_err and not inner_stages
-            and not (d / 'trainer_state.json').is_file() and not (d / 'state.sqlite').is_file()
+            and not has_d_trainer and not (d / 'state.sqlite').is_file()
             and (bool(d_launcher) and (bool(d_readme_meta and d_readme_meta.get('explicit_unstarted')) or (d / 'exp_dir').is_dir())
                  or bool(d_readme_meta and d_readme_meta.get('explicit_unstarted')))
         )
-        has_aux_signal = bool(spec_doc or dir_err or inner_stages or is_prepared_dir or (d / 'trainer_state.json').is_file() or (d / 'state.sqlite').is_file())
+        has_aux_signal = bool(spec_doc or dir_err or inner_stages or is_prepared_dir or has_d_trainer or (d / 'state.sqlite').is_file())
         if found_doc is not None or has_aux_signal:
             meta_doc = found_doc if isinstance(found_doc, dict) else (spec_doc if isinstance(spec_doc, dict) else {})
             m = _extract_numeric_metrics(found_doc) if found_doc is not None else {}
@@ -2752,7 +2792,11 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             r_valid_rate = parsed_vr if parsed_vr is not None else (
                 round(float(meta_doc['valid_rate']), 4) if type(meta_doc.get('valid_rate')) in (int, float) and math.isfinite(meta_doc['valid_rate']) else None
             )
-            _, sub_tmeta = _parse_trainer_series(d) if ((d / 'trainer_state.json').is_file() or (d / 'logging.jsonl').is_file()) else ([], {'found': False, 'loss_anomaly': '', 'loss_anomaly_detail': ''})
+            _, sub_tmeta = _parse_trainer_series(d) if (has_d_trainer or (d / 'logging.jsonl').is_file()) else ([], {'found': False, 'loss_anomaly': '', 'loss_anomaly_detail': ''})
+            if sub_tmeta.get('found') and sub_tmeta.get('mtime'):
+                d_mtime = max(d_mtime, float(sub_tmeta['mtime']))
+                if d_mtime > latest_activity:
+                    latest_activity = d_mtime
             log_prog, log_nan = _extract_log_tail_progress_and_nan(d, root_resolved=root_resolved)
             loss_anom = sub_tmeta.get('loss_anomaly') or ('nan_inf' if log_nan else '')
             loss_anom_detail = sub_tmeta.get('loss_anomaly_detail') or log_nan
@@ -2763,23 +2807,48 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
                     'message': f"[{d.name}] 训练静默退化：{loss_anom_detail}",
                 })
 
-            if found_doc is not None:
-                raw_st = str(meta_doc.get('status') or '').strip().lower()
-                doc_err = meta_doc.get('error')
-                if raw_st in ('failed', 'error', 'fault', 'crashed', 'aborted') or (isinstance(doc_err, str) and doc_err.strip()):
+            raw_st = str(meta_doc.get('status') or '').strip().lower() if found_doc is not None else ''
+            doc_err = meta_doc.get('error') if found_doc is not None else None
+            doc_failed = found_doc is not None and (
+                raw_st in ('failed', 'error', 'fault', 'crashed', 'aborted')
+                or (isinstance(doc_err, str) and doc_err.strip())
+            )
+            doc_running = found_doc is not None and (
+                raw_st in ('running', 'in_progress', 'executing', 'training', 'started', 'initializing')
+                or (found_file and found_file.name == 'manifest.json' and r_rows is None and not m)
+            )
+            doc_done = found_doc is not None and not doc_failed and not doc_running
+            found_done_mtime = 0.0
+            if doc_done and found_file:
+                try:
+                    found_done_mtime = found_file.stat().st_mtime
+                except OSError:
+                    found_done_mtime = 0.0
+
+            has_sub_tmeta_steps = bool(sub_tmeta.get('found') and sub_tmeta.get('max_steps', 0) > 0)
+            sub_tm_mtime = float(sub_tmeta.get('mtime') or 0.0)
+            if has_sub_tmeta_steps and not sub_tmeta['completed'] and (not doc_done or sub_tm_mtime > found_done_mtime + 0.05):
+                if doc_failed or dir_err or any(s['status'] == 'failed' for s in inner_stages):
                     status = 'failed'
-                elif raw_st in ('running', 'in_progress', 'executing', 'training', 'started', 'initializing'):
+                elif any(s['status'] == 'running' for s in inner_stages) or (now - d_mtime) <= stall_seconds:
+                    status = 'running'
+                else:
+                    status = 'stalled'
+            elif found_doc is not None:
+                if doc_failed:
+                    status = 'failed'
+                elif doc_running:
                     status = 'running' if (now - d_mtime) <= stall_seconds else 'stalled'
                 elif raw_st in ('done', 'completed', 'succeeded', 'success', 'finished'):
                     status = 'completed'
-                elif found_file and found_file.name == 'manifest.json' and r_rows is None and not m:
-                    status = 'running' if (now - d_mtime) <= stall_seconds else 'stalled'
                 else:
                     status = raw_st or 'completed'
             elif is_prepared_dir:
                 status = 'prepared'
             elif dir_err or any(s['status'] == 'failed' for s in inner_stages):
                 status = 'failed'
+            elif has_sub_tmeta_steps and sub_tmeta['completed'] and not any(s['status'] in ('running', 'stalled') for s in inner_stages):
+                status = 'completed'
             elif any(s['status'] == 'running' for s in inner_stages) or (now - d_mtime) <= stall_seconds:
                 status = 'running'
             else:
@@ -2788,7 +2857,11 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             if not out_path and status == 'completed':
                 out_path = str(d)
             try:
-                comp_at = found_file.stat().st_mtime if (found_file and status == 'completed') else None
+                if status == 'completed':
+                    f_mt = found_file.stat().st_mtime if found_file else 0.0
+                    comp_at = max(f_mt, sub_tm_mtime) or d_mtime
+                else:
+                    comp_at = None
             except OSError:
                 comp_at = d_mtime if status == 'completed' else None
             parent_id, round_num, hypothesis, decision = _extract_lineage_fields({**(spec_doc or {}), **(meta_doc or {})}, d.name)
@@ -2879,6 +2952,7 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             pass
 
     has_root_done_doc = False
+    max_done_mtime = 0.0
     root_out_path = ''
     root_in_path = ''
     root_row_count = None
@@ -2910,8 +2984,14 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             if jp.name in ('metrics.json', 'result.json', 'results.json', 'eval_results.json', 'summary.json') and st_val not in ('failed', 'error', 'fault', 'running', 'in_progress'):
                 if not doc.get('error'):
                     has_root_done_doc = True
+                    try:
+                        max_done_mtime = max(max_done_mtime, jp.stat().st_mtime)
+                    except OSError:
+                        pass
 
     trainer_series, trainer_meta = _parse_trainer_series(root)
+    if trainer_meta.get('found') and trainer_meta.get('mtime'):
+        latest_activity = max(latest_activity, float(trainer_meta['mtime']))
     root_log_prog, root_log_nan = _extract_log_tail_progress_and_nan(root, root_resolved=root_resolved)
     root_loss_anom = trainer_meta.get('loss_anomaly') or ('nan_inf' if root_log_nan else '')
     root_loss_detail = trainer_meta.get('loss_anomaly_detail') or root_log_nan
@@ -2943,8 +3023,25 @@ def _inspect_generic_or_research_dir(root, child_dirs, now, stall_seconds, autho
             agg_metrics[f"latest_{s['name']}"] = vals[-1]
             agg_metrics[f"best_{s['name']}"] = min(vals) if lower_better else max(vals)
 
-    has_done_marker = (root / '_SUCCESS').is_file() or (root / 'DONE').is_file() or (root / 'final').is_dir()
-    strong_train_completed = has_done_marker or has_root_done_doc or trainer_meta['completed']
+    has_done_marker = False
+    for m_name, is_dir_m in (('_SUCCESS', False), ('DONE', False), ('final', True)):
+        mp = root / m_name
+        if mp.is_dir() if is_dir_m else mp.is_file():
+            has_done_marker = True
+            try:
+                m_mt = max(_latest_mtime_in_dir(mp), mp.stat().st_mtime) if is_dir_m else mp.stat().st_mtime
+                max_done_mtime = max(max_done_mtime, m_mt)
+            except OSError:
+                pass
+    has_other_done = has_done_marker or has_root_done_doc
+    strong_train_completed = has_other_done or trainer_meta['completed']
+    if (
+        trainer_meta['found']
+        and trainer_meta['max_steps'] > 0
+        and not trainer_meta['completed']
+        and (not has_other_done or float(trainer_meta.get('mtime') or 0.0) > max_done_mtime + 0.05)
+    ):
+        strong_train_completed = False
     any_root_err_hit = root_log_hit or (anomalies[0] if (not rounds and any(a.get('kind') == 'log_error' for a in anomalies)) else None)
     if any_root_err_hit and any_root_err_hit.get('kind') != 'log_error':
         any_root_err_hit = next((a for a in anomalies if a.get('kind') == 'log_error'), None)
@@ -5666,7 +5763,7 @@ def _attach_three_layer_observability(snap, root, now, stall_seconds, *, min_val
             if st in ('configured', 'prepared', 'completed') and f_state not in ('degraded', 'stopped'):
                 continue
             tmeta = r.get('trainer_meta')
-            if tmeta is None and u_dir.is_dir() and ((u_dir / 'trainer_state.json').is_file() or (u_dir / 'logging.jsonl').is_file()):
+            if tmeta is None and u_dir.is_dir() and (_dir_has_trainer_state(u_dir) or (u_dir / 'logging.jsonl').is_file()):
                 _, tmeta = _parse_trainer_series(u_dir)
             lp = r.get('live_progress')
             if lp is None and u_dir.is_dir() and st in ('running', 'stalled'):
@@ -6017,9 +6114,11 @@ def _sync_timeline_projection(db, watch, snap, timeline_notes=None):
         if len(done_pts) >= 2:
             series_to_plot = [{'name': 'shard_rows', 'points': done_pts}]
     if not series_to_plot and snap.get('metrics'):
+        single_lbl = snap['rounds'][0]['name'] if len(snap.get('rounds') or []) == 1 and snap['rounds'][0].get('name') else ''
         for mk, mv in (snap.get('metrics') or {}).items():
             if mk in PRIMARY_METRIC_KEYS and type(mv) in (int, float) and math.isfinite(mv):
-                series_to_plot.append({'name': mk, 'points': [{'x': 1, 'y': mv}]})
+                pt_obj = {'x': 1, 'y': mv, **({'label': single_lbl} if single_lbl else {})}
+                series_to_plot.append({'name': mk, 'points': [pt_obj]})
 
     if series_to_plot:
         normalized_series = []
@@ -6028,17 +6127,30 @@ def _sync_timeline_projection(db, watch, snap, timeline_notes=None):
                 continue
             lbl = str(s.get('label') or s.get('name') or 'metric').strip() or 'metric'
             pts = []
+            pt_labels = []
+            has_any_label = False
             for p in (s.get('points') or []):
+                plbl = ''
                 if isinstance(p, dict):
                     px, py = p.get('x'), p.get('y')
+                    if isinstance(p.get('label'), str) and p['label'].strip():
+                        plbl = p['label'].strip()
                 elif isinstance(p, (list, tuple)) and len(p) >= 2:
                     px, py = p[0], p[1]
+                    if len(p) >= 3 and isinstance(p[2], str) and p[2].strip():
+                        plbl = p[2].strip()
                 else:
                     continue
                 if type(px) in (int, float) and type(py) in (int, float) and math.isfinite(px) and math.isfinite(py):
                     pts.append([round(float(px), 3), round(float(py), 6)])
+                    pt_labels.append(plbl)
+                    if plbl:
+                        has_any_label = True
             if pts:
-                normalized_series.append({'label': lbl, 'points': pts})
+                line_doc = {'label': lbl, 'points': pts}
+                if has_any_label:
+                    line_doc['point_labels'] = pt_labels
+                normalized_series.append(line_doc)
         if normalized_series:
             from loop_anything.runtime import observations as obs_runtime
             view_payload = {

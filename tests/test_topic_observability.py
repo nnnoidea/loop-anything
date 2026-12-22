@@ -1167,6 +1167,135 @@ class TopicObservabilityTests(unittest.TestCase):
         self.assertEqual((st_fail, res_fail['ok'], res_fail['delivered']), (200, False, False))
         self.assertTrue(bool(res_fail.get('error')))
 
+    def test_inplace_resume_checkpoint_overrides_old_completed_root_state_and_stalls_on_timeout(self):
+        exp = self.root / 'inplace_resume_sft'
+        exp.mkdir()
+        t0 = time.time() - 7200
+
+        root_ts = exp / 'trainer_state.json'
+        root_ts.write_text(json.dumps({
+            'global_step': 100,
+            'max_steps': 100,
+            'log_history': [
+                {'step': 50, 'loss': 1.42},
+                {'step': 100, 'loss': 0.91},
+            ],
+        }), encoding='utf-8')
+        ckpt100 = exp / 'checkpoint-100'
+        ckpt100.mkdir()
+        (ckpt100 / 'trainer_state.json').write_text(root_ts.read_text(encoding='utf-8'), encoding='utf-8')
+        eval_fp = exp / 'eval_results.json'
+        eval_fp.write_text(json.dumps({'eval_loss': 0.90}), encoding='utf-8')
+        done_fp = exp / '_SUCCESS'
+        done_fp.write_text('', encoding='utf-8')
+        for p in (root_ts, ckpt100 / 'trainer_state.json', eval_fp, done_fp, ckpt100):
+            os.utime(p, (t0, t0))
+
+        reg = companion_watch.register_watch(self.store, {
+            'path': str(exp),
+            'title': '原地续训单实验',
+            'stall_minutes': 30,
+            'now': t0 + 30,
+        })['companion']
+        self.assertEqual(reg['overall_status'], 'completed')
+        self.assertEqual(reg['snapshot']['rounds'][0]['status'], 'completed')
+
+        # Resume training in-place to 400 steps: write checkpoint-200/trainer_state.json while root trainer_state.json stays at 100/100
+        t1 = t0 + 3600
+        ckpt200 = exp / 'checkpoint-200'
+        ckpt200.mkdir()
+        ckpt200_ts = ckpt200 / 'trainer_state.json'
+        ckpt200_ts.write_text(json.dumps({
+            'global_step': 200,
+            'max_steps': 400,
+            'log_history': [
+                {'step': 50, 'loss': 1.42},
+                {'step': 100, 'loss': 0.91},
+                {'step': 200, 'loss': 0.64, 'train_steps_per_second': 2.0},
+            ],
+        }), encoding='utf-8')
+        os.utime(ckpt200_ts, (t1, t1))
+        os.utime(ckpt200, (t1, t1))
+
+        resumed = companion_watch.sync_watch(self.store, reg['id'], now=t1 + 15)['companion']
+        self.assertEqual(resumed['overall_status'], 'running')
+        r0 = resumed['snapshot']['rounds'][0]
+        self.assertEqual(r0['status'], 'running')
+        self.assertEqual((r0['trainer_meta']['global_step'], r0['trainer_meta']['max_steps'], r0['trainer_meta']['completed']), (200, 400, False))
+        self.assertEqual(len(resumed['vitals']), 1)
+        self.assertEqual((resumed['vitals'][0]['progress']['step'], resumed['vitals'][0]['progress']['max_steps']), (200, 400))
+        self.assertAlmostEqual(resumed['vitals'][0]['progress_pct'], 50.0, places=1)
+        self.assertIn('200/400 步', resumed['vitals'][0]['progress_text'])
+
+        # Timeout without new writes transitions resumed run to stalled (slow -> stopped past hard threshold)
+        stalled = companion_watch.sync_watch(self.store, reg['id'], now=t1 + 2400)['companion']
+        self.assertEqual(stalled['overall_status'], 'stalled')
+        self.assertEqual(stalled['snapshot']['rounds'][0]['status'], 'stalled')
+        self.assertEqual(stalled['vitals'][0]['five_state'], 'slow')
+        self.assertEqual((stalled['vitals'][0]['progress']['step'], stalled['vitals'][0]['progress']['max_steps']), (200, 400))
+        self.assertTrue(any(a.get('kind') == 'stalled' and '200/400' in a.get('message', '') for a in stalled['anomalies']))
+        hard_stalled = companion_watch.sync_watch(self.store, reg['id'], now=t1 + 6000)['companion']
+        self.assertEqual((hard_stalled['overall_status'], hard_stalled['vitals'][0]['five_state']), ('stalled', 'stopped'))
+
+        # Multi-round workspace where a child round only writes checkpoint-*/trainer_state.json
+        multi = self.root / 'multi_round_ckpt_only'
+        (multi / 'round_1' / 'checkpoint-100').mkdir(parents=True)
+        r1_ts = multi / 'round_1' / 'checkpoint-100' / 'trainer_state.json'
+        r1_ts.write_text(json.dumps({'global_step': 100, 'max_steps': 100, 'log_history': [{'step': 100, 'loss': 0.5}]}), encoding='utf-8')
+        os.utime(r1_ts, (t0, t0))
+        (multi / 'round_2' / 'checkpoint-150').mkdir(parents=True)
+        r2_ts = multi / 'round_2' / 'checkpoint-150' / 'trainer_state.json'
+        r2_ts.write_text(json.dumps({'global_step': 150, 'max_steps': 300, 'log_history': [{'step': 150, 'loss': 0.7}]}), encoding='utf-8')
+        os.utime(r2_ts, (t1, t1))
+        multi_snap = companion_watch.inspect_directory(str(multi), stall_minutes=30, now=t1 + 10)
+        by_round = {r['name']: r for r in multi_snap['rounds']}
+        self.assertEqual((by_round['round_1']['status'], by_round['round_2']['status'], multi_snap['overall_status']), ('completed', 'running', 'running'))
+
+    def test_compare_timelines_projects_external_companion_metrics_labels_and_champion_artifacts(self):
+        exp_a = self.root / 'compare_companion_a'
+        (exp_a / 'round_1').mkdir(parents=True)
+        (exp_a / 'round_2').mkdir(parents=True)
+        (exp_a / 'round_1' / 'metrics.json').write_text(json.dumps({'f1': 0.72, 'loss': 0.61}), encoding='utf-8')
+        (exp_a / 'round_2' / 'metrics.json').write_text(json.dumps({'f1': 0.78, 'loss': 0.48}), encoding='utf-8')
+
+        exp_b = self.root / 'compare_companion_b'
+        for r_name, f1_val, ts_offset in (('round_1', 0.75, -1800), ('round_2', 0.82, -1200), ('round_3', 0.79, -600)):
+            r_dir = exp_b / r_name
+            r_dir.mkdir(parents=True)
+            mf = r_dir / 'metrics.json'
+            mf.write_text(json.dumps({'f1': f1_val}), encoding='utf-8')
+            ts = time.time() + ts_offset
+            os.utime(mf, (ts, ts))
+
+        comp_a = companion_watch.register_watch(self.store, {'path': str(exp_a), 'title': '外部检索方案 A'})['companion']
+        comp_b = companion_watch.register_watch(self.store, {'path': str(exp_b), 'title': '外部检索方案 B'})['companion']
+
+        compared = timeline_compare.compare_timelines(self.store, timeline_ids=[comp_a['timeline_id'], comp_b['timeline_id']])
+        self.assertIn('f1', compared['metric_keys'])
+        by_tl = {item['timeline_id']: item for item in compared['timelines']}
+
+        entry_a = by_tl[comp_a['timeline_id']]
+        self.assertEqual(entry_a['loop_name'], '外部伴随')
+        self.assertEqual(entry_a['metrics']['f1']['max']['value'], 0.78)
+        self.assertEqual(entry_a['metrics']['f1']['max']['label'], 'round_2')
+        self.assertEqual(entry_a['metrics']['f1']['points'], [[1.0, 0.72, 'round_1'], [2.0, 0.78, 'round_2']])
+        self.assertEqual(len(entry_a['artifacts']), 1)
+        self.assertEqual(Path(entry_a['artifacts'][0]['ref']).resolve(), (exp_a / 'round_2').resolve())
+
+        entry_b = by_tl[comp_b['timeline_id']]
+        self.assertEqual(entry_b['loop_name'], '外部伴随')
+        self.assertEqual(entry_b['metrics']['f1']['max']['value'], 0.82)
+        self.assertEqual(entry_b['metrics']['f1']['max']['label'], 'round_2')
+        self.assertEqual((entry_b['metrics']['f1']['latest'], entry_b['metrics']['f1']['latest_label']), (0.79, 'round_3'))
+        self.assertEqual(len(entry_b['artifacts']), 1)
+        self.assertEqual(Path(entry_b['artifacts'][0]['ref']).resolve(), (exp_b / 'round_2').resolve())
+
+        # Deleting watch cleans up companion observation_views projection
+        companion_watch.delete_watch(self.store, comp_a['id'])
+        with self.store.connection() as db:
+            rem = db.execute('SELECT count(*) FROM observation_views WHERE run_id=?', (comp_a['id'],)).fetchone()[0]
+        self.assertEqual(rem, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
