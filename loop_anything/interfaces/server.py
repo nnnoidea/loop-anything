@@ -2,6 +2,7 @@
 import json
 import base64
 import gzip
+import hashlib
 import mimetypes
 import os
 import re
@@ -42,6 +43,21 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
     personal_spaces=module('spaces')
     root = Path(__file__).resolve().parents[1] / 'web'
     timeline_guide = (platform_skill_directory() / 'references/run.md').read_text(encoding='utf-8')
+    static_cache = {}
+
+    def _etag_matches(header_value, current_etag):
+        if not header_value:
+            return False
+        if header_value.strip() == '*':
+            return True
+        bare = current_etag[2:] if current_etag.startswith('W/') else current_etag
+        for token in header_value.split(','):
+            cand = token.strip()
+            if cand.startswith('W/'):
+                cand = cand[2:].strip()
+            if cand == bare:
+                return True
+        return False
 
     def power_status():
         state = protection.status() if protection else {'requested': False, 'active': False, 'backend': None, 'error': None}
@@ -55,9 +71,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         def log_message(self, *_):
             pass
 
-        def send(self, data, status=200, compressible=False):
+        def send(self, data, status=200, compressible=True):
             content = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
-            encoded = compressible and len(content) >= 16_384 and accepts_gzip(self.headers.get('Accept-Encoding', ''))
+            encoded = compressible and len(content) >= 2_048 and accepts_gzip(self.headers.get('Accept-Encoding', ''))
             if encoded:
                 content = gzip.compress(content, compresslevel=1, mtime=0)
             self.send_response(status)
@@ -100,9 +116,11 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'error': str(exc)}, 404)
 
         def get(self):
-            self._observe_and_resolve_base()
-            parts = urlsplit(self.path).path.strip('/').split('/')
-            query = {k:v[-1] for k,v in parse_qs(urlsplit(self.path).query,keep_blank_values=True).items()}
+            parsed = urlsplit(self.path)
+            parts = parsed.path.strip('/').split('/')
+            query = {k:v[-1] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
+            if parts[:1] in (['api'], ['communication']):
+                self._observe_and_resolve_base()
             if len(parts) == 3 and parts[:2] == ['api', 'topics']:
                 from loop_anything.runtime import companion_watch
                 self.send(companion_watch.read_unified_topic(store, parts[2], engine=engine), compressible=True)
@@ -336,6 +354,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             else:
                 if parts == ['favicon.ico']:
                     self.send_response(204)
+                    self.send_header('Cache-Control', 'public, max-age=86400')
                     self.end_headers()
                     return
                 rel = '/'.join(parts) if parts != [''] else 'index.html'
@@ -343,19 +362,59 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if target.parent != root or target.suffix not in ('.html', '.js', '.css') or not target.is_file():
                     self.send({'error': 'Not found'}, 404)
                     return
+                try:
+                    st = target.stat()
+                except OSError:
+                    self.send({'error': 'Not found'}, 404)
+                    return
+                from loop_anything.capabilities import LOADED_BUILD
                 filename = target.name
-                content = target.read_bytes()
-                if filename == 'index.html':
-                    from loop_anything.capabilities import LOADED_BUILD
-                    version = LOADED_BUILD.encode('ascii')
-                    content = re.sub(rb'((?:src|href)="/[\w.-]+\.(?:css|js))"',
-                                     lambda match: match[1]+b'?v='+version+b'"', content)
+                cache_key = (filename, st.st_mtime_ns, LOADED_BUILD if filename == 'index.html' else '')
+                cached_entry = static_cache.get(cache_key)
+                if cached_entry is None:
+                    raw_bytes = target.read_bytes()
+                    if filename == 'index.html':
+                        version = LOADED_BUILD.encode('ascii')
+                        raw_bytes = re.sub(rb'((?:src|href)="/[\w.-]+\.(?:css|js))"',
+                                           lambda match: match[1] + b'?v=' + version + b'"', raw_bytes)
+                    gzip_bytes = gzip.compress(raw_bytes, compresslevel=6, mtime=0) if len(raw_bytes) >= 1024 else None
+                    etag = '"' + hashlib.sha256(raw_bytes).hexdigest()[:16] + '"'
+                    for old_k in [k for k in static_cache if k[0] == filename and k != cache_key]:
+                        static_cache.pop(old_k, None)
+                    cached_entry = (raw_bytes, gzip_bytes, etag)
+                    static_cache[cache_key] = cached_entry
+                raw_bytes, gzip_bytes, etag = cached_entry
+                if target.suffix in ('.js', '.css') and query.get('v') == LOADED_BUILD:
+                    cache_control = 'public, max-age=31536000, immutable'
+                else:
+                    cache_control = 'no-cache'
+                if _etag_matches(self.headers.get('If-None-Match', ''), etag):
+                    self.send_response(304)
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', cache_control)
+                    if gzip_bytes is not None:
+                        self.send_header('Vary', 'Accept-Encoding')
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                use_gzip = gzip_bytes is not None and accepts_gzip(self.headers.get('Accept-Encoding', ''))
+                body = gzip_bytes if use_gzip else raw_bytes
                 self.send_response(200)
-                self.send_header('Content-Type', mimetypes.guess_type(filename)[0] + '; charset=utf-8')
-                self.send_header('Cache-Control', 'no-cache')
-                self.send_header('Content-Length', str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
+                self.send_header('Content-Type', (mimetypes.guess_type(filename)[0] or 'application/octet-stream') + '; charset=utf-8')
+                self.send_header('Cache-Control', cache_control)
+                self.send_header('ETag', etag)
+                if gzip_bytes is not None:
+                    self.send_header('Vary', 'Accept-Encoding')
+                if use_gzip:
+                    self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Content-Length', str(len(body)))
+                try:
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def do_POST(self):
             try:

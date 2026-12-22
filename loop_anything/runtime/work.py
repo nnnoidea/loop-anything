@@ -277,20 +277,56 @@ def validate_host_header(raw, scheme='http'):
     return candidate
 
 
+_OBSERVED_WEB_BASE_CACHE = {}
+_OBSERVED_WEB_BASE_TTL = 30.0
+_TEAM_WEB_BASES_CACHE = None
+_TEAM_WEB_BASES_TTL = 5.0
+
+
+def _observed_web_base_key(store):
+    raw = getattr(store, 'filename', None)
+    if not raw:
+        return None
+    s = str(raw)
+    if s == ':memory:' or s.startswith('file::memory:'):
+        return (s, id(store))
+    from pathlib import Path
+    resolved = str(Path(s).resolve())
+    try:
+        ino = os.stat(resolved).st_ino
+    except OSError:
+        ino = None
+    return (resolved, ino)
+
+
 def observed_web_base(store, *, _db=None):
     if store is None:
         return ''
+    cache_key = _observed_web_base_key(store) if _db is None else None
+    now_mono = time.monotonic()
+    if cache_key is not None:
+        cached = _OBSERVED_WEB_BASE_CACHE.get(cache_key)
+        if cached is not None and now_mono < cached[0]:
+            return cached[1]
     from contextlib import nullcontext
     with (nullcontext(_db) if _db is not None else store.connection()) as db:
         has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
         row = db.execute("SELECT document FROM work_objects WHERE kind='platform_meta' AND id='web_origin'").fetchone() if has_work else None
     if not row:
-        return ''
-    try:
-        doc = json.loads(row[0])
-    except (ValueError, TypeError):
-        return ''
-    return preferred_http_base(doc.get('base_url', '') if isinstance(doc, dict) else '', shareable_only=True)
+        val = ''
+    else:
+        try:
+            doc = json.loads(row[0])
+        except (ValueError, TypeError):
+            val = ''
+        else:
+            val = preferred_http_base(doc.get('base_url', '') if isinstance(doc, dict) else '', shareable_only=True)
+    final_key = _observed_web_base_key(store)
+    if final_key is not None:
+        if len(_OBSERVED_WEB_BASE_CACHE) > 256:
+            _OBSERVED_WEB_BASE_CACHE.clear()
+        _OBSERVED_WEB_BASE_CACHE[final_key] = (time.monotonic() + _OBSERVED_WEB_BASE_TTL, val)
+    return val
 
 
 def record_observed_web_base(store, base_url):
@@ -301,18 +337,36 @@ def record_observed_web_base(store, base_url):
         return base
     with transaction(store) as db:
         put(db, 'platform_meta', {'id': 'web_origin', 'base_url': base, 'updated_at': time.time()})
+    cache_key = _observed_web_base_key(store)
+    if cache_key is not None:
+        _OBSERVED_WEB_BASE_CACHE[cache_key] = (time.monotonic() + _OBSERVED_WEB_BASE_TTL, base)
     return base
 
 
 def _configured_team_web_bases():
+    global _TEAM_WEB_BASES_CACHE
+    from pathlib import Path
+    env_val = os.environ.get('LOOP_ANYTHING_SPACES') or ''
+    spaces_path = Path(env_val or (Path.home() / '.config/loop-anything/spaces.json')).expanduser()
+    try:
+        st = spaces_path.stat()
+        file_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        file_sig = None
+    state_key = (env_val, str(spaces_path), file_sig)
+    now_mono = time.monotonic()
+    cached = _TEAM_WEB_BASES_CACHE
+    if cached is not None and cached[0] == state_key and now_mono < cached[1]:
+        return cached[2]
     try:
         from loop_anything.runtime.tool_client import module
         cfg = module('spaces').read()
     except Exception:
-        return ('', '')
-    if not isinstance(cfg, dict):
-        return ('', '')
-    return (cfg.get('team_web_url') or '', cfg.get('team_url') or '')
+        val = ('', '')
+    else:
+        val = ((cfg.get('team_web_url') or '', cfg.get('team_url') or '') if isinstance(cfg, dict) else ('', ''))
+    _TEAM_WEB_BASES_CACHE = (state_key, now_mono + _TEAM_WEB_BASES_TTL, val)
+    return val
 
 
 def resolve_shareable_web_url(store, engine=None, request_base='', *, shareable_only=True):
@@ -594,6 +648,7 @@ def poll_wait(store, ident):
 class WorkRuntime:
     def __init__(self,engine):
         self.engine=engine;self.store=engine.store
+        self._last_morning_digest_check=None
         with transaction(self.store) as db:
             from loop_anything.runtime import goal_notices
             goal_notices.recover(db)
@@ -636,7 +691,10 @@ class WorkRuntime:
             self.wake(session['id'],queued=session['state']=='queued')
         from loop_anything.runtime import companion_watch
         companion_watch.tick(self.engine)
-        dispatch_morning_digests(self.engine)
+        now_mono = time.monotonic()
+        if self._last_morning_digest_check is None or (now_mono - self._last_morning_digest_check) >= 30.0:
+            self._last_morning_digest_check = now_mono
+            dispatch_morning_digests(self.engine)
 
     def monitor(self,value):
         from loop_anything.runtime.host_runtime import run_command,CommandNotStopped

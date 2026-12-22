@@ -8543,6 +8543,7 @@ def read_unified_topic(store, ident, *, engine=None):
 
     watch_raw = None
     timeline_id = ''
+    tl_probe = None
     with store.connection() as db:
         db.execute('BEGIN')
         if ident.startswith('companion-'):
@@ -8553,6 +8554,10 @@ def read_unified_topic(store, ident, *, engine=None):
             if r_row is None:
                 raise Invalid('Unknown Run: ' + ident)
             timeline_id = r_row[0]
+            try:
+                tl_probe = timelines.get(db, timeline_id)
+            except Invalid:
+                tl_probe = None
         else:
             # Try timeline first, then companion fallback
             try:
@@ -8562,7 +8567,21 @@ def read_unified_topic(store, ident, *, engine=None):
                 watch_raw = work.get(db, KIND, ident)
                 timeline_id = watch_raw['timeline_id']
         if watch_raw is None:
-            watch_raw = next((w for w in work.rows(db, KIND) if w.get('timeline_id') == timeline_id), None)
+            probe_cid = tl_probe.get('companion_id') if isinstance(tl_probe, dict) else None
+            if isinstance(probe_cid, str) and probe_cid:
+                try:
+                    cand = work.get(db, KIND, probe_cid)
+                    if cand.get('timeline_id') == timeline_id:
+                        watch_raw = cand
+                except Invalid:
+                    pass
+            if watch_raw is None:
+                w_row = db.execute(
+                    "SELECT document FROM work_objects WHERE kind=? AND json_extract(document,'$.timeline_id')=? LIMIT 1",
+                    (KIND, timeline_id),
+                ).fetchone()
+                if w_row is not None:
+                    watch_raw = json.loads(w_row[0])
 
     tl_read = timelines.read(store, timeline_id, after=0, limit=100, newest_first=True)
     tl_doc = dict(tl_read['timeline'])
@@ -8650,26 +8669,65 @@ def read_unified_topic(store, ident, *, engine=None):
     topic_group = None
     if p_tag:
         with store.connection() as db:
-            comp_by_tl = {w.get('timeline_id'): w for w in work.rows(db, KIND)}
             peer_rows = db.execute(
                 "SELECT id, document FROM work_timelines WHERE EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(document,'$.tags'),'[]')) WHERE value=?) ORDER BY json_extract(document,'$.created_at') ASC",
                 (p_tag,),
             ).fetchall()
-            for prow in peer_rows:
-                pdoc = json.loads(prow['document'])
-                pw = comp_by_tl.get(prow['id'])
+            peer_docs = [(prow['id'], json.loads(prow['document'])) for prow in peer_rows]
+            comp_by_tl = {}
+            if watch_raw is not None and watch_raw.get('timeline_id'):
+                comp_snap = watch_raw.get('snapshot') or {}
+                comp_champ = comp_snap.get('champion') if isinstance(comp_snap.get('champion'), dict) else {}
+                comp_by_tl[watch_raw['timeline_id']] = {
+                    'id': watch_raw['id'],
+                    'owner': watch_raw.get('owner'),
+                    'title': watch_raw.get('title'),
+                    'overall_status': comp_snap.get('overall_status'),
+                    'champ_metric': comp_champ.get('metric'),
+                    'champ_value': comp_champ.get('value'),
+                }
+            other_tl_ids = [ptid for ptid, _ in peer_docs if ptid not in comp_by_tl and not (ptid == timeline_id and watch_raw is None)]
+            if other_tl_ids:
+                known_cids = [
+                    pdoc['companion_id'] for ptid, pdoc in peer_docs
+                    if ptid in other_tl_ids and isinstance(pdoc.get('companion_id'), str) and pdoc['companion_id']
+                ]
+                select_cols = (
+                    "SELECT id, json_extract(document,'$.timeline_id') AS tl_id, "
+                    "json_extract(document,'$.owner') AS owner, json_extract(document,'$.title') AS title, "
+                    "json_extract(document,'$.snapshot.overall_status') AS overall_status, "
+                    "json_extract(document,'$.snapshot.champion.metric') AS champ_metric, "
+                    "json_extract(document,'$.snapshot.champion.value') AS champ_value "
+                    "FROM work_objects WHERE kind=?"
+                )
+                matched_tl_ids = set()
+                if known_cids:
+                    ph = ','.join('?' for _ in known_cids)
+                    for wrow in db.execute(f'{select_cols} AND id IN ({ph})', (KIND, *known_cids)):
+                        tl_key = wrow['tl_id']
+                        if tl_key:
+                            comp_by_tl[tl_key] = dict(wrow)
+                            matched_tl_ids.add(tl_key)
+                remaining_tl_ids = [ptid for ptid in other_tl_ids if ptid not in matched_tl_ids]
+                if remaining_tl_ids:
+                    ph = ','.join('?' for _ in remaining_tl_ids)
+                    for wrow in db.execute(f"{select_cols} AND json_extract(document,'$.timeline_id') IN ({ph})", (KIND, *remaining_tl_ids)):
+                        tl_key = wrow['tl_id']
+                        if tl_key and tl_key not in comp_by_tl:
+                            comp_by_tl[tl_key] = dict(wrow)
+            for ptid, pdoc in peer_docs:
+                pw = comp_by_tl.get(ptid)
                 p_owner = (pw.get('owner') if pw else None) or pdoc.get('owner') or ''
                 if owner and p_owner and p_owner != owner:
                     continue
-                p_champ = ((pw.get('snapshot') or {}).get('champion')) if pw else None
                 series_peers.append({
-                    'timeline_id': prow['id'],
+                    'timeline_id': ptid,
                     'companion_id': pw['id'] if pw else pdoc.get('companion_id'),
-                    'title': (pw.get('title') if pw else None) or pdoc.get('title') or prow['id'],
-                    'status': ((pw.get('snapshot') or {}).get('overall_status')) if pw else ('running' if pdoc.get('active_run_id') else 'completed'),
-                    'primary_metric': p_champ.get('metric') if p_champ else None,
-                    'primary_value': p_champ.get('value') if p_champ else None,
-                    'is_current': prow['id'] == timeline_id,
+                    'title': (pw.get('title') if pw else None) or pdoc.get('title') or ptid,
+                    'status': pw.get('overall_status') if pw else ('running' if pdoc.get('active_run_id') else 'completed'),
+                    'primary_metric': pw.get('champ_metric') if pw else None,
+                    'primary_value': pw.get('champ_value') if pw else None,
+                    'is_current': ptid == timeline_id,
                     'tag': p_tag,
                     'owner': p_owner,
                 })
@@ -9242,12 +9300,22 @@ def tick(engine):
     due_ids = []
     lease_timeout = 300.0
     with engine.store.connection() as db:
-        for item in work.rows(db, KIND):
-            if item.get('status') == 'paused':
-                continue
-            is_busy = bool(item.get('syncing') and (now - (item.get('syncing_since') or 0.0)) < lease_timeout)
-            if not is_busy and (item.get('next_at') or 0) <= now:
-                due_ids.append(item['id'])
+        rows = db.execute(
+            "SELECT id, json_extract(document,'$.status') AS st, json_extract(document,'$.syncing') AS syncing, "
+            "json_extract(document,'$.syncing_since') AS syncing_since, json_extract(document,'$.next_at') AS next_at "
+            "FROM work_objects WHERE kind=?",
+            (KIND,),
+        ).fetchall()
+    for row in rows:
+        if row['st'] == 'paused':
+            continue
+        syncing_since = row['syncing_since'] if isinstance(row['syncing_since'], (int, float)) else 0.0
+        next_at = row['next_at'] if isinstance(row['next_at'], (int, float)) else 0.0
+        is_busy = bool(row['syncing'] and (now - syncing_since) < lease_timeout)
+        if not is_busy and next_at <= now:
+            due_ids.append(row['id'])
+    if not due_ids:
+        return
     base_url = work.resolve_shareable_web_url(engine.store, engine=engine, shareable_only=False)
     pool = getattr(engine, 'companion_pool', engine.pool)
     for cid in due_ids:

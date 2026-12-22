@@ -1,5 +1,6 @@
 """Service-owned capability discovery, shared by every Agent entry point."""
 import hashlib
+import time
 from pathlib import Path
 
 VERSION = '0.6.19'
@@ -72,10 +73,23 @@ def _source_build():
 
 
 LOADED_BUILD = _source_build()
+_SOURCE_BUILD_CACHE = (0.0, None, '')
+_SOURCE_BUILD_TTL = 5.0
+
+
+def _cached_source_build():
+    global _SOURCE_BUILD_CACHE
+    now = time.monotonic()
+    expires_at, cached_fn, cached_val = _SOURCE_BUILD_CACHE
+    if cached_val and cached_fn is _source_build and now < expires_at:
+        return cached_val
+    current = _source_build()
+    _SOURCE_BUILD_CACHE = (now + _SOURCE_BUILD_TTL, _source_build, current)
+    return current
 
 
 def service_info():
-    current = _source_build()
+    current = _cached_source_build()
     return {'version': VERSION, 'api_revision': API_REVISION, 'build': LOADED_BUILD,
             'source_build': current, 'restart_required': current != LOADED_BUILD,
             'capabilities': list(CAPABILITIES)}

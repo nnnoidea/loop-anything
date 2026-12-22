@@ -153,25 +153,27 @@ function showPage() {
   if(typeof updateNavigationUI==='function')updateNavigationUI();
 
 }
-async function refresh() {
-  if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
-  if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
-  if(page==='timeline')safely(refreshObservations);
-  if(page==='companion'&&typeof refreshCompanionPage==='function')safely(refreshCompanionPage);
-  if(page==='timelines')safely(()=>showWorkLibrary(true));
-  if(page==='compare')safely(()=>showComparePage(activeRoute,true));
-  if(page==='overview')refreshWorkOverview();
-  if(page==='goals'&&typeof refreshGoals==='function')safely(refreshGoals);
-  if(page==='needs'&&typeof refreshNeedsBoard==='function')safely(refreshNeedsBoard);
-  if(page==='monitors')refreshMonitoring();
-  if(page==='schedules')refreshSchedules();
-  if(page==='runs'&&selected)refreshRunMetrics(selected);
+async function refresh({initialBoot=false}={}) {
+  if(!initialBoot){
+    if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
+    if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
+    if(page==='timeline')safely(refreshObservations);
+    if(page==='companion'&&typeof refreshCompanionPage==='function')safely(refreshCompanionPage);
+    if(page==='timelines')safely(()=>showWorkLibrary(true));
+    if(page==='compare')safely(()=>showComparePage(activeRoute,true));
+    if(page==='overview')refreshWorkOverview();
+    if(page==='goals'&&typeof refreshGoals==='function')safely(refreshGoals);
+    if(page==='needs'&&typeof refreshNeedsBoard==='function')safely(refreshNeedsBoard);
+    if(page==='monitors')refreshMonitoring();
+    if(page==='schedules')refreshSchedules();
+    if(page==='runs'&&selected)refreshRunMetrics(selected);
+  }
   if (loading) return;
   loading = true;
   try {
-    if(page==='run-list'||page==='communication')await refreshRunLibrary();
+    if(!initialBoot&&(page==='run-list'||page==='communication'))await refreshRunLibrary();
     $('engine-status').textContent = '服务在线';
-    if(selected&&page==='runs')await refreshRunWorkspace();
+    if(!initialBoot&&selected&&page==='runs')await refreshRunWorkspace();
     const platform=await api('platform'),power=platform.keep_awake;
     if(!$('platform-version'))document.querySelector('.topbar').insertAdjacentHTML('beforeend','<small id="platform-version" class="muted"></small>');
     document.querySelector('.brand .version').textContent=platform.service?platform.service.version:'';
@@ -276,32 +278,46 @@ document.addEventListener('click',event=>safely(async()=>{
   }
 }));
 
-async function loadCatalog(){
+let catalogLoadedWithEvals=false,catalogLoadSerial=0,catalogEvalStats=new Map();
+async function loadCatalog({includeEvals=true}={}){
+  const withEvals=includeEvals!==false,serial=++catalogLoadSerial;
   const [cat,prompts,lifecycles,evalCases,evalRuns]=await Promise.all([
     api('catalog?include_archived='+String(!!$('show-archived-loops')?.checked)),
     api('agent-prompts'),
     api('lifecycles'),
-    typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list',limit:200}).catch(()=>null):null,
-    typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list_runs',limit:50}).catch(()=>null):null,
+    withEvals&&typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list',limit:200}).catch(()=>null):null,
+    withEvals&&typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list_runs',limit:50}).catch(()=>null):null,
+    typeof loadDraftCards==='function'?loadDraftCards():null,
   ]);
+  if(serial<catalogLoadSerial&&catalogLoadedWithEvals&&!withEvals)return;
   catalog=cat;promptDefaults=prompts;lifecycleTemplates=lifecycles;
-  const statsByLoop=new Map();
-  for(const c of (evalCases?.cases||[])){
-    const s=statsByLoop.get(c.loop_id)||{caseCount:0,lastRun:null};
-    s.caseCount+=1;statsByLoop.set(c.loop_id,s);
+  if(withEvals){
+    const statsByLoop=new Map();
+    for(const c of (evalCases?.cases||[])){
+      const s=statsByLoop.get(c.loop_id)||{caseCount:0,lastRun:null};
+      s.caseCount+=1;statsByLoop.set(c.loop_id,s);
+    }
+    for(const r of (evalRuns?.eval_runs||[])){
+      const s=statsByLoop.get(r.loop_id)||{caseCount:0,lastRun:null};
+      if(!s.lastRun)s.lastRun=r;
+      statsByLoop.set(r.loop_id,s);
+    }
+    catalogEvalStats=statsByLoop;
+    catalogLoadedWithEvals=true;
   }
-  for(const r of (evalRuns?.eval_runs||[])){
-    const s=statsByLoop.get(r.loop_id)||{caseCount:0,lastRun:null};
-    if(!s.lastRun)s.lastRun=r;
-    statsByLoop.set(r.loop_id,s);
-  }
-  $('catalog-cards').innerHTML=catalog.map(item=>libraryCard(item,statsByLoop.get(item.loop_definition.id))).join('') || '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>';
-  if(typeof loadDraftCards==='function')await loadDraftCards();
+  $('catalog-cards').innerHTML=catalog.map(item=>libraryCard(item,catalogEvalStats.get(item.loop_definition.id))).join('') || '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>';
 }
 window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
-  await loadCatalog();
-  await navigateTo(parseRoute(location.hash),{replace:true});
-  await refresh();
+  const initialRoute=parseRoute(location.hash);
+  if(['catalog','loop','editor','evals'].includes(initialRoute.type)){
+    await loadCatalog({includeEvals:true});
+    await navigateTo(initialRoute,{replace:true,skipCatalogReload:true});
+  }else{
+    const navDone=navigateTo(initialRoute,{replace:true});
+    loadCatalog({includeEvals:false}).catch(()=>{});
+    await navDone;
+  }
+  await refresh({initialBoot:true});
   setInterval(()=>{if(!document.hidden)refresh();},1500);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 }));

@@ -193,6 +193,40 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   );
 
   // =========================================================================
+  // ⓪ Static asset immutable caching, ETag / 304 Not Modified & <head> stylesheets
+  // =========================================================================
+  const indexRes = await fetch(url + '/');
+  assert.equal(indexRes.status, 200);
+  assert.equal(indexRes.headers.get('cache-control'), 'no-cache');
+  const indexEtag = indexRes.headers.get('etag');
+  assert.ok(indexEtag, 'Expected ETag header on index.html');
+  const indexText = await indexRes.text();
+  const [headHtml, bodyHtml] = indexText.split('</head>');
+  assert.ok(headHtml && bodyHtml, 'Expected </head> boundary in index.html');
+  assert.equal(/<link\s+rel="stylesheet"/i.test(bodyHtml), false, 'Expected all <link rel="stylesheet"> tags to reside inside <head>');
+  const versionedScriptMatch = indexText.match(/src="(\/app\.js\?v=[\w.-]+)"/);
+  assert.ok(versionedScriptMatch, 'Expected versioned /app.js?v=<build> in index.html');
+  const versionedScriptPath = versionedScriptMatch[1];
+
+  const scriptRes = await fetch(url + versionedScriptPath);
+  assert.equal(scriptRes.status, 200);
+  assert.equal(scriptRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  const scriptEtag = scriptRes.headers.get('etag');
+  assert.ok(scriptEtag, 'Expected ETag on versioned static script');
+  await scriptRes.text();
+
+  const script304 = await fetch(url + versionedScriptPath, {headers: {'If-None-Match': scriptEtag}});
+  assert.equal(script304.status, 304);
+  assert.equal(script304.headers.get('etag'), scriptEtag);
+  assert.equal(script304.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal((await script304.text()).length, 0);
+
+  const unversionedScript = await fetch(url + '/app.js');
+  assert.equal(unversionedScript.status, 200);
+  assert.equal(unversionedScript.headers.get('cache-control'), 'no-cache');
+  await unversionedScript.text();
+
+  // =========================================================================
   // ① #work/overview: 3-bucket urgency triage console & topic onboarding/jump
   // =========================================================================
   await page.goto(url + '/#work/overview');
@@ -287,6 +321,15 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await page.locator('#companion-sub-form button[type="submit"]').click();
   await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*张三 飞书私聊/}).waitFor();
 
+  // Reload #work/timelines/<id> directly: verify fast immutable-cached reload & 0 pageerror
+  const reloadStart = performance.now();
+  await page.reload();
+  await page.locator('#timeline-page:not([hidden]) #topic-north-star').waitFor();
+  const topicReloadMs = performance.now() - reloadStart;
+  assert.match(await page.locator('#timeline-content #topic-north-star').innerText(), /0\.842/);
+  await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*张三 飞书私聊/}).waitFor();
+  assert.deepEqual(errors, []);
+
   // Bidirectional #work/companions/<id> renders the identical 3-layer view, non-overflowing >2000px graph & subscription state
   await page.goto(`${url}/#work/companions/${encodeURIComponent(companionId)}`);
   await page.locator('#companion-page:not([hidden]) #topic-north-star').waitFor();
@@ -354,7 +397,7 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   }
 
   assert.deepEqual(errors, []);
-  console.log(`browser-smoke passed in ${((Date.now() - startedAt) / 1000).toFixed(2)}s (0 pageerror)`);
+  console.log(`browser-smoke passed in ${((Date.now() - startedAt) / 1000).toFixed(2)}s (topic reload ${topicReloadMs.toFixed(0)}ms, 0 pageerror)`);
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;

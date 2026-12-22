@@ -128,7 +128,7 @@ async function openRun(route){
     dismissToast(notice);
   }
 }
-async function navigateTo(route,{replace=false,external=false,capture=true}={}){
+async function navigateTo(route,{replace=false,external=false,capture=true,skipCatalogReload=false}={}){
   if(route.type==='loop')route={type:'editor',id:route.key};
   if(pendingRunNavigation?.target===routeHash(route))return false;
   pendingRunNavigation?.controller.abort();
@@ -216,7 +216,7 @@ async function navigateTo(route,{replace=false,external=false,capture=true}={}){
     else if(route.type==='monitors'){page='monitors';selectMetricGroup(route.group||'active');refreshMonitoring(true);}
     else if(route.type==='schedules'){page='schedules';refreshSchedules();}
     else if(route.type==='resources'){page='resources';await openSharedResources(route,serial);}
-    else if(route.type==='catalog'){page='catalog';await loadCatalog();}
+    else if(route.type==='catalog'){page='catalog';if(!skipCatalogReload||typeof catalogLoadedWithEvals==='undefined'||!catalogLoadedWithEvals)await loadCatalog();}
     else if(route.type==='editor'){
       editor=session.editor;if(route.node&&!Object.hasOwn(editor.loop_definition.nodes,route.node))throw new Error('节点已不存在，请返回草稿总览。');editSelection=route.node?{node:route.node}:null;page='editor';
       populateMeta();renderEditor();renderProperties();
