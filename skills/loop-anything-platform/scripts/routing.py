@@ -46,7 +46,7 @@ FIELDS = {
     'goal_id': 'goal', 'parent_goal_id': 'goal', 'consumer_timeline_id': 'timeline',
     'need_id': 'need', 'result_id': 'goal_result', 'notice_id': 'goal_notice',
     'run_id': 'run', 'active_run_id': 'run', 'source_run_id': 'run', 'continue_run_id': 'run', 'parent_run_id': 'run', 'collaboration_id': 'run',
-    'timeline_id': 'timeline', 'draft_id': 'draft', 'monitor_id': 'monitor', 'wait_id': 'wait',
+    'timeline_id': 'timeline', 'external_key': 'external_key', 'draft_id': 'draft',
     'case_id': 'eval_case', 'eval_run_id': 'eval_run',
     'script_id': 'script', 'resource_id': 'resource', 'group_id': 'group', 'agent_id': 'agent',
     'context_id': 'context', 'space_id': 'space', 'binding_id': 'binding', 'loop_key': 'loop',
@@ -63,8 +63,6 @@ def references(tool, a):
         if isinstance(value, str) and value:
             refs.append((kind, value))
     for field, kind in FIELDS.items():
-        if field == 'script_id' and tool == 'manage_monitor' and a.get('action') == 'register' and a.get('revision') == 0:
-            continue
         if field == 'resource_id' and tool == 'resources' and a.get('action') == 'set' and a.get('revision') == 0:
             continue
         add(kind, a.get(field))

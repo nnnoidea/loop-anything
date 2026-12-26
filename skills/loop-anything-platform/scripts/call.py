@@ -227,7 +227,7 @@ def main():
         parser.error('--notification-command is only for start_run or control_run(action=change_settings)')
     profile_path = Path(os.environ.get('LOOP_ANYTHING_PROFILE') or Path.home()/'.config/loop-anything/profile.json')
     profile = {}
-    if args.tool in ('profile','start_run','collaborate','manage_monitor','manage_timeline'):
+    if args.tool in ('profile','start_run','report_external','manage_timeline'):
         try:
             saved=json.loads(profile_path.read_text(encoding='utf-8')) if profile_path.exists() else {}
             name=saved.get('user_name','') if isinstance(saved,dict) else None
@@ -249,13 +249,13 @@ def main():
         print(json.dumps({'user_name':profile.get('user_name',''),'path':str(profile_path)},ensure_ascii=False))
         return
     if args.name is not None and args.tool != 'list':parser.error('--name is for list or profile')
-    creates_attributed = args.tool == 'start_run' or (args.tool == 'collaborate' and values.get('action') in ('start', 'request'))
+    creates_attributed = args.tool == 'start_run'
     carries_owner_and_chat = (
-        (args.tool == 'manage_monitor' and values.get('action') in ('watch_dir', 'subscribe_dir'))
-        or (args.tool == 'manage_timeline' and values.get('action') in ('subscribe', 'bind_chat'))
+        args.tool == 'report_external'
+        or (args.tool == 'manage_timeline' and values.get('action') == 'subscribe')
     )
     if args.created_by is not None and not (creates_attributed or carries_owner_and_chat):
-        parser.error('--created-by is only for start_run, collaborate(action=start|request), manage_monitor(action=watch_dir|subscribe_dir) or manage_timeline(action=subscribe|bind_chat)')
+        parser.error('--created-by is only for start_run, report_external or manage_timeline(action=subscribe)')
     if args.tool == 'list' and args.name is not None:
         values['name'] = args.name
     bindings = {}

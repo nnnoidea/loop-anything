@@ -1,6 +1,6 @@
 ---
 name: loop-anything-platform
-description: Skip this Skill when executing an assigned Run task or routing decision—work directly from your dispatch. Use in user conversations to decompose workflows into editable node-based Loops, run deterministic state-machine Runs on Timelines, review trajectories and run offline A/B Loop replay optimization, export thin Loop launcher Skills, or attach external directories via read-only companion probes for L0->L1 Loop upgrades.
+description: Skip this Skill when executing an assigned Run task or routing decision—work directly from your dispatch. Use in user conversations to decompose workflows into editable node-based Loops, run deterministic state-machine Runs on Timelines, review trajectories and run offline A/B Loop replay optimization, export thin Loop launcher Skills, or push external workflow progress onto Timelines via report_external and migrate them into modular native Loops.
 metadata:
   provider: loop-anything-platform
 ---
@@ -57,9 +57,9 @@ Follow these steps when creating or revising a reusable Loop definition so that 
 
 Use these extensions only when the user's workflow needs them:
 
-- **External Loop Companion (`probes/`) & L0 → L1 → L2 Migration:**
-  - Watch existing local or NAS experiment/job directories strictly read-only via `manage_monitor(action="watch_dir"|"subscribe_dir"|"incident_action"|"sync_dir"|"unwatch_dir")` and `read_monitor(view="companions")`.
-  - Probing follows a 4-tier priority: `topic_status.json` manifest → custom `probe_command` → built-in pluggable `probes/` (`hf_trainer`, `pytest_eval`, `batch_log`) → domain-free log/metric fallback.
-  - Upgrade any watched directory into an editable L1 Loop draft (with built-in deterministic retry/resume lifecycle and preserving the **exact same `timeline_id`**) via `manage_monitor(action="draft_loop")` ([companion probe & L0->L1 guide](references/companion-probe.md)).
+- **External Workflow Push (`report_external`) & Agent Migration Handoff:**
+  - **Hook-first rule:** When running an external script/workflow you control, prefer embedding a fail-safe `report_external` callback (or wrapping black-box CLIs with `scripts/wrap_external.py`, which supports both HTTP and `nas:///` ToolMailbox) rather than relying on manual chat-turn reporting—reserve manual `report_external` calls for semantic milestones, conclusions, or terminal outcomes.
+  - Reuse a stable `external_key` (e.g. `repo:exp-name`) to upsert 1:1 onto one first-class Timeline; send `tags: ["project:<name>"]`, `config` (for cross-Timeline diffing), `metrics`, `round`, `source_hint`, and `heartbeat_ttl_seconds` (server-side stall watchdog catches silent crashes). Always report terminal `status: "completed"` or `status: "failed"` with `error`.
+  - When the user wants to migrate an externally reported Timeline into a real editable native Loop (or clicks **Copy Migration Prompt for Agent** / `GET /api/topics/<id>/handoff`), read the Timeline trajectory + local source code, propose a 2–4 node modular split (never a blind single-node black-box wrapper), validate/test, and `start_run(..., timeline_id=<same timeline_id>)` ([external push & migration guide](references/external-push.md)).
 - **Unified Generic Notifications (Webhook / Command):**
-  - Configure named `webhook_url` or stdin/stdout `command` outlets via `notifications_config(action="read_channels"|"set_channels")` (with optional IM adapters under `contrib/transports/`). Subscribe Runs or companions to the 5 universal events (`fault`, `stall`, `waiting_user`, `completed`, `highlight`) ([notifications](references/notifications.md)).
+  - Configure named `webhook_url` or stdin/stdout `command` outlets via `notifications_config(action="read_channels"|"set_channels")` (with optional IM adapters under `contrib/transports/`). Subscribe Runs or external Timelines to the 5 universal events (`fault`, `stall`, `waiting_user`, `completed`, `highlight`) ([notifications](references/notifications.md)).

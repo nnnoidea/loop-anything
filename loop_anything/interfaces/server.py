@@ -90,15 +90,14 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         def personal_settings_allowed(self):
             return space=='local' and host in ('127.0.0.1','localhost','::1') and self.client_address[0] in ('127.0.0.1','::1') and self.headers.get('Host') in tuple(name+':'+str(server.server_port) for name in ('127.0.0.1','localhost','[::1]'))
 
-        def _companion_mount_forbidden(self):
-            return not self.personal_settings_allowed() and not os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip()
-
-        def _probe_command_forbidden(self, payload):
-            if not isinstance(payload, dict) or payload.get('probe_command') is None:
-                return False
-            if self.personal_settings_allowed():
-                return False
-            return os.environ.get('LOOP_COMPANION_ALLOW_PROBE_COMMANDS', '').strip().lower() not in ('1', 'true', 'yes')
+        def _external_report_authorized(self):
+            expected = os.environ.get('LOOP_EXTERNAL_REPORT_TOKEN', '').strip()
+            if not expected:
+                return True
+            import hmac
+            auth = (self.headers.get('Authorization') or '').strip()
+            token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+            return bool(token) and hmac.compare_digest(token, expected)
 
         def _observe_and_resolve_base(self, *, shareable_only=False):
             from loop_anything.runtime import work as work_runtime
@@ -126,8 +125,18 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if parts[:1] in (['api'], ['communication']):
                 self._observe_and_resolve_base()
             if len(parts) == 3 and parts[:2] == ['api', 'topics']:
-                from loop_anything.runtime import companion_watch
-                self.send(companion_watch.read_unified_topic(store, parts[2], engine=engine), compressible=True)
+                from loop_anything.runtime import topic_view
+                self.send(topic_view.read_unified_topic(store, parts[2], engine=engine), compressible=True)
+                return
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] == 'handoff':
+                from loop_anything.runtime import external_reports
+                req_base = self._observe_and_resolve_base()
+                self.send(external_reports.build_migration_handoff(store, parts[2], engine=engine, base_url=req_base))
+                return
+            if parts == ['api', 'external', 'snippets']:
+                from loop_anything.runtime import external_reports
+                req_base = self._observe_and_resolve_base()
+                self.send(external_reports.quick_connect_snippets(store, engine=engine, base_url=req_base))
                 return
             if len(parts)==4 and parts[:2]==['api','timelines'] and parts[3]=='file':
                 exported = platform_tools.call('manage_timeline', {'action': 'export', 'timeline_id': parts[2]})
@@ -154,26 +163,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if parts == ['api', 'executors']:
                 self.send({'executors': engine.executors.list()})
-                return
-            if parts == ['api', 'companions']:
-                from loop_anything.runtime import companion_watch
-                if any(k in query for k in ('query', 'status')):
-                    self.send(companion_watch.query_companions(
-                        store,
-                        companion_id=query.get('companion_id'),
-                        query=query.get('query', ''),
-                        status=query.get('status', ''),
-                        refresh=False,
-                        include_evidence=False,
-                    ))
-                    return
-                self.send({'companions': companion_watch.list_watches(store, compact=True),
-                           'outlets': companion_watch.available_outlets(store)})
-                return
-            if len(parts) == 3 and parts[:2] == ['api', 'companions']:
-                from loop_anything.runtime import companion_watch
-                self.send({'companion': companion_watch.read_watch(store, parts[2]),
-                           'outlets': companion_watch.available_outlets(store)})
                 return
             if len(parts)==4 and parts[:2]==['api','runs'] and parts[3]=='metrics':
                 from loop_anything.runtime.monitoring import charts_for_run
@@ -425,12 +414,20 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         'action': 'import', 'document': json.loads(self.rfile.read(length)), 'request_id': request_id})
                     self.send({'timeline_id': result['timeline']['id']})
                     return
+                parts = urlsplit(self.path).path.strip('/').split('/')
+                if parts == ['api', 'external', 'report']:
+                    from loop_anything.runtime.external_reports import MAX_HTTP_REPORT_BYTES
+                    if not self._external_report_authorized():
+                        self.send({'ok': False, 'error': 'Unauthorized: invalid or missing Bearer token'}, 401)
+                        return
+                    if not 0 < length <= MAX_HTTP_REPORT_BYTES:
+                        self.send({'ok': False, 'error': f'External report payload must be <= {MAX_HTTP_REPORT_BYTES} bytes'}, 413)
+                        return
                 if not 0 < length <= 35_000_000:
                     raise Invalid('JSON body exceeds request limit')
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict):
                     raise Invalid('JSON object required')
-                parts = urlsplit(self.path).path.strip('/').split('/')
                 self.post(parts, body)
             except Conflict as exc:
                 self.send({'error': str(exc)}, 409)
@@ -457,79 +454,19 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime import notifications
                 self.send(notifications.upsert_named_outlet(store, body))
                 return
-            if parts == ['api', 'companions']:
-                if self._companion_mount_forbidden():
-                    self.send({'error': '非本机访问接入实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
-                    return
-                if self._probe_command_forbidden(body):
-                    self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
-                    return
-                from loop_anything.runtime import companion_watch
-                self.send(companion_watch.register_watch(store, body, base_url=req_base, engine=engine), 200 if body.get('preview_only') else 201)
+            if parts == ['api', 'external', 'report']:
+                from loop_anything.runtime import external_reports
+                self.send(external_reports.report(store, body, engine=engine, base_url=req_base))
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident', 'notify-test', 'draft-loop'):
-                from loop_anything.runtime import companion_watch
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'notify-test', 'external-control', 'incident'):
+                from loop_anything.runtime import external_reports, topic_alerts, topic_view
                 tid, act = parts[2], parts[3]
                 if act == 'subscribe':
-                    if self._probe_command_forbidden(body):
-                        self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
-                        return
-                    self.send(companion_watch.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
+                    self.send(topic_view.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
                 elif act == 'notify-test':
-                    self.send(companion_watch.send_topic_test_notice(store, tid, body, engine=engine, base_url=req_base))
-                elif act == 'draft-loop':
-                    self.send(companion_watch.build_l1_loop_draft(
-                        store, tid,
-                        loop_name=body.get('loop_name'),
-                        command=body.get('command'),
-                        resume_command=body.get('resume_command'),
-                        max_retries=body.get('max_retries'),
-                        include_review=body.get('include_review'),
-                        agent_command=body.get('agent_command'),
-                        node_skill=body.get('node_skill'),
-                    ), 201)
-                elif act == 'reroot':
-                    if self._companion_mount_forbidden():
-                        self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
-                        return
-                    res = companion_watch.reroot_watch(store, tid, new_path=body.get('new_path') or body.get('path') or '', base_url=req_base, engine=engine)
-                    self.send({'companion': res['companion'], 'topic': companion_watch.read_unified_topic(store, res['companion']['timeline_id'], engine=engine)})
+                    self.send(topic_alerts.send_topic_test_notice(store, tid, body, engine=engine, base_url=req_base))
                 else:
-                    self.send(companion_watch.companion_incident_action(store, dict(body, timeline_id=tid)))
-                return
-            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'reroot', 'incident', 'notify-test', 'draft-loop', 'delete'):
-                from loop_anything.runtime import companion_watch
-                cid, act = parts[2], parts[3]
-                if act == 'sync':
-                    self.send(companion_watch.sync_watch(store, cid, base_url=req_base, engine=engine))
-                elif act == 'subscribe':
-                    if self._probe_command_forbidden(body):
-                        self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
-                        return
-                    self.send(companion_watch.subscribe_unified_topic(store, cid, body, engine=engine, base_url=req_base))
-                elif act == 'draft-loop':
-                    self.send(companion_watch.build_l1_loop_draft(
-                        store, cid,
-                        loop_name=body.get('loop_name'),
-                        command=body.get('command'),
-                        resume_command=body.get('resume_command'),
-                        max_retries=body.get('max_retries'),
-                        include_review=body.get('include_review'),
-                        agent_command=body.get('agent_command'),
-                        node_skill=body.get('node_skill'),
-                    ), 201)
-                elif act == 'reroot':
-                    if self._companion_mount_forbidden():
-                        self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
-                        return
-                    res = companion_watch.reroot_watch(store, cid, new_path=body.get('new_path') or body.get('path') or '', base_url=req_base, engine=engine)
-                    self.send({'companion': res['companion'], 'topic': companion_watch.read_unified_topic(store, res['companion']['timeline_id'], engine=engine)})
-                elif act == 'incident':
-                    self.send(companion_watch.companion_incident_action(store, dict(body, companion_id=cid)))
-                elif act == 'notify-test':
-                    self.send(companion_watch.send_topic_test_notice(store, cid, body, engine=engine, base_url=req_base))
-                else:
-                    self.send(companion_watch.delete_watch(store, cid))
+                    self.send(external_reports.external_control(store, tid, body))
                 return
             if parts==['api','spaces']:
                 if not self.personal_settings_allowed():
@@ -577,29 +514,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.send({'ok': True, 'workspace_id': engine.workspace_id,
                                'service': service_info(), 'service_build': LOADED_BUILD,
                                'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
-                    return
-                tool_args = body.get('arguments') if isinstance(body.get('arguments'), dict) else {}
-                if body.get('tool') == 'manage_monitor' and tool_args.get('action') in ('watch_dir', 'subscribe_dir') and self._probe_command_forbidden(tool_args):
-                    self.send({
-                        'ok': False,
-                        'error': {
-                            'code': 'forbidden',
-                            'message': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1',
-                        },
-                        'workspace_id': engine.workspace_id,
-                        'service_build': LOADED_BUILD,
-                    }, 403)
-                    return
-                if body.get('tool') == 'manage_monitor' and tool_args.get('action') in ('watch_dir', 'reroot_dir') and self._companion_mount_forbidden():
-                    self.send({
-                        'ok': False,
-                        'error': {
-                            'code': 'forbidden',
-                            'message': '非本机访问接入或切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录',
-                        },
-                        'workspace_id': engine.workspace_id,
-                        'service_build': LOADED_BUILD,
-                    }, 403)
                     return
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
                 result['workspace_id'] = engine.workspace_id

@@ -1,13 +1,14 @@
-"""Unified event-level alert engine for L0 companion watches and native Loop topics.
+"""Unified event-level alert engine and durable async outbox for external-push and native Timelines.
 
 Only recognizes 5 universal events: `fault`, `stall`, `waiting_user`, `completed`, `highlight`.
-Zero domain-specific metric heuristics and zero circular imports into companion_watch.
+Zero domain-specific keywords and zero server-side polling assumptions.
 """
 import time
 
 from loop_anything.runtime import notifications, timelines, work
+from loop_anything.runtime.store import uid
 
-DEFAULT_DEBOUNCE_SECONDS = 90.0
+DEFAULT_DEBOUNCE_SECONDS = 0.0
 STALL_COOLDOWN_SECONDS = 6 * 3600.0
 MAX_NOTICES_PER_HOUR = 6
 
@@ -16,6 +17,8 @@ STATUS_LABELS = {
     'completed': '已完成',
     'failed': '异常停摆',
     'stalled': '超时停滞',
+    'waiting_user': '待确认',
+    'paused': '已暂停',
     'pending': '待启动',
 }
 
@@ -29,7 +32,7 @@ def normalize_subscription(store, raw=None, *, owner='', _db=None):
 
 
 def extract_alert_candidates(snap):
-    """Extract normalized event-level alert candidates from a probe/fallback snapshot."""
+    """Extract normalized event-level alert candidates from a snapshot."""
     candidates = {}
     if not isinstance(snap, dict):
         return candidates
@@ -37,7 +40,8 @@ def extract_alert_candidates(snap):
         if not isinstance(inc, dict) or not inc.get('summary'):
             continue
         key = str(inc.get('key') or 'incident').strip()
-        kind = 'stall' if str(inc.get('kind') or '').lower() == 'stall' else 'fault'
+        raw_kind = str(inc.get('kind') or 'fault').lower()
+        kind = raw_kind if raw_kind in ('fault', 'stall', 'waiting_user') else 'fault'
         candidates[f'inc:{key}'] = {
             'id': f'inc:{key}',
             'event_kind': kind,
@@ -48,7 +52,7 @@ def extract_alert_candidates(snap):
 
 
 def format_alert_message(watch, snap, *, event_kind, summary, excerpt='', deep_link=''):
-    title = str(watch.get('title') or snap.get('inferred_title') or watch.get('id') or 'Loop Topic').strip()
+    title = str(watch.get('title') or watch.get('id') or 'Loop Topic').strip()
     tag = {
         'fault': '[FAULT 异常报错]',
         'stall': '[STALL 超时停滞]',
@@ -61,19 +65,13 @@ def format_alert_message(watch, snap, *, event_kind, summary, excerpt='', deep_l
     if excerpt:
         tail = '\n'.join(excerpt.splitlines()[-6:])
         lines.append(f'日志尾段:\n{tail}')
-    res_cmd = snap.get('resume_command') if isinstance(snap, dict) else None
-    if event_kind in ('fault', 'stall') and isinstance(res_cmd, list) and res_cmd:
-        lines.append('续跑命令: ' + ' '.join(res_cmd))
     if deep_link:
         lines.append('直达详情: ' + deep_link)
     return '\n'.join(lines)
 
 
 def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
-    """Advance per-watch incident state with debounce, single-open-incident dedupe, and rate limiting.
-
-    Returns `(updated_watch_fields, notices_to_send)` without mutating the database directly.
-    """
+    """Advance per-topic incident state with single-open-incident dedupe, cooldown, and hourly rate cap."""
     now = time.time() if now is None else float(now)
     debounce = float(watch.get('debounce_seconds') if watch.get('debounce_seconds') is not None else DEFAULT_DEBOUNCE_SECONDS)
     active = dict(watch.get('active_incidents') or {})
@@ -90,12 +88,10 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
         return len(recent_sends) < MAX_NOTICES_PER_HOUR
 
     candidates = extract_alert_candidates(snap)
-    # 1. Close resolved incidents
     for key in list(active.keys()):
         if key not in candidates:
             active.pop(key, None)
 
-    # 2. Track and trigger open incidents (at most one active notice per topic at a time)
     any_open_sent = any(inc.get('notified_at') for inc in active.values())
     for key, cand in candidates.items():
         cur = active.get(key)
@@ -120,14 +116,13 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
         snoozed_until = cur.get('snoozed_until')
         if isinstance(snoozed_until, (int, float)) and now < snoozed_until:
             continue
-        if (now - float(cur['first_seen_at'])) < debounce:
+        if debounce > 0 and (now - float(cur['first_seen_at'])) < debounce:
             continue
         last_sent = cur.get('notified_at')
         if last_sent is not None:
             if (now - float(last_sent)) < STALL_COOLDOWN_SECONDS:
                 continue
         elif any_open_sent:
-            # One active open incident alert per topic until resolved
             continue
 
         if _can_send():
@@ -144,13 +139,11 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
                 'event_kind': cur['event_kind'],
                 'message': msg,
                 'excerpt': cur['excerpt'],
-                'resume_hint': ' '.join(snap['resume_command']) if isinstance((snap or {}).get('resume_command'), list) else '',
             })
             cur['notified_at'] = now
             recent_sends.append(now)
             any_open_sent = True
 
-    # 3. Completed transition notice
     if prev_status and prev_status != 'completed' and curr_status == 'completed' and _can_send():
         done_key = f"completed:{int((snap or {}).get('last_activity_at') or now)}"
         if done_key not in sent_events:
@@ -164,7 +157,6 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
             sent_events[done_key] = now
             recent_sends.append(now)
 
-    # 4. Probe-emitted domain-neutral highlight events (deduplicated)
     for ev in ((snap or {}).get('events') or []):
         if not isinstance(ev, dict) or not ev.get('message'):
             continue
@@ -177,7 +169,6 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
         sent_events[dkey] = now
         recent_sends.append(now)
 
-    # Cap sent_events history
     if len(sent_events) > 100:
         keep = sorted(sent_events.items(), key=lambda kv: float(kv[1]), reverse=True)[:80]
         sent_events = dict(keep)
@@ -190,43 +181,78 @@ def step_incidents_and_notices(watch, snap, *, now=None, deep_link=''):
     }, notices
 
 
-def deliver_notices(store, watch, notices, *, engine=None, base_url='', runner=None):
-    """Send pending alert notices through the single unified notifications pipeline."""
-    if not notices:
-        return []
-    meta = {
-        'timeline_id': watch.get('timeline_id', ''),
-        'companion_id': watch.get('id', ''),
-        'title': watch.get('title', ''),
-        'owner': watch.get('owner', ''),
-        'subscription': watch.get('subscription') or {},
+def enqueue_topic_notice(db, timeline_id, meta, spec, *, now=None):
+    """Persist a topic notice to the durable async outbox (`work_objects` kind='topic_notice')."""
+    now = time.time() if now is None else float(now)
+    nid = str(spec.get('id') or uid('tnotice'))
+    doc = {
+        'id': nid,
+        'timeline_id': timeline_id,
+        'meta': dict(meta),
+        'spec': dict(spec),
+        'status': 'pending',
+        'attempt': 0,
+        'next_retry_at': now,
+        'created_at': now,
+        'updated_at': now,
     }
-    return [
-        notifications.send_topic_notice(store, meta, spec, engine=engine, base_url=base_url, runner=runner)
-        for spec in notices
-    ]
+    work.put(db, 'topic_notice', doc)
+    return doc
+
+
+def drain_topic_notices(store, *, engine=None, base_url='', runner=None, now=None, limit=16):
+    """Deliver pending and retry-due topic notices outside callers' HTTP/tool transactions."""
+    now = time.time() if now is None else float(now)
+    due = []
+    with store.connection() as db:
+        for row in work.rows(db, 'topic_notice'):
+            st = row.get('status')
+            if st in ('pending', 'retry') and float(row.get('next_retry_at') or 0) <= now:
+                due.append(row)
+                if len(due) >= limit:
+                    break
+    results = []
+    for item in due:
+        spec = dict(item.get('spec') or {}, attempt=int(item.get('attempt') or 0))
+        res = notifications.send_topic_notice(
+            store, item.get('meta') or {}, spec,
+            engine=engine, base_url=base_url, runner=runner,
+        )
+        results.append(res)
+        with work.transaction(store) as db:
+            cur = dict(item)
+            cur['attempt'] = int(res.get('attempt') or (int(item.get('attempt') or 0) + 1))
+            cur['updated_at'] = time.time()
+            cur['last_result'] = res
+            if res.get('delivered') or res.get('status') in ('sent', 'skipped'):
+                cur['status'] = res.get('status', 'sent')
+                cur['next_retry_at'] = None
+            elif res.get('retryable_not_sent') and res.get('next_retry_at'):
+                cur['status'] = 'retry'
+                delay = max(0.0, float(res['next_retry_at']) - float(res.get('at') or time.time()))
+                cur['next_retry_at'] = now + delay
+                cur['error'] = res.get('error', '')
+            else:
+                cur['status'] = res.get('status', 'failed')
+                cur['next_retry_at'] = None
+                cur['error'] = res.get('error', '')
+            work.put(db, 'topic_notice', cur)
+    return results
 
 
 def send_topic_test_notice(store, target_id, body=None, *, engine=None, base_url='', runner=None):
     body = body if isinstance(body, dict) else {}
     with store.connection() as db:
-        tl = None
-        comp = None
-        for row in work.rows(db, 'companion'):
-            if row.get('id') == target_id or row.get('timeline_id') == target_id:
-                comp = row
-                break
-        tl_id = (comp or {}).get('timeline_id') or target_id
         try:
-            tl = timelines.get(db, tl_id)
+            tl = timelines.get(db, target_id)
         except Exception:
             tl = None
-    title = (comp or {}).get('title') or (tl or {}).get('title') or target_id
-    owner = (comp or {}).get('owner') or (tl or {}).get('owner') or ''
-    sub = dict((comp or {}).get('subscription') or (tl or {}).get('subscription') or {})
+    title = (tl or {}).get('title') or target_id
+    owner = (tl or {}).get('owner') or ''
+    sub = dict((tl or {}).get('subscription') or {})
     if body.get('route'):
         sub['route'] = str(body['route']).strip()
-    meta = {'timeline_id': tl_id if tl else '', 'companion_id': (comp or {}).get('id', ''), 'title': title, 'owner': owner, 'subscription': sub}
+    meta = {'timeline_id': target_id if tl else '', 'title': title, 'owner': owner, 'subscription': sub}
     msg = str(body.get('message') or f'Loop Anything 测试通知：{title} 通知出口连通正常。').strip()
     return notifications.send_topic_notice(
         store, meta, {'event_kind': 'test', 'message': msg, 'force': True},

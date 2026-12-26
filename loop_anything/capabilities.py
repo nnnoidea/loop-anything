@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 VERSION = '0.7.0'
-API_REVISION = 17
+API_REVISION = 18
 CAPABILITIES = {
     'timeline_business_state': ('Loop-defined versioned state and immutable results belong to Timeline. Atomic state/output/task commits, stable work keys, and pinned in-flight executions support transparent Run/Loop changes without schema conversion.', ['read_timeline_data', 'read_timeline', 'report_task', 'edit_tasks'], 'references/work.md'),
     'persistent_work': ('Independent Timelines with editable objective/constraints, topic tags, optional external_ref tracker URL, Loop-defined versioned business state, and shared results. Run/Loop changes (including L0->L1 upgrades) preserve state and history on the same Timeline without a handoff workflow.', ['manage_timeline', 'list_timelines', 'compare_timelines', 'read_timeline', 'read_timeline_data', 'append_timeline', 'control_run', 'start_run'], 'references/work.md'),
@@ -44,12 +44,12 @@ CAPABILITIES = {
     'packages': ('Share definition, implementations and author Skills in one package; enforce required capabilities before installation.', ['manage_loop', 'read_capabilities'], 'references/build-reference.md'),
     'author_skills': ('Read bound author handbook and node Skills from read_loop/read_run/read_task.', ['read_loop', 'read_run', 'read_task', 'edit_loop'], 'references/build-reference.md'),
     'runtime_smoke': ('Explicit Agent startup and isolated lifecycle checks; distinct from static validation and simulated workflow tests.', ['check_loop'], 'references/build.md'),
-    'companion_probe': ('L0 read-only external directory onboarding via standardized topic_status.json / probe_command / built-in pluggable probes, unified into Timeline views and one-click L0->L1 Loop draft generation (with built-in retry/resume preserving the same Timeline ID).', ['manage_monitor', 'read_monitor'], 'references/companion-probe.md'),
+    'external_push': ('Agent-native external push reporting (report_external tool over HTTP/NAS + POST /api/external/report) directly onto first-class Timelines with 1:1 external_key upsert, heartbeat stall watchdog, unified async alerts, cross-Timeline config_diffs, client-side wrap_external.py, and structured Migration Handoff for external Agents to decompose into native Loops.', ['report_external', 'manage_timeline'], 'references/external-push.md'),
     'notifications': ('Single unified event-level notification pipeline (fault, stall, waiting_user, completed, highlight) over generic webhook or command transports (with optional contrib adapters for IM providers).', ['notify', 'notifications_config', 'send_event', 'control_run'], 'references/notifications.md'),
 }
 
 EXTENSION_CAPABILITIES = frozenset({
-    'companion_probe',
+    'external_push',
     'notifications',
 })
 

@@ -9,7 +9,6 @@ function routeHash(route){
   if(route.type==='overview'||route.type==='home')return '#work/overview'+(route.filter?'?filter='+encodeURIComponent(route.filter):'');
   if(route.type==='timelines')return '#work/timelines'+(route.tag?'?tag='+encodeURIComponent(route.tag):'');
   if(route.type==='timeline')return '#work/timelines/'+encodeURIComponent(route.id)+(route.focus?'?focus='+encodeURIComponent(route.focus):'');
-  if(route.type==='companion')return '#work/companions/'+encodeURIComponent(route.id)+(route.focus?'?focus='+encodeURIComponent(route.focus):'');
   if(route.type==='compare'){
     const pairs=[];
     if(route.tag)pairs.push('tag='+encodeURIComponent(route.tag));
@@ -59,7 +58,7 @@ function parseRoute(hash){
   if(parts[0]==='settings')return {type:'settings',tab:Object.hasOwn(settingsLabels,parts[1])?parts[1]:'general'};
   if(parts[0]==='work'){
     if(parts[1]==='companions'&&parts[2]){
-      return {type:'companion',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
+      return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
     }
     if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
     if(parts[1]==='timelines')return query.tag?{type:'timelines',tag:query.tag}:{type:'timelines'};
@@ -151,7 +150,6 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
     else if(route.type==='overview'||route.type==='home'){page='overview';refreshWorkOverview(true);}
     else if(route.type==='timelines'){page='timelines';await showWorkLibrary();}
     else if(route.type==='timeline'){page='timeline';await showWorkTimeline(route.id);}
-    else if(route.type==='companion'){page='companion';showPage();await showCompanionPage(route);}
     else if(route.type==='compare'){page='compare';await showComparePage(route);}
     else if(route.type==='rsi'){page='rsi';await refreshAssignments(true);}
     else if(route.type==='evals'){page='evals';await showEvalsPage(route);}
@@ -203,7 +201,7 @@ function navLink(route,label){return `<a href="${esc(routeHash(route))}" data-ro
 function updateNavigationUI(){
   $('run-list')?.querySelectorAll('[data-run]').forEach(b=>b.classList.toggle('chosen',page==='runs'&&b.dataset.run===selected));
   $('settings-nav')?.classList.toggle('active',page==='settings');
-  const workPage=['overview','companion','timelines','timeline','compare','run-list','runs'].includes(page);
+  const workPage=['overview','timelines','timeline','compare','run-list','runs'].includes(page);
   const crumbs=workPage?[navLink({type:'overview'},'工作台')]:page==='settings'?[navLink({type:'settings',tab:'general'},'设置')]:[navLink({type:'catalog'},'Loop')];
   if(page==='rsi')crumbs.push('复盘与演进');
   else if(page==='evals')crumbs.push('离线 A/B 评测');
@@ -215,7 +213,6 @@ function updateNavigationUI(){
   else if(page==='timelines'){crumbs.push(activeRoute.tag?'课题与任务 · #'+esc(activeRoute.tag):'课题与任务');}
   else if(page==='compare'){crumbs.push(activeRoute.tag?'横向对比 · #'+esc(activeRoute.tag):'横向对比');}
   else if(page==='overview'){crumbs.push('总览');}
-  else if(page==='companion'){crumbs.push(navLink({type:'timelines'},'课题与任务'));crumbs.push(esc($('companion-page-title')?.textContent||activeRoute.id));}
   else if(page==='timeline'){crumbs.push(navLink({type:'timelines'},'课题与任务'));crumbs.push(esc($('timeline-title').textContent));}
   else if(page==='run-list'){crumbs.push(navLink({type:'timelines'},'课题与任务'));crumbs.push('执行记录 (Run)');}
   else if(page==='editor' && editor){

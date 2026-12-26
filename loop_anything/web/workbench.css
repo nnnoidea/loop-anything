@@ -1489,3 +1489,40 @@
 .companion-metric-hero{display:flex;align-items:center;gap:12px;background:#eff6ff;padding:10px 14px;border-radius:10px}
 .companion-metric-hero strong{display:block;font-size:20px;color:#1e40af}
 .companion-log-pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.5;max-height:260px}
+
+/* ===== Agent-Native External Push: Quick-Connect Modal, Handoff Modal & Unified Timeline Panel ===== */
+.external-connect-dialog{width:min(720px,92vw);max-width:720px}
+.external-connect-tabs{margin-bottom:10px}
+.external-connect-hint{margin:0 0 8px}
+.external-connect-pre{margin:0 0 12px;padding:13px 15px;border-radius:10px;background:#0f172a;color:#e2e8f0;font-family:var(--font-mono);font-size:12px;line-height:1.55;overflow:auto;max-height:320px;white-space:pre-wrap;word-break:break-word}
+.handoff-context-pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.handoff-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;font-size:12px;background:var(--surface-2,#f8fafc);border:1px solid var(--border,#e2e8f0);color:var(--text-2,#334155)}
+.handoff-pill.is-warn{background:#fef2f2;border-color:#fecaca;color:#b91c1c}
+.handoff-prompt-textarea{width:100%;box-sizing:border-box;padding:12px 13px;border-radius:10px;border:1px solid var(--border,#cbd5e1);background:var(--surface-2,#f8fafc);color:var(--text,#0f172a);font-family:var(--font-mono);font-size:12px;line-height:1.55;resize:vertical}
+
+.ext-push-stack{display:grid;gap:14px;margin-bottom:16px}
+.ext-push-hero{display:flex;justify-content:space-between;align-items:center;gap:14px 18px;flex-wrap:wrap;padding:15px 18px;border:1px solid var(--border,#e2e8f0);border-radius:12px;background:var(--surface,#fff);box-shadow:var(--shadow-xs)}
+.ext-push-hero-main{display:grid;gap:6px;min-width:0;flex:1}
+.ext-push-meta-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ext-push-headline{margin:0;font-size:15px;font-weight:550;color:var(--text,#0f172a);line-height:1.55}
+.ext-push-incident{padding:14px 16px;border-radius:12px;border:1px solid #fecaca;background:linear-gradient(180deg,#fff5f5 0%,#ffffff 100%);display:grid;gap:10px}
+.ext-push-incident.is-stalled{border-color:#fde68a;background:linear-gradient(180deg,#fffbeb 0%,#ffffff 100%)}
+.ext-push-incident-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.ext-push-incident-head strong{color:#b91c1c;font-size:14px}
+.ext-push-incident.is-stalled .ext-push-incident-head strong{color:#b45309}
+.ext-push-incident-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ext-push-config-strip{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:10px 14px;border-radius:10px;background:var(--surface-2,#f8fafc);border:1px solid var(--border,#e2e8f0)}
+.ext-config-kv{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);font-size:12px;font-family:var(--font-mono)}
+.ext-config-kv small{color:var(--text-3,#64748b)}
+.ext-push-card{padding:14px 16px;border:1px solid var(--border,#e2e8f0);border-radius:12px;background:var(--surface,#fff)}
+.ext-push-card h3{margin:0 0 10px;font-size:14px;font-weight:650;display:flex;align-items:center;gap:8px}
+.ext-rounds-table-wrap{overflow-x:auto;border:1px solid var(--border,#e2e8f0);border-radius:8px}
+.ext-rounds-table{width:100%;border-collapse:collapse;font-size:13px}
+.ext-rounds-table th,.ext-rounds-table td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--border-subtle,#f1f5f9);vertical-align:top}
+.ext-rounds-table thead th{background:var(--surface-2,#f8fafc);color:var(--text-3,#64748b);font-size:12px;font-weight:600;white-space:nowrap}
+.ext-rounds-table tbody tr:last-child td{border-bottom:0}
+.ext-artifacts-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.ext-artifacts-list li{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+.topic-test-status{margin-top:10px;padding:8px 10px;border-radius:8px;font-size:12px;background:var(--surface-2,#f8fafc);border:1px solid var(--border,#e2e8f0)}
+.topic-test-status.is-ok{background:#ecfdf5;border-color:#a7f3d0;color:#065f46}
+.topic-test-status.is-err{background:#fef2f2;border-color:#fecaca;color:#991b1b}

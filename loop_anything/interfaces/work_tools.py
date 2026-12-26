@@ -29,12 +29,19 @@ _TIMELINE_MANAGE_SCHEMAS = {
     'export': object_schema({'timeline_id': T}, ['timeline_id']),
     'import': object_schema({'document': O, 'request_id': T}, ['document', 'request_id']),
     'subscribe': object_schema({
-        'timeline_id': T, 'companion_id': T,
+        'timeline_id': T,
         'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
         'highlight': B, 'subscription': O,
         'owner': TEXT, 'created_by': TEXT,
-        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-    }, []),
+        'heartbeat_ttl_seconds': {'type': ['number', 'null'], 'minimum': 30, 'maximum': 86400},
+    }, ['timeline_id']),
+    'external_control': object_schema({
+        'timeline_id': T,
+        'operation': {'type': 'string', 'enum': ['close', 'snooze', 'dormant', 'wake', 'pause', 'set_heartbeat_ttl']},
+        'reason': TEXT,
+        'hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
+        'heartbeat_ttl_seconds': {'type': ['number', 'null'], 'minimum': 30, 'maximum': 86400},
+    }, ['timeline_id', 'operation']),
 }
 
 _CONTROL_RUN_SCHEMAS = {
@@ -70,55 +77,33 @@ _OBSERVATION_SCHEMAS = {
     'refresh': object_schema({'run_id': T, 'token': T, 'name': T}, ['run_id', 'token', 'name']),
 }
 
-_MONITOR_MANAGE_SCHEMAS = {
-    'watch_dir': object_schema({
-        'path': T, 'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
-        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
-        'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
-        'subscription': O, 'preview_only': B,
-        'probe_command': {'type': ['array', 'null'], 'items': T},
-        'probe_plugin': {'type': ['string', 'null']},
-        'disable_builtin_probes': B,
-        'external_ref': _EXTERNAL_REF_SCHEMA,
-        'tags': {'type': 'array', 'items': LABEL},
-    }, ['path']),
-    'subscribe_dir': object_schema({
-        'companion_id': T, 'timeline_id': T, 'ref': T,
-        'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
-        'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
-        'highlight': B, 'subscription': O,
-        'probe_command': {'type': ['array', 'null'], 'items': T},
-        'probe_plugin': {'type': ['string', 'null']},
-        'disable_builtin_probes': B,
-        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
-        'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
-    }, []),
-    'reroot_dir': object_schema({
-        'companion_id': T, 'timeline_id': T, 'new_path': TEXT, 'path': TEXT,
-    }, []),
-    'incident_action': object_schema({
-        'companion_id': T, 'timeline_id': T, 'ref': T,
-        'operation': {'type': 'string', 'enum': ['inspect_logs', 'snooze', 'dormant', 'wake', 'set_threshold', 'pause']},
-        'op': {'type': 'string', 'enum': ['inspect_logs', 'snooze', 'dormant', 'wake', 'set_threshold', 'pause']},
-        'incident_id': TEXT,
-        'snooze_hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
-        'hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
-        'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-    }, []),
-    'sync_dir': object_schema({'companion_id': T}, ['companion_id']),
-    'unwatch_dir': object_schema({'companion_id': T}, ['companion_id']),
-    'draft_loop': object_schema({
-        'companion_id': T, 'timeline_id': T,
-        'loop_name': TEXT,
-        'command': {'type': 'array', 'items': T},
-        'resume_command': {'type': 'array', 'items': T},
-        'max_retries': {'type': 'integer', 'minimum': 0, 'maximum': 10},
-        'include_review': B,
-        'agent_command': {'type': 'array', 'items': T},
-        'node_skill': TEXT,
-    }, []),
+_REPORT_EXTERNAL_PROPS = {
+    'external_key': TEXT,
+    'timeline_id': T,
+    'report_id': TEXT,
+    'expected_workspace': TEXT,
+    'title': TEXT,
+    'objective': TEXT,
+    'constraints': TEXT,
+    'owner': TEXT,
+    'created_by': TEXT,
+    'tags': {'type': 'array', 'items': LABEL},
+    'external_ref': _EXTERNAL_REF_SCHEMA,
+    'status': {'type': 'string', 'enum': ['pending', 'running', 'waiting_user', 'paused', 'completed', 'failed', 'stalled']},
+    'stage': TEXT,
+    'heartbeat': B,
+    'heartbeat_ttl_seconds': {'type': ['number', 'null'], 'minimum': 30, 'maximum': 86400},
+    'step': {'type': 'number'},
+    'config': O,
+    'primary_metric': O,
+    'metrics': O,
+    'round': O,
+    'summary': TEXT,
+    'error': {'oneOf': [{'type': 'null'}, TEXT, O]},
+    'events': {'type': 'array', 'items': O},
+    'artifacts': {'type': 'array', 'items': O},
+    'source_hint': O,
+    'subscription': O,
 }
 
 
@@ -150,7 +135,7 @@ def definitions():
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'offset': N},
          [], True),
         ('compare_timelines',
-         'Compare multiple Timelines (both native Loop Runs and L0 companion directories) side by side by explicit timeline_ids/run_ids or by tag/loop_id. Returns auto-extracted numeric metric trajectories, best/latest scores, decisions, state highlights and input/config diffs.',
+         'Compare multiple Timelines (both native Loop Runs and external-push Timelines) side by side by explicit timeline_ids/run_ids or by tag/loop_id. Returns auto-extracted numeric metric trajectories, best/latest scores, decisions, state highlights and input/config diffs.',
          {'timeline_ids': {'type': 'array', 'items': T}, 'run_ids': {'type': 'array', 'items': T},
           'tag': T, 'loop_id': T, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 12}},
          [], True),
@@ -168,9 +153,9 @@ def definitions():
           'offset': N, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}},
          [], True),
         ('manage_timeline',
-         'Create, update objective/constraints, replace tags, set an optional external tracker link (external_ref), export/import a Timeline, or subscribe a topic to a notification outlet.',
+         'Create, update objective/constraints, replace tags, set an optional external tracker link (external_ref), export/import a Timeline, subscribe a topic to a notification outlet, or control external-push state (close/snooze/dormant/wake/set_heartbeat_ttl).',
          _merge_props({'type': 'string', 'enum': list(_TIMELINE_MANAGE_SCHEMAS),
-                       'description': 'create, update, set_tags, set_external_ref, export, import, or subscribe.'},
+                       'description': 'create, update, set_tags, set_external_ref, export, import, subscribe, or external_control.'},
                       _TIMELINE_MANAGE_SCHEMAS),
          ['action'], False),
         ('append_timeline',
@@ -195,19 +180,10 @@ def definitions():
          'Read saved observation views and arrangements for a Timeline (action=read), or trigger an immediate view refresh on a Run without sending notifications (action=refresh).',
          _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
-        ('manage_monitor',
-         'Manage L0 read-only external directory watches (preferring standardized topic_status.json, probe_command, or built-in pluggable probes) and generate editable L1 Loop drafts with built-in deterministic retry/resume that preserve the same Timeline ID (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|unwatch_dir|draft_loop).',
-         _merge_props({'type': 'string', 'enum': list(_MONITOR_MANAGE_SCHEMAS),
-                       'description': 'watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, unwatch_dir, or draft_loop.'},
-                      _MONITOR_MANAGE_SCHEMAS),
-         ['action'], False),
-        ('read_monitor',
-         'Query L0 external watched directories, their probe status, metrics, alerts, and sanitized log evidence (view=companions, optional companion_id, query, status, refresh, include_evidence).',
-         {'view': {'enum': ['companions']}, 'companion_id': T, 'query': TEXT,
-          'status': {'enum': ['completed', 'latest', 'running', 'attention', 'failed', 'stalled', 'pending']},
-          'refresh': B, 'include_evidence': B,
-          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 240}},
-         [], True),
+        ('report_external',
+         'Push structured progress, metrics, config parameters, round records, artifacts, heartbeats, or failure alerts from an external Agent or script directly onto a first-class Timeline (idempotent via external_key and optional report_id; works over both HTTP and NAS mailboxes).',
+         _REPORT_EXTERNAL_PROPS,
+         [], False),
     ]
     return [dict(name=n, description=d, inputSchema=object_schema(p, r), annotations={'readOnlyHint': ro})
             for n, d, p, r, ro in entries]
@@ -280,11 +256,11 @@ def call(store, name, a):
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _TIMELINE_MANAGE_SCHEMAS[action], 'arguments')
         if action == 'subscribe':
-            target_id = sub.get('timeline_id') or sub.get('companion_id')
-            if not target_id:
-                raise Invalid('subscribe requires timeline_id or companion_id')
-            from loop_anything.runtime import companion_watch
-            return companion_watch.subscribe_unified_topic(store, target_id, sub)
+            from loop_anything.runtime import topic_view
+            return topic_view.subscribe_unified_topic(store, sub['timeline_id'], sub)
+        if action == 'external_control':
+            from loop_anything.runtime import external_reports
+            return external_reports.external_control(store, sub['timeline_id'], sub)
         if action in ('export', 'import'):
             from loop_anything.runtime import timeline_transfer
             return getattr(timeline_transfer, action + '_timeline')(store, **sub)
@@ -410,60 +386,7 @@ def call(store, name, a):
         with work.transaction(store) as db, store.edit(sub['run_id'], _db=db) as run:
             guard_write(run, sub['token'])
             return obs_runtime.refresh(db, run, sub['name'])
-    if name == 'manage_monitor':
-        action = a['action']
-        sub = {k: v for k, v in a.items() if k != 'action'}
-        contract(sub, _MONITOR_MANAGE_SCHEMAS[action], 'arguments')
-        from loop_anything.runtime import companion_watch
-        if action == 'draft_loop':
-            target_id = sub.get('companion_id') or sub.get('timeline_id')
-            if not target_id:
-                raise Invalid('draft_loop requires companion_id or timeline_id')
-            return companion_watch.build_l1_loop_draft(
-                store,
-                target_id,
-                loop_name=sub.get('loop_name'),
-                command=sub.get('command'),
-                resume_command=sub.get('resume_command'),
-                max_retries=sub.get('max_retries'),
-                include_review=sub.get('include_review'),
-                agent_command=sub.get('agent_command'),
-                node_skill=sub.get('node_skill'),
-            )
-        if action == 'watch_dir':
-            return companion_watch.register_watch(store, sub)
-        if action == 'subscribe_dir':
-            target_id = sub.get('companion_id') or sub.get('timeline_id')
-            if not target_id and sub.get('ref'):
-                with store.connection() as db:
-                    target_id = companion_watch._resolve_companion_by_id_or_ref(db, ref=sub['ref'])['id']
-            if not target_id:
-                raise Invalid('subscribe_dir requires companion_id, timeline_id, or ref')
-            return companion_watch.subscribe_unified_topic(store, target_id, sub)
-        if action == 'reroot_dir':
-            target_id = sub.get('companion_id') or sub.get('timeline_id')
-            if not target_id:
-                raise Invalid('reroot_dir requires companion_id or timeline_id')
-            return companion_watch.reroot_watch(store, target_id, new_path=sub.get('new_path') or sub.get('path') or '')
-        if action == 'incident_action':
-            if not (sub.get('operation') or sub.get('op')):
-                raise Invalid('incident_action requires operation (or op)')
-            return companion_watch.companion_incident_action(store, sub)
-        if action == 'sync_dir':
-            return companion_watch.sync_watch(store, sub['companion_id'])
-        return companion_watch.delete_watch(store, sub['companion_id'])
-    if name == 'read_monitor':
-        extra = set(a) - {'view', 'companion_id', 'query', 'status', 'limit', 'refresh', 'include_evidence'}
-        if extra:
-            raise Invalid('Unexpected fields for read_monitor: ' + ', '.join(sorted(extra)))
-        from loop_anything.runtime import companion_watch
-        return companion_watch.query_companions(
-            store,
-            companion_id=a.get('companion_id'),
-            query=a.get('query', ''),
-            status=a.get('status', ''),
-            limit=a.get('limit', 60),
-            refresh=a.get('refresh', True),
-            include_evidence=bool(a.get('include_evidence', False)),
-        )
+    if name == 'report_external':
+        from loop_anything.runtime import external_reports
+        return external_reports.report(store, a)
     raise Invalid('Unknown work tool')

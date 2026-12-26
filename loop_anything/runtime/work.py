@@ -371,10 +371,6 @@ class WorkRuntime:
         self.store = engine.store
         with transaction(self.store) as db:
             observations.recover(db, self.store)
-            for value in rows(db, 'companion'):
-                if value.get('syncing'):
-                    value['syncing'] = False
-                    put(db, 'companion', value)
             for value in rows(db, 'session'):
                 if value.get('wake'):
                     value['state'] = 'unknown'
@@ -391,8 +387,8 @@ class WorkRuntime:
             self.engine.futures.add(self.engine.pool.submit(observations.execute, self.engine, job))
         for session in sessions:
             self.wake_review(session['id'])
-        from loop_anything.runtime import companion_watch
-        companion_watch.tick(self.engine)
+        from loop_anything.runtime import external_reports
+        external_reports.tick_watchdog(self.store, engine=self.engine)
 
     def wake_review(self, ident):
         with transaction(self.store) as db:

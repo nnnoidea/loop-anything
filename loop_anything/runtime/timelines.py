@@ -20,6 +20,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS work_review_html(timeline_id TEXT NOT NULL, key TEXT NOT NULL,
             html BLOB NOT NULL, PRIMARY KEY(timeline_id,key),
             FOREIGN KEY(timeline_id,key) REFERENCES work_entries(timeline_id,key) ON DELETE CASCADE);
+        CREATE UNIQUE INDEX IF NOT EXISTS work_timeline_external_key
+            ON work_timelines(json_extract(document,'$.external_key'))
+            WHERE json_type(document,'$.external_key')='text';
     ''')
 
 
@@ -81,15 +84,15 @@ def normalize_external_ref(ref):
     return out
 
 
-def create(db, objective='', constraints='', title='', ident=None, tags=None, *, owner='', subscription=None, companion_id=None, external_ref=None):
+def create(db, objective='', constraints='', title='', ident=None, tags=None, *, owner='', subscription=None, external_ref=None, external_key=None):
     if not all(isinstance(s, str) for s in (objective, constraints, title)):
         raise Invalid('Timeline objective and constraints must be natural-language text')
     value = dict(id=ident or uid('timeline'), title=title, objective=objective, constraints=constraints,
                  tags=normalize_tags(tags), revision=1, created_at=time.time(), active_run_id=None)
     if isinstance(owner, str) and owner.strip():
         value['owner'] = owner.strip()
-    if companion_id:
-        value['companion_id'] = str(companion_id)
+    if isinstance(external_key, str) and external_key.strip():
+        value['external_key'] = external_key.strip()
     ext = normalize_external_ref(external_ref)
     if ext is not None:
         value['external_ref'] = ext
@@ -116,7 +119,7 @@ def set_external_ref(db, ident, external_ref):
     return dict(timeline=value, changed=True)
 
 
-def set_subscription(db, ident, subscription=None, *, owner=None, companion_id=None):
+def set_subscription(db, ident, subscription=None, *, owner=None):
     value = get(db, ident)
     if subscription is not None:
         if not isinstance(subscription, dict):
@@ -124,28 +127,14 @@ def set_subscription(db, ident, subscription=None, *, owner=None, companion_id=N
         value['subscription'] = {
             'route': str(subscription.get('route') or ''),
             'preset': 'stop_loss' if subscription.get('preset') == 'stop_loss' else 'core',
-            'morning_digest': bool(subscription.get('morning_digest', True)),
+            'highlight': bool(subscription.get('highlight', False)),
         }
     if owner is not None:
         if not isinstance(owner, str):
             raise Invalid('owner must be text')
         value['owner'] = owner.strip()
-    if companion_id is not None:
-        if companion_id != '' and not isinstance(companion_id, str):
-            raise Invalid('companion_id must be text')
-        value['companion_id'] = companion_id or None
     save(db, value)
     return value
-
-
-def link_companion(db, ident, companion_id, *, owner='', subscription=None):
-    return set_subscription(
-        db,
-        ident,
-        subscription,
-        owner=owner if isinstance(owner, str) and owner.strip() else None,
-        companion_id=companion_id,
-    )
 
 
 def active_soft_gate(run, now=None):
@@ -245,52 +234,29 @@ def state_preview(summary):
     return str(value) if isinstance(value,(str,int,float)) else ''
 
 
-def _companion_maps(db):
-    has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
-    if not has_work:
-        return {}, {}
-    by_id, by_tl = {}, {}
-    for row in db.execute("SELECT document FROM work_objects WHERE kind='companion'"):
-        doc = json.loads(row[0])
-        by_id[doc['id']] = doc
-        if doc.get('timeline_id'):
-            by_tl[doc['timeline_id']] = doc
-    return by_id, by_tl
-
-
-def _extract_companion_anomaly(comp):
-    incidents = comp.get('active_incidents')
-    if isinstance(incidents, dict):
-        items = list(incidents.values())
-    elif isinstance(incidents, list):
-        items = incidents
-    else:
-        items = []
+def _extract_external_anomaly(ext):
+    if not isinstance(ext, dict):
+        return ''
+    incidents = ext.get('active_incidents')
+    items = list(incidents.values()) if isinstance(incidents, dict) else (incidents if isinstance(incidents, list) else [])
     open_inc = [inc for inc in items if isinstance(inc, dict) and inc.get('status', 'open') == 'open']
     if open_inc:
         first = open_inc[0]
-        return str(first.get('summary') or first.get('root_cause') or first.get('message') or '').strip()
-    snap = comp.get('snapshot') or {}
-    anomalies = snap.get('anomalies') or []
-    if anomalies and isinstance(anomalies[0], dict):
-        return str(anomalies[0].get('root_cause') or anomalies[0].get('message') or '').strip()
+        return str(first.get('summary') or first.get('message') or '').strip()
+    if ext.get('status') == 'failed' and isinstance(ext.get('last_error'), dict):
+        return str(ext['last_error'].get('summary') or '').strip()
     return ''
 
 
-def _enrich_topic_metadata(store, db, doc, *, comp=None, run_header=None):
+def _enrich_topic_metadata(store, db, doc, *, run_header=None):
     from loop_anything.runtime.notifications import outlet_info
-    companion_id = (comp or {}).get('id') or doc.get('companion_id')
-    owner = str(doc.get('owner') or (comp or {}).get('owner') or (run_header or {}).get('created_by') or '').strip()
+    ext = doc.get('external') if isinstance(doc.get('external'), dict) else None
+    owner = str(doc.get('owner') or (run_header or {}).get('created_by') or '').strip()
     raw_sub = doc.get('subscription')
-    if not isinstance(raw_sub, dict) and comp and isinstance(comp.get('subscription'), dict):
-        raw_sub = comp.get('subscription')
     if not isinstance(raw_sub, dict) and run_header:
-        conv_id = run_header.get('notification_conversation_id')
         r_route = (run_header.get('settings') or {}).get('notification_route', '')
-        if conv_id and r_route in ('', 'user', 'default'):
-            raw_sub = {'route': f'conversation:{conv_id}', 'preset': 'core', 'morning_digest': True}
-        elif r_route and r_route not in ('user', 'default'):
-            raw_sub = {'route': r_route, 'preset': 'core', 'morning_digest': True}
+        if r_route and r_route not in ('user', 'default'):
+            raw_sub = {'route': r_route, 'preset': 'core', 'highlight': False}
     raw_sub = raw_sub if isinstance(raw_sub, dict) else {}
     route = str(raw_sub.get('route') or '').strip()
     info = outlet_info(store, route, _db=db)
@@ -298,20 +264,18 @@ def _enrich_topic_metadata(store, db, doc, *, comp=None, run_header=None):
     subscription = {
         'route': info['route'],
         'preset': preset,
-        'morning_digest': bool(raw_sub.get('morning_digest', True)),
+        'highlight': bool(raw_sub.get('highlight', False)),
     }
     top_anomaly = ''
-    if comp:
-        top_anomaly = _extract_companion_anomaly(comp)
-    elif run_header:
+    if run_header:
         if run_header.get('attention_error'):
             top_anomaly = str(run_header['attention_error'])[:240]
         elif run_header.get('diagnostics'):
             d0 = run_header['diagnostics'][0]
             top_anomaly = str(d0.get('detail') or d0.get('kind') or '')[:240]
+    elif ext:
+        top_anomaly = _extract_external_anomaly(ext)
     doc['owner'] = owner
-    if companion_id:
-        doc['companion_id'] = companion_id
     doc['subscription'] = subscription
     doc['subscribed'] = info['subscribed']
     doc['subscription_label'] = info['label']
@@ -417,30 +381,25 @@ def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit
             SELECT c.*,p.at,p.source,p.ref FROM classified c LEFT JOIN latest p ON p.timeline_id=c.id AND p.pos=1"""
         rows=db.execute(ranked+where+' ORDER BY coalesce(p.at,c.created_at) DESC,c.id DESC LIMIT ? OFFSET ?',
                         args+args+[limit,offset]).fetchall()
-        comp_by_id, comp_by_tl = _companion_maps(db)
         items=[]
         for row in rows:
             doc = json.loads(row['document'])
             doc.setdefault('tags', [])
-            comp = comp_by_id.get(doc.get('companion_id')) or comp_by_tl.get(doc['id'])
             run_row = db.execute('SELECT document FROM runs WHERE id=?', (doc.get('active_run_id'),)).fetchone() if doc.get('active_run_id') else None
             run_header = json.loads(run_row[0]) if run_row else None
-            _enrich_topic_metadata(store, db, doc, comp=comp, run_header=run_header)
+            _enrich_topic_metadata(store, db, doc, run_header=run_header)
             preview=progress_preview(db,row['source'],row['ref'],json.loads(row['state_definition'] or '{}'))
-            if comp:
-                snap = comp.get('snapshot') or {}
-                ns_text = ((snap.get('north_star') or {}).get('summary_text')
-                           or doc.get('top_anomaly')
-                           or snap.get('headline')
-                           or '')
-                if ns_text and (not preview or row['source'] == 'state' or not str(preview.get('text') or '').strip()):
-                    preview = {'kind': 'progress', 'text': str(ns_text)[:300], 'at': snap.get('last_activity_at') or comp.get('last_synced_at') or doc.get('created_at')}
+            ext = doc.get('external') if isinstance(doc.get('external'), dict) else None
+            if ext and not run_header:
+                headline = doc.get('top_anomaly') or ext.get('headline') or ''
+                if headline and (not preview or not str(preview.get('text') or '').strip()):
+                    preview = {'kind': 'progress', 'text': str(headline)[:300], 'at': ext.get('last_report_at') or doc.get('created_at')}
             if preview:
                 preview['at']=preview.get('at') or row['at']
                 preview.pop('refs',None)
                 preview.pop('evidence',None)
                 preview['text']=str(preview.get('text') or '')[:300]
-            source_kind = 'companion' if doc.get('companion_id') else ('native_run' if (row['loop_id'] or doc.get('active_run_id')) else 'timeline')
+            source_kind = 'native_run' if (row['loop_id'] or doc.get('active_run_id')) else ('external_push' if ext else 'timeline')
             items.append(dict(doc,loop_id=row['loop_id'],loop_name=row['loop_name'],source_kind=source_kind,progress=preview))
         mark_duplicate_titles(db,items)
         return dict(timelines=items,groups=groups,tags=tag_counts,total=total,offset=offset,limit=limit,
@@ -453,10 +412,8 @@ def read(store, ident, after=0, limit=100, newest_first=False):
         db.execute('BEGIN')
         value=get(db,ident)
         value.setdefault('tags',[])
-        comp_by_id, comp_by_tl = _companion_maps(db)
-        comp = comp_by_id.get(value.get('companion_id')) or comp_by_tl.get(ident)
         run_row = db.execute('SELECT document FROM runs WHERE id=?', (value.get('active_run_id'),)).fetchone() if value.get('active_run_id') else None
-        _enrich_topic_metadata(store, db, value, comp=comp, run_header=json.loads(run_row[0]) if run_row else None)
+        _enrich_topic_metadata(store, db, value, run_header=json.loads(run_row[0]) if run_row else None)
         condition = ('AND sequence < ?' if after else '') if newest_first else 'AND sequence > ?'
         direction = 'DESC' if newest_first else 'ASC'
         rows=db.execute(f'SELECT document FROM work_entries WHERE timeline_id=? {condition} ORDER BY sequence {direction} LIMIT ?',

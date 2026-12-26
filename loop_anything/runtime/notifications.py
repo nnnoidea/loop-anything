@@ -345,7 +345,6 @@ def send_topic_notice(store, topic_meta, notice_spec, *, engine=None, base_url='
             'notification_id': notice_id,
             'event_kind': event_kind,
             'timeline_id': timeline_id,
-            'companion_id': topic_meta.get('companion_id'),
             'run_id': topic_meta.get('run_id'),
             'title': title,
             'owner': owner,

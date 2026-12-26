@@ -101,7 +101,7 @@ def extract_metrics(db, timeline_id, definition=None):
         FROM observation_views v
         LEFT JOIN observations o ON o.run_id=v.run_id AND o.name=v.name
         WHERE v.timeline_id=?
-          AND (o.run_id IS NOT NULL OR v.run_id LIKE 'companion-%')
+          AND (o.run_id IS NOT NULL OR v.run_id LIKE 'external:%')
           AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
                       WHERE json_array_length(l.value,'$.points')>0)
         ORDER BY json_extract(v.document,'$.at') ASC, v.name
@@ -226,26 +226,16 @@ def extract_metrics(db, timeline_id, definition=None):
         if summary:
             metrics[key] = summary
 
-    # 3. L0 companion probe metrics (rounds + primary_metric) so external and native Timelines compare seamlessly.
-    comp_row = db.execute(
-        "SELECT document FROM work_objects WHERE kind='companion' AND json_extract(document,'$.timeline_id')=? LIMIT 1",
-        (timeline_id,),
-    ).fetchone()
-    if comp_row:
-        comp_doc = json.loads(comp_row[0])
-        snap = comp_doc.get('snapshot') or {}
-        pm = snap.get('primary_metric') if isinstance(snap.get('primary_metric'), dict) else None
-        pm_name = str((pm or {}).get('name') or 'metric').strip() or 'metric'
-        if pm_name not in metrics:
-            pts = []
-            for idx, r in enumerate(snap.get('rounds') or []):
-                if isinstance(r, dict) and _is_number(r.get('metric')):
-                    pts.append({'x': idx + 1, 'y': float(r['metric']), 'label': str(r.get('label') or r.get('id') or f'r{idx + 1}')})
-            if not pts and pm and _is_number(pm.get('value')):
-                pts.append({'x': 1, 'y': float(pm['value']), 'label': 'latest'})
-            summary = _summarize_series('companion_probe', pts)
-            if summary:
-                metrics[pm_name] = summary
+    # 3. Fallback to primary_metric on external-push Timeline when no series was written yet.
+    tl_row = db.execute('SELECT document FROM work_timelines WHERE id=?', (timeline_id,)).fetchone()
+    if tl_row:
+        ext = json.loads(tl_row[0]).get('external')
+        if isinstance(ext, dict):
+            pm = ext.get('primary_metric') if isinstance(ext.get('primary_metric'), dict) else None
+            if pm and isinstance(pm.get('name'), str) and pm['name'].strip() and pm['name'] not in metrics and _is_number(pm.get('value')):
+                summary = _summarize_series('external_push', [{'x': 1, 'y': float(pm['value']), 'label': 'latest'}])
+                if summary:
+                    metrics[pm['name'].strip()] = summary
     return metrics
 
 
@@ -302,15 +292,15 @@ def _build_entry(db, timeline_id, *, compact=False):
         (active_row['loop_name'] if active_row else None)
         or value.get('loop_name')
         or loop_id
-        or ('外部伴随' if (not run_rows and value.get('companion_id')) else '临时工作')
+        or ('外部上报' if (not run_rows and isinstance(value.get('external'), dict)) else '临时工作')
     )
 
     progress = timelines.latest_progress(db, timeline_id, definition)
     progress_view = {'text': str(progress.get('text') or '')[:300], 'at': progress.get('at'), 'kind': progress.get('kind')} if progress else None
-    if progress_view is None and not run_rows and value.get('companion_id'):
-        ns_text = str(value.get('north_star_summary') or '').strip()
-        if ns_text:
-            progress_view = {'text': ns_text[:300], 'at': value.get('updated_at') or value.get('created_at'), 'kind': 'progress'}
+    if progress_view is None and not run_rows and isinstance(value.get('external'), dict):
+        ext_hl = str(value['external'].get('headline') or '').strip()
+        if ext_hl:
+            progress_view = {'text': ext_hl[:300], 'at': value['external'].get('last_report_at') or value.get('created_at'), 'kind': 'progress'}
 
     decisions = [
         {'at': e.get('at'), 'kind': e.get('kind'), 'text': str(e.get('text') or '')[:300]}
@@ -403,27 +393,27 @@ def _build_entry(db, timeline_id, *, compact=False):
         overlay = active_doc.get('run_overlay') or {}
         if overlay.get('agent_executor'):
             cfg['agent_executor'] = str(overlay['agent_executor'])
-    comp_row = db.execute(
-        "SELECT document FROM work_objects WHERE kind='companion' AND (id=? OR json_extract(document,'$.timeline_id')=?) LIMIT 1",
-        (value.get('companion_id') or '', timeline_id),
-    ).fetchone()
-    comp_doc = json.loads(comp_row[0]) if comp_row else None
-    if comp_doc and not active_doc:
-        snap = comp_doc.get('snapshot') or {}
-        cfg['source'] = 'L0 外部伴随'
-        if snap.get('probe_label'):
-            cfg['probe'] = str(snap['probe_label'])
+    ext = value.get('external') if isinstance(value.get('external'), dict) else None
+    if ext and not active_doc:
+        cfg['source'] = '外部上报'
+        for ck, cv in (ext.get('config') or {}).items():
+            if isinstance(cv, (str, int, float, bool)):
+                cfg[f'input.{ck}'] = str(cv)
+        if ext.get('stage'):
+            cfg['stage'] = str(ext['stage'])
+    elif active_doc:
+        cfg['source'] = '托管 Loop'
     entry['config_summary'] = cfg
     artifacts = _extract_artifacts(db, timeline_id)
-    if not artifacts and comp_doc:
-        for d in ((comp_doc.get('snapshot') or {}).get('deliverables') or [])[:5]:
+    if not artifacts and ext:
+        for d in (ext.get('artifacts') or [])[:5]:
             if isinstance(d, dict) and d.get('path'):
                 artifacts.append({
                     'label': str(d.get('label') or '产物')[:120],
                     'ref': str(d['path']),
                     'run_id': None,
                     'task_id': None,
-                    'at': comp_doc.get('updated_at') or comp_doc.get('created_at'),
+                    'at': ext.get('last_report_at') or value.get('created_at'),
                 })
     entry['artifacts'] = artifacts
     return entry
@@ -561,7 +551,7 @@ def search_timelines(store, query='', tag=None, loop_id=None, status=None, limit
         if status == 'continued':
             filters.append("EXISTS (SELECT 1 FROM runs rs WHERE json_extract(rs.document,'$.timeline_id')=w.id AND (json_extract(rs.document,'$.superseded_by') IS NOT NULL OR json_extract(rs.document,'$.status')='continued'))")
         else:
-            status_sql = "CASE WHEN json_extract(r.document,'$.superseded_by') IS NOT NULL THEN 'continued' ELSE json_extract(r.document,'$.status') END"
+            status_sql = "coalesce(CASE WHEN json_extract(r.document,'$.superseded_by') IS NOT NULL THEN 'continued' ELSE json_extract(r.document,'$.status') END, json_extract(w.document,'$.external.status'))"
             filters.append(f'{status_sql}=?')
             args.append(status)
     if needle:

@@ -120,13 +120,12 @@ function showPage() {
   $('work-overview-page').hidden=page!=='overview';
   $('timelines-page').hidden=page!=='timelines';
   $('timeline-page').hidden=page!=='timeline';
-  if($('companion-page'))$('companion-page').hidden=page!=='companion';
   if($('compare-page'))$('compare-page').hidden=page!=='compare';
-  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs'].includes(page);
+  const inWork=['overview','timelines','timeline','compare','run-list','runs'].includes(page);
   $('workbench-header').hidden=!inWork;
-  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs');
+  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='runs');
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=['companion','timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
+  const tab=['timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
   document.querySelectorAll('[data-work-tab]').forEach(el=>{
     el.classList.toggle('active',el.dataset.workTab===tab);
     if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
@@ -149,7 +148,6 @@ async function refresh({initialBoot=false}={}) {
     if(page==='rsi')safely(()=>refreshAssignments());
     if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
     if(page==='timeline')safely(refreshObservations);
-    if(page==='companion'&&typeof refreshCompanionPage==='function')safely(refreshCompanionPage);
     if(page==='timelines')safely(()=>showWorkLibrary(true));
     if(page==='compare')safely(()=>showComparePage(activeRoute,true));
     if(page==='overview')refreshWorkOverview();

@@ -316,7 +316,7 @@ function renderCompareView() {
     if (!diffs.length || ordered.length < 2) return '';
     const idxMap = new Map(data.timelines.map((t, i) => [t.timeline_id, i]));
     return `<section class="compare-section compare-config-diff">
-      <div class="compare-section-head"><div><h3>差异配置高亮</h3><small class="muted">自动标出本次对比中不同的 Loop 版本、输入参数、执行端或探针来源，建立改动与指标变化的因果联系。</small></div></div>
+      <div class="compare-section-head"><div><h3>差异配置高亮</h3><small class="muted">自动标出本次对比中不同的 Loop 版本、输入参数、执行端或外部上报来源，建立改动与指标变化的因果联系。</small></div></div>
       <div class="compare-table-wrap"><table class="compare-table config-diff-table">
         <thead><tr><th>差异项</th>${ordered.map((t, i) => `<th><span class="compare-color-dot" style="background:${COMPARE_COLORS[i % COMPARE_COLORS.length]}"></span> ${esc(t.title)}</th>`).join('')}</tr></thead>
         <tbody>${diffs.map(d => `<tr><th scope="row"><code>${esc(d.key)}</code></th>${ordered.map(t => {

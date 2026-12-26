@@ -17,7 +17,7 @@ During design discussion, proactively select features relevant to the user goal 
 | A team shares a central server or NAS | One central server and lightweight clients | The server keeps state machines, Timelines, and trajectories; most teammates use the stdlib Skill + central web UI, and start headless receivers only where compute/Agents run. | [Team service](#team_service), [execution](#headless_execution) |
 | Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Customize per team with `skill_addendum` instead of forking. | [Author Skills](#author_skills), [Loop config](loop-config.md) |
 | Multiple Loops consult the same reference or knowledge base | Shared resources & MemoryProvider hooks | Register the resource once, then declare its ID on the nodes that can benefit from it. | [Shared resources](shared-resources.md) |
-| Existing external scripts or ad-hoc experiment folders | L0 read-only companion & L0->L1 upgrade | Watch existing directories read-only with `probes/` or `topic_status.json` for unified dashboard + cross-Timeline comparison, then generate an L1 Loop draft with built-in retry/resume on the same Timeline. | [Companion probe](companion-probe.md) |
+| Existing external Agents or scripts | External Agent push & Migration Handoff | Push status/rounds/config/metrics directly onto first-class Timelines via `report_external` (HTTP or NAS) or `scripts/wrap_external.py`, then let the external Agent decompose it into a real modular native Loop on the same Timeline via Migration Handoff. | [External push](external-push.md) |
 | Need to verify Skill/route edits safely before rolling out | Trajectory review & offline A/B replay | Capture historical decision points into `eval_cases` and run isolated baseline-vs-candidate A/B `replay` before publishing a new Loop version. | [Testing & replay](testing.md), [Loop review](loop-review.md) |
 | Research/debugging reveals new information or direction | Revise future work during a Run | Preserve existing facts/results and adjust future Tasks, parameters, or dependencies. The first plan need not enumerate every path. | [Task edits](#task_edits), [Run control](#run_control) |
 
@@ -411,15 +411,15 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Tools: check_loop
 - Reference: [references/build.md](build.md)
 
-## companion_probe
+## external_push
 
 - Activation: operator
-- Platform handles: Read-only external directory onboarding (L0) via standardized topic_status.json manifests, custom probe_command scripts, built-in pluggable probes/ (hf_trainer, pytest_eval, batch_log), or domain-free log/metric fallback—with unified Timeline tracking, cross-Timeline comparison, and one-click L0->L1 Loop draft upgrade preserving the exact Timeline ID and adding built-in deterministic retry/resume.
-- Author provides: Attach external directories via manage_monitor(action=watch_dir), optionally provide topic_status.json or probe_command, and upgrade ready or failing jobs to managed Loops via manage_monitor(action=draft_loop) or the workbench one-click button.
-- Configuration: `manage_monitor(action=watch_dir/sync_dir/draft_loop/unwatch_dir)`, `read_monitor(view=companions)`, `probes/registry.json`
-- Limits: Strictly read-only on watched directories; remote HTTP probe_command execution requires LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1 on the server.
-- Tools: manage_monitor, read_monitor
-- Reference: [references/companion-probe.md](companion-probe.md)
+- Platform handles: External Agents and fail-safe script callbacks (or client-side wrap_external.py) push structured status, rounds, config, metrics, artifacts, and errors directly onto first-class Timelines via report_external (HTTP & NAS) or POST /api/external/report—with 1:1 external_key upsert, server-side heartbeat stall watchdog, unified async alerts, cross-Timeline config_diffs, and structured Migration Handoff.
+- Author provides: Call report_external from external Agents or script hooks (using a stable external_key and project:* tags), and use GET /api/topics/<timeline_id>/handoff when ready to decompose the external workflow into a real modular native Loop on the exact same Timeline.
+- Configuration: `report_external`, `POST /api/external/report`, `scripts/wrap_external.py`, `manage_timeline(action=external_control)`
+- Limits: Zero server-side directory polling; payloads capped at 256 KiB; stray pushes rejected with 409 Conflict once a native Run owns the Timeline.
+- Tools: report_external, manage_timeline
+- Reference: [references/external-push.md](external-push.md)
 
 ## notifications
 
@@ -605,28 +605,28 @@ Ask a question via a configured notification outlet, wait for its correlated rep
 }
 ```
 
-### l0_to_l1_companion_upgrade
+### external_push_to_native_loop
 
-A team already has an external script or experiment directory and wants zero-rewrite dashboard visibility first (L0), then one-click graduation into a managed Loop with retry/resume (L1) on the exact same Timeline.
+An external Agent or script already runs an experiment loop and wants team dashboard visibility, cross-Timeline comparison, and stall/fault alerts first—then Agent-authored decomposition into a real modular native Loop on the same Timeline.
 
 ```json
 {
-  "use_when": "A team already has an external script or experiment directory and wants zero-rewrite dashboard visibility first (L0), then one-click graduation into a managed Loop with retry/resume (L1) on the exact same Timeline.",
+  "use_when": "An external Agent or script already runs an experiment loop and wants team dashboard visibility, cross-Timeline comparison, and stall/fault alerts first—then Agent-authored decomposition into a real modular native Loop on the same Timeline.",
   "capabilities": [
-    "companion_probe",
-    "lifecycle",
+    "external_push",
     "persistent_work",
+    "lifecycle",
     "offline_replay"
   ],
   "configuration": [
-    "Attach the directory read-only with manage_monitor(action=\"watch_dir\", path=..., tags=[\"project:...\"]).",
-    "Drop topic_status.json, supply a custom probe_command, or let built-in probes/ (hf_trainer, pytest_eval, batch_log) auto-detect status, primary_metric, sparklines, and faults.",
-    "Call manage_monitor(action=\"draft_loop\", companion_id=..., max_retries=2) to generate an editable L1 draft with built-in deterministic retry lifecycle and review_and_decide node.",
-    "Publish and start_run(..., timeline_id=<existing_timeline_id>) so historical L0 snapshots and new L1 Runs live continuously on the same Timeline."
+    "Push progress from the external Agent, script callback, or scripts/wrap_external.py via report_external (or POST /api/external/report) with a stable external_key, project:* tags, config, metrics, and heartbeat_ttl_seconds.",
+    "Inspect rounds, curves, config_diffs, and failures on the unified Timeline page (#work/timelines/<id>) and Cross-Timeline Compare (#work/compare).",
+    "When ready to graduate, fetch the Migration Handoff (GET /api/topics/<id>/handoff), let the external Agent inspect local code + full Timeline history, decompose into 2-4 modular nodes via edit_loop, verify with check_loop(mode=\"test\"), and launch with start_run(..., timeline_id=<same_id>)."
   ],
-  "author_provides": "Existing script directory and optional topic_status.json / probe_command.",
+  "author_provides": "External Agent or fail-safe callback pushing report_external, then local code inspection during migration.",
   "verification": [
-    "read_monitor",
+    "read_timeline",
+    "compare_timelines",
     "check_loop"
   ]
 }

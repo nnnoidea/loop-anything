@@ -1,6 +1,7 @@
-"""Read-only Workbench projection: unified Runs, L0 companion topics, Tag groups, and observation charts."""
+"""Read-only Workbench projection: unified Runs, External-Push Timelines, Tag groups, and observation charts."""
 import json
 from loop_anything.runtime.model import Invalid
+from loop_anything.runtime.topic_alerts import STATUS_LABELS
 
 RUN_STATUS = "CASE WHEN json_extract(document,'$.superseded_by') IS NOT NULL THEN 'continued' ELSE json_extract(document,'$.status') END"
 RUN_GROUPS = {
@@ -53,7 +54,7 @@ def charts_for_run(store, run_id):
 
 
 def _primary_project_tag(tags, owner=''):
-    skip = {'外部伴随', 'companion', 'external', str(owner or '').strip().lower()}
+    skip = {'外部上报', '外部伴随', 'external', str(owner or '').strip().lower()}
     cleaned = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip() and t.strip().lower() not in skip]
     for t in cleaned:
         if t.lower().startswith('project:'):
@@ -64,62 +65,85 @@ def _primary_project_tag(tags, owner=''):
 def _extract_sparkline_from_charts(charts):
     for ch in (charts or []):
         for s in (ch.get('series') or []):
-            pts = [p.get('y') for p in (s.get('points') or []) if isinstance(p, dict) and isinstance(p.get('y'), (int, float))]
+            pts = []
+            for p in (s.get('points') or []):
+                if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float)) and not isinstance(p[1], bool):
+                    pts.append(float(p[1]))
+                elif isinstance(p, dict) and isinstance(p.get('y'), (int, float)) and not isinstance(p.get('y'), bool):
+                    pts.append(float(p['y']))
             if len(pts) >= 2:
                 return {'label': s.get('label') or ch.get('name') or 'metric', 'values': pts[-20:], 'latest': pts[-1]}
     return None
 
 
-def _companion_triage_item(c):
-    top_anom_obj = c.get('top_anomaly') if isinstance(c.get('top_anomaly'), dict) else None
-    top_anom_str = (
-        str(top_anom_obj.get('root_cause') or top_anom_obj.get('message') or '').strip()
-        if top_anom_obj
-        else (str(c.get('top_anomaly') or '').strip())
-    )
-    st = c.get('overall_status', 'pending')
-    has_issue = bool(c.get('open_incident_count', 0) > 0 or top_anom_str or st in ('failed', 'stalled'))
+def _external_timeline_triage_item(store, db, tl_doc):
+    from loop_anything.runtime.notifications import outlet_info
+    ext = tl_doc.get('external') or {}
+    st = str(ext.get('status') or 'running')
+    active_inc = list((ext.get('active_incidents') or {}).values())
+    top_anom = ''
+    if active_inc:
+        top_anom = str(active_inc[0].get('summary') or '').strip()
+    elif st == 'failed' and isinstance(ext.get('last_error'), dict):
+        top_anom = str(ext['last_error'].get('summary') or '').strip()
+
+    has_issue = bool(active_inc or top_anom or st in ('failed', 'stalled', 'waiting_user'))
     bucket = 'attention' if has_issue else ('completed' if st == 'completed' else 'active')
-    owner = c.get('owner', '')
-    tags = list(c.get('tags') or [])
+    owner = str(tl_doc.get('owner') or '').strip()
+    tags = list(tl_doc.get('tags') or [])
     ptag = _primary_project_tag(tags, owner=owner)
-    subscribed = bool(c.get('subscribed'))
-    fail_count = int(c.get('failure_count') or c.get('open_incident_count') or (1 if st == 'failed' else 0))
+
+    raw_sub = tl_doc.get('subscription') if isinstance(tl_doc.get('subscription'), dict) else {}
+    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+    subscribed = bool(o_info.get('subscribed'))
+    sub_obj = {
+        'route': o_info['route'],
+        'preset': 'stop_loss' if raw_sub.get('preset') == 'stop_loss' else 'core',
+        'highlight': bool(raw_sub.get('highlight', False)),
+        'subscribed': subscribed,
+        'label': o_info.get('label', ''),
+    }
+    fail_count = int(ext.get('failure_count') or len(active_inc) or (1 if st == 'failed' else 0))
+    sparkline = ext.get('sparkline')
+    pm = ext.get('primary_metric') or ({'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None)
+    stage = str(ext.get('stage') or '').strip()
+    loop_label = f"外部上报 · {stage}" if stage else '外部上报'
+
     return {
-        'id': c.get('timeline_id') or c['id'],
-        'timeline_id': c.get('timeline_id') or '',
-        'companion_id': c['id'],
+        'id': tl_doc['id'],
+        'timeline_id': tl_doc['id'],
+        'external_key': tl_doc.get('external_key') or '',
         'active_run_id': None,
         'run_id': None,
-        'source_kind': 'companion',
-        'topic_kind': 'companion',
-        'source_badge': 'L0 外部伴随',
-        'read_only': True,
-        'title': c.get('title') or c['id'],
-        'loop_name': c.get('probe_label') or '外部目录',
+        'source_kind': 'external_push',
+        'topic_kind': 'external_push',
+        'source_badge': '外部上报',
+        'read_only': False,
+        'title': tl_doc.get('title') or tl_doc.get('external_key') or tl_doc['id'],
+        'loop_name': loop_label,
         'owner': owner,
         'tags': tags,
         'primary_tag': ptag,
-        'external_ref': c.get('external_ref'),
+        'external_ref': tl_doc.get('external_ref'),
         'urgency_bucket': bucket,
         'status': st,
         'overall_status': st,
-        'state_label': c.get('state_label', ''),
-        'stopped_seconds': int(c.get('stopped_seconds') or 0),
-        'top_anomaly': top_anom_str,
+        'state_label': STATUS_LABELS.get(st, st),
+        'top_anomaly': top_anom,
         'failure_count': fail_count,
-        'sparkline': c.get('sparkline'),
-        'primary_metric': c.get('primary_metric'),
-        'progress_text': c.get('headline') or '',
+        'sparkline': sparkline,
+        'primary_metric': pm,
+        'progress_text': str(ext.get('headline') or tl_doc.get('objective') or ''),
         'subscribed': subscribed,
-        'subscription_label': c.get('subscription_label', ''),
-        'subscription': c.get('subscription'),
-        'last_activity_at': c.get('last_activity_at') or 0.0,
+        'subscription_label': o_info.get('label', ''),
+        'subscription': sub_obj,
+        'can_migrate_to_loop': True,
+        'last_activity_at': float(ext.get('last_report_at') or tl_doc.get('created_at') or 0.0),
     }
 
 
 def _native_run_item(store, db, row, tl_doc, charts=None):
-    """Project a native Run using its exact deterministic state machine status (never heuristic)."""
+    """Project a native Run using its exact deterministic state machine status."""
     from loop_anything.runtime.notifications import outlet_info
     tl_doc = tl_doc or {}
     owner = str(tl_doc.get('owner') or row.get('created_by') or '').strip()
@@ -164,7 +188,7 @@ def _native_run_item(store, db, row, tl_doc, charts=None):
     return {
         'id': row.get('timeline_id') or row['id'],
         'timeline_id': row.get('timeline_id') or '',
-        'companion_id': None,
+        'external_key': tl_doc.get('external_key') or '',
         'active_run_id': row['id'],
         'run_id': row['id'],
         'source_kind': 'native_run',
@@ -181,7 +205,6 @@ def _native_run_item(store, db, row, tl_doc, charts=None):
         'status': st,
         'overall_status': st,
         'state_label': st_lbl,
-        'stopped_seconds': 0,
         'top_anomaly': top_anom,
         'failure_count': att_cnt,
         'sparkline': sparkline,
@@ -190,6 +213,7 @@ def _native_run_item(store, db, row, tl_doc, charts=None):
         'subscribed': subscribed,
         'subscription_label': o_info.get('label', ''),
         'subscription': sub_obj,
+        'can_migrate_to_loop': False,
         'last_activity_at': row.get('last_activity_at') or 0.0,
     }
 
@@ -209,7 +233,7 @@ def build_tag_groups(items):
             'active_count': 0,
             'attention_count': 0,
             'completed_count': 0,
-            'l0_count': 0,
+            'external_count': 0,
             'native_count': 0,
             'last_activity_at': 0.0,
             'latest_title': '',
@@ -225,8 +249,8 @@ def build_tag_groups(items):
             g['completed_count'] += 1
         else:
             g['active_count'] += 1
-        if it.get('source_kind') == 'companion':
-            g['l0_count'] += 1
+        if it.get('source_kind') == 'external_push':
+            g['external_count'] += 1
         else:
             g['native_count'] += 1
         act = float(it.get('last_activity_at') or 0.0)
@@ -239,14 +263,14 @@ def build_tag_groups(items):
         ext = it.get('external_ref')
         if isinstance(ext, dict) and ext.get('url') and ext not in g['external_refs']:
             g['external_refs'].append(ext)
-    ordered = sorted(
+    return sorted(
         groups.values(),
         key=lambda g: (0 if g['attention_count'] else 1, 0 if g['is_project'] else 1, -g['last_activity_at'], g['tag']),
     )
-    return ordered
 
 
 def workbench_runs(store):
+    from loop_anything.runtime import notifications, timelines
     active = VISIBLE_RUNS + " AND (" + RUN_STATUS + ") IN " + RUN_GROUPS['active']
     finished = VISIBLE_RUNS + " AND (" + RUN_STATUS + ") IN " + RUN_GROUPS['finished'] + " AND json_extract(runs.document,'$.superseded_by') IS NULL"
     with store.connection() as db:
@@ -256,7 +280,7 @@ def workbench_runs(store):
         all_active = [dict(r) for r in db.execute(header + active + " ORDER BY last_activity_at DESC,id LIMIT 30")]
         attention = [dict(r) for r in db.execute(header + active + " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 8")]
         all_recent = [dict(r) for r in db.execute(RUN_HEADER + ',0 AS attention_count' + WORKBENCH_EXTRA + finished + " ORDER BY last_activity_at DESC,id LIMIT 24")]
-        from loop_anything.runtime import timelines, companion_watch
+
         tl_ids = {r['timeline_id'] for r in (all_active + attention + all_recent) if r.get('timeline_id')}
         tl_docs = {}
         if tl_ids:
@@ -278,18 +302,31 @@ def workbench_runs(store):
         for row in attention:
             row.pop('state_def', None)
 
-        companions = companion_watch.list_watches(store, compact=True, db=db)
-        companion_tl_ids = {c['timeline_id'] for c in companions if c.get('timeline_id')}
-
-        triage_items = [_companion_triage_item(c) for c in companions]
-        seen_run_or_tl = set(companion_tl_ids)
+        # Native Runs always take precedence over external push state on migrated Timelines
+        triage_items = []
+        seen_tl = set()
         for row in all_active + all_recent:
             tl_id = row.get('timeline_id')
             item = _native_run_item(store, db, row, tl_docs.get(tl_id), charts=charts_by_run.get(row['id']))
             dedup_key = tl_id or row['id']
-            if dedup_key not in seen_run_or_tl:
-                seen_run_or_tl.add(dedup_key)
+            if dedup_key not in seen_tl:
+                seen_tl.add(dedup_key)
                 triage_items.append(item)
+
+        # Project external-push Timelines directly from work_timelines (no shadow table!)
+        ext_rows = db.execute(
+            """SELECT document FROM work_timelines
+               WHERE json_extract(document,'$.active_run_id') IS NULL
+                 AND json_type(document,'$.external')='object'
+               ORDER BY coalesce(json_extract(document,'$.external.last_report_at'), json_extract(document,'$.created_at')) DESC
+               LIMIT 40"""
+        ).fetchall()
+        for erow in ext_rows:
+            doc = json.loads(erow[0])
+            if doc['id'] not in seen_tl:
+                seen_tl.add(doc['id'])
+                triage_items.append(_external_timeline_triage_item(store, db, doc))
+
         for row in attention:
             _native_run_item(store, db, row, tl_docs.get(row.get('timeline_id')), charts=charts_by_run.get(row['id']))
             for k in ('notification_route', 'agent_failures'):
@@ -319,7 +356,6 @@ def workbench_runs(store):
             recent=recent,
             active_charts=active_charts,
             tag_groups=build_tag_groups(triage_items),
-            companions=companions,
             topics_triage=triage_items,
-            outlets=companion_watch.available_outlets(store),
+            outlets=notifications.available_outlets(store, _db=db),
         )
