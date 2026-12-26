@@ -82,6 +82,7 @@ _MONITOR_MANAGE_SCHEMAS = {
         'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
         'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
         'subscription': O, 'preview_only': B,
+        'probe_command': {'type': ['array', 'null'], 'items': T},
         'tags': {'type': 'array', 'items': LABEL},
     }, ['path']),
     'subscribe_dir': object_schema({
@@ -90,6 +91,7 @@ _MONITOR_MANAGE_SCHEMAS = {
         'chat_context': CHAT_CONTEXT,
         'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
         'morning_digest': B, 'subscription': O,
+        'probe_command': {'type': ['array', 'null'], 'items': T},
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
         'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
         'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
@@ -115,6 +117,13 @@ _MONITOR_MANAGE_SCHEMAS = {
         'next_action': TEXT, 'lane_notes': O,
     }, ['companion_id']),
     'unwatch_dir': object_schema({'companion_id': T}, ['companion_id']),
+    'draft_loop': object_schema({
+        'companion_id': T, 'timeline_id': T,
+        'loop_name': TEXT,
+        'command': {'type': 'array', 'items': T},
+        'agent_command': {'type': 'array', 'items': T},
+        'node_skill': TEXT,
+    }, []),
 }
 
 _WORK_SESSION_SCHEMAS = {
@@ -254,9 +263,9 @@ def definitions():
          _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
         ('manage_monitor',
-         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), or watch/subscribe/reroot/sync/analyze/unwatch external read-only NAS/local experiment directories and handle Feishu incident actions (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|analyze_dir|unwatch_dir).',
+         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), watch/subscribe/reroot/sync/analyze/unwatch external read-only NAS/local experiment directories (preferring standardized topic_status.json or probe_command), handle Feishu incident actions, or generate an editable L1 Loop draft from a watched directory (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|analyze_dir|unwatch_dir|draft_loop).',
          _merge_props({'type': 'string', 'enum': list(_MONITOR_MANAGE_SCHEMAS),
-                       'description': 'register, start, stop, restart, set_visibility, watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, analyze_dir, or unwatch_dir.'},
+                       'description': 'register, start, stop, restart, set_visibility, watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, analyze_dir, unwatch_dir, or draft_loop.'},
                       _MONITOR_MANAGE_SCHEMAS),
          ['action'], False),
         ('read_monitor',
@@ -494,8 +503,20 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _MONITOR_MANAGE_SCHEMAS[action], 'arguments')
-        if action in ('watch_dir', 'subscribe_dir', 'reroot_dir', 'incident_action', 'sync_dir', 'analyze_dir', 'unwatch_dir'):
+        if action in ('watch_dir', 'subscribe_dir', 'reroot_dir', 'incident_action', 'sync_dir', 'analyze_dir', 'unwatch_dir', 'draft_loop'):
             from loop_anything.runtime import companion_watch
+            if action == 'draft_loop':
+                target_id = sub.get('companion_id') or sub.get('timeline_id')
+                if not target_id:
+                    raise Invalid('draft_loop requires companion_id or timeline_id')
+                return companion_watch.build_l1_loop_draft(
+                    store,
+                    target_id,
+                    loop_name=sub.get('loop_name'),
+                    command=sub.get('command'),
+                    agent_command=sub.get('agent_command'),
+                    node_skill=sub.get('node_skill'),
+                )
             if action == 'watch_dir':
                 return companion_watch.register_watch(store, sub)
             if action == 'subscribe_dir':

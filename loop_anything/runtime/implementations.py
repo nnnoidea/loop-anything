@@ -55,9 +55,17 @@ def validate_implementation(implementation):
         raise Invalid('prompt is a string for Agent implementations only', path=['prompt'])
     if any(k in implementation for k in ('agent_cli','resume_command')):
         from loop_anything.runtime.native_sessions import PROVIDERS, validate_resume
+        from loop_anything.runtime.agent_models import CLI_ADAPTERS
         if implementation['kind']!='agent':raise Invalid('CLI session configuration belongs to Agent implementations')
-        if 'agent_cli' in implementation and implementation['agent_cli'] not in PROVIDERS:raise Invalid('agent_cli must be codex, claude or custom')
+        allowed_clis = set(PROVIDERS) | set(CLI_ADAPTERS)
+        if 'agent_cli' in implementation and implementation['agent_cli'] not in allowed_clis:
+            raise Invalid('agent_cli must be one of: ' + ', '.join(sorted(allowed_clis)))
         if 'resume_command' in implementation:validate_resume(implementation['resume_command'])
+    if 'model_flag' in implementation:
+        from loop_anything.runtime.agent_models import validate_model_flag
+        if implementation['kind'] != 'agent':
+            raise Invalid('model_flag belongs to Agent implementations only', path=['model_flag'])
+        validate_model_flag(implementation['model_flag'])
     if 'terminal' in implementation and (implementation['kind'] != 'agent' or type(implementation['terminal']) is not bool):
         raise Invalid('terminal is a boolean for Agent implementations only', path=['terminal'])
     if implementation.get('terminal') and not any('{{prompt}}' in a or '{{prompt_file}}' in a for a in implementation.get('command', []) if isinstance(a, str)):

@@ -1,5 +1,7 @@
 """Offline single-decision-node replay and regression evaluation suites for Loop optimization."""
+from contextlib import contextmanager
 import copy
+import gc
 import json
 import math
 import os
@@ -13,7 +15,7 @@ from pathlib import Path
 from loop_anything.interfaces.agent_tasks import acquire_in_run
 from loop_anything.packaging import file_snapshots
 from loop_anything.packaging.packages import decode_assets, effective_implementations, load_installed
-from loop_anything.runtime.agent_models import DEFAULT_MODEL, annotate, launch_command
+from loop_anything.runtime import agent_models
 from loop_anything.runtime.agent_prompt import DEFAULTS, mask_prompt, process_prompt, task_context
 from loop_anything.runtime.checks import evaluate, validate_expression
 from loop_anything.runtime.host_runtime import run_command
@@ -77,6 +79,51 @@ def _validate_extra_paths(extra_paths):
     if not isinstance(extra_paths, list) or len(extra_paths) > 20 or any(not isinstance(p, str) or not p.strip() or '\0' in p for p in extra_paths):
         raise Invalid('extra_paths must be an array of at most 20 nonempty paths')
     return [p.strip() for p in extra_paths]
+
+
+def _validate_command_override(local_command=None, agent_command=None):
+    if local_command is not None and agent_command is not None and local_command != agent_command:
+        raise Invalid('Supply at most one of local_command or agent_command')
+    raw = local_command if local_command is not None else agent_command
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or any(not isinstance(arg, str) or not arg.strip() or '\0' in arg for arg in raw):
+        raise Invalid('local_command / agent_command must be a non-empty array of strings')
+    return list(raw)
+
+
+def _is_command_runnable_locally(argv, cwd=None):
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str) or not argv[0].strip():
+        return False
+    exe = argv[0].strip()
+    p = Path(exe)
+    def _exists_exec(path_obj):
+        if path_obj.is_file():
+            return True if os.name == 'nt' else os.access(path_obj, os.X_OK)
+        if os.name == 'nt':
+            return shutil.which(str(path_obj)) is not None
+        return False
+    try:
+        if p.is_absolute():
+            return _exists_exec(p)
+        if '/' in exe or '\\' in exe:
+            if cwd and _exists_exec(Path(cwd) / p):
+                return True
+            return _exists_exec(p)
+    except OSError:
+        return False
+    return shutil.which(exe) is not None
+
+
+@contextmanager
+def _temp_dir(prefix):
+    tmp = tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=(os.name == 'nt'))
+    try:
+        yield tmp.name
+    finally:
+        if os.name == 'nt':
+            gc.collect()
+        tmp.cleanup()
 
 
 def _case_summary(doc, last_eval=None):
@@ -296,6 +343,8 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'attempt': execution.get('attempt', 1),
             'loop_key': run.get('loop_key', ''),
             'captured_at': now,
+            **({'executor': impl['executor']} if impl.get('executor') else {}),
+            **({'dispatch': copy.deepcopy(impl['dispatch'])} if impl.get('dispatch') else {}),
         },
         'snapshot': {
             'cutoff': cutoff,
@@ -571,7 +620,7 @@ def _load_target(store, draft_id=None, key=None, tmp_pkg_dir=None):
             'name': document['loop_definition'].get('name') or document['loop_definition']['id'],
         }
     exec_doc = apply(document, config) if config else document
-    annotate(exec_doc, (config or {}).get('agent_models', {}), DEFAULT_MODEL)
+    agent_models.annotate(exec_doc, (config or {}).get('agent_models', {}), agent_models.DEFAULT_MODEL)
     impls = effective_implementations(exec_doc, pkg_root)
     if exec_doc['loop_definition'].get('flow_agent'):
         from loop_anything.runtime.flow_agent import NODE as FLOW_NODE, effective as effective_flow
@@ -707,7 +756,7 @@ def _evaluate_assertions(assertions_list, eval_subject):
 def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_override=None, implementation_id=None,
                        timeout=180, dry_run=False, shared_resource_rows=(), store_filename=None,
                        extra_paths=None, compare_baseline=None, compare_meta=None,
-                       paired_input_snapshot=None, target_kind=None):
+                       paired_input_snapshot=None, target_kind=None, command_override=None):
     started = time.monotonic()
     node_id = node_override or case_doc['node_id']
     bp = copy.deepcopy(target_doc['loop_definition'])
@@ -727,9 +776,28 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
     if config.get('kind') != 'agent':
         return _error_result(case_doc, node_id, f'Implementation {chosen_id!r} is kind={config.get("kind")!r}, not agent', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
+    original_executor = config.get('executor')
+    original_dispatch = copy.deepcopy(config.get('dispatch')) if config.get('dispatch') else None
+    was_remote = bool(original_executor or original_dispatch)
+    replay_mode = 'central_override' if (command_override is not None or was_remote) else 'local'
+    remote_meta = {
+        **({'original_executor': original_executor} if original_executor else {}),
+        **({'original_dispatch': original_dispatch} if original_dispatch else {}),
+    }
+    # Offline replay never dispatches to remote executors or cross-machine groups.
+    config.pop('executor', None)
+    config.pop('dispatch', None)
+    if command_override is not None:
+        config['command'] = list(command_override)
+        config.pop('resume_command', None)
+        config.pop('agent_cli', None)
+        config.pop('model_flag', None)
+        config.pop('agent_model', None)
+        config['terminal'] = False
+
     snap = case_doc['snapshot']
     try:
-        with tempfile.TemporaryDirectory(prefix='loop-replay-') as tmpdir:
+        with _temp_dir('loop-replay-') as tmpdir:
             tmp = Path(tmpdir)
             iso_store = Store(tmp / 'replay.sqlite3')
             iso_store.identity_dir = tmp / 'identity'
@@ -872,7 +940,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 extra_forward_rules=pkg_fwd_rules, extra_reverse_rules=pkg_rev_rules,
             )
             if config.get('command'):
-                pre_argv = launch_command(config['command'], config.get('agent_model'))
+                pre_argv = agent_models.launch_command(config['command'], config.get('agent_model'), config=config)
                 file_snapshots.overlay_candidate_code(
                     store_filename, sandbox_info,
                     argv=pre_argv, raw_cwd=live_cwd,
@@ -1086,6 +1154,8 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                     'case_name': case_doc['name'],
                     'node_id': node_id,
                     'implementation_id': chosen_id,
+                    'replay_mode': replay_mode,
+                    **remote_meta,
                     'dry_run': True,
                     'passed': True,
                     'prompt': rendered,
@@ -1100,10 +1170,38 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                     'elapsed_seconds': round(time.monotonic() - started, 3),
                 }
 
-            if config.get('executor') or config.get('dispatch'):
-                return _error_result(case_doc, node_id, 'Executor/group remote Agents cannot run directly in local offline replay; bind a local Agent command or use dry_run=true', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
             if not config.get('command'):
-                return _error_result(case_doc, node_id, f'Node {node_id!r} ({chosen_id}) has no automatic Agent command configured; use dry_run=true to inspect prompt', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
+                if original_dispatch:
+                    msg = f'Node {node_id!r} ({chosen_id}) uses remote dispatch and has no local command; supply local_command or agent_command to replay centrally, or use dry_run=true'
+                elif original_executor:
+                    msg = f'Node {node_id!r} ({chosen_id}) uses remote executor {original_executor!r} and has no local command; supply local_command or agent_command to replay centrally, or use dry_run=true'
+                else:
+                    msg = f'Node {node_id!r} ({chosen_id}) has no automatic Agent command configured; use dry_run=true to inspect prompt'
+                return _error_result(case_doc, node_id, msg, started, compare_baseline=compare_baseline, compare_meta=compare_meta, replay_mode=replay_mode, remote_meta=remote_meta)
+
+            if config.get('cwd'):
+                try:
+                    cwd_exists = Path(config['cwd']).is_dir()
+                except OSError:
+                    cwd_exists = False
+                if not cwd_exists and (was_remote or command_override is not None):
+                    fallback_cwd = tmp / 'central_cwd'
+                    fallback_cwd.mkdir(parents=True, exist_ok=True)
+                    config['cwd'] = str(fallback_cwd)
+                    sandbox_info['summary'].setdefault('warnings', []).append(
+                        f'Remote cwd {raw_cwd!r} is not accessible on this host; ran central replay in an isolated directory'
+                    )
+
+            argv = agent_models.launch_command(config['command'], config.get('agent_model'), config=config)
+            if fwd is not None:
+                argv = [fwd(arg) if isinstance(arg, str) else arg for arg in argv]
+            if (was_remote or command_override is not None) and not _is_command_runnable_locally(argv, cwd=config.get('cwd')):
+                return _error_result(
+                    case_doc, node_id,
+                    f'Command {argv[0]!r} is not runnable on this host; supply local_command or agent_command to replay centrally, or use dry_run=true',
+                    started, compare_baseline=compare_baseline, compare_meta=compare_meta,
+                    replay_mode=replay_mode, remote_meta=remote_meta,
+                )
 
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), _ReplayHandler)
             thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
@@ -1116,9 +1214,6 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 ctx = task_context(iso_store, snapshot_run, exec_snap, isolated_url, scope_task)
                 template = DEFAULTS['routing' if ctx.get('flow_trigger') else 'task']
                 request_text = process_prompt(config, ctx, config.get('prompt', template))
-                argv = launch_command(config['command'], config.get('agent_model'))
-                if fwd is not None:
-                    argv = [fwd(arg) if isinstance(arg, str) else arg for arg in argv]
                 needs_session = bool(config.get('terminal')) or any(
                     any(ph in str(arg) for ph in ('{{prompt}}', '{{prompt_file}}', '{{session_id}}'))
                     for arg in argv
@@ -1266,6 +1361,8 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 'case_name': case_doc['name'],
                 'node_id': node_id,
                 'implementation_id': chosen_id,
+                'replay_mode': replay_mode,
+                **remote_meta,
                 'dry_run': False,
                 'passed': passed,
                 'error': cmd_error,
@@ -1280,10 +1377,10 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 **extra_ab,
             }
     except Invalid as exc:
-        return _error_result(case_doc, node_id, str(exc), started, compare_baseline=compare_baseline, compare_meta=compare_meta)
+        return _error_result(case_doc, node_id, str(exc), started, compare_baseline=compare_baseline, compare_meta=compare_meta, replay_mode=replay_mode, remote_meta=remote_meta)
 
 
-def _error_result(case_doc, node_id, message, started, *, compare_baseline=None, compare_meta=None):
+def _error_result(case_doc, node_id, message, started, *, compare_baseline=None, compare_meta=None, replay_mode='local', remote_meta=None):
     historical = case_doc.get('baseline', {})
     current_assertions = copy.deepcopy(case_doc.get('assertions') or [])
     extra = {}
@@ -1328,6 +1425,8 @@ def _error_result(case_doc, node_id, message, started, *, compare_baseline=None,
         'case_id': case_doc['id'],
         'case_name': case_doc['name'],
         'node_id': node_id,
+        'replay_mode': replay_mode,
+        **(remote_meta or {}),
         'passed': False,
         'error': message,
         'comparison_mode': comparison_mode,
@@ -1343,11 +1442,12 @@ def _error_result(case_doc, node_id, message, started, *, compare_baseline=None,
 
 def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_id=None, node_id=None,
            tag=None, source_run_id=None, task_id=None, execution_id=None, implementation_id=None,
-           baseline_eval_run_id=None, extra_paths=None,
+           baseline_eval_run_id=None, extra_paths=None, local_command=None, agent_command=None,
            timeout=180, dry_run=False, save_run=True, notes=''):
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise Invalid('timeout must be positive and finite')
     clean_extra_paths = _validate_extra_paths(extra_paths)
+    command_override = _validate_command_override(local_command, agent_command)
 
     baseline_run_meta = None
     baseline_by_case = {}
@@ -1367,7 +1467,7 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
             if isinstance(snap_doc, dict):
                 paired_input_by_case[cid] = snap_doc
 
-    with tempfile.TemporaryDirectory(prefix='loop-replay-pkg-') as pkg_dir:
+    with _temp_dir('loop-replay-pkg-') as pkg_dir:
         target_doc, target_impls, pkg_root, target_meta = _load_target(store, draft_id=draft_id, key=key, tmp_pkg_dir=pkg_dir)
         target_loop_id = target_meta['loop_id']
 
@@ -1419,6 +1519,7 @@ def replay(store, *, draft_id=None, key=None, case_id=None, case_ids=None, loop_
                 compare_meta=baseline_run_meta,
                 paired_input_snapshot=paired_input_by_case.get(case_doc['id']) if baseline_run_meta else None,
                 target_kind=target_meta.get('kind'),
+                command_override=command_override,
             )
             for case_doc in cases
         ]

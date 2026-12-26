@@ -6,12 +6,12 @@ from loop_anything.packaging.packages import resolve_skill
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.tool_client import task_assistance_args
 
-ROUTING_INTRO = ("Use the triggered route’s instructions, source_records and candidate purposes to choose the next step. "
+ROUTING_INTRO = ("Use the triggered route’s instructions, any skill_addendum or memory_context, source_records and candidate purposes to choose the next step. "
                  "Do not open installed platform or Loop launcher Skills; required instructions and tools are in this dispatch. "
                  "For a selected node's input contract use read_loop with node_id (and key=loop_key if the tool takes key). "
                  "Plan definitions are available through read_run(view=plans). settings.hooks and hook_firings "
                  "describe dispatch rules at this wake-up. Record the decision in report_task.")
-TASK_INTRO = ("Perform the assigned work using the enclosed handbook, role instructions, inputs, evidence and "
+TASK_INTRO = ("Perform the assigned work using the enclosed handbook, role instructions, any skill_addendum or memory_context, inputs, evidence and "
               "output_contract. Do not open installed platform or Loop launcher Skills; required instructions and tools are in this dispatch. "
               "Use the author's submission wrapper when supplied.")
 TOOL_GUIDANCE = """source_records identifies committed output versions. Earlier business evidence is available through read_timeline. Call python3 PLATFORM_CLIENT TOOL --arguments JSON; the client supplies the fields marked bound in tools. For direct completion use the task’s completion event, a stable report_id and envelope.outputs. Finish after the report is accepted.
@@ -134,6 +134,18 @@ def mask_prompt(text, *tokens):
     return text
 
 
+def _node_skill_addendum(definition, node_id, logical_id=None):
+    addenda = definition.get('skill_addendum') if isinstance(definition, dict) else None
+    if isinstance(addenda, dict):
+        for candidate in (node_id, logical_id):
+            if candidate and isinstance(addenda.get(candidate), str) and addenda[candidate].strip():
+                return addenda[candidate].strip()
+    node = (definition.get('nodes') or {}).get(node_id) if isinstance(definition, dict) else None
+    if isinstance(node, dict) and isinstance(node.get('skill_addendum'), str) and node['skill_addendum'].strip():
+        return node['skill_addendum'].strip()
+    return None
+
+
 def author_context(store, key, definition, node_id=None, resources=None):
     from loop_anything.runtime.communication import service
     from loop_anything.runtime.shared_resources import resolve as resolve_resources
@@ -152,6 +164,9 @@ def author_context(store, key, definition, node_id=None, resources=None):
         context.update(node_id=node_id, instructions=node.get('instructions', ''),
                        skills=[resolve_skill(store.filename, package, s) if package else s for s in node.get('skills', [])],
                        resources=resolve_resources(store, node))
+        addendum = _node_skill_addendum(definition, node_id)
+        if addendum:
+            context['skill_addendum'] = addendum
     return context
 
 
@@ -166,6 +181,10 @@ def task_material(store, run, execution):
     node = run['loop_definition']['nodes'][execution['node']]
     context = author_context(store, run['loop_key'], run['loop_definition'], execution['node'],
                              task_resources(run, execution['node']))
+    if 'skill_addendum' not in context:
+        addendum = _node_skill_addendum(run['loop_definition'], execution['node'], logical_node(run, execution['node']))
+        if addendum:
+            context['skill_addendum'] = addendum
     if origin.get('routing_skill'):
         context['skills'].append(resolve_skill(store.filename, origin['routing_package'],
                                               {'name': origin['flow_agent']['route_id'], 'path': origin['routing_skill']}))
@@ -272,6 +291,8 @@ def task_context(store, run, execution, platform_url, scope_task):
     from loop_anything.runtime.communication_views import summary
     from loop_anything.runtime.native_sessions import provider_for
     from loop_anything.runtime.communication import service
+    from loop_anything.runtime.shared_resources import query_memory_context
+    from loop_anything.runtime.timelines import logical_node
     from loop_anything.interfaces.platform_tools import PlatformTools
     task = run['tasks'][execution['task_id']]
     context = task_material(store, run, execution)
@@ -280,6 +301,21 @@ def task_context(store, run, execution, platform_url, scope_task):
         goals = for_timeline(db, run['timeline_id'])
     if goals:
         context['goals'] = goals
+    memory_items = query_memory_context(
+        store=store,
+        loop_key=run.get('loop_key', ''),
+        node_id=logical_node(run, execution['node']),
+        run_id=run.get('id', ''),
+        timeline_id=run.get('timeline_id', ''),
+        task_id=task['id'],
+        execution_id=execution['id'],
+        objective=(context.get('timeline') or {}).get('objective', ''),
+        constraints=(context.get('timeline') or {}).get('constraints', ''),
+        inputs=context.get('inputs') if isinstance(context.get('inputs'), dict) else {},
+        resources=context.get('resources') or [],
+    )
+    if memory_items:
+        context['memory_context'] = memory_items
     root = platform_skill_directory()
     context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=service(store).self_info(),
                    platform_client=str(root / 'scripts/call.py'))

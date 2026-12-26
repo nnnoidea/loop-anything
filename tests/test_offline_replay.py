@@ -1,4 +1,6 @@
 """Consolidated tests for offline decision-node replay, eval suites, and sandboxed file snapshots."""
+from contextlib import closing
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -46,9 +48,11 @@ def call_tool(ctx, tool, arguments):
 
 class FileSnapshotTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        if os.name == 'nt':
+            self.addCleanup(gc.collect)
+        self.root = Path(self.tmp.name).resolve() if os.name == 'nt' else Path(self.tmp.name)
         env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
         env.start()
         self.addCleanup(env.stop)
@@ -212,9 +216,11 @@ class FileSnapshotTests(unittest.TestCase):
 
 class OfflineReplayTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        if os.name == 'nt':
+            self.addCleanup(gc.collect)
+        self.root = Path(self.tmp.name).resolve() if os.name == 'nt' else Path(self.tmp.name)
         env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
         env.start()
         self.addCleanup(env.stop)
@@ -449,7 +455,7 @@ class OfflineReplayTests(unittest.TestCase):
         sentinel_spaces = str(self.root / 'sentinel-spaces.json')
         with patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(host_id_dir), 'LOOP_ANYTHING_SPACES': sentinel_spaces}):
             MachineIdentity()
-            with sqlite3.connect(host_id_dir / 'identity.sqlite3') as id_db:
+            with closing(sqlite3.connect(host_id_dir / 'identity.sqlite3')) as id_db:
                 before_ws = id_db.execute('SELECT count(*) FROM workspaces').fetchone()[0]
             res = self.tools.call('check_loop', {
                 'mode': 'replay', 'draft_id': copied['draft_id'], 'timeout': 30,
@@ -457,7 +463,7 @@ class OfflineReplayTests(unittest.TestCase):
             })
             self.assertTrue(res['passed'] and res['isolated'], res)
             self.assertEqual(os.environ.get('LOOP_ANYTHING_SPACES'), sentinel_spaces)
-            with sqlite3.connect(host_id_dir / 'identity.sqlite3') as id_db:
+            with closing(sqlite3.connect(host_id_dir / 'identity.sqlite3')) as id_db:
                 self.assertEqual(id_db.execute('SELECT count(*) FROM workspaces').fetchone()[0], before_ws)
 
         item = res['results'][0]
@@ -576,7 +582,8 @@ class OfflineReplayTests(unittest.TestCase):
         tui_agent = self.root / 'tui_agent.py'
         tui_agent.write_text(HTTP_HELPER_HEADER + '\n' + textwrap.dedent("""
             import time
-            ctx = parse_ctx(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+            prompt_src = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8') if len(sys.argv) > 1 and pathlib.Path(sys.argv[1]).is_file() else sys.stdin.read()
+            ctx = parse_ctx(prompt_src)
             t1 = call_tool(ctx, 'edit_tasks', {'action': 'add_task', 'node_id': 'train', 'key': 'step1', 'round': 'round-2', 'inputs': {'plan': {'literal': 'ORIGINAL_A'}}})
             call_tool(ctx, 'edit_tasks', {'action': 'add_task', 'node_id': 'train', 'key': 'step2', 'round': 'round-2', 'after': [t1['tasks'][0]['id']], 'inputs': {'plan': {'literal': 'STEP2_B'}}})
             call_tool(ctx, 'report_task', {
@@ -606,9 +613,13 @@ class OfflineReplayTests(unittest.TestCase):
         venv_bin = proj / '.venv' / 'bin'
         kb_sub.mkdir(parents=True)
         venv_bin.mkdir(parents=True)
-        venv_py = venv_bin / 'python'
-        venv_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
-        venv_py.chmod(0o755)
+        if os.name == 'nt':
+            venv_py = venv_bin / 'python.cmd'
+            venv_py.write_text(f'@echo off\r\n"{sys.executable}" %*\r\n', encoding='utf-8')
+        else:
+            venv_py = venv_bin / 'python'
+            venv_py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
+            venv_py.chmod(0o755)
 
         (proj / 'config.yaml').write_text('lr: 0.01\nstage: r1\n', encoding='utf-8')
         (proj / 'rules.md').write_text('ROOT_WRONG_RULE', encoding='utf-8')

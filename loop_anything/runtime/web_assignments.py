@@ -5,8 +5,8 @@ import time
 from urllib.parse import urlencode
 
 from loop_anything.paths import platform_skill_directory
-from loop_anything.runtime import timelines, work
-from loop_anything.runtime.agent_models import DEFAULT_MODEL, MODEL_NAME
+from loop_anything.runtime import agent_models, timelines, work
+from loop_anything.runtime.agent_models import MODEL_NAME
 from loop_anything.runtime.model import Conflict, Invalid, digest
 from loop_anything.runtime.store import uid
 
@@ -69,11 +69,15 @@ def read_report_html(store, timeline_id, key):
 
 def start(store, args):
     kind = args.get('kind')
-    model = args.get('model', DEFAULT_MODEL)
+    if 'model' in args:
+        raw_model = args['model']
+        model = raw_model.strip() if isinstance(raw_model, str) else raw_model
+    else:
+        model = agent_models.DEFAULT_MODEL
     request = args.get('request_id')
     if kind not in ('plan','review') or not isinstance(request,str) or not request.strip():
         raise Invalid('请选择任务并提供请求标识')
-    if not isinstance(model,str) or not MODEL_NAME.fullmatch(model):
+    if model is not None and (not isinstance(model,str) or not MODEL_NAME.fullmatch(model)):
         raise Invalid('请填写模型名称')
     ident = 'session-'+digest(['web',request])[:24]
     with work.transaction(store) as db:
@@ -297,7 +301,8 @@ def launch(store,session,context):
     base=['codex','exec']
     native=session.get('native_session')
     if native:base+=['resume']
-    command=base+['--skip-git-repo-check','--json','--model',a['model']]+([native['id']] if native else [])+['-']
+    model_args = ['--model', a['model']] if a.get('model') else []
+    command=base+['--skip-git-repo-check','--json']+model_args+([native['id']] if native else [])+['-']
     config=dict(kind='agent',command=command,agent_cli='codex')
     if native:config['cwd']=native.get('cwd')
     if session.get('reply'):

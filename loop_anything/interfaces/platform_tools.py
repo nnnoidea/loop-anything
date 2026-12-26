@@ -71,7 +71,8 @@ _EDIT_LOOP_SCHEMAS = {
         wait={**OBJ, 'description': 'Timers accept seconds or timezone-aware until. Events accept key and optional timeout.'},
         loop={**OBJ, 'description': 'Child Loop key, optional inputs and seed, and result envelope mapping. Retries reuse the child Run.'},
         prompt={**TEXT, 'description': 'Replaces the default Agent prompt. {{context}} expands the dispatch JSON.'},
-        terminal=BOOL, agent_cli={'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+        terminal=BOOL, agent_cli={'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
+        model_flag={**TEXT, 'description': 'Optional CLI model flag (e.g. --model or -m) for custom or managed Agent CLIs.'},
         resume_command={**STRINGS, 'description': 'Resume argv with {{session_id}} and {{prompt}} or {{prompt_file}}.'},
         executor={**TEXT, 'description': 'Registered headless receiver ID for an agent, command or external job. Mutually exclusive with dispatch.'},
         dispatch={**OBJ, 'description': 'Named Agent in the Run group: location=group plus agent_id or capability.'},
@@ -120,6 +121,8 @@ _CHECK_LOOP_SCHEMAS = {
         'case_id': TEXT, 'case_ids': STRINGS, 'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT,
         'source_run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
         'implementation_id': TEXT, 'baseline_eval_run_id': TEXT, 'extra_paths': STRINGS,
+        'local_command': {**STRINGS, 'description': 'Optional local Agent command argv on the central server to override a remote executor/dispatch or node command during offline replay.'},
+        'agent_command': {**STRINGS, 'description': 'Alias for local_command: optional local Agent command argv on the central server for offline replay.'},
         'timeout': {'type': 'number'}, 'dry_run': BOOL, 'save_run': BOOL, 'notes': TEXT,
     }, []),
 }
@@ -715,7 +718,7 @@ class PlatformTools:
                 if node not in bp['nodes']:
                     raise Invalid('Unknown node_id')
                 from loop_anything.runtime.implementations import catalog_copy, validate_candidates
-                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
+                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'model_flag', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
                 clear = set(a.get('clear', []))
                 if clear - (fields - {'kind'}):
                     raise Invalid('clear names optional implementation fields')

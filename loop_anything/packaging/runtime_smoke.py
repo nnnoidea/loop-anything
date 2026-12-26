@@ -134,7 +134,7 @@ def runtime_smoke(document, root, *, timeout=30, node_id=None, implementation_id
                             import uuid
                             session.native_id = str(uuid.uuid4())
                             session.check = lambda: 'finished' if marker in session.output_tail else None
-                        command = launch_command(config['command'], config.get('agent_model'))
+                        command = launch_command(config['command'], config.get('agent_model'), config=config)
                         result = run_command(command, prompt, min(timeout, config.get('timeout', timeout)), config.get('cwd'), **({'session':session} if session else {}))
                         if result.returncode:
                             raise Invalid('Agent exited ' + str(result.returncode) + ': ' + result.stderr[-1500:])

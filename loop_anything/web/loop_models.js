@@ -38,15 +38,16 @@ async function openLoopModelSettings(focusNode){
   const models=await platformCall('loop_config',{action:'read_models',key});
   if(editor!==item||page!=='editor'||loopModelDialog.open)return;
   const rows=Object.entries(models.nodes);
-  const suggestions=[...new Set(['gpt-6.1-sol','gpt-6.2-sol',models.default,...rows.map(([,node])=>node.override)].filter(Boolean))];
+  const suggestions=[...new Set([models.fallback,models.default,...rows.map(([,node])=>node.override)].filter(Boolean))];
+  const fallbackHint=models.fallback?`留空沿用启动命令，未指定时用 ${esc(models.fallback)}`:'留空沿用启动命令或 CLI 默认模型';
   loopModelDialog.innerHTML=`<div class="dialog-heading"><h2 id="loop-model-title">模型设置</h2>
     <button type="button" class="close-dialog" aria-label="关闭">×</button></div>
     <form class="loop-model-form">
       <datalist id="loop-model-options">${suggestions.map(model=>`<option value="${esc(model)}"></option>`).join('')}</datalist>
       <label class="loop-model-default">Loop 默认模型
-        <input id="loop-default-model" list="loop-model-options" value="${esc(models.default||'')}" placeholder="留空沿用启动命令，未指定时用 ${esc(models.fallback)}" maxlength="100" spellcheck="false">
+        <input id="loop-default-model" list="loop-model-options" value="${esc(models.default||'')}" placeholder="${fallbackHint}" maxlength="100" spellcheck="false">
       </label>
-      <p class="small muted">保存后用于新 Run 中由平台启动的 Codex Agent。</p>
+      <p class="small muted">保存后用于新 Run 中由平台启动的受管 Agent CLI（Codex / Claude / Gemini 或配置了 model_flag 的自定义 CLI）。</p>
       ${rows.length?`<section class="loop-model-nodes"><h3>Agent 节点</h3>${rows.map(([id,node])=>modelSettingsRow(id,node)).join('')}</section>`:''}
       <p class="loop-model-error" role="alert" hidden></p>
       <div class="dialog-tasks"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存设置</button></div>
@@ -62,7 +63,7 @@ async function openLoopModelSettings(focusNode){
       input.disabled=input.hidden=!separate;
       input.required=separate;
       if(separate){
-        input.value ||= defaultModel.value || Object.values(models.nodes[row.dataset.modelNode].models)[0] || models.fallback;
+        input.value ||= defaultModel.value || Object.values(models.nodes[row.dataset.modelNode].models)[0] || models.fallback || '';
         input.focus();
         input.select();
       }

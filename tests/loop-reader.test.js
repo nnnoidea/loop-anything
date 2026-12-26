@@ -360,7 +360,7 @@ test('loadReader fetches installed or archived Loops read-only and node/candidat
   const calls = [];
   const loop = {key: 'pkg-one', package_key: 'pkg-one', loop_definition: {nodes: {}}, implementations: {}};
   const assets = [{path: 'docs/flow.html', base64: 'Zmxvdw=='}];
-  const models = {default: 'gpt-6.1-sol', nodes: {}};
+  const models = {default: 'gpt-5.4', nodes: {}};
   const {ctx, field} = createReaderContext({
     catalog: [], // even when hidden/archived from catalog, loadReader resolves cleanly
     platformCall: async (tool, args) => {

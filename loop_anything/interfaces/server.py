@@ -96,6 +96,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         def _companion_mount_forbidden(self):
             return not self.personal_settings_allowed() and not os.environ.get('LOOP_COMPANION_ALLOWED_ROOTS', '').strip()
 
+        def _probe_command_forbidden(self, payload):
+            if not isinstance(payload, dict) or payload.get('probe_command') is None:
+                return False
+            if self.personal_settings_allowed():
+                return False
+            return os.environ.get('LOOP_COMPANION_ALLOW_PROBE_COMMANDS', '').strip().lower() not in ('1', 'true', 'yes')
+
         def _observe_and_resolve_base(self, *, shareable_only=False):
             from loop_anything.runtime import work as work_runtime
             proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
@@ -473,6 +480,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if self._companion_mount_forbidden():
                     self.send({'error': '非本机访问接入实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
                     return
+                if self._probe_command_forbidden(body):
+                    self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
+                    return
                 from loop_anything.runtime import companion_watch
                 self.send(companion_watch.register_watch(store, body, base_url=req_base, engine=engine), 200 if body.get('preview_only') else 201)
                 return
@@ -480,6 +490,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime import companion_watch
                 tid, act = parts[2], parts[3]
                 if act == 'subscribe':
+                    if self._probe_command_forbidden(body):
+                        self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
+                        return
                     self.send(companion_watch.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
                 elif act == 'notify-test':
                     self.send(companion_watch.send_topic_test_notice(store, tid, body, engine=engine, base_url=req_base))
@@ -498,6 +511,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if act == 'sync':
                     self.send(companion_watch.sync_watch(store, cid, base_url=req_base, engine=engine))
                 elif act == 'subscribe':
+                    if self._probe_command_forbidden(body):
+                        self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
+                        return
                     self.send(companion_watch.subscribe_unified_topic(store, cid, body, engine=engine, base_url=req_base))
                 elif act == 'reroot':
                     if self._companion_mount_forbidden():
@@ -582,6 +598,17 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                                'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     return
                 tool_args = body.get('arguments') if isinstance(body.get('arguments'), dict) else {}
+                if body.get('tool') == 'manage_monitor' and tool_args.get('action') in ('watch_dir', 'subscribe_dir') and self._probe_command_forbidden(tool_args):
+                    self.send({
+                        'ok': False,
+                        'error': {
+                            'code': 'forbidden',
+                            'message': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1',
+                        },
+                        'workspace_id': engine.communication.settings()['instance_id'],
+                        'service_build': LOADED_BUILD,
+                    }, 403)
+                    return
                 if body.get('tool') == 'manage_monitor' and tool_args.get('action') in ('watch_dir', 'reroot_dir') and self._companion_mount_forbidden():
                     self.send({
                         'ok': False,

@@ -36,8 +36,33 @@ EXCLUDED_PARTS = {
 EXCLUDED_SUFFIXES = ('.sqlite3-wal', '.sqlite3-shm', '.pyc', '.pyo')
 SENSITIVE_FILES = {'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', '.netrc', '.npmrc', '.pypirc'}
 
-# Match POSIX absolute paths embedded in strings or standalone.
-_PATH_TOKEN_RE = re.compile(r'(?:^|(?<=[\s"\'`(=,;:\[\{])|(?<=file://))(/[^\s"\'`,;:\]\}\)\>\\]+)')
+# Match POSIX or Windows absolute paths embedded in strings or standalone.
+_WIN_ABS_RE = re.compile(r'^[A-Za-z]:[\\/]')
+_PATH_TOKEN_RE = re.compile(
+    r'(?:^|(?<=[\s"\'`(=,;:\[\{])|(?<=file://))'
+    r'((?:/[^\s"\'`,;:\]\}\)\>\\]+)|(?:[A-Za-z]:[\\/][^\s"\'`,;:\]\}\)\>]+))'
+)
+
+
+def _safe_is_symlink(path):
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path):
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
 def initialize(db):
@@ -106,9 +131,10 @@ def _is_inside(path, ancestor):
 def _unsafe_dir_reason(path, store_filename):
     try:
         resolved = path.resolve()
+        is_dir = resolved.is_dir()
     except OSError:
         return 'unreadable'
-    if not resolved.is_dir():
+    if not is_dir:
         return 'missing'
     home = None
     try:
@@ -185,12 +211,17 @@ def _extract_candidate_file_paths(values):
 
     def _walk(obj):
         if isinstance(obj, str):
-            if len(obj) > 1 and len(obj) <= 4096 and obj.startswith('/') and '\n' not in obj and '\0' not in obj:
+            if (
+                1 < len(obj) <= 4096
+                and (obj.startswith('/') or bool(_WIN_ABS_RE.match(obj)))
+                and '\n' not in obj
+                and '\0' not in obj
+            ):
                 cleaned = obj.strip()
                 if cleaned not in seen:
                     seen.add(cleaned)
                     found.append(cleaned)
-            if '/' in obj and len(obj) <= 16384:
+            if ('/' in obj or '\\' in obj) and len(obj) <= 16384:
                 for match in _PATH_TOKEN_RE.finditer(obj):
                     cand = match.group(1).rstrip('.,;:')
                     if len(cand) > 1 and cand not in seen:
@@ -253,7 +284,12 @@ def _capture_targets(store_filename, dir_specs, file_specs, *, source='execution
     for spec in dir_specs:
         raw = str(spec['path'])
         p = Path(raw)
-        if p.is_symlink() and spec.get('role') != 'cwd':
+        try:
+            is_sym = p.is_symlink()
+        except OSError:
+            skipped_roots.append({'path': raw, 'role': spec['role'], 'reason': 'unreadable'})
+            continue
+        if is_sym and spec.get('role') != 'cwd':
             skipped_roots.append({'path': raw, 'role': spec['role'], 'reason': 'symlink'})
             continue
         reason = _unsafe_dir_reason(p, store_filename)
@@ -281,7 +317,7 @@ def _capture_targets(store_filename, dir_specs, file_specs, *, source='execution
             kept_dirs = []
             for dname in sorted(dirnames):
                 child = cur / dname
-                if child.is_symlink() or _is_excluded_name(dname):
+                if _safe_is_symlink(child) or _is_excluded_name(dname):
                     continue
                 if any(child == pdir or _is_inside(child, pdir) for pdir in protected):
                     continue
@@ -294,8 +330,12 @@ def _capture_targets(store_filename, dir_specs, file_specs, *, source='execution
                     rel = fpath.relative_to(root_path).as_posix()
                 except ValueError:
                     continue
-                if fpath.is_symlink():
-                    skipped.append({'path': rel, 'reason': 'symlink'})
+                try:
+                    if fpath.is_symlink():
+                        skipped.append({'path': rel, 'reason': 'symlink'})
+                        continue
+                except OSError:
+                    skipped.append({'path': rel, 'reason': 'unreadable'})
                     continue
                 if _is_excluded_name(fname):
                     skipped.append({'path': rel, 'reason': 'excluded'})
@@ -373,15 +413,13 @@ def _capture_targets(store_filename, dir_specs, file_specs, *, source='execution
             break
         raw = str(fspec['path'])
         p = Path(raw)
-        if p.is_symlink():
-            continue
         try:
+            if p.is_symlink():
+                continue
             res = p.resolve()
+            if res in seen_resolved or not res.is_file():
+                continue
         except OSError:
-            continue
-        if res in seen_resolved:
-            continue
-        if not res.is_file():
             continue
         if any(_is_inside(res, Path(r['resolved_path'])) for r in roots):
             continue
@@ -445,28 +483,32 @@ def discover_targets_for_execution(store, run, execution, *, config=None, extra_
     bp = run.get('loop_definition') or {}
     node = (bp.get('nodes') or {}).get(execution.get('node', ''), {})
     if node and node.get('resources'):
-        from loop_anything.runtime.shared_resources import resolve as resolve_resources
-        for res in resolve_resources(store, node):
+        try:
+            from loop_anything.runtime.shared_resources import resolve as resolve_resources
+            resolved_resources = resolve_resources(store, node)
+        except Exception:
+            resolved_resources = []
+        for res in resolved_resources:
             if res.get('status') != 'registered':
                 continue
             if res.get('location_kind') == 'path' and res.get('location'):
                 loc = Path(res['location'])
-                if loc.is_dir():
+                if _safe_is_dir(loc):
                     dir_specs.append({'path': res['location'], 'role': 'shared_resource', 'resource_id': res['id']})
-                elif loc.is_file():
+                elif _safe_is_file(loc):
                     file_specs.append({'path': res['location'], 'role': 'shared_resource', 'resource_id': res['id']})
             if res.get('skill_kind') == 'path' and res.get('skill'):
                 sk = Path(res['skill'])
-                if sk.is_file():
+                if _safe_is_file(sk):
                     file_specs.append({'path': res['skill'], 'role': 'shared_resource_skill', 'resource_id': res['id']})
 
     for raw in (extra_paths or ()):
         if not isinstance(raw, str) or not raw.strip():
             continue
         p = Path(raw.strip())
-        if p.is_dir():
+        if _safe_is_dir(p):
             dir_specs.append({'path': raw.strip(), 'role': 'extra'})
-        elif p.is_file():
+        elif _safe_is_file(p):
             file_specs.append({'path': raw.strip(), 'role': 'extra'})
 
     scan_values = [
@@ -476,6 +518,7 @@ def discover_targets_for_execution(store, run, execution, *, config=None, extra_
         run.get('inputs'),
         run.get('business_state'),
         run.get('records'),
+        (run.get('timeline') or {}).get('entries'),
         extra_values,
     ]
     for cand in _extract_candidate_file_paths(scan_values):
@@ -526,6 +569,9 @@ def capture_execution_snapshot(store, run, execution, phase, *, config=None, pri
                 seen_files.add(f['path'])
         file_specs = prior_files
     doc = _capture_targets(store.filename, dir_specs, file_specs, source=f'execution_{phase}')
+    impl = config or execution.get('implementation') or {}
+    if isinstance(impl, dict) and impl.get('executor'):
+        doc['executor'] = impl['executor']
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         db.execute(
@@ -556,21 +602,21 @@ def capture_live_snapshot(store_filename, *, cwd=None, shared_resources=(), cont
             continue
         if res.get('location_kind') == 'path' and res.get('location'):
             loc = Path(res['location'])
-            if loc.is_dir():
+            if _safe_is_dir(loc):
                 dir_specs.append({'path': res['location'], 'role': 'shared_resource', 'resource_id': res.get('id')})
-            elif loc.is_file():
+            elif _safe_is_file(loc):
                 file_specs.append({'path': res['location'], 'role': 'shared_resource', 'resource_id': res.get('id')})
         if res.get('skill_kind') == 'path' and res.get('skill'):
             sk = Path(res['skill'])
-            if sk.is_file():
+            if _safe_is_file(sk):
                 file_specs.append({'path': res['skill'], 'role': 'shared_resource_skill', 'resource_id': res.get('id')})
     for raw in (extra_paths or ()):
         if not isinstance(raw, str) or not raw.strip():
             continue
         p = Path(raw.strip())
-        if p.is_dir():
+        if _safe_is_dir(p):
             dir_specs.append({'path': raw.strip(), 'role': 'extra'})
-        elif p.is_file():
+        elif _safe_is_file(p):
             file_specs.append({'path': raw.strip(), 'role': 'extra'})
     for cand in _extract_candidate_file_paths(context_values):
         p = Path(cand)
@@ -668,6 +714,14 @@ def merge_snapshots(primary, supplement):
     return merged
 
 
+def _strip_trailing_sep(path_str):
+    if len(path_str) <= 1:
+        return path_str
+    if len(path_str) == 3 and path_str[1] == ':' and path_str[2] in ('/', '\\'):
+        return path_str
+    return path_str.rstrip('/\\')
+
+
 def _build_replacer(rules, *, skip_runtime_env=False):
     """Build a single-pass boundary-aware string replacer from (src, dst, kind) rules."""
     if not rules:
@@ -675,16 +729,16 @@ def _build_replacer(rules, *, skip_runtime_env=False):
     # Deduplicate by src keeping longest/first match
     dedup = {}
     for src, dst, kind in sorted(rules, key=lambda x: (-len(x[0]), x[0])):
-        s = src.rstrip('/') if len(src) > 1 else src
+        s = _strip_trailing_sep(src)
         if s and s not in dedup:
-            dedup[s] = (dst.rstrip('/') if len(dst) > 1 else dst, kind)
+            dedup[s] = (_strip_trailing_sep(dst), kind)
     if not dedup:
         return None
     ordered = sorted(dedup.keys(), key=len, reverse=True)
     parts = []
     for src in ordered:
         _, kind = dedup[src]
-        right = r'(?=/|$|[\s"\'`\),;:\]\}])' if kind == 'dir' else r'(?=$|[\s"\'`\),;:\]\}])'
+        right = r'(?=/|\\|$|[\s"\'`\),;:\]\}])' if kind == 'dir' else r'(?=$|[\s"\'`\),;:\]\}])'
         parts.append(f'(?:{re.escape(src)}){right}')
     pattern = re.compile(r'(?:^|(?<=[\s"\'`(=,;:\[\{])|(?<=file://))(?:' + '|'.join(parts) + ')')
 
@@ -693,13 +747,14 @@ def _build_replacer(rules, *, skip_runtime_env=False):
         dst, kind = dedup[key]
         if skip_runtime_env and kind == 'dir':
             tail = match.string[match.end():]
-            if tail.startswith('/'):
+            if tail.startswith(('/', '\\')):
                 path_end = len(tail)
+                terminators = ' \t\r\n"\'`),;:]}>' if tail.startswith('\\') else ' \t\r\n"\'`),;:]}>\\'
                 for i, ch in enumerate(tail[1:], start=1):
-                    if ch in ' \t\r\n"\'`),;:]}>\\':
+                    if ch in terminators:
                         path_end = i
                         break
-                segs = [seg.casefold() for seg in tail[1:path_end].split('/') if seg]
+                segs = [seg.casefold() for seg in re.split(r'[/\\]', tail[1:path_end]) if seg]
                 if any(seg in RUNTIME_ENV_DIRS for seg in segs):
                     return key
         return dst

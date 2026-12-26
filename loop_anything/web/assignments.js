@@ -142,7 +142,7 @@ function openAssignment(kind,preselect='',sendInstruction=false,preselectKey='')
   const form=$('assignment-form'),dialog=$('assignment-dialog');
   assignmentRequest=randomKey();reviewScope=null;previewSerial++;form.dataset.kind=kind;formError('');
   const submit=form.querySelector('[type=submit]');
-  const model='<label>模型<input name="model" required list="assignment-models" value="gpt-6.1-sol" maxlength="100"></label><datalist id="assignment-models"><option>gpt-6.1-sol</option><option>gpt-6.2-sol</option></datalist>';
+  const model='<label>模型（可选，留空沿用环境变量 LOOP_ANYTHING_DEFAULT_MODEL 或 CLI 默认）<input name="model" value="" placeholder="例如：claude-sonnet / gpt-5 / gemini-2.5-pro" maxlength="100"></label>';
   if(kind==='plan'){
     $('assignment-heading').textContent='新建异步计划';submit.textContent='创建计划';submit.disabled=false;
     $('assignment-fields').innerHTML='<label>想让 Agent 等待什么条件、接着做什么？<textarea name="text" required rows="4" placeholder="例如：等这次评测结束，如果分数超过基线，就自动启动下一轮实验。"></textarea></label>'+model;

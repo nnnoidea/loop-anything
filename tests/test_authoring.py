@@ -640,48 +640,49 @@ class LoopConfigurationTests(unittest.TestCase):
 
     def test_agent_model_precedence_pinning_and_launch_command(self):
         argv = ['codex', 'exec', '-c', 'other=true', 'resume', '{{session_id}}', '-m', 'old', '--', '--model', 'literal prompt']
-        self.assertEqual(launch_command(argv, 'gpt-6.1-sol'), [
-            'codex', 'exec', '-c', 'other=true', 'resume', '--model', 'gpt-6.1-sol', '{{session_id}}', '--', '--model', 'literal prompt',
+        self.assertEqual(launch_command(argv, 'gpt-5.4'), [
+            'codex', 'exec', '-c', 'other=true', 'resume', '--model', 'gpt-5.4', '{{session_id}}', '--', '--model', 'literal prompt',
         ])
 
         doc = _portable_doc()
-        doc['implementations']['initialize']['options']['default'] = {'kind': 'agent', 'command': ['codex', '-a', 'never', 'exec', '--model=gpt-6.2-sol', '-']}
+        doc['implementations']['initialize']['options']['default'] = {'kind': 'agent', 'command': ['codex', '-a', 'never', 'exec', '--model=gpt-5.4-mini', '-']}
         doc['implementations']['initialize']['options']['plain'] = {'kind': 'agent', 'command': ['codex', 'exec', '-']}
         doc['implementations']['finish']['options']['default'] = {'kind': 'agent'}
         key = install(self.store, make_archive(doc, _portable_assets()))['key']
         write(self.store, key, {'inputs': {'dataset': '/data'}}, read(self.store, key)['revision'])
         tools = PlatformTools(self.store)
-        baseline = tools.call('loop_config', {'action': 'read_models', 'key': key})
-        self.assertIsNone(baseline['default'])
-        self.assertEqual(baseline['fallback'], 'gpt-6.1-sol')
-        self.assertEqual(baseline['nodes']['initialize']['models']['default'], 'gpt-6.2-sol')
-        self.assertEqual(baseline['nodes']['initialize']['models']['plain'], 'gpt-6.1-sol')
-        self.assertEqual(baseline['nodes']['finish']['candidates'], {'default': 'manual'})
+        with patch.dict(os.environ, {'LOOP_ANYTHING_DEFAULT_MODEL': ''}):
+            baseline = tools.call('loop_config', {'action': 'read_models', 'key': key})
+            self.assertIsNone(baseline['default'])
+            self.assertIsNone(baseline['fallback'])
+            self.assertEqual(baseline['nodes']['initialize']['models']['default'], 'gpt-5.4-mini')
+            self.assertIsNone(baseline['nodes']['initialize']['models']['plain'])
+            self.assertEqual(baseline['nodes']['finish']['candidates'], {'default': 'manual'})
 
-        first = self.store.create(key, 'default')
-        saved = tools.call('loop_config', {
-            'action': 'set_models', 'key': key, 'revision': baseline['revision'],
-            'models': {'default': 'gpt-6.2-sol', 'nodes': {'initialize': 'gpt-6.1-terra'}},
-        })
-        self.assertEqual(saved['nodes']['initialize']['override'], 'gpt-6.1-terra')
-        self.assertEqual(read(self.store, key)['config']['inputs'], {'dataset': '/data'})
-        self.assertEqual(self.store.get(first['id'])['implementations']['initialize']['options']['default']['agent_model'], 'gpt-6.2-sol')
-        second = self.store.create(key, 'overridden')
-        engine = Engine(self.store)
-        try:
-            initial = first['implementations']['initialize']['options']
-            self.assertIn('--model=gpt-6.2-sol', engine.implementation(initial['default'])['command'])
-            self.assertEqual(engine.implementation(initial['plain'])['command'], ['codex', 'exec', '--model', 'gpt-6.1-sol', '-'])
-            actual = engine.implementation(second['implementations']['initialize']['options']['default'])
-            self.assertEqual(actual['command'], ['codex', '-a', 'never', 'exec', '--model', 'gpt-6.1-terra', '-'])
-        finally:
-            engine.close()
-        self.assertNotIn('agent_model', second['implementations']['finish']['options']['default'])
-        with self.assertRaises(Invalid):
-            tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'], 'models': {'default': '--config some.invalid.value'}})
-        tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'], 'models': {'default': 'gpt-6.1-terra'}})
-        third = self.store.create(key, 'inherit')
-        self.assertEqual(third['implementations']['initialize']['options']['default']['agent_model'], 'gpt-6.1-terra')
+            first = self.store.create(key, 'default')
+            saved = tools.call('loop_config', {
+                'action': 'set_models', 'key': key, 'revision': baseline['revision'],
+                'models': {'default': 'gpt-5.4-mini', 'nodes': {'initialize': 'claude-sonnet-4-6'}},
+            })
+            self.assertEqual(saved['nodes']['initialize']['override'], 'claude-sonnet-4-6')
+            self.assertEqual(read(self.store, key)['config']['inputs'], {'dataset': '/data'})
+            self.assertEqual(self.store.get(first['id'])['implementations']['initialize']['options']['default']['agent_model'], 'gpt-5.4-mini')
+            second = self.store.create(key, 'overridden')
+            engine = Engine(self.store)
+            try:
+                initial = first['implementations']['initialize']['options']
+                self.assertIn('--model=gpt-5.4-mini', engine.implementation(initial['default'])['command'])
+                self.assertEqual(engine.implementation(initial['plain'])['command'], ['codex', 'exec', '-'])
+                actual = engine.implementation(second['implementations']['initialize']['options']['default'])
+                self.assertEqual(actual['command'], ['codex', '-a', 'never', 'exec', '--model', 'claude-sonnet-4-6', '-'])
+            finally:
+                engine.close()
+            self.assertNotIn('agent_model', second['implementations']['finish']['options']['default'])
+            with self.assertRaises(Invalid):
+                tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'], 'models': {'default': '--config some.invalid.value'}})
+            tools.call('loop_config', {'action': 'set_models', 'key': key, 'revision': saved['revision'], 'models': {'default': 'claude-sonnet-4-6'}})
+            third = self.store.create(key, 'inherit')
+            self.assertEqual(third['implementations']['initialize']['options']['default']['agent_model'], 'claude-sonnet-4-6')
 
     def test_candidate_bindings_clear_dispatch_and_flow_agent_override(self):
         unbound = _portable_doc()
@@ -773,7 +774,7 @@ class LoopConfigurationTests(unittest.TestCase):
             'inputs': {'dataset': '/alice/run-1'},
             'bindings': {'initialize': 'alt'},
             'implementations': {'initialize': {'alt': {'cwd': str(self.root)}}},
-            'agent_models': {'default': 'gpt-6.2-sol'},
+            'agent_models': {'default': 'gpt-5.4-mini'},
         }
         started = tools.call('start_run', {'request_id': 'run-overlay-1', 'key': key, 'title': 'Alice isolated run', 'config': overlay, 'agent_executor': 'alice-mac'})
         self.assertEqual(config_file.read_bytes(), disk_bytes_before)
@@ -784,7 +785,7 @@ class LoopConfigurationTests(unittest.TestCase):
         self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['cwd'], str(self.root))
         self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['executor'], 'alice-mac')
         self.assertEqual(reloaded['implementations']['initialize']['options']['default']['executor'], 'alice-mac')
-        self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['agent_model'], 'gpt-6.2-sol')
+        self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['agent_model'], 'gpt-5.4-mini')
         self.assertEqual(reloaded['implementations']['$flow_agent']['options']['default']['executor'], 'alice-mac')
         self.assertEqual(reloaded['implementations']['finish']['options']['default']['executor'], 'cluster-agent')
         self.assertNotIn('executor', reloaded['implementations']['finish']['options']['delegated'])

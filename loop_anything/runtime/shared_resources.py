@@ -1,10 +1,19 @@
-"""A workspace catalog of resource references and explicitly published previews."""
+"""A workspace catalog of resource references, published previews, and memory hooks."""
+import copy
 import json
+import logging
+import re
+import threading
 import time
 from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 from loop_anything.runtime.model import Conflict, Invalid, contract
+
+_LOG = logging.getLogger(__name__)
+_MEMORY_PROVIDER_NAME = re.compile(r'^[a-z0-9][a-z0-9_.:-]{0,79}$')
+_MEMORY_LOCK = threading.RLock()
+_MEMORY_PROVIDERS = {}
 
 
 RESOURCE_ID = {'type': 'string', 'maxLength': 80, 'pattern': '^[a-z0-9][a-z0-9_-]*$(?!\\n)'}
@@ -235,3 +244,204 @@ def resolve(store, node):
     return [resources.get(resource_id, {'id': resource_id, 'status': 'missing',
                                          'message': 'Shared resource is not registered on the source platform'})
             for resource_id in ids]
+
+
+class MemoryProvider:
+    """Lightweight pluggable read/write hook for external experiment memory backends."""
+
+    def __init__(self, name, *, on_read=None, on_write=None, description='', priority=100):
+        if not isinstance(name, str) or not _MEMORY_PROVIDER_NAME.fullmatch(name):
+            raise Invalid('Memory provider name must start with a lowercase letter/digit and contain only [a-z0-9_.:-]')
+        if on_read is not None and not callable(on_read):
+            raise Invalid('Memory provider on_read must be callable')
+        if on_write is not None and not callable(on_write):
+            raise Invalid('Memory provider on_write must be callable')
+        if on_read is None and on_write is None:
+            raise Invalid('Memory provider must supply at least one of on_read or on_write')
+        if not isinstance(description, str):
+            raise Invalid('Memory provider description must be text')
+        if type(priority) is not int:
+            raise Invalid('Memory provider priority must be an integer')
+        self.name = name
+        self.on_read = on_read
+        self.on_write = on_write
+        self.description = description
+        self.priority = priority
+
+    def metadata(self):
+        return {
+            'name': self.name,
+            'description': self.description,
+            'priority': self.priority,
+            'has_read': self.on_read is not None,
+            'has_write': self.on_write is not None,
+        }
+
+
+def register_memory_provider(name, *, on_read=None, on_write=None, description='', priority=100, replace=False):
+    """Register a pluggable memory/knowledge hook. No-op by default when none are registered."""
+    if isinstance(name, MemoryProvider):
+        if on_read is not None or on_write is not None:
+            raise Invalid('Pass either a MemoryProvider instance or name with on_read/on_write callbacks')
+        provider = name
+    else:
+        provider = MemoryProvider(name, on_read=on_read, on_write=on_write, description=description, priority=priority)
+    with _MEMORY_LOCK:
+        if provider.name in _MEMORY_PROVIDERS and not replace:
+            raise Conflict('Memory provider is already registered: ' + provider.name)
+        _MEMORY_PROVIDERS[provider.name] = provider
+    return provider.metadata()
+
+
+def unregister_memory_provider(name):
+    with _MEMORY_LOCK:
+        return _MEMORY_PROVIDERS.pop(name, None) is not None
+
+
+def clear_memory_providers():
+    with _MEMORY_LOCK:
+        _MEMORY_PROVIDERS.clear()
+
+
+def get_memory_provider(name):
+    with _MEMORY_LOCK:
+        return _MEMORY_PROVIDERS.get(name)
+
+
+def list_memory_providers():
+    with _MEMORY_LOCK:
+        ordered = sorted(_MEMORY_PROVIDERS.values(), key=lambda p: (p.priority, p.name))
+        return [p.metadata() for p in ordered]
+
+
+def _selected_providers(names, capability):
+    with _MEMORY_LOCK:
+        if not _MEMORY_PROVIDERS:
+            return []
+        allow = set(names) if names is not None else None
+        items = [
+            p for p in _MEMORY_PROVIDERS.values()
+            if (allow is None or p.name in allow) and getattr(p, capability) is not None
+        ]
+    items.sort(key=lambda p: (p.priority, p.name))
+    return items
+
+
+def _normalize_memory_items(provider_name, raw):
+    if raw is None or raw == '' or raw == [] or raw == {}:
+        return []
+    if isinstance(raw, str):
+        return [{'provider': provider_name, 'text': raw}]
+    if isinstance(raw, dict):
+        item = copy.deepcopy(raw)
+        item.setdefault('provider', provider_name)
+        return [item]
+    if isinstance(raw, (list, tuple)):
+        normalized = []
+        for entry in raw:
+            if entry is None or entry == '' or entry == {}:
+                continue
+            if isinstance(entry, str):
+                normalized.append({'provider': provider_name, 'text': entry})
+            elif isinstance(entry, dict):
+                item = copy.deepcopy(entry)
+                item.setdefault('provider', provider_name)
+                normalized.append(item)
+            else:
+                normalized.append({'provider': provider_name, 'value': copy.deepcopy(entry)})
+        return normalized
+    return [{'provider': provider_name, 'value': copy.deepcopy(raw)}]
+
+
+def query_memory_context(
+    *,
+    store=None,
+    loop_key='',
+    node_id='',
+    run_id='',
+    timeline_id='',
+    task_id='',
+    execution_id='',
+    objective='',
+    constraints='',
+    inputs=None,
+    resources=None,
+    providers=None,
+    extra=None,
+    strict=False,
+):
+    """Query registered read-time memory providers for task_context assembly (no-op by default)."""
+    selected = _selected_providers(providers, 'on_read')
+    if not selected:
+        return []
+    query = {
+        'store': store,
+        'loop_key': loop_key,
+        'node_id': node_id,
+        'run_id': run_id,
+        'timeline_id': timeline_id,
+        'task_id': task_id,
+        'execution_id': execution_id,
+        'objective': objective,
+        'constraints': constraints,
+        'inputs': copy.deepcopy(inputs) if inputs is not None else {},
+        'resources': copy.deepcopy(resources) if resources is not None else [],
+    }
+    if isinstance(extra, dict):
+        query.update(copy.deepcopy(extra))
+    items = []
+    for provider in selected:
+        try:
+            raw = provider.on_read(dict(query))
+        except Exception as exc:
+            if strict:
+                raise
+            _LOG.warning('Memory provider %s on_read failed: %s', provider.name, exc)
+            continue
+        items.extend(_normalize_memory_items(provider.name, raw))
+    return items
+
+
+def record_memory_event(
+    event_type,
+    payload=None,
+    *,
+    store=None,
+    loop_key='',
+    node_id='',
+    run_id='',
+    timeline_id='',
+    task_id='',
+    execution_id='',
+    providers=None,
+    strict=False,
+):
+    """Dispatch a write-time distillation/memory event to registered providers (no-op by default)."""
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise Invalid('Memory event_type must be a nonempty string')
+    selected = _selected_providers(providers, 'on_write')
+    if not selected:
+        return []
+    event = {
+        'event_type': event_type.strip(),
+        'at': time.time(),
+        'store': store,
+        'loop_key': loop_key,
+        'node_id': node_id,
+        'run_id': run_id,
+        'timeline_id': timeline_id,
+        'task_id': task_id,
+        'execution_id': execution_id,
+        'payload': copy.deepcopy(payload) if payload is not None else {},
+    }
+    receipts = []
+    for provider in selected:
+        try:
+            result = provider.on_write(dict(event))
+            receipts.append({'provider': provider.name, 'ok': True, 'result': result})
+        except Exception as exc:
+            if strict:
+                raise
+            _LOG.warning('Memory provider %s on_write failed: %s', provider.name, exc)
+            receipts.append({'provider': provider.name, 'ok': False, 'error': str(exc)})
+    return receipts

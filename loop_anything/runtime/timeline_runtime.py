@@ -1024,20 +1024,20 @@ class TimelineRuntime:
                     if current_run['status'] == 'terminated' or current.get('token') != e['token']:
                         return 'revoked'
                 session.check = session_state
+            if implementation['kind'] == 'agent' and not reconnect and not observe:
+                try:
+                    from loop_anything.packaging import file_snapshots
+                    before_file_snap = file_snapshots.capture_execution_snapshot(
+                        self.store, snapshot, e, 'before', config=implementation,
+                    )
+                except Exception:
+                    before_file_snap = None
             if implementation.get('executor'):
                 from loop_anything.runtime.executors import run as remote_run
                 result=remote_run(self.engine,implementation,implementation['observe'] if observe else implementation['command'],
                     request_text,implementation.get('timeout',None if implementation['kind']=='agent' else 60),implementation.get('cwd'),
                     self.engine.stopping,session,invocation,{'kind':'task','run_id':run_id,'execution_id':e['id'],'observe':observe})
             else:
-                if implementation['kind'] == 'agent' and not reconnect:
-                    try:
-                        from loop_anything.packaging import file_snapshots
-                        before_file_snap = file_snapshots.capture_execution_snapshot(
-                            self.store, snapshot, e, 'before', config=implementation,
-                        )
-                    except Exception:
-                        before_file_snap = None
                 result = run_command(implementation['observe'] if observe else implementation['command'], request_text,
                                      implementation.get('timeout', None if implementation['kind'] == 'agent' else 60), implementation.get('cwd'),
                                      stop=self.engine.stopping if implementation['kind'] == 'agent' else None, context=implementation.get('_prompt_context'), **({'session': session} if session else {}))
@@ -1113,15 +1113,23 @@ class TimelineRuntime:
                             run['attention_error'] = str(exc)
         finally:
             if deferred:return
-            if before_file_snap is not None:
+            if (
+                implementation['kind'] == 'agent'
+                and not observe
+                and not (implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exit_error, CommandNotStopped))
+            ):
                 try:
                     from loop_anything.packaging import file_snapshots
-                    latest_run = self.store.get(run_id)
-                    latest_attempt = self.engine.execution(latest_run, e['id'])
-                    file_snapshots.capture_execution_snapshot(
-                        self.store, latest_run, latest_attempt, 'after',
-                        config=implementation, prior_snapshot=before_file_snap,
-                    )
+                    prior_snap = before_file_snap
+                    if prior_snap is None and reconnect:
+                        prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
+                    if prior_snap is not None:
+                        latest_run = self.store.get(run_id)
+                        latest_attempt = self.engine.execution(latest_run, e['id'])
+                        file_snapshots.capture_execution_snapshot(
+                            self.store, latest_run, latest_attempt, 'after',
+                            config=implementation, prior_snapshot=prior_snap,
+                        )
                 except Exception:
                     pass
             with self.store.edit(run_id) as run:

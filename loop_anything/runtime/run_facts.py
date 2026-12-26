@@ -1,6 +1,6 @@
 """Read compact execution evidence for caller-selected Runs."""
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from statistics import median
 
 from loop_anything.runtime.model import Invalid
@@ -189,10 +189,584 @@ def query(store, run_ids, source, filters=None, group_by=None, order_by=None, de
         db.create_aggregate('run_wall',3,RunWallTime)
         found = {r[0] for r in db.execute('SELECT id FROM runs WHERE id IN (SELECT value FROM json_each(:ids))',params)}
         rows = [dict(row) for row in db.execute(prefix+select+' LIMIT :limit OFFSET :offset',params)]
+        summary_extra = {}
+        if source == 'runs' and offset == 0 and group_by is None:
+            if filters:
+                scoped_ids = [r[0] for r in db.execute(prefix + 'SELECT run_id FROM facts' + where, params)]
+            else:
+                scoped_ids = sorted(found)
+            scoped_rows, _ = _resolve_target_runs(db, scoped_ids)
+            summary_extra['version_efficiency'] = _version_efficiency_in_db(db, scoped_rows)
+            summary_extra['route_graduation_hints'] = _route_graduation_hints_in_db(db, scoped_rows)['candidates']
     if group_by is None:
         for row in rows:
             for key in ('detail','diagnostic_snapshot'):
                 if row.get(key) is not None:
                     row[key] = json.loads(row[key])
     return dict(source=source, fields=list(columns), items=rows[:limit],
-                next_offset=offset+limit if len(rows)>limit else None, missing_run_ids=sorted(set(run_ids)-found))
+                next_offset=offset+limit if len(rows)>limit else None, missing_run_ids=sorted(set(run_ids)-found),
+                **summary_extra)
+
+
+def _version_sort_key(version):
+    text = str(version or '')
+    if text.isdigit():
+        return (0, int(text), text)
+    return (1, 0, text)
+
+
+def _resolve_target_runs(db, run_ids=None, *, loop_id=None):
+    sql = (
+        "SELECT r.id AS run_id, json_extract(l.document,'$.id') AS loop_id,"
+        " coalesce(json_extract(l.document,'$.name'), json_extract(l.document,'$.id')) AS loop_name,"
+        " json_extract(l.document,'$.version') AS version,"
+        " " + RUN_STATUS + " AS status,"
+        " json_extract(r.document,'$.created_at') AS created_at,"
+        " json_extract(r.document,'$.timeline_id') AS timeline_id,"
+        " json_extract(r.document,'$.retained_nodes') AS retained_nodes"
+        " FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')"
+    )
+    where = []
+    params = {}
+    missing = []
+    if run_ids is not None:
+        if not isinstance(run_ids, list) or any(not isinstance(rid, str) or not rid for rid in run_ids):
+            raise Invalid('run_ids must be an array of non-empty Run IDs')
+        if not run_ids:
+            return [], []
+        where.append('r.id IN (SELECT value FROM json_each(:ids))')
+        params['ids'] = json.dumps(run_ids)
+    if loop_id is not None:
+        if not isinstance(loop_id, str) or not loop_id.strip():
+            raise Invalid('loop_id must be a non-empty string')
+        where.append("json_extract(l.document,'$.id')=:loop_id")
+        params['loop_id'] = loop_id.strip()
+    if where:
+        sql += ' WHERE ' + ' AND '.join(where)
+    sql += ' ORDER BY coalesce(created_at, 0) ASC, r.id ASC'
+    rows = [dict(row) for row in db.execute(sql, params)]
+    if run_ids is not None:
+        found = {r['run_id'] for r in rows}
+        if loop_id is None:
+            missing = sorted(set(run_ids) - found)
+        else:
+            existing = {r[0] for r in db.execute('SELECT id FROM runs WHERE id IN (SELECT value FROM json_each(:ids))', {'ids': params['ids']})}
+            missing = sorted(set(run_ids) - existing)
+    return rows, missing
+
+
+def _version_efficiency_in_db(db, run_rows):
+    if not run_rows:
+        return []
+    ids_json = json.dumps([r['run_id'] for r in run_rows])
+    task_rounds = defaultdict(set)
+    cancelled_tasks = defaultdict(set)
+    fault_tasks = defaultdict(set)
+    for row in db.execute(
+        "SELECT run_id, item AS task_id,"
+        " json_extract(document,'$.status') AS status,"
+        " json_extract(document,'$.spec.round') AS round_label"
+        " FROM timeline_parts WHERE section='tasks' AND run_id IN (SELECT value FROM json_each(:ids))",
+        {'ids': ids_json},
+    ):
+        rid = row['run_id']
+        rlabel = row['round_label']
+        if rlabel is not None and str(rlabel).strip():
+            task_rounds[rid].add(str(rlabel).strip())
+        if row['status'] == 'cancelled':
+            cancelled_tasks[rid].add(row['task_id'])
+        elif row['status'] == 'fault':
+            fault_tasks[rid].add(row['task_id'])
+
+    retries_by_run = defaultdict(int)
+    failed_attempts_by_run = defaultdict(int)
+    failed_attempt_tasks = defaultdict(set)
+    cancelled_attempt_tasks = defaultdict(set)
+    intervals_by_run = defaultdict(list)
+    attempt_sql = (
+        'WITH ' + TIMES.rstrip(', ') + ' '
+        "SELECT p.run_id, p.item AS execution_id,"
+        " json_extract(p.document,'$.task_id') AS task_id,"
+        " json_extract(p.document,'$.status') AS status,"
+        " json_extract(p.document,'$.attempt') AS attempt,"
+        " json_extract(p.document,'$.started_at') AS started_at,"
+        " coalesce(json_extract(p.document,'$.completed_at'), times.failed_at) AS finished_at"
+        " FROM timeline_parts p"
+        " LEFT JOIN times ON times.run_id=p.run_id AND times.execution_id=p.item"
+        " WHERE p.section='attempts' AND p.run_id IN (SELECT value FROM json_each(:ids))"
+        " AND json_type(p.document,'$.continuation_record_refs') IS NULL"
+    )
+    for row in db.execute(attempt_sql, {'ids': ids_json}):
+        rid = row['run_id']
+        attempt_no = row['attempt'] or 1
+        if attempt_no > 1:
+            retries_by_run[rid] += 1
+        status = row['status']
+        if status == 'fault':
+            failed_attempts_by_run[rid] += 1
+            if row['task_id']:
+                failed_attempt_tasks[rid].add(row['task_id'])
+        elif status == 'cancelled' and row['task_id']:
+            cancelled_attempt_tasks[rid].add(row['task_id'])
+        start, stop = row['started_at'], row['finished_at']
+        if start is not None and stop is not None and stop >= start:
+            intervals_by_run[rid].append((start, stop))
+
+    groups = defaultdict(list)
+    group_names = {}
+    for r in run_rows:
+        key = (r['loop_id'], r['version'])
+        groups[key].append(r)
+        group_names[key] = r['loop_name']
+
+    items = []
+    for (loop_id, version), members in sorted(groups.items(), key=lambda kv: (kv[0][0] or '', _version_sort_key(kv[0][1]))):
+        run_count = len(members)
+        completed_count = sum(1 for m in members if m['status'] == 'completed')
+        terminated_count = sum(1 for m in members if m['status'] == 'terminated')
+        rounds_list = [len(task_rounds[m['run_id']]) for m in members]
+        total_retries = sum(retries_by_run[m['run_id']] for m in members)
+        failed_attempt_count = sum(failed_attempts_by_run[m['run_id']] for m in members)
+        fault_task_count = sum(len(fault_tasks[m['run_id']]) for m in members)
+        failure_count = sum(
+            failed_attempts_by_run[m['run_id']] + len(fault_tasks[m['run_id']] - failed_attempt_tasks[m['run_id']])
+            for m in members
+        )
+        cancelled_count = sum(
+            len(cancelled_tasks[m['run_id']]) + len(cancelled_attempt_tasks[m['run_id']] - cancelled_tasks[m['run_id']])
+            for m in members
+        )
+        run_walls = [wall_seconds(intervals_by_run[m['run_id']]) for m in members if intervals_by_run[m['run_id']]]
+        items.append({
+            'loop_id': loop_id,
+            'loop_name': group_names[(loop_id, version)],
+            'version': version,
+            'run_count': run_count,
+            'completed_count': completed_count,
+            'completion_rate': round(completed_count / run_count, 4) if run_count else 0.0,
+            'terminated_count': terminated_count,
+            'median_rounds': round(median(rounds_list), 2) if rounds_list else None,
+            'avg_rounds': round(sum(rounds_list) / run_count, 2) if run_count else None,
+            'total_retries': total_retries,
+            'cancelled_count': cancelled_count,
+            'failure_count': failure_count,
+            'failed_attempt_count': failed_attempt_count,
+            'fault_task_count': fault_task_count,
+            'median_wall_seconds': round(median(run_walls), 2) if run_walls else None,
+            'avg_wall_seconds': round(sum(run_walls) / len(run_walls), 2) if run_walls else None,
+        })
+    return items
+
+
+def version_efficiency(store, run_ids=None, *, loop_id=None):
+    """Aggregate macro Loop efficiency metrics grouped by (loop_id, version)."""
+    with store.connection() as db:
+        db.execute('BEGIN')
+        run_rows, missing = _resolve_target_runs(db, run_ids, loop_id=loop_id)
+        versions = _version_efficiency_in_db(db, run_rows)
+    return {'versions': versions, 'missing_run_ids': missing}
+
+
+def _extract_decision_branch(decision_val):
+    if isinstance(decision_val, str) and decision_val.strip():
+        return decision_val.strip()
+    if isinstance(decision_val, dict):
+        for key in ('plan', 'next_node', 'target_node', 'next_step', 'branch', 'action', 'decision'):
+            val = decision_val.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, dict):
+                for sub in ('plan', 'node', 'next_node', 'action', 'branch', 'name'):
+                    sval = val.get(sub)
+                    if isinstance(sval, str) and sval.strip():
+                        return sval.strip()
+    return None
+
+
+def _max_and_trailing_streak(keys, target):
+    best = 0
+    cur = 0
+    for k in keys:
+        if k == target:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    trailing = 0
+    for k in reversed(keys):
+        if k == target:
+            trailing += 1
+        else:
+            break
+    return best, trailing
+
+
+def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consistency_ratio=0.75):
+    if type(min_consistent) is not int or min_consistent < 2:
+        raise Invalid('min_consistent must be an integer >= 2')
+    if type(min_consistency_ratio) not in (int, float) or not (0 < min_consistency_ratio <= 1.0):
+        raise Invalid('min_consistency_ratio must be in (0, 1]')
+    if not run_rows:
+        return {
+            'candidates': [],
+            'route_receipts': [],
+            'scanned_runs': 0,
+            'scanned_decisions': 0,
+            'min_consistent': min_consistent,
+        }
+
+    run_meta = {}
+    retained_by_run = {}
+    timeline_by_run = {}
+    for r in run_rows:
+        rid = r['run_id']
+        run_meta[rid] = r
+        timeline_by_run[rid] = r.get('timeline_id') or ''
+        raw_ret = r.get('retained_nodes')
+        retained_by_run[rid] = json.loads(raw_ret) if isinstance(raw_ret, str) and raw_ret else {}
+
+    def logical_node(rid, node_id):
+        if not node_id:
+            return ''
+        ret = retained_by_run.get(rid) or {}
+        entry = ret.get(node_id)
+        return entry.get('node_id', node_id) if isinstance(entry, dict) else node_id
+
+    ids_json = json.dumps(list(run_meta))
+    tasks_by_run = defaultdict(dict)
+    for row in db.execute(
+        "SELECT run_id, document FROM timeline_parts WHERE section='tasks' AND run_id IN (SELECT value FROM json_each(:ids)) ORDER BY position ASC",
+        {'ids': ids_json},
+    ):
+        tdoc = json.loads(row['document'])
+        if tdoc.get('id'):
+            tasks_by_run[row['run_id']][tdoc['id']] = tdoc
+
+    attempts_by_run_id = defaultdict(dict)
+    attempts_by_run_task = defaultdict(lambda: defaultdict(list))
+    for row in db.execute(
+        "SELECT run_id, document FROM timeline_parts WHERE section='attempts' AND run_id IN (SELECT value FROM json_each(:ids)) ORDER BY position ASC",
+        {'ids': ids_json},
+    ):
+        adoc = json.loads(row['document'])
+        aid = adoc.get('id')
+        if aid:
+            attempts_by_run_id[row['run_id']][aid] = adoc
+        tid = adoc.get('task_id')
+        if tid:
+            attempts_by_run_task[row['run_id']][tid].append(adoc)
+
+    plan_by_task = {}
+    route_receipt_stats = {}
+    history_flow_receipts = []
+    for row in db.execute(
+        "SELECT run_id, document FROM timeline_parts WHERE section='history'"
+        " AND run_id IN (SELECT value FROM json_each(:ids))"
+        " AND json_extract(document,'$.kind') IN ('route_fired', 'route_skipped', 'plan_built')"
+        " ORDER BY position ASC",
+        {'ids': ids_json},
+    ):
+        rid = row['run_id']
+        hdoc = json.loads(row['document'])
+        kind = hdoc.get('kind')
+        det = hdoc.get('detail') or {}
+        if kind == 'plan_built':
+            pname = det.get('name')
+            if isinstance(pname, str) and pname:
+                for tid in (det.get('tasks') or []):
+                    if isinstance(tid, str) and tid:
+                        plan_by_task[(rid, tid)] = pname
+        elif kind in ('route_fired', 'route_skipped'):
+            src_task_id = det.get('task_id')
+            src_task = tasks_by_run[rid].get(src_task_id) if src_task_id else None
+            src_node_raw = (src_task or {}).get('spec', {}).get('node') or det.get('node_id') or ''
+            src_node = logical_node(rid, src_node_raw)
+            event = det.get('event') or 'completed'
+            route_id = det.get('route_id') or ''
+            is_flow = bool(det.get('flow_agent'))
+            plan_name = det.get('plan')
+            meta = run_meta[rid]
+            skey = (meta['loop_id'], src_node, event, route_id, is_flow, plan_name or '')
+            stat = route_receipt_stats.setdefault(skey, {
+                'loop_id': meta['loop_id'],
+                'loop_name': meta['loop_name'],
+                'source_node': src_node,
+                'event': event,
+                'route_id': route_id,
+                'flow_agent': is_flow,
+                **({'plan': plan_name} if plan_name else {}),
+                'fired_count': 0,
+                'skipped_count': 0,
+                '_runs': set(),
+            })
+            if kind == 'route_fired':
+                stat['fired_count'] += 1
+            else:
+                stat['skipped_count'] += 1
+            stat['_runs'].add(rid)
+            if kind == 'route_fired' and is_flow:
+                history_flow_receipts.append((rid, hdoc, src_node))
+
+    # Optional fallback lookup for decision records committed to work_results
+    timeline_ids = sorted({tid for tid in timeline_by_run.values() if tid})
+    results_by_tl_record = {}
+    if timeline_ids:
+        for row in db.execute(
+            "SELECT timeline_id, id, document FROM work_results"
+            " WHERE timeline_id IN (SELECT value FROM json_each(:tids)) ORDER BY revision ASC",
+            {'tids': json.dumps(timeline_ids)},
+        ):
+            rdoc = json.loads(row['document'])
+            results_by_tl_record[(row['timeline_id'], row['id'])] = rdoc.get('value')
+
+    observations_by_key = defaultdict(list)
+    seen_flow_task_ids = set()
+
+    for rid, tasks_map in tasks_by_run.items():
+        meta = run_meta[rid]
+        tl_id = timeline_by_run.get(rid, '')
+        for task in tasks_map.values():
+            origin = task.get('origin') or {}
+            trigger = origin.get('flow_agent') if isinstance(origin.get('flow_agent'), dict) else None
+            spec = task.get('spec') or {}
+            if trigger is None and spec.get('node') != '$flow_agent':
+                continue
+            if trigger is None:
+                trigger = (spec.get('inputs') or {}).get('trigger', {}).get('literal')
+                if not isinstance(trigger, dict):
+                    trigger = {}
+            task_id = task['id']
+            seen_flow_task_ids.add((rid, task_id))
+            exec_id = task.get('execution_id')
+            attempt = attempts_by_run_id[rid].get(exec_id) if exec_id else None
+            if attempt is None:
+                task_attempts = attempts_by_run_task[rid].get(task_id) or []
+                completed_attempts = [a for a in task_attempts if a.get('status') == 'completed']
+                attempt = completed_attempts[-1] if completed_attempts else (task_attempts[-1] if task_attempts else None)
+                if attempt and not exec_id:
+                    exec_id = attempt.get('id')
+            if task.get('status') != 'completed' and not (attempt and attempt.get('status') == 'completed'):
+                continue
+
+            src_node_raw = trigger.get('node_id')
+            if not src_node_raw and trigger.get('task_id') in tasks_map:
+                src_node_raw = (tasks_map[trigger['task_id']].get('spec') or {}).get('node')
+            src_node = logical_node(rid, src_node_raw or '')
+            event = trigger.get('event') or 'completed'
+            route_id = trigger.get('route_id') or origin.get('route_id') or ''
+
+            # Collect downstream tasks planned by this decision
+            planned = []
+            for cand in tasks_map.values():
+                if cand['id'] == task_id or cand.get('status') == 'cancelled':
+                    continue
+                cspec = cand.get('spec') or {}
+                if cspec.get('node') == '$flow_agent':
+                    continue
+                corigin = cand.get('origin') or {}
+                by_exec = bool(exec_id and (corigin.get('agent') == exec_id or corigin.get('execution') == exec_id))
+                parent_val = cand.get('parent_id') or cspec.get('parent_id')
+                by_parent = bool(parent_val == task_id and not corigin.get('agent') and not corigin.get('execution'))
+                if by_exec or by_parent:
+                    planned.append(cand)
+
+            planned_plans = sorted({
+                p for p in (
+                    plan_by_task.get((rid, t['id'])) or (t.get('origin') or {}).get('plan')
+                    for t in planned
+                )
+                if isinstance(p, str) and p
+            })
+            planned_nodes = sorted({
+                logical_node(rid, (t.get('spec') or {}).get('node'))
+                for t in planned
+                if (t.get('spec') or {}).get('node')
+            })
+            decision_val = ((attempt or {}).get('outputs') or {}).get('decision')
+            if decision_val is None and tl_id:
+                rec_id = ((spec.get('outputs') or {}).get('decision') or {}).get('id')
+                if rec_id:
+                    decision_val = results_by_tl_record.get((tl_id, rec_id))
+            branch_hint = _extract_decision_branch(decision_val)
+
+            if planned_plans:
+                action_kind = 'plan'
+                action_key = ('plan', tuple(planned_plans), tuple(planned_nodes))
+                next_action = planned_plans[0] if len(planned_plans) == 1 else '+'.join(planned_plans)
+            elif planned_nodes:
+                action_kind = 'nodes'
+                action_key = ('nodes', tuple(planned_nodes))
+                next_action = planned_nodes[0] if len(planned_nodes) == 1 else '+'.join(planned_nodes)
+            elif branch_hint:
+                action_kind = 'decision'
+                action_key = ('decision', branch_hint.casefold())
+                next_action = branch_hint
+            else:
+                action_kind = 'noop'
+                action_key = ('noop',)
+                next_action = 'stop'
+
+            at = (
+                (attempt or {}).get('completed_at')
+                or (attempt or {}).get('started_at')
+                or task.get('created_at')
+                or meta.get('created_at')
+                or 0
+            )
+            observations_by_key[(meta['loop_id'], src_node, event, route_id)].append({
+                'run_id': rid,
+                'loop_name': meta['loop_name'],
+                'source_task_id': trigger.get('task_id'),
+                'decision_task_id': task_id,
+                'execution_id': exec_id,
+                'at': at,
+                'run_created_at': meta.get('created_at') or 0,
+                'action_kind': action_kind,
+                'action_key': action_key,
+                'next_action': next_action,
+                'planned_plans': planned_plans,
+                'planned_nodes': planned_nodes,
+            })
+
+    # Also support standalone flow_agent route_fired receipts that embed a next_action/decision without a task row
+    for rid, hdoc, src_node in history_flow_receipts:
+        det = hdoc.get('detail') or {}
+        batch_tids = [tid for b in (det.get('batches') or []) for tid in (b.get('task_ids') or [])]
+        if any((rid, tid) in seen_flow_task_ids for tid in batch_tids):
+            continue
+        branch_hint = _extract_decision_branch(det.get('decision') or det.get('next_action') or det.get('branch'))
+        if not branch_hint:
+            continue
+        meta = run_meta[rid]
+        event = det.get('event') or 'completed'
+        route_id = det.get('route_id') or ''
+        observations_by_key[(meta['loop_id'], src_node, event, route_id)].append({
+            'run_id': rid,
+            'loop_name': meta['loop_name'],
+            'source_task_id': det.get('task_id'),
+            'decision_task_id': batch_tids[0] if batch_tids else None,
+            'execution_id': hdoc.get('execution'),
+            'at': hdoc.get('at') or meta.get('created_at') or 0,
+            'run_created_at': meta.get('created_at') or 0,
+            'action_kind': 'decision',
+            'action_key': ('decision', branch_hint.casefold()),
+            'next_action': branch_hint,
+            'planned_plans': [],
+            'planned_nodes': [],
+        })
+
+    scanned_decisions = sum(len(v) for v in observations_by_key.values())
+    candidates = []
+    for (loop_id, src_node, event, route_id), obs_list in observations_by_key.items():
+        obs_list.sort(key=lambda o: (o['at'], o['run_created_at'], o['run_id'], o.get('decision_task_id') or ''))
+        counts = Counter(o['action_key'] for o in obs_list)
+        last_index = {}
+        for idx, o in enumerate(obs_list):
+            last_index[o['action_key']] = idx
+        dominant_key, dominant_count = max(counts.items(), key=lambda kv: (kv[1], last_index[kv[0]]))
+        total_count = len(obs_list)
+        ratio = dominant_count / total_count
+        keys_seq = [o['action_key'] for o in obs_list]
+        max_consec, trailing_consec = _max_and_trailing_streak(keys_seq, dominant_key)
+        if not (max_consec >= min_consistent or (dominant_count >= min_consistent and ratio >= min_consistency_ratio)):
+            continue
+        matching = [o for o in obs_list if o['action_key'] == dominant_key]
+        rep = matching[-1]
+        suggested_id = route_id or f'auto-{src_node or "node"}-{event}'
+        if rep['action_kind'] == 'plan' and len(rep['planned_plans']) == 1:
+            suggested_route = {
+                'id': suggested_id,
+                'event': event,
+                'plan': rep['planned_plans'][0],
+                'values': {},
+                **({'replaces_flow_agent_route': route_id} if route_id else {}),
+            }
+        elif rep['action_kind'] == 'nodes':
+            suggested_route = {
+                'id': suggested_id,
+                'event': event,
+                'plan': 'auto_' + '_'.join(rep['planned_nodes']),
+                'target_nodes': list(rep['planned_nodes']),
+                'values': {},
+                **({'replaces_flow_agent_route': route_id} if route_id else {}),
+            }
+        else:
+            suggested_route = {
+                'id': suggested_id,
+                'event': event,
+                'next_action': rep['next_action'],
+                **({'replaces_flow_agent_route': route_id} if route_id else {}),
+            }
+        distinct_runs = sorted({o['run_id'] for o in matching})
+        candidates.append({
+            'loop_id': loop_id,
+            'loop_name': rep['loop_name'],
+            'source_node': src_node,
+            'event': event,
+            'route_id': route_id,
+            'decision_count': total_count,
+            'consistent_count': dominant_count,
+            'max_consecutive': max_consec,
+            'trailing_consecutive': trailing_consec,
+            'consistency_ratio': round(ratio, 4),
+            'run_count': len(distinct_runs),
+            'run_ids': distinct_runs,
+            'action_kind': rep['action_kind'],
+            'next_action': rep['next_action'],
+            'planned_plans': list(rep['planned_plans']),
+            'planned_nodes': list(rep['planned_nodes']),
+            'suggested_route': suggested_route,
+            'sample_decisions': [
+                {
+                    'run_id': o['run_id'],
+                    'source_task_id': o['source_task_id'],
+                    'decision_task_id': o['decision_task_id'],
+                    'execution_id': o['execution_id'],
+                }
+                for o in matching[-5:]
+            ],
+        })
+
+    candidates.sort(key=lambda c: (-c['consistent_count'], -c['consistency_ratio'], c['loop_id'] or '', c['source_node'] or '', c['event'] or '', c['route_id'] or ''))
+    receipts_summary = []
+    for stat in sorted(route_receipt_stats.values(), key=lambda s: (-s['fired_count'], s['loop_id'] or '', s['source_node'] or '', s['route_id'] or '')):
+        entry = {k: v for k, v in stat.items() if k != '_runs'}
+        entry['run_count'] = len(stat['_runs'])
+        receipts_summary.append(entry)
+
+    return {
+        'candidates': candidates,
+        'route_receipts': receipts_summary,
+        'scanned_runs': len(run_rows),
+        'scanned_decisions': scanned_decisions,
+        'min_consistent': min_consistent,
+    }
+
+
+def route_graduation_hints(store, run_ids=None, *, loop_id=None, min_consistent=3, min_consistency_ratio=0.75):
+    """Scan historical flow_decisions and route_receipts to surface Agent-to-rule graduation candidates."""
+    with store.connection() as db:
+        db.execute('BEGIN')
+        run_rows, missing = _resolve_target_runs(db, run_ids, loop_id=loop_id)
+        report = _route_graduation_hints_in_db(
+            db, run_rows, min_consistent=min_consistent, min_consistency_ratio=min_consistency_ratio,
+        )
+    report['missing_run_ids'] = missing
+    return report
+
+
+def loop_optimization_summary(store, run_ids=None, *, loop_id=None, min_consistent=3, min_consistency_ratio=0.75):
+    """Combine Loop-version macro efficiency metrics and route-graduation hints in one read transaction."""
+    with store.connection() as db:
+        db.execute('BEGIN')
+        run_rows, missing = _resolve_target_runs(db, run_ids, loop_id=loop_id)
+        versions = _version_efficiency_in_db(db, run_rows)
+        graduation = _route_graduation_hints_in_db(
+            db, run_rows, min_consistent=min_consistent, min_consistency_ratio=min_consistency_ratio,
+        )
+    return {
+        'versions': versions,
+        'route_graduation': graduation,
+        'missing_run_ids': missing,
+    }

@@ -12,7 +12,7 @@ from loop_anything.runtime.implementations import options, validate_implementati
 from loop_anything.runtime import agent_models
 
 TEMPLATE = 'config.example.json'
-FIELDS = {'command', 'observe', 'cwd', 'timeout', 'executor', 'dispatch', 'agent_cli', 'resume_command', 'terminal'}
+FIELDS = {'command', 'observe', 'cwd', 'timeout', 'executor', 'dispatch', 'agent_cli', 'resume_command', 'terminal', 'model_flag'}
 
 
 def template(document):
@@ -79,15 +79,45 @@ def patch(target, changes, label):
     for name in clear:
         result.pop(name, None)
     result.update({k: copy.deepcopy(v) for k, v in changes.items() if k != 'clear'})
+    if 'model_flag' in result:
+        if result.get('kind') != 'agent':
+            raise Invalid(label + ': model_flag belongs to Agent implementations only')
+        agent_models.validate_model_flag(result['model_flag'])
     validate_implementation(result)
     return result
 
 
+def _apply_skill_addendum(bp, addenda):
+    from loop_anything.runtime.flow_agent import NODE as FLOW_NODE
+    if not isinstance(addenda, dict):
+        raise Invalid('运行配置 skill_addendum 必须是对象')
+    allowed_nodes = set(bp['nodes']) | ({FLOW_NODE} if bp.get('flow_agent') else set())
+    merged = dict(bp.get('skill_addendum') or {})
+    for node_id, text in addenda.items():
+        if not isinstance(node_id, str) or node_id not in allowed_nodes:
+            raise Invalid('Unknown node in skill_addendum: ' + str(node_id))
+        if text is None:
+            merged.pop(node_id, None)
+            continue
+        if not isinstance(text, str) or '\x00' in text:
+            raise Invalid('skill_addendum for ' + node_id + ' must be text')
+        cleaned = text.strip()
+        if cleaned:
+            merged[node_id] = cleaned
+        else:
+            merged.pop(node_id, None)
+    if merged:
+        bp['skill_addendum'] = merged
+    else:
+        bp.pop('skill_addendum', None)
+
+
 def apply(document, config):
     """Compose a Run snapshot. No mutation, online probes, shell expansion or inferred mapping."""
-    if not isinstance(config, dict) or set(config) - {'$comment', 'inputs', 'bindings', 'implementations', 'flow_agent', 'agent_models'}:
-        raise Invalid('运行配置仅支持 inputs、bindings、implementations、flow_agent、agent_models 和 $comment')
-    for field in ('inputs', 'bindings', 'implementations', 'flow_agent'):
+    allowed_keys = {'$comment', 'inputs', 'bindings', 'implementations', 'flow_agent', 'agent_models', 'skill_addendum'}
+    if not isinstance(config, dict) or set(config) - allowed_keys:
+        raise Invalid('运行配置仅支持 inputs、bindings、implementations、flow_agent、agent_models、skill_addendum 和 $comment')
+    for field in ('inputs', 'bindings', 'implementations', 'flow_agent', 'skill_addendum'):
         if field in config and not isinstance(config[field], dict):
             raise Invalid('运行配置 ' + field + ' 必须是对象')
     result = copy.deepcopy(document)
@@ -111,6 +141,8 @@ def apply(document, config):
         bp['flow_agent'] = patch(bp['flow_agent'],config['flow_agent'],'flow_agent')
     if 'agent_models' in config:
         agent_models.validate(result, config['agent_models'])
+    if 'skill_addendum' in config:
+        _apply_skill_addendum(bp, config['skill_addendum'])
     validate_bindings(bp, candidates, config.get('bindings', {}))
     return result
 
@@ -156,12 +188,20 @@ def effective(document, root, config, *, agent_model_default=None, run_config=No
         if 'agent_models' in run_config:
             rm = run_config['agent_models']
             if 'default' in rm:
-                models['default'] = rm['default']
+                if rm['default'] is None:
+                    models.pop('default', None)
+                else:
+                    models['default'] = rm['default']
             if 'nodes' in rm:
-                models.setdefault('nodes', {}).update(copy.deepcopy(rm['nodes']))
+                target_nodes = models.setdefault('nodes', {})
+                for node_id, model_name in rm['nodes'].items():
+                    if model_name is None:
+                        target_nodes.pop(node_id, None)
+                    else:
+                        target_nodes[node_id] = model_name
     if agent_executor:
         result = apply_agent_executor(result, agent_executor, run_config=run_config)
-    if agent_model_default is not None:
+    if root is not None or models or agent_model_default is not None:
         agent_models.annotate(result, models, agent_model_default)
     return {'loop_definition': effective_definition(result),
             'implementations': effective_implementations(result, root),
