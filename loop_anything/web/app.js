@@ -106,7 +106,6 @@ function refreshRunWorkspace(){
   return request.promise;
 }
 function showPage() {
-  if(page!=='runs')runMetricsRequest?.abort();
   $('settings-page').hidden=page!=='settings';
   if($('settings-body'))$('settings-body').hidden=page!=='settings';
   const settingsTab=activeRoute.tab||'general';
@@ -154,7 +153,6 @@ async function refresh({initialBoot=false}={}) {
     if(page==='timelines')safely(()=>showWorkLibrary(true));
     if(page==='compare')safely(()=>showComparePage(activeRoute,true));
     if(page==='overview')refreshWorkOverview();
-    if(page==='runs'&&selected)refreshRunMetrics(selected);
   }
   if (loading) return;
   loading = true;
@@ -178,7 +176,6 @@ async function selectRun(id) {
 }
 function renderRun({preserveSelection=false}={}) {
   updateNavigationUI();
-  refreshRunMetrics(run.id);
   const loopName=run.loop_definition.name||run.loop_definition.id;
   const metadata={
     'run-title':run.title??'',

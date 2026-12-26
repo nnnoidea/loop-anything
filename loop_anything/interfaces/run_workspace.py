@@ -284,9 +284,28 @@ def read_workspace(store, runtime, run_id, query):
     selected_execution = run['tasks'].get(task_id, {}).get('execution_id')
     waiting = next((e for e in run['executions'] if e['id'] == selected_execution and
                     e['implementation']['kind'] in ('approval', 'event') and e['status'] in ('approval', 'waiting')), None)
-    view['loop_definition'] = dict(pick(loop, 'id', 'name', 'version'),
-                                   nodes={key: pick(node, 'label', 'description', 'readout', 'outputs') for key, node in nodes.items()},
-                                   records=output_schemas(loop, nodes[waiting['node']]) if waiting else {})
+    view['loop_definition'] = dict(
+        pick(loop, 'id', 'name', 'version'),
+        nodes={key: pick(node, 'label', 'description', 'readout', 'outputs', 'routes', 'plan_nodes') for key, node in nodes.items()},
+        plans={
+            pname: {'steps': {sname: {'node': step.get('node')} for sname, step in (pdef.get('steps') or {}).items() if isinstance(step, dict)}}
+            for pname, pdef in (loop.get('plans') or {}).items() if isinstance(pdef, dict)
+        },
+        flow_agent=bool(loop.get('flow_agent')),
+        records=output_schemas(loop, nodes[waiting['node']]) if waiting else {},
+    )
+    view['implementations'] = {
+        nid: {
+            'default': (entry or {}).get('default'),
+            'options': {
+                oid: pick(cfg, 'kind', 'executor')
+                for oid, cfg in ((entry or {}).get('options') or {}).items()
+                if isinstance(cfg, dict)
+            },
+        }
+        for nid, entry in (run.get('implementations') or {}).items()
+        if isinstance(entry, dict)
+    }
     view['tasks'] = {ident: task_summary(task) for ident, task in run['tasks'].items()}
     task_rounds = workspace_rounds(run, dependencies)
     for ident, task in run['tasks'].items():

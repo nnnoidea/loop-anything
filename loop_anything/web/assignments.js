@@ -95,7 +95,7 @@ function renderGraduationHintsHTML(graduation){
           <span class="graduation-ratio">${esc(c.consistent_count)}/${esc(c.decision_count)} 一致 (${pct}%)</span>
         </div>
         <div class="evo-bar-track" style="margin:8px 0"><i class="evo-bar-fill is-grad" style="width:${pct}%"></i></div>
-        <p class="small muted">跨 ${esc(c.run_count)} 次 Run，连续 ${esc(c.trailing_consecutive)} 次由 Agent 决策走向同一分支，建议在草稿中替换为确定性声明式路由。</p>
+        <p class="small muted">跨 ${esc(c.run_count)} 次 Run，${c.trailing_consecutive>0?`连续 ${esc(c.trailing_consecutive)} 次`:`最高连续 ${esc(c.max_consecutive)} 次`}由 Agent 决策走向同一分支，建议在草稿中替换为确定性声明式路由。</p>
         <details class="graduation-json"><summary>查看建议声明式 Route 片段</summary><pre>${esc(pretty(c.suggested_route))}</pre></details>
       </article>`;
     }).join('')}</div>
