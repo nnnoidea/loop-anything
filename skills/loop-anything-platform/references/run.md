@@ -1,6 +1,6 @@
 # Starting and operating Runs
 
-Start a Run on a new or existing Timeline, and register a session whenever you need explicit conditional waits (see [work tools](work.md)). When a Loop declares a commandless Agent entry, `start_run` can return a temporary entry scope for the caller to complete; all other configured executions launch directly in the engine.
+Start a Run on a new or existing Timeline (see [work tools](work.md)). When a Loop declares a commandless Agent entry, `start_run` can return a temporary entry scope for the caller to complete; all other configured executions launch directly in the engine.
 
 If your execution context includes `tool_url`, read [Scoped tool entry](scoped-entry.md) first—the standard `run_id` / `token` examples in this document cannot be copied verbatim into a scoped entry.
 
@@ -31,7 +31,7 @@ Key lifecycle rules:
 Run attribution (`created_by`) is a team display name used to organize records—not an account, authentication identity, or permission boundary, and it never alters objectives or authorization.
 
 - Always use a display name explicitly provided or confirmed by the user; never infer it from the server's OS username.
-- Once saved in the caller's client profile, `start_run`, `collaborate(action="start")`, and standalone `collaborate(action="request")` calls attach it automatically. Child Runs inherit their parent Run's attribution.
+- Once saved in the caller's client profile, `start_run`, `report_external`, and `manage_timeline(action="subscribe")` calls attach it automatically. Child Runs inherit their parent Run's attribution.
 - Leaving the profile name unset never blocks startup; unattributed or historical Runs simply appear without an initiator name.
 
 ```sh
@@ -59,7 +59,6 @@ Supported filters:
 - `created_from` / `created_to` and `active_from` / `active_to`: Filter startup or activity timestamps in Unix seconds (inclusive lower bound, exclusive upper bound). Interpret human dates in the user's timezone.
 - `archived`: `exclude` (default), `include`, or `only`.
 - `root_only=true`: Lists top-level parent Runs; `parent_run_id`: pages through a parent Run's children.
-- `kind`: Selects `workflow` or `collaboration`.
 
 `last_activity_at` updates on task dispatch, state transitions, committed results, meaningful progress updates, and explicit user actions—not on passive reads, heartbeats, observer check polls, or unchanged progress reports. Avoid calling `read_run` in bulk just to build summaries; filter with `list_runs` first, pick the target Run, and read its Tasks or records on demand.
 
@@ -71,7 +70,7 @@ Discover library management capabilities via `read_capabilities(capability="run_
 - **Delete an ended Run**: Call `control_run(action="submit_request", request_id, run_id, operation="delete_run", arguments={metadata_revision})` to remove an ended Run and its execution logs while preserving its Timeline (objective, constraints, business state, and committed results stay intact). Before deletion:
   - Active executions, unresolved user assistance, and unapplied remote receipts must be settled first (a caller's chat session may remain open after finishing its work).
   - A child Run cannot be deleted while its parent Run still needs its result; handle retained children explicitly before deleting a parent.
-  - Deletion never cascades to other Runs, stops external compute jobs, deletes native CLI sessions, or removes external/NAS artifacts. Full collaboration replies remain readable, though their link to the deleted Run no longer advances.
+  - Deletion never cascades to other Runs, stops external compute jobs, deletes native CLI sessions, or removes external/NAS artifacts.
 - **Archive or delete Loops**: Use draft tools to edit Loop definitions.
   - `manage_loop(action="archive", archived, key|draft_id, revision?)` archives or restores an installed version or draft (discoverable via `list_loops(include_archived=true)`).
   - `manage_loop(action="delete", key|draft_id, revision?)` deletes an entire draft (requires its current `revision`) or an unreferenced installed version. Versions still referenced by existing Runs or other Loops cannot be deleted—archive them instead to hide them from selection lists while historical Runs continue displaying their actual version.

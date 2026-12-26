@@ -263,20 +263,7 @@ def main():
         bindings = json.loads(os.environ.get('LOOP_ANYTHING_TOOL_ARGS', '{}'))
         defaults = dict(bindings.get(args.tool, {}))
         action = values.get('action')
-        if args.tool == 'collaborate':
-            if action == 'request':
-                defaults = {k: defaults[k] for k in ('source', 'token') if k in defaults}
-                if values.get('source') == {}:
-                    values.pop('source')
-                if values.get('collaboration_id') or values.get('context_id') or ('source' in defaults and values.get('source', defaults['source']) != defaults['source']):
-                    defaults = {}
-            elif action == 'wait':
-                defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
-            else:
-                defaults = {}
-        elif args.tool == 'communication':
-            defaults = {k: defaults[k] for k in ('run_id',) if k in defaults} if action == 'status' else {}
-        elif args.tool == 'control_run':
+        if args.tool == 'control_run':
             if action == 'read_request':
                 defaults = {}
             elif action in ('submit_request', 'resolve_continuation'):
@@ -300,7 +287,7 @@ def main():
         elif args.tool == 'observations':
             if action == 'read':
                 defaults = {k: defaults[k] for k in ('timeline_id',) if k in defaults}
-            elif action == 'refresh':
+            elif action in ('refresh', 'put_view'):
                 defaults = {k: defaults[k] for k in ('run_id', 'token') if k in defaults}
             else:
                 defaults = {}
@@ -325,17 +312,6 @@ def main():
         if 'notification_command' in target:
             parser.error('Supply notification_command once, in arguments or --notification-command')
         target['notification_command'] = load_json(args.notification_command)
-    has_feishu_env = bool(os.environ.get('CC_PROJECT') and os.environ.get('CC_SESSION_KEY','').split(':')[0] in ('feishu','lark'))
-    if has_feishu_env and 'chat_context' not in values:
-        inject_chat = (
-            carries_owner_and_chat
-            or (creates_attributed and not any(k in values for k in ('notification_route','notification_command')) and not values.get('source',{}).get('run_id'))
-        )
-        if inject_chat:
-            # Carry bridge provenance only; platform adapters resolve and deliver later.
-            values['chat_context']={'platform':os.environ['CC_SESSION_KEY'].split(':')[0],
-                                    'entry_project':os.environ['CC_PROJECT'],
-                                    'session_key':os.environ['CC_SESSION_KEY']}
     routing = space_config_module('routing')
     ledger = routing.Ledger()
     explicit_request = args.request_id is not None

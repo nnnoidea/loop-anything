@@ -36,21 +36,74 @@ function overviewHeightMessage(event,iframe){
   if(!Number.isSafeInteger(data.height)||data.height<=0)return null;
   return Math.min(data.height,100000);
 }
-function readerNodeListHTML(definition={},notice=''){
-  const nodes=Object.entries(definition.nodes||{});
-  const head=notice&&(nodes.length||notice.includes('无法读取'))?`<p class="reader-flow-notice muted">${esc(notice)}</p>`:'';
-  if(!nodes.length)return head+'<p class="reader-no-nodes muted">这个 Loop 还没有节点。</p>';
-  nodes.sort(([left],[right])=>Number(right===definition.entry)-Number(left===definition.entry));
-  return head+`<ul class="reader-node-list">${nodes.map(([id,node])=>`
-    <li><button type="button" data-editor-node="${esc(id)}"><strong>${esc(node.label||id)}</strong>
-      ${id===definition.entry?'<span>入口</span>':''}
-      ${node.description?`<small>${esc(node.description)}</small>`:''}
-    </button></li>`).join('')}</ul>`;
+function readerNodeListHTML(definition={},notice='',implementations={}){
+  const nodesMap=definition.nodes||{};
+  const allIds=Object.keys(nodesMap);
+  const head=notice&&(allIds.length||notice.includes('无法读取'))?`<p class="reader-flow-notice muted">${esc(notice)}</p>`:'';
+  if(!allIds.length)return head+'<p class="reader-no-nodes muted">这个 Loop 还没有节点。</p>';
+
+  // Build topological order from entry along declared routes & plan edges
+  const rels=loopRelationships(definition);
+  const adj=new Map(allIds.map(id=>[id,[]]));
+  for(const e of rels){
+    if(adj.has(e.from)&&e.from!==e.to)adj.get(e.from).push(e);
+  }
+  const ordered=[],seen=new Set();
+  const queue=definition.entry&&nodesMap[definition.entry]?[definition.entry]:[];
+  while(queue.length){
+    const cur=queue.shift();
+    if(seen.has(cur))continue;
+    seen.add(cur);ordered.push(cur);
+    for(const e of (adj.get(cur)||[]))if(!seen.has(e.to))queue.push(e.to);
+  }
+  for(const id of allIds)if(!seen.has(id))ordered.push(id);
+
+  const hasFlowAgent=allIds.some(id=>(nodesMap[id].routes||[]).some(r=>r.flow_agent===true));
+  const cards=ordered.map((id,idx)=>{
+    const node=nodesMap[id];
+    const opts=typeof implementationOptions==='function'?implementationOptions(implementations?.[id]):{};
+    const defKey=typeof defaultImplementation==='function'?defaultImplementation(implementations?.[id]):Object.keys(opts)[0];
+    const cfg=opts[defKey];
+    const kind=cfg?.kind||'';
+    const kindLbl=({agent:'Agent',command:'脚本',external:'外部作业',timer:'计时',event:'事件',approval:'审批',loop:'子 Loop'})[kind]||kind;
+    const routes=node.routes||[];
+    const ruleRoutes=routes.filter(r=>r.plan);
+    const agentRoutes=routes.filter(r=>r.flow_agent);
+    const nextId=ordered[idx+1];
+    const edgeToNext=nextId?rels.find(e=>e.from===id&&e.to===nextId):null;
+    const card=`<button type="button" class="live-node-card ${id===definition.entry?'is-completed':''}" data-editor-node="${esc(id)}">
+      <div class="live-node-top">
+        <span class="live-node-dot"></span>
+        <span>${esc(kindLbl||'节点')}</span>
+        ${id===definition.entry?'<span class="live-node-count">入口</span>':''}
+      </div>
+      <strong class="live-node-name">${esc(node.label||id)}</strong>
+      <div class="live-node-foot">
+        ${ruleRoutes.length?`<span class="live-node-metric">规则 ${ruleRoutes.length}</span>`:''}
+        ${agentRoutes.length?`<span class="live-node-metric">决策 ${agentRoutes.length}</span>`:''}
+        ${node.resources?.length?`<span class="live-node-metric">资源 ${node.resources.length}</span>`:''}
+      </div>
+    </button>`;
+    const arrow=nextId?`<div class="live-flow-arrow is-fired ${edgeToNext?'is-rule':''}">
+      <span class="live-arrow-tag">${esc(edgeToNext?(edgeToNext.kind==='routing'?'确定性路由':'依赖'):'下一步')}</span>
+      <span class="live-arrow-line">→</span>
+    </div>`:'';
+    return card+arrow;
+  });
+  if(hasFlowAgent){
+    cards.push(`<div class="live-flow-arrow is-fired is-agent"><span class="live-arrow-tag">按需唤醒</span><span class="live-arrow-line">⇢</span></div>
+      <div class="live-node-card is-flow-agent" style="cursor:default">
+        <div class="live-node-top"><span class="live-node-dot"></span><span>内置路由决策</span></div>
+        <strong class="live-node-name">流程决策 ($flow_agent)</strong>
+        <div class="live-node-foot"><span class="live-node-metric">按需触发</span></div>
+      </div>`);
+  }
+  return head+`<div style="padding:12px 20px 16px"><div class="live-flow-strip">${cards.join('')}</div></div>`;
 }
 // Agent-authored explanatory page; execution still comes from the Loop definition.
 function overviewFlowHTML(item){
   const asset=(item.assets||[]).find(a=>a.path==='docs/flow.html');
-  if(!asset)return readerNodeListHTML(item.loop_definition,'尚未绘制整体流程图，可点击下方节点查看详情。');
+  if(!asset)return readerNodeListHTML(item.loop_definition,'已根据 Loop 状态机定义自动生成节点拓扑图（点击任意节点查看契约、Skill 与状态转移）。',item.implementations||{});
   try{
     const html=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(asset.base64),c=>c.charCodeAt(0)));
     // Opaque-origin sandbox: an imported page cannot access platform cookies, DOM or APIs.
@@ -78,7 +131,7 @@ function overviewFlowHTML(item){
     // and one viewer policy instead of the exported page's inline-script hash policy.
     const pageHTML=html.replace(/<!doctype[^>]*>/i,'').replace(/<meta\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi,tag=>/\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy(?=[\s/>]))/i.test(tag)?'':tag);
     return `<iframe class="authored-flow" title="Loop 整体流程图" height="600" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${esc('<!doctype html>'+policy+style+bridge+pageHTML)}"></iframe>`;
-  }catch(error){return readerNodeListHTML(item.loop_definition,'整体流程图无法读取，可点击下方节点查看详情。');}
+  }catch(error){return readerNodeListHTML(item.loop_definition,'整体流程图无法读取，可点击下方节点查看详情。',item.implementations||{});}
 }
 
 function effectiveFallback(item,override){

@@ -1,8 +1,9 @@
 # Observe work without changing its business graph
 
-Observations compute derived charts, metric tables, or status summaries over a Timeline without adding nodes or side effects to the Loop's business Task graph:
+Observations compute or accept derived charts, metric tables, or status summaries over a Timeline without adding nodes or side effects to the Loop's business Task graph:
 
-- Declare default named observations on a Loop via `edit_loop(action="set_loop", observations=...)`, or attach/override one dynamically on a running Run even if the Loop author never declared any.
+- **Direct push (Agent-native, zero pull script required):** External Agents or node scripts can push a rendered view directly onto any Run via `observations(action="put_view", run_id=..., name=..., view={"summary": "...", "series": [{"label": "...", "points": [[1, 0.72], [2, 0.84]]}]})` (also supports base64 `image_png`). Pushed views appear immediately on the Timeline page, Overview sparklines, and Cross-Timeline Compare (`#work/compare`).
+- **Automated pull observers:** Declare default named observations on a Loop via `edit_loop(action="set_loop", observations=...)`, or attach/override one dynamically on a running Run via `control_run(action="update_method")` even if the Loop author never declared any.
 - Read rendered views via `observations(action="read", timeline_id=...)` (the Timeline web page renders this same saved view and its configuration).
 - Reading a Timeline or importing a `.timeline.json` archive never auto-starts observation commands.
 
@@ -79,7 +80,7 @@ The final step returns the rendered view payload:
   - `monitor` (`subject` = monitor ID; may reference a monitor outside this Timeline on the same platform)
   - `signal` (`subject` = Hook name, emitted by a Loop Hook with `action="signal"`, `name`, `target`, `phase`, and `frequency`; note that directed events meant to wake a waiting business Task use `send_event`).
 - **Schedules, conditions, and coalescing**: Configure `every` (seconds) or `daily` (`"HH:MM"`) + `timezone` for periodic refreshes (event, schedule, and manual triggers all run the same `steps`). Optionally gate execution with `condition` (using the deterministic expression syntax against the observation input). Set `each=true` to process every matching event individually; by default, queued event refreshes may coalesce.
-- **Notifications (`notify_on` and `route`)**: Set `notify_on` to `"event"` and/or `"schedule"` (initial generation and manual refreshes never send notifications). `route` optionally selects a configured notification channel (such as a team Feishu outlet), defaulting to the Run's outlet. Alerts send `summary` and, when configured, the Timeline web link (set `web_url` to a team-accessible platform URL if the server lacks a public web address).
+- **Notifications (`notify_on` and `route`)**: Set `notify_on` to `"event"` and/or `"schedule"` (initial generation and manual refreshes never send notifications). `route` optionally selects a configured notification outlet (webhook or command adapter), defaulting to the Run's outlet. Alerts send `summary` and, when configured, the Timeline web link (set `web_url` to a team-accessible platform URL if the server lacks a public web address).
 - **Manual refresh**: Trigger an immediate run via `observations(action="refresh", run_id=..., token=..., name=...)` or the Timeline UI refresh button. A failed generation leaves the last good view intact.
 
 ## Update scope

@@ -15,7 +15,7 @@ Optional IM adapters (such as Slack or Feishu webhooks) live outside the core ru
 
 - **Built-in `workspace` outlet**: Always available with zero setup; records notices directly in the platform UI.
 - **Run defaults and portability**: Select a Run's default outlet via `start_run.notification_route` or `control_run(action="change_settings")`. Portable Loop definitions only reference `"default"` or `"workspace"`—never personal outlet IDs.
-- **Topic subscriptions**: Timelines and L0 companions subscribe to any named outlet with `{route, preset: "core"|"stop_loss", highlight: bool}`:
+- **Topic subscriptions**: Native and external-push Timelines subscribe to any named outlet with `{route, preset: "core"|"stop_loss", highlight: bool}`:
   - `preset="core"`: delivers `fault`, `stall`, `waiting_user`, and `completed` (plus `highlight` when enabled).
   - `preset="stop_loss"` (default for `is_group=true` outlets): suppresses routine completions and delivers only `fault`, `stall`, and opted-in `highlight` alerts.
 

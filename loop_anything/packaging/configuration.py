@@ -233,12 +233,14 @@ def write_models(store, key, models, revision=None):
     _, _, saved = installed(store.filename, key)
     if saved.get('error'):
         raise Invalid(saved['error'])
-    write(store, key, dict(saved['config'], agent_models=models))
+    write(store, key, dict(saved['config'], agent_models=models), revision=revision)
     return read_models(store, key)
 
 
 def write(store, key, config, revision=None):
-    document, root, _ = installed(store.filename, key)
+    document, root, saved = installed(store.filename, key)
+    if revision is not None and saved.get('revision') != revision:
+        raise Conflict('Loop configuration changed; read_config again before writing')
     apply(document, config)  # Shape/target checks only; no filesystem or service readiness checks.
     encoded = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
     filename = path_for(store.filename, key)

@@ -16,7 +16,7 @@ During design discussion, proactively select features relevant to the user goal 
 | Different tools, compute, or machine environments | Mix execution methods in one Loop | Divide by responsibility/resource: run cluster scripts on compute hosts and route Agent nodes to personal devboxes via headless client receivers (`agent_executor`). | [Candidates](#implementation_selection), [executors](#headless_execution) |
 | A team shares a central server or NAS | One central server and lightweight clients | The server keeps state machines, Timelines, and trajectories; most teammates use the stdlib Skill + central web UI, and start headless receivers only where compute/Agents run. | [Team service](#team_service), [execution](#headless_execution) |
 | Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Customize per team with `skill_addendum` instead of forking. | [Author Skills](#author_skills), [Loop config](loop-config.md) |
-| Multiple Loops consult the same reference or knowledge base | Shared resources & MemoryProvider hooks | Register the resource once, then declare its ID on the nodes that can benefit from it. | [Shared resources](shared-resources.md) |
+| Multiple Loops consult the same reference or knowledge base | Shared resources | Register the resource once (location + Skill + preview), then declare its ID on the nodes that can benefit from it. | [Shared resources](shared-resources.md) |
 | Existing external Agents or scripts | External Agent push & Migration Handoff | Push status/rounds/config/metrics directly onto first-class Timelines via `report_external` (HTTP or NAS) or `scripts/wrap_external.py`, then let the external Agent decompose it into a real modular native Loop on the same Timeline via Migration Handoff. | [External push](external-push.md) |
 | Need to verify Skill/route edits safely before rolling out | Trajectory review & offline A/B replay | Capture historical decision points into `eval_cases` and run isolated baseline-vs-candidate A/B `replay` before publishing a new Loop version. | [Testing & replay](testing.md), [Loop review](loop-review.md) |
 | Research/debugging reveals new information or direction | Revise future work during a Run | Preserve existing facts/results and adjust future Tasks, parameters, or dependencies. The first plan need not enumerate every path. | [Task edits](#task_edits), [Run control](#run_control) |
@@ -54,9 +54,9 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## observations
 
 - Activation: operator
-- Platform handles: Hot-add observations without modifying scoring nodes. Read saved charts, live sparklines, and cross-Timeline comparison curves.
-- Author provides: Use control_run(action=update_method) with an authorized Run operation scope. Use edit_loop(action=set_loop) observations for defaults. The platform step calls read_timeline_data for the records the user wants. A remote step receives the preceding step output in previous.
-- Configuration: `observations(action=read/refresh)`, `control_run(action=update_method)`
+- Platform handles: Hot-add observations without modifying scoring nodes, or accept direct Agent-pushed summary/chart views via observations(action=put_view). Read saved charts, live sparklines, and cross-Timeline comparison curves.
+- Author provides: Push views directly from an external Agent or node script via observations(action=put_view, run_id=..., name=..., view={...}), or register automated pull observations via control_run(action=update_method) / edit_loop(action=set_loop).
+- Configuration: `observations(action=read/put_view/refresh)`, `control_run(action=update_method)`
 - Limits: Run-local overrides follow existing work on its original platform.
 - Tools: observations, control_run
 - Reference: [references/observations.md](observations.md)
@@ -64,7 +64,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## shared_resources
 
 - Activation: declared
-- Platform handles: Resolves shared resource IDs from the workspace directory and makes their location and usage Skill available to referencing tasks (including isolated offline replays), while displaying referencing Loops and clickable evidence previews in the workbench. Optional MemoryProvider hooks inject read-time memory_context and capture write-time distillation events.
+- Platform handles: Resolves shared resource IDs from the workspace directory and makes their location and usage Skill available to referencing tasks (including isolated offline replays), while displaying referencing Loops and clickable evidence previews in the workbench.
 - Author provides: Register external experience libraries or shared docs with resources(action=set) or CLI set-resource. Attach IDs to decision/summary nodes via edit_loop(action=put_node).resources. After writing new lessons into an external library, call resources(action=update_preview) with timeline_id or compare links so the workbench preview stays current.
 - Configuration: `resources(action=read/update_preview/set)`, `edit_loop(action=put_node).resources`, `read_task.resources`
 - Limits: A registration is metadata; the platform does not host or mutate external files. The execution machine needs access to registered paths or URLs. Offline replays receive resource metadata read-only and block resources mutations.

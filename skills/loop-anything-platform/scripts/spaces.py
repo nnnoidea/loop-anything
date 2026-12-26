@@ -85,6 +85,8 @@ def _rebind_ledger_urls(location, urls):
 
 def configure(change, revision=None):
     config = read()
+    if revision is not None and revision != config['revision']:
+        raise ValueError('Spaces configuration revision changed; reload and try again')
     if not isinstance(change, dict) or not change or set(change) - {'default_space', 'local_url', 'team_url', 'team_web_url', 'local_registry', 'agent_executor'}:
         raise ValueError('Supply default_space, local_url, team_url, team_web_url, local_registry or agent_executor')
     updated = validate(dict(config, **change))

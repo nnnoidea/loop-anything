@@ -21,12 +21,12 @@ Declare the decision point on the source business node via `edit_loop(action="pu
 
 ## Complete a decision
 
-When a `flow_agent` route fires, the platform creates an internal decision Task backed by standard execution, session, retry, and interactive assistance (`collaborate`) mechanisms—kept out of the author's business-node graph:
+When a `flow_agent` route fires, the platform creates an internal decision Task backed by standard execution, session, retry, and human-deferral (`defer_task`) mechanisms—kept out of the author's business-node graph:
 
 - **Scope and concurrency:** Decisions can inspect state and schedule work across the entire Run, while "thinking" never holds an exclusive lock on the Timeline. Submissions enforce execution identity, scope, and output checks, and separate route triggers remain separate decision records rather than auto-merging.
 - **Evidence at dispatch:** Read the dispatched handbook, the triggered route's inline `flow_trigger.instructions` or bound `skill_path` policy, `flow_trigger` metadata, `source_records` (each carrying its committed record ID and revision), existing Tasks, and route receipts. Call `read_timeline_data` when additional historical evidence is needed or to refresh mutable task state before editing.
 - **Scheduling and reporting:** Choose the next step based on business purpose and current evidence—expand a reusable template with `edit_tasks(action="build_plan")` or add a single task with `edit_tasks(action="add_task")`. Submit the decision and rationale via `report_task` (embed the `edit_tasks` operation in the completion envelope to commit task arrangements atomically alongside the decision; if the route owns Run closure, apply the policy's completion settings update), then call `finish` once accepted.
-- **Waits and lifecycle recovery:** For interactive user questions, pause on the captured session via `collaborate(action="wait")` (manually registering the session ID when the CLI cannot expose it automatically to the host). Model long external waits (such as training jobs or webhook replies) as `external`, `event`, or `timer` Tasks—never long-poll inside an Agent or maintain a sidecar workflow-state store. Decision failures, pauses, retries, and process exits use ordinary platform execution mechanics.
+- **Waits and lifecycle recovery:** For interactive user questions, pause cleanly with `defer_task` (or notify with a structured `reply` paired with an `event` wait node). Model long external waits (such as long compute jobs or webhook replies) as `external`, `event`, or `timer` Tasks—never long-poll inside an Agent or maintain a sidecar workflow-state store. Decision failures, pauses, retries, and process exits use ordinary platform execution mechanics.
 
 ## Inspect, illustrate, and stabilize
 

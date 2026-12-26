@@ -80,6 +80,8 @@ class Store:
             row = db.execute("SELECT value FROM platform_settings WHERE key='notification_channels'").fetchone()
             value = json.loads(row[0]) if row else {'revision':0,'channels':{}}
             if channels is not None:
+                if revision is not None and revision != value['revision']:
+                    raise Conflict('Notification channels changed; reload and try again')
                 value = {'revision': value['revision'] + 1, 'channels': copy.deepcopy(channels)}
                 db.execute("INSERT INTO platform_settings VALUES ('notification_channels', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
                 db.commit()

@@ -108,6 +108,8 @@ def start_run(store, a):
         run = store.create(a['key'], a['title'], authorization=a.get('constraints', ''), timeline_id=timeline_id,
                            continue_run_id=source, _db=db, **fields)
         if 'pre_burn_gate' in a and a['pre_burn_gate'] is not None:
+            from loop_anything.runtime.timeline_runtime import validate_pre_burn_gate
+            validate_pre_burn_gate(a['pre_burn_gate'], run['loop_definition']['nodes'])
             run['settings']['pre_burn_gate'] = copy.deepcopy(a['pre_burn_gate'])
         if not timeline_id and a.get('objective'):
             value = timelines.get(db, run['timeline_id'])
@@ -371,85 +373,10 @@ class WorkRuntime:
         self.store = engine.store
         with transaction(self.store) as db:
             observations.recover(db, self.store)
-            for value in rows(db, 'session'):
-                if value.get('wake'):
-                    value['state'] = 'unknown'
-                    value['error'] = 'Service interrupted; inspect the recorded process before confirming stopped'
-                    put(db, 'session', value)
 
     def tick(self):
-        with self.store.connection() as db:
-            sessions = db.execute("""SELECT id,json_extract(document,'$.state') AS state FROM work_objects
-                WHERE kind='session' AND json_extract(document,'$.state')='queued'
-                  AND json_extract(document,'$.assignment.kind')='review'""").fetchall()
         observations.release_receipts(self.engine)
         for job in observations.collect(self.store):
-            self.engine.futures.add(self.engine.pool.submit(observations.execute, self.engine, job))
-        for session in sessions:
-            self.wake_review(session['id'])
+            self.engine.spawn(observations.execute, self.engine, job)
         from loop_anything.runtime import external_reports
         external_reports.tick_watchdog(self.store, engine=self.engine)
-
-    def wake_review(self, ident):
-        with transaction(self.store) as db:
-            session = get(db, 'session', ident)
-            if session['state'] != 'queued' or session.get('wake') or alive(session.get('process_id')):
-                return
-            call = uid('wake')
-            session.update(state='running', wake=call)
-            put(db, 'session', session)
-        self.engine.futures.add(self.engine.pool.submit(self.run_review, session))
-
-    def run_review(self, session):
-        from loop_anything.runtime.process_session import ProcessSession
-        from loop_anything.runtime.host_runtime import run_command, CommandNotStopped
-        from loop_anything.paths import platform_skill_directory
-        from loop_anything.runtime import web_assignments
-        from pathlib import Path
-        ident = session['id']
-        call = session['wake']
-
-        def changed(doc):
-            with transaction(self.store) as db:
-                current = get(db, 'session', ident)
-                if current.get('wake') == call:
-                    current['process'] = doc
-                    if doc.get('pid'):
-                        current['process_id'] = doc['pid']
-                    if doc.get('native_session'):
-                        current['native_session'] = doc['native_session']
-                    put(db, 'session', current)
-
-        context = {
-            'workspace_id': self.engine.workspace_id,
-            'session_id': ident,
-            'session_token': session['token'],
-            'platform_url': getattr(self.engine, 'platform_url', None),
-            'platform_client': str(platform_skill_directory() / 'scripts/call.py'),
-        }
-        unknown = False
-        try:
-            config, prompt = web_assignments.launch(self.store, session, context)
-            directory = Path(self.store.filename).resolve().parent / 'agent-work' / ident
-            directory.mkdir(parents=True, exist_ok=True)
-            config['cwd'] = str(directory)
-            process = ProcessSession(call, config, changed, secrets=(session.get('token'),))
-            result = run_command(config['command'], prompt, config.get('timeout'), config.get('cwd'), self.engine.stopping, process, context=context)
-            error = None if result.returncode == 0 else ('Agent exited: ' + str(result.returncode) + ' ' + result.stderr[-500:]).strip()
-        except Exception as exc:
-            error = str(exc)
-            unknown = isinstance(exc, CommandNotStopped)
-        with transaction(self.store) as db:
-            current = get(db, 'session', ident)
-            if current.get('wake') != call:
-                return
-            current.update(state='unknown' if unknown else 'failed' if error else 'idle',
-                           wake=call if unknown else None, error=error)
-            if not unknown:
-                current['process_id'] = None
-            if not error:
-                current['state'], current['error'] = web_assignments.finished(db, current)
-            if current['state'] not in ('failed', 'unknown'):
-                current.pop('reply', None)
-                current.pop('reply_sequence', None)
-            put(db, 'session', current)

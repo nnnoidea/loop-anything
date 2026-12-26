@@ -6,7 +6,8 @@
 
 由用户的交互 Agent 使用平台工具启动或接续 Run。先用 `list_loops` 和 `read_loop` 确认已安装的 Loop key、作者说明和所需输入；也可为常用业务 Loop 导出极薄启动器 Skill（`loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`），使日常业务提问直接命中对应 Loop。
 
-1. 调用 `start_run`，提供 `request_id`、Loop 的 `key`、`title` 以及目标或已有 `timeline_id`。返回 Run 和 Timeline 的标识。当前对话需要条件唤醒时，用 `work_session(action="register")` 和 `wait_for` 登记。
+1. 调用 `start_run`，提供 `request_id`、Loop 的 `key`、`title` 以及目标或已有 `timeline_id`（可无缝接续一条外部主动上报的 Timeline）。返回 Run 和 Timeline 的标识。
+2. 若当前工作运行在平台状态机之外（如外部脚本或黑盒流水线），外部 Agent 可直接调用 `report_external`（或通过 `POST /api/external/report` / `scripts/wrap_external.py`）上报轮次、指标、配置、产物与异常，写入统一 Timeline 并接入跨任务对比与停滞告警。
 2. 用 `read_run(view="snapshot")` 查询执行，用 `read_timeline` 了解业务进度。通过 `control_run(action="submit_request")` 执行明确的运行控制。需要编排时可调用 `acquire_run` 取得临时操作身份，完成后调用 `finish`。
 3. Loop 的规则、依赖和业务节点负责常规推进。需要语义判断时，在构建 Loop 时声明 `flow_agent: true` 路由。若只在固定规则未覆盖时调用 Agent，就把这些情况写成互补条件。平台执行所有命中的路由，记录触发依据和决定。
 

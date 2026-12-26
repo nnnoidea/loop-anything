@@ -537,7 +537,7 @@ def _replay_tool_allowed(tool_name, args):
     if tool_name in _REPLAY_ALLOWLIST:
         return True
     action = (args or {}).get('action')
-    if tool_name == 'observations' and action in (None, 'read'):
+    if tool_name == 'observations' and action in (None, 'read', 'put_view'):
         return True
     if tool_name == 'resources' and action in (None, 'read'):
         return True

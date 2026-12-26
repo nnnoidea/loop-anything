@@ -211,16 +211,16 @@ def bundle(url=None, installation_url=None):
     entry = ('# Loop Anything · Platform Skill\n\n'
              '**English** | [简体中文](README.zh-CN.md)\n\n'
              '[Operate and build Loops](platform/loop-anything-platform/SKILL.md). '
-             'The same package includes references for [named-agent dispatch](platform/loop-anything-platform/references/dispatch.md) '
-             'and [local scheduling](platform/loop-anything-platform/references/local-scheduling.md). '
+             'The same package includes references for [external workflow push & migration](platform/loop-anything-platform/references/external-push.md) '
+             'and [headless client receivers](platform/loop-anything-platform/references/local-scheduling.md). '
              'Export thin business launcher Skills with `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-directory> --replace` '
              'so everyday prompts locate installed Loops directly. '
              'During a Run each role receives its business instructions in its assignment.\n\n')
     entry_zh = ('# Loop Anything · 平台 Skill\n\n'
                 '[English](README.md) | **简体中文**\n\n'
                 '[运行与构建 Loop](platform/loop-anything-platform/SKILL.md)。'
-                '同一包内附[具名 Agent 派单](platform/loop-anything-platform/references/dispatch.md)与'
-                '[本机调度](platform/loop-anything-platform/references/local-scheduling.md)参考。'
+                '同一包内附[外部工作流主动上报与迁移](platform/loop-anything-platform/references/external-push.md)与'
+                '[无头接单执行端](platform/loop-anything-platform/references/local-scheduling.md)参考。'
                 '可通过 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace` 为已安装业务 Loop 导出极薄启动器 Skill。'
                 '运行时，平台随任务下发各节点的业务指令。\n\n')
     if installation_url:

@@ -1,4 +1,4 @@
-"""Unit tests for env-backed models, multi-CLI adapters, skill_addendum, and MemoryProvider hooks."""
+"""Unit tests for env-backed models, multi-CLI adapters, skill_addendum, Agent handoffs, and P1/P2 fixes."""
 import copy
 import gc
 import json
@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.packaging.configuration import apply, effective, read, read_models, write, write_models
 from loop_anything.packaging.packages import install, make_archive
-from loop_anything.runtime import agent_models, shared_resources, web_assignments, work
+from loop_anything.runtime import agent_models, executors, local_tasks, monitoring, native_sessions, timeline_compare, web_assignments, work
 from loop_anything.runtime.agent_models import (
     CLI_ADAPTERS,
     DEFAULT_MODEL_ENV,
@@ -34,16 +35,6 @@ from loop_anything.runtime.agent_prompt import (
 from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.flow_agent import NODE as FLOW_NODE
 from loop_anything.runtime.model import Conflict, Invalid
-from loop_anything.runtime.shared_resources import (
-    MemoryProvider,
-    clear_memory_providers,
-    get_memory_provider,
-    list_memory_providers,
-    query_memory_context,
-    record_memory_event,
-    register_memory_provider,
-    unregister_memory_provider,
-)
 from loop_anything.runtime.store import Store
 
 
@@ -290,40 +281,43 @@ class DefaultModelAndMultiCliTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             apply(doc, {'implementations': {'plan': {'claude': {'model_flag': 'not-a-flag'}}}})
 
-        # write_models works cleanly with unset DEFAULT_MODEL
-        updated_models = write_models(self.store, key, {'default': 'gemini-2.5-pro'})
+        # write_models works cleanly with unset DEFAULT_MODEL and enforces revision concurrency
+        cur_models = read_models(self.store, key)
+        updated_models = write_models(self.store, key, {'default': 'gemini-2.5-pro'}, revision=cur_models['revision'])
         self.assertEqual(updated_models['default'], 'gemini-2.5-pro')
         self.assertEqual(updated_models['nodes']['plan']['models']['gemini'], 'gemini-2.5-pro')
+        with self.assertRaises(Conflict):
+            write_models(self.store, key, {'default': 'claude-sonnet-4-5'}, revision='stale-revision')
 
-    def test_web_assignments_graceful_when_default_model_none_or_env_set(self):
+    def test_review_and_graduation_handoff_is_agent_native(self):
         doc = _sample_doc()
         key = install(self.store, make_archive(doc))['key']
-        self.store.create(key, 'review target run')
-        # Unset env -> model is None and --model is omitted on launch
-        created = web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-none'})
-        with self.store.connection() as db:
-            session = work.get(db, 'session', created['id'])
-        self.assertIsNone(session['assignment']['model'])
-        cfg, _ = web_assignments.launch(self.store, session, {})
-        self.assertNotIn('--model', cfg['command'])
+        run = self.store.create(key, 'review target run')
+        # Server no longer spawns blank-dir codex exec; instead builds rich handoff prompts for user's Agent
+        self.assertFalse(hasattr(web_assignments, 'start'))
+        self.assertFalse(hasattr(web_assignments, 'launch'))
 
-        # Removed 'plan' kind and explicit invalid models are rejected
-        with self.assertRaises(Invalid):
-            web_assignments.start(self.store, {'kind': 'plan', 'text': 'Check queue', 'request_id': 'req-plan'})
-        with self.assertRaises(Invalid):
-            web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-bad', 'model': ''})
-        with self.assertRaises(Invalid):
-            web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-bad2', 'model': '--flag'})
+        ho = web_assignments.build_review_handoff(self.store, loop_id='multi-cli-loop', mode='review')
+        self.assertTrue(ho['ok'])
+        self.assertEqual(ho['context']['loop_id'], 'multi-cli-loop')
+        self.assertIn(run['id'], ho['context']['recent_run_ids'])
+        self.assertIn('read_run', ho['prompt'])
+        self.assertIn('check_loop', ho['prompt'])
 
-        # Env-backed default model -> picked up live and passed to launch
-        with patch.dict(os.environ, {DEFAULT_MODEL_ENV: 'gpt-5.4-mini'}):
-            created_env = web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-env'})
-            with self.store.connection() as db:
-                session_env = work.get(db, 'session', created_env['id'])
-            self.assertEqual(session_env['assignment']['model'], 'gpt-5.4-mini')
-            cfg_env, _ = web_assignments.launch(self.store, session_env, {})
-            self.assertIn('--model', cfg_env['command'])
-            self.assertIn('gpt-5.4-mini', cfg_env['command'])
+        # Published review entries remain readable in overview()
+        tools = PlatformTools(self.store)
+        tools.call('append_timeline', {
+            'timeline_id': run['timeline_id'],
+            'key': 'rev-1',
+            'kind': 'progress',
+            'text': 'Reviewed 1 run; tighten plan instructions.',
+            'review': {'loop_id': 'multi-cli-loop', 'run_count': 1},
+            'review_html': '<html><body><h1>Review</h1></body></html>',
+        })
+        ov = web_assignments.overview(self.store, 'review')
+        self.assertEqual(len(ov['items']), 1)
+        self.assertEqual(ov['items'][0]['scope']['loop_id'], 'multi-cli-loop')
+        self.assertIsNotNone(ov['items'][0]['report_url'])
 
 
 class SkillAddendumTests(unittest.TestCase):
@@ -442,10 +436,8 @@ class SkillAddendumTests(unittest.TestCase):
         self.assertEqual(merged['loop_definition']['skill_addendum'], {'review': 'base review'})
 
 
-class MemoryProviderHookTests(unittest.TestCase):
+class AgentNativePerspectiveFixesTests(unittest.TestCase):
     def setUp(self):
-        clear_memory_providers()
-        self.addCleanup(clear_memory_providers)
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
@@ -456,138 +448,101 @@ class MemoryProviderHookTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.store = Store(self.root / 'runs.db')
+        self.tools = PlatformTools(self.store)
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        clear_memory_providers()
         gc.collect()
         self.tmp.cleanup()
 
-    def test_noop_by_default(self):
-        self.assertEqual(list_memory_providers(), [])
-        self.assertEqual(query_memory_context(node_id='plan', loop_key='k'), [])
-        self.assertEqual(record_memory_event('task.completed', {'metric': 0.91}), [])
-
+    def test_observations_put_view_push_surfaces_in_charts_and_compare(self):
         doc = _sample_doc()
         key = install(self.store, make_archive(doc))['key']
-        run = self.store.create(key, 'noop memory run')
-        execution = {
-            'id': 'exec-1',
-            'task_id': 'first',
-            'node': 'plan',
-            'inputs': {},
-            'sources': {},
-            'parameters': {},
-            'token': 'tok-1',
-            'implementation': run['implementations']['plan']['options']['claude'],
-        }
-        ctx = task_context(self.store, run, execution, 'http://127.0.0.1:8000', 'first')
-        self.assertNotIn('memory_context', ctx)
+        run = self.store.create(key, 'pushed view run')
+        pushed = self.tools.call('observations', {
+            'action': 'put_view',
+            'run_id': run['id'],
+            'name': 'agent_progress',
+            'view': {
+                'summary': 'Accuracy climbed 0.72 -> 0.88',
+                'series': [{'label': 'val_acc', 'points': [[1, 0.72], [2, 0.88]]}],
+            },
+        })
+        self.assertTrue(pushed['ok'])
 
-    def test_register_query_record_priority_and_fault_isolation(self):
-        seen_reads = []
-        seen_writes = []
+        read_back = self.tools.call('observations', {'action': 'read', 'timeline_id': run['timeline_id']})
+        self.assertEqual(len(read_back['views']), 1)
+        self.assertEqual(read_back['views'][0]['name'], 'agent_progress')
 
-        meta_b = register_memory_provider(
-            'exp-memory-b',
-            on_read=lambda q: (seen_reads.append(('b', q['node_id'])), [{'summary': 'Prior lr=1e-4 diverged'}])[1],
-            on_write=lambda e: (seen_writes.append(('b', e['event_type'], e['payload'])), {'saved': True})[1],
-            description='Secondary memory backend',
-            priority=20,
-        )
-        self.assertEqual(meta_b['name'], 'exp-memory-b')
-        self.assertTrue(meta_b['has_read'])
-        self.assertTrue(meta_b['has_write'])
+        charts = monitoring.charts_for_run(self.store, run['id'])
+        self.assertEqual(len(charts), 1)
+        self.assertEqual(charts[0]['series'][0]['points'], [[1, 0.72], [2, 0.88]])
 
-        provider_a = MemoryProvider(
-            'exp-memory-a',
-            on_read=lambda q: (seen_reads.append(('a', q['node_id'])), 'Always warm up for 500 steps')[1],
-            description='Primary read-only memory backend',
-            priority=10,
-        )
-        register_memory_provider(provider_a)
+        cmp_res = timeline_compare.compare_timelines(self.store, timeline_ids=[run['timeline_id']])
+        self.assertIn('val_acc', cmp_res['metric_keys'])
 
-        # Duplicate registration fails unless replace=True
-        with self.assertRaises(Conflict):
-            register_memory_provider('exp-memory-a', on_read=lambda q: None)
-        register_memory_provider('exp-memory-a', on_read=lambda q: (seen_reads.append(('a', q['node_id'])), 'Warmup 500 steps')[1], priority=10, replace=True)
+    def test_executors_list_active_count_and_client_local_inline_flags(self):
+        ex = executors.Executors(self.store)
+        ex.register({'id': 'exec-1', 'name': 'Worker 1', 'owner': 'alice', 'machine': 'host1', 'capacity': 4, 'heartbeat': time.time(), 'receiver_revision': 2})
+        with self.store.connection() as db:
+            db.execute('INSERT INTO executor_calls VALUES (?, ?)', ('call-run', json.dumps({'id': 'call-run', 'executor': 'exec-1', 'state': 'running'})))
+            db.execute('INSERT INTO executor_calls VALUES (?, ?)', ('call-done', json.dumps({'id': 'call-done', 'executor': 'exec-1', 'state': 'completed'})))
+            db.commit()
+        listed = ex.list()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['active'], 1)
+        self.assertTrue(listed[0]['online'])
 
-        self.assertEqual([p['name'] for p in list_memory_providers()], ['exp-memory-a', 'exp-memory-b'])
-        self.assertIsNotNone(get_memory_provider('exp-memory-b'))
-
-        # Read-time assembly inside task_context()
-        doc = _sample_doc()
-        key = install(self.store, make_archive(doc))['key']
-        run = self.store.create(key, 'memory integrated run')
-        execution = {
-            'id': 'exec-1',
-            'task_id': 'first',
-            'node': 'plan',
-            'inputs': {'lr': 3e-4},
-            'sources': {},
-            'parameters': {},
-            'token': 'tok-1',
-            'implementation': run['implementations']['plan']['options']['claude'],
-        }
-        ctx = task_context(self.store, run, execution, 'http://127.0.0.1:8000', 'first')
-        self.assertEqual(seen_reads, [('a', 'plan'), ('b', 'plan')])
-        self.assertEqual(ctx['memory_context'], [
-            {'provider': 'exp-memory-a', 'text': 'Warmup 500 steps'},
-            {'provider': 'exp-memory-b', 'summary': 'Prior lr=1e-4 diverged'},
+        reg_root = self.root / 'receivers'
+        local_tasks.main([
+            '--root', str(reg_root), 'register',
+            '--id', 'devbox', '--server', 'https://team.example',
+            '--name', 'Alice Devbox', '--accept-kinds', 'agent', '--capacity', '3',
         ])
+        reg = local_tasks.TaskRegistry(reg_root).show('devbox')
+        self.assertEqual(reg['definition']['receiver']['accept_kinds'], ['agent'])
+        self.assertEqual(reg['definition']['receiver']['capacity'], 3)
 
-        # Provider filtering
-        filtered = query_memory_context(node_id='review', providers=['exp-memory-b'])
-        self.assertEqual(filtered, [{'provider': 'exp-memory-b', 'summary': 'Prior lr=1e-4 diverged'}])
-
-        # Write-time distillation hook
-        receipts = record_memory_event(
-            'experiment.distilled',
-            {'outcome': 'improved', 'delta': 0.04},
-            store=self.store,
-            loop_key=key,
-            node_id='review',
-            run_id=run['id'],
-            timeline_id=run['timeline_id'],
-            task_id='first',
-            execution_id='exec-1',
+    def test_native_sessions_supports_gemini_and_cross_platform_handoff(self):
+        self.assertIn('gemini', native_sessions.PROVIDERS)
+        self.assertEqual(
+            native_sessions.default_resume({'command': ['gemini', '-p', '-']}, 'gemini'),
+            ['gemini', '--resume', '{{session_id}}', '{{prompt}}'],
         )
-        self.assertEqual(receipts, [{'provider': 'exp-memory-b', 'ok': True, 'result': {'saved': True}}])
-        self.assertEqual(seen_writes, [('b', 'experiment.distilled', {'outcome': 'improved', 'delta': 0.04})])
+        doc = _sample_doc()
+        key = install(self.store, make_archive(doc))['key']
+        run = self.store.create(key, 'session handoff run')
+        with self.store.edit(run['id']) as cur:
+            cur['executions'].append({
+                'id': 'exec-g1', 'task_id': 'first', 'node': 'plan', 'attempt': 1, 'status': 'completed',
+                'implementation': {'kind': 'agent', 'command': ['gemini', '-p', '-'], 'cwd': '/work/proj'},
+                'native_session': {'provider': 'gemini', 'id': 'gem-sess-42', 'cwd': '/work/proj'},
+            })
+        eng = Engine(self.store)
+        try:
+            prep = native_sessions.preparation(eng, run['id'], 'exec-g1')
+            self.assertEqual(prep['provider'], 'gemini')
+            self.assertIn('gem-sess-42', prep['shell_command'])
+            self.assertIn(run['id'], prep['handoff_prompt'])
+        finally:
+            eng.close()
 
-        # Fault isolation when a provider raises
-        def broken_read(_q):
-            raise RuntimeError('backend timeout')
-
-        def broken_write(_e):
-            raise RuntimeError('write failed')
-
-        register_memory_provider('broken-hook', on_read=broken_read, on_write=broken_write, priority=5)
-        items = query_memory_context(node_id='plan')
-        self.assertEqual(len(items), 2)  # healthy providers still returned
-        with self.assertRaises(RuntimeError):
-            query_memory_context(node_id='plan', strict=True)
-
-        write_receipts = record_memory_event('task.done', {'ok': True})
-        self.assertEqual(write_receipts[0]['provider'], 'broken-hook')
-        self.assertFalse(write_receipts[0]['ok'])
-        self.assertIn('write failed', write_receipts[0]['error'])
-        self.assertTrue(write_receipts[1]['ok'])
-        with self.assertRaises(RuntimeError):
-            record_memory_event('task.done', {'ok': True}, strict=True)
-
-        # Unregister & validation edge cases
-        self.assertTrue(unregister_memory_provider('broken-hook'))
-        self.assertFalse(unregister_memory_provider('broken-hook'))
-        for bad_name in ('', 'UpperCase', 'bad name', '-leading'):
-            with self.assertRaises(Invalid):
-                register_memory_provider(bad_name, on_read=lambda q: None)
-        with self.assertRaises(Invalid):
-            register_memory_provider('empty-hook')
-        with self.assertRaises(Invalid):
-            register_memory_provider('non-callable', on_read='nope')
-        with self.assertRaises(Invalid):
-            record_memory_event('', {})
+    def test_pre_burn_gate_message_is_domain_free_and_honest(self):
+        doc = _sample_doc()
+        key = install(self.store, make_archive(doc))['key']
+        run = self.store.create(key, 'gate test run')
+        eng = Engine(self.store)
+        try:
+            with self.store.edit(run['id']) as cur:
+                held = eng.timeline_runtime._apply_soft_gate(cur, cur['tasks']['first'], 'h1', {'seconds': 120})
+                self.assertTrue(held)
+                notice = cur['notifications'][-1]
+                self.assertNotIn('上卡', notice['message'])
+                self.assertNotIn('配方', notice['message'])
+                self.assertNotIn('原地回复', notice['message'])
+                self.assertIn('control_run', notice['message'])
+        finally:
+            eng.close()
 
 
 if __name__ == '__main__':

@@ -1,13 +1,9 @@
-"""Loop reviews launched from the web workspace. Results persist on a Timeline."""
+"""Loop review reports (read-only storage & display) and Agent-native Review / Route-Graduation Handoff."""
 import json
-import time
 from urllib.parse import urlencode
 
-from loop_anything.paths import platform_skill_directory
-from loop_anything.runtime import agent_models, timelines, work
-from loop_anything.runtime.agent_models import MODEL_NAME
-from loop_anything.runtime.model import Conflict, Invalid, digest
-from loop_anything.runtime.store import uid
+from loop_anything.runtime import run_facts, work
+from loop_anything.runtime.model import Invalid
 
 REVIEW_COLUMNS = """e.timeline_id,e.key,json_extract(e.document,'$.review.run_count') AS count,
     json_extract(e.document,'$.at') AS at,
@@ -24,13 +20,6 @@ def latest_reports(db, loop_id=None):
                                  ORDER BY json_extract(e.document,'$.at') DESC,e.rowid DESC) AS rank
         FROM work_entries e WHERE {REVIEW_ENTRY}{where})
         SELECT * FROM ranked WHERE rank=1""", (loop_id,) if loop_id else ())
-
-
-def review_entry(db, session):
-    assignment = session['assignment']
-    return db.execute(f"""SELECT {REVIEW_COLUMNS} FROM work_entries e WHERE e.timeline_id=? AND e.key=?
-                      AND json_extract(e.document,'$.review.loop_id')=? AND {REVIEW_ENTRY}""",
-                      (assignment['timeline_id'], session['id'] + ':report', assignment['scope']['loop_id'])).fetchone()
 
 
 def report_url(timeline_id, key):
@@ -62,148 +51,156 @@ def read_report_html(store, timeline_id, key):
     return row[0]
 
 
-def start(store, args):
-    kind = args.get('kind') or 'review'
-    if kind != 'review':
-        raise Invalid('仅支持发起 Loop 运行复盘')
-    if 'model' in args:
-        raw_model = args['model']
-        model = raw_model.strip() if isinstance(raw_model, str) else raw_model
-    else:
-        model = agent_models.DEFAULT_MODEL
-    request = args.get('request_id')
-    if not isinstance(request, str) or not request.strip():
-        raise Invalid('请提供请求标识')
-    if model is not None and (not isinstance(model, str) or not MODEL_NAME.fullmatch(model)):
-        raise Invalid('请填写模型名称')
-    ident = 'session-' + digest(['web', request])[:24]
-    with work.transaction(store) as db:
-        old = db.execute("SELECT document FROM work_objects WHERE kind='session' AND id=?", (ident,)).fetchone()
-        if old:
-            session = json.loads(old[0])
-            if session['assignment']['request'] != args:
-                raise Conflict('请求内容已改变')
-            return {'id': ident, 'timeline_id': session['assignment']['timeline_id']}
-        key = args.get('loop_key')
-        row = db.execute("SELECT document FROM loop_definitions WHERE key=?", (key,)).fetchone()
-        if row is None:
-            raise Invalid('请选择要复盘的 Loop')
-        loop = json.loads(row[0])
-        scope = {'loop_id': loop['id'], 'created_to': args['created_to'], 'archived': 'include'}
-        if args.get('this_version', True):
-            scope['loop_key'] = key
-        if 'created_from' in args:
-            scope['created_from'] = args['created_from']
-        from loop_anything.runtime.run_library import list_runs
-        sample = list_runs(store, **scope, view='revisions', limit=1)
-        if not sample['total']:
-            raise Invalid('所选范围内还没有 Run')
-        title = loop.get('name') or loop['id']
-        prior = db.execute("""SELECT json_extract(document,'$.assignment.timeline_id') FROM work_objects
-            WHERE kind='session' AND json_extract(document,'$.assignment.kind')='review'
-            AND json_extract(document,'$.assignment.scope.loop_id')=? LIMIT 1""", (loop['id'],)).fetchone()
-        report = latest_reports(db, loop['id']).fetchone()
-        timeline = report['timeline_id'] if report else (prior[0] if prior else None)
-        if timeline is None:
-            objective = '持续复盘并优化 ' + title
-            timeline = timelines.create(db, objective=objective, title=objective)['id']
-        assignment = dict(kind='review', title=title, timeline_id=timeline, model=model, scope=scope, request=args, count=sample['total'])
-        work.put(db, 'session', dict(id=ident, token=uid('session-token'), state='queued', process_id=None, wake=None,
-                                     created_at=time.time(), assignment=assignment, native_session=None))
-    return {'id': ident, 'timeline_id': timeline}
-
-
 def overview(store, kind='review'):
+    """List published Loop review reports persisted on Timelines (read-only)."""
     if kind != 'review':
         raise Invalid('未知页面')
     with store.connection() as db:
         db.execute('BEGIN')
         items = []
-        for row in db.execute("""SELECT id,json_extract(document,'$.assignment') AS assignment,
-                json_extract(document,'$.state') AS state,json_extract(document,'$.created_at') AS at,
-                json_extract(document,'$.error') AS error,json_extract(document,'$.process_id') AS pid,
-                json_extract(document,'$.wake') AS wake FROM work_objects WHERE kind='session'
-                AND json_extract(document,'$.assignment.kind')='review' ORDER BY json_extract(document,'$.created_at') DESC"""):
-            a = json.loads(row['assignment'])
-            alive = work.alive(row['pid'])
-            items.append(dict(
-                id=row['id'], title=a['title'], timeline_id=a['timeline_id'], model=a['model'],
-                state=row['state'], at=row['at'], error=row['error'],
-                count=a.get('count'), scope=a['scope'],
-                can_recover=row['state'] == 'unknown' and not alive,
-            ))
-        web_items = {(item['timeline_id'], item['id'] + ':report'): item for item in items}
         for report in latest_reports(db):
             lid = report['loop_id']
-            item = web_items.get((report['timeline_id'], report['key']))
-            if item and item['scope']['loop_id'] == lid:
-                item.update(report_metadata(report))
-                continue
-            loop = db.execute("SELECT json_extract(document,'$.name') FROM loop_definitions WHERE json_extract(document,'$.id')=? LIMIT 1", (lid,)).fetchone()
-            items.append(dict(id=None, title=(loop[0] if loop else None) or lid, timeline_id=report['timeline_id'],
-                              state='completed', at=report['at'], scope={'loop_id': lid}, **report_metadata(report)))
-        items.sort(key=lambda item: item['at'], reverse=True)
+            loop = db.execute(
+                "SELECT json_extract(document,'$.name') FROM loop_definitions WHERE json_extract(document,'$.id')=? LIMIT 1",
+                (lid,),
+            ).fetchone()
+            items.append(dict(
+                id=None,
+                title=(loop[0] if loop else None) or lid,
+                timeline_id=report['timeline_id'],
+                state='completed',
+                at=report['at'],
+                scope={'loop_id': lid},
+                **report_metadata(report),
+            ))
+        items.sort(key=lambda item: float(item.get('at') or 0.0), reverse=True)
         return {'items': items}
 
 
-def follow_up(store, ident, args, *, instruction=False):
-    message = args.get('text', '')
-    if not isinstance(message, str):
-        raise Invalid('请填写补充说明')
-    message = message.strip()
-    with work.transaction(store) as db:
-        session = work.get(db, 'session', ident)
-        if 'assignment' not in session or session['assignment'].get('kind') != 'review':
-            raise Conflict('该会话不是 Loop 运行复盘')
-        state = session['state']
-        work.retry_session(session, args.get('confirmed_stopped') is True, follow_up=False)
-        if state != 'unknown' and not message:
-            raise Invalid('请填写补充说明')
-        timeline_id = session['assignment']['timeline_id']
-        if message:
-            entry = timelines.append(db, timeline_id, uid('reply'), message, 'decision', actor='user')
-            session['reply_sequence'] = entry['sequence']
-        session['reply'] = message or '原进程已确认停止。请核对已有进度后接着完成复盘报告。'
-        work.put(db, 'session', session)
-    return {'id': ident}
+def build_review_handoff(store, *, loop_id=None, mode='review', source_node=None, event=None, engine=None, base_url=''):
+    """Build a self-bootstrapping Agent handoff prompt for Loop trajectory review or route graduation.
 
+    Instead of spawning a hardcoded server-side CLI in an empty workspace, hand rich trajectory
+    facts directly to the user's own Coding Agent (Claude Code / Codex / Gemini / OpenCode / Cursor).
+    """
+    mode = 'graduate' if str(mode or '').strip().lower() == 'graduate' else 'review'
+    opt = run_facts.loop_optimization_summary(store, loop_id=loop_id or None)
+    versions = opt.get('versions') or []
+    candidates = (opt.get('route_graduation') or {}).get('candidates') or []
 
-def launch(store, session, context):
-    a = session['assignment']
-    directory = platform_skill_directory()
-    context.update(timeline_id=a['timeline_id'], scope=a['scope'])
-    if a['scope']:
-        context.update({k: a['scope'][k] for k in ('loop_id', 'loop_key') if k in a['scope']})
-    context['assignment'] = {
-        'kind': 'review', 'reply': session.get('reply'), 'objective': a['title'],
-        'report_key': session['id'] + ':report',
-        'review': {'loop_id': a['scope']['loop_id'], 'run_count': a['count']},
+    selected_cand = None
+    warning = ''
+    if mode == 'graduate':
+        for cand in candidates:
+            if (not loop_id or cand.get('loop_id') == loop_id) and (not source_node or cand.get('source_node') == source_node) and (not event or cand.get('event') == event):
+                selected_cand = cand
+                break
+        if selected_cand is None and not source_node and not event and candidates:
+            selected_cand = candidates[0]
+        if selected_cand is not None:
+            if not loop_id:
+                loop_id = selected_cand.get('loop_id')
+        else:
+            warning = '未找到匹配的规则固化候选，已自动降级为常规轨迹复盘指令。'
+            mode = 'review'
+
+    if not loop_id and versions:
+        loop_id = versions[-1].get('loop_id')
+
+    loop_name = loop_id or '全部已安装 Loop'
+    installed_key = ''
+    recent_runs = []
+    report_timeline_id = ''
+    with store.connection() as db:
+        db.execute('BEGIN')
+        if loop_id:
+            lrow = db.execute(
+                """SELECT d.key, d.document FROM loop_definitions d
+                   LEFT JOIN loop_library l ON l.key=d.key
+                   WHERE json_extract(d.document,'$.id')=? AND l.archived_at IS NULL
+                   ORDER BY d.rowid DESC LIMIT 1""",
+                (loop_id,),
+            ).fetchone()
+            if lrow:
+                installed_key = lrow[0]
+                ldoc = json.loads(lrow[1])
+                loop_name = ldoc.get('name') or loop_id
+            for rrow in db.execute(
+                """SELECT r.id, json_extract(r.document,'$.title') AS title, json_extract(r.document,'$.status') AS status,
+                          json_extract(l.document,'$.version') AS version
+                   FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
+                   WHERE json_extract(l.document,'$.id')=?
+                   ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(r.document,'$.created_at')) DESC
+                   LIMIT 10""",
+                (loop_id,),
+            ):
+                recent_runs.append(dict(rrow))
+            rep = latest_reports(db, loop_id).fetchone()
+            if rep:
+                report_timeline_id = rep['timeline_id']
+
+    platform_url = work.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), base_url) or 'http://127.0.0.1:8877'
+    scoped_versions = [v for v in versions if not loop_id or v.get('loop_id') == loop_id]
+    scoped_cands = [c for c in candidates if not loop_id or c.get('loop_id') == loop_id]
+
+    context = {
+        'platform_url': platform_url,
+        'mode': mode,
+        'loop_id': loop_id or '',
+        'loop_name': loop_name,
+        'installed_key': installed_key,
+        'report_timeline_id': report_timeline_id,
+        'version_count': len(scoped_versions),
+        'recent_run_ids': [r['id'] for r in recent_runs],
+        'graduation_candidates': len(scoped_cands),
+        'selected_candidate': selected_cand,
+        **({'warning': warning} if warning else {}),
     }
-    base = ['codex', 'exec']
-    native = session.get('native_session')
-    if native:
-        base += ['resume']
-    model_args = ['--model', a['model']] if a.get('model') else []
-    command = base + ['--skip-git-repo-check', '--json'] + model_args + ([native['id']] if native else []) + ['-']
-    config = dict(kind='agent', command=command, agent_cli='codex')
-    if native:
-        config['cwd'] = native.get('cwd')
-    opening = 'Act on the latest user instruction in assignment.reply.' if session.get('reply') else 'Carry out the Loop review in assignment.objective.'
-    from loop_anything.interfaces.platform_tools import PlatformTools
-    from loop_anything.runtime.agent_prompt import tool_context
-    from loop_anything.capabilities import CAPABILITIES
-    detailed = set(CAPABILITIES['run_facts'][1]) | {'read_timeline'}
-    instructions = (directory / 'references/loop-review.md').read_text(encoding='utf-8')
-    context.update(tool_context(PlatformTools(store).definitions(), {}, detailed))
-    payload = {'assignment': context['assignment'], **context,
-               'instructions': instructions + ' Use python3 PLATFORM_CLIENT TOOL --arguments JSON with platform_client. '
-                               'Write in the user’s language and keep credentials out of reports.'}
-    return config, opening + '\n' + json.dumps(payload, ensure_ascii=False)
 
+    ver_lines = [
+        f"  - v{v['version']}: {v['run_count']} Runs · 完成率 {round((v.get('completion_rate') or 0) * 100)}% · 中位轮数 {'—' if v.get('median_rounds') is None else v['median_rounds']} · 重试 {v.get('total_retries', 0)} / 失败 {v.get('failure_count', 0)}"
+        for v in scoped_versions[-5:]
+    ] or ['  - （尚未聚合到多版本对比数据）']
+    run_ids_str = ', '.join(r['id'] for r in recent_runs[:8]) or '（请先调用 list_runs 查询）'
+    read_loop_call = f'read_loop(key="{installed_key}")' if installed_key else 'list_loops() 获取最新 key 后调用 read_loop(key=...)'
 
-def finished(db, session):
-    report = review_entry(db, session)
-    if report and report['has_html']:
-        return 'completed', None
-    return 'failed', ('Agent 已保存复盘记录，尚未提交 ReadableDocs HTML。' if report
-                      else 'Agent 已退出，尚未提交复盘记录和 HTML 报告。')
+    if mode == 'graduate' and selected_cand:
+        suggested_json = json.dumps(selected_cand.get('suggested_route') or {}, ensure_ascii=False, indent=2)
+        prompt = (
+            f"请帮我把 Loop「{loop_name}」（`loop_id={loop_id}`）中已经高度稳定的 Agent 决策分支固化为确定性声明式 `routes` 规则，并通过离线 A/B 回放验证无回归。\n\n"
+            f"### 平台与固化候选上下文\n"
+            f"- 平台地址：`{platform_url}`（使用 `loop-anything-platform` Skill 的 `scripts/call.py` 调用平台工具）\n"
+            f"- 已安装版本 Key：`{installed_key or '请先调用 list_loops 获取'}`\n"
+            f"- 候选分支：`{selected_cand.get('source_node')}` 节点在 `{selected_cand.get('event')}` 事件后，"
+            f"跨 {selected_cand.get('run_count')} 次 Run 有 **{selected_cand.get('consistent_count')}/{selected_cand.get('decision_count')} ({round((selected_cand.get('consistency_ratio') or 0) * 100)}%)** 一致选择了 `{selected_cand.get('next_action')}`。\n"
+            f"- 建议替换为以下声明式 Route（可直接用于 `edit_loop(action=\"put_node\")`，请核对边界条件后再应用）：\n"
+            f"```json\n{suggested_json}\n```\n\n"
+            f"### 执行步骤\n"
+            f"1. 调用 `{read_loop_call}` 与 `read_run(view=\"facts\", run_ids={json.dumps([r['id'] for r in recent_runs[:6]])}, source=\"attempts\")` 核查该分支是否有例外情况需要加 `when` 条件或保留兜底。\n"
+            f"2. 使用 `edit_loop` 基于当前版本创建草稿，将稳定分支固化为声明式 `routes`（减少不必要的 `flow_agent` 唤醒），并补充必要的边界条件。\n"
+            f"3. 运行 `check_loop(mode=\"validate\")`、`check_loop(mode=\"test\")`；若该 Loop 已有回归用例，先跑基线再跑 `check_loop(mode=\"replay\", draft_id=..., baseline_eval_run_id=...)` 验证离线 A/B 差异。\n"
+            f"4. 向我汇报改动摘要与测试/回放结果，待我确认后执行 `manage_loop(action=\"publish\")`。\n"
+        )
+    else:
+        cand_note = (
+            f"- 已发现 {len(scoped_cands)} 条可固化为确定性规则的高频 `flow_agent` 决策（例如 `{scoped_cands[0].get('source_node')} · {scoped_cands[0].get('event')} → {scoped_cands[0].get('next_action')}`）\n"
+            if scoped_cands else ''
+        )
+        tl_note = f"- 已有复盘记录 Timeline：`{report_timeline_id}`（可将新结论追加到同一 Timeline）\n" if report_timeline_id else ''
+        prompt = (
+            f"请帮我对 Loop「{loop_name}」（`loop_id={loop_id or '请先从 list_loops 选择'}`）做一次基于真实执行轨迹的深度复盘与离线 A/B 优化。\n\n"
+            f"### 平台与轨迹上下文\n"
+            f"- 平台地址：`{platform_url}`（使用 `loop-anything-platform` Skill 的 `scripts/call.py` 调用平台工具）\n"
+            f"- 已安装版本 Key：`{installed_key or '请先调用 list_loops 获取'}`\n"
+            f"- 近期 Run IDs：`{run_ids_str}`\n"
+            f"{tl_note}"
+            f"- 当前版本宏效率统计：\n" + '\n'.join(ver_lines) + "\n"
+            f"{cand_note}\n"
+            f"### 执行步骤（按 `references/loop-review.md`）\n"
+            f"1. **拉取真实轨迹**：调用 `read_run(view=\"facts\", run_ids=..., source=\"attempts\")` 与 `source=\"history\"`，定位失败重试、耗时瓶颈、冗余读取与波动决策（同时抽查成功 Run）。\n"
+            f"2. **定位根因并沉淀回归用例**：对关键失败或弱决策节点调用 `read_run(view=\"attempt\")` 核对输入输出，用 `check_loop(mode=\"eval_cases\", operation=\"capture\")` 冻结高价值现场作为离线回归用例。\n"
+            f"3. **修改单节点 Skill / 规则并离线 A/B 验证**：用 `edit_loop` 在草稿中做精准修改（如收紧节点 Skill、补充确定性重试或把稳定分支固化为 `routes`），通过 `check_loop(mode=\"replay\", draft_id=..., baseline_eval_run_id=...)` 对比字段级与文件级 Diff。\n"
+            f"4. **沉淀复盘结论**：向我汇报定位到的根因、A/B 净收益与改动建议；如需在工作台 `#rsi` 留档，调用 `append_timeline(..., review={{\"loop_id\": \"{loop_id or '<loop_id>'}\", \"run_count\": N}})`（可选附带 `review_html`）。\n"
+        )
+
+    return {'ok': True, 'mode': mode, 'context': context, 'prompt': prompt}

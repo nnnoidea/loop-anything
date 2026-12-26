@@ -9,6 +9,7 @@ Fail-safe: reporting errors never interrupt or fail the wrapped command.
 import argparse
 from collections import deque
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,38 @@ import sys
 import threading
 import time
 import urllib.request
+
+
+def _default_url():
+    env_url = os.environ.get('LOOP_ANYTHING_URL', '').strip()
+    if env_url:
+        return env_url
+    try:
+        import importlib.util
+        spaces_path = Path(__file__).resolve().with_name('spaces.py')
+        if spaces_path.is_file():
+            spec = importlib.util.spec_from_file_location('_wrap_spaces', spaces_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.resolve()
+    except Exception:
+        pass
+    return ''
+
+
+def _default_owner():
+    env_name = os.environ.get('LOOP_ANYTHING_USER_NAME', '').strip()
+    if env_name:
+        return env_name
+    try:
+        profile = Path(os.environ.get('LOOP_ANYTHING_PROFILE') or (Path.home() / '.config/loop-anything/profile.json')).expanduser()
+        if profile.is_file():
+            name = str(json.loads(profile.read_text(encoding='utf-8')).get('user_name') or '').strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return os.environ.get('USER') or os.environ.get('USERNAME') or ''
 
 
 def _parse_config_items(items):
@@ -49,7 +82,7 @@ def _read_metrics_file(path_str):
     return {
         k: float(v)
         for k, v in data.items()
-        if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, (int, float))
+        if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
     }
 
 
@@ -81,11 +114,11 @@ def _send_report(url, payload, token=''):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Wrap any external command and push live status/metrics to Loop Anything.')
-    parser.add_argument('--url', default=os.environ.get('LOOP_ANYTHING_URL', ''), help='Platform HTTP(S) or nas:/// URL')
+    parser.add_argument('--url', default=_default_url(), help='Platform HTTP(S) or nas:/// URL (defaults to LOOP_ANYTHING_URL or configured spaces.json)')
     parser.add_argument('--token', default=os.environ.get('LOOP_EXTERNAL_REPORT_TOKEN', ''), help='Optional bearer token')
     parser.add_argument('--key', required=True, help='Stable external_key (upserts onto the same Timeline)')
     parser.add_argument('--title', default='', help='Display title')
-    parser.add_argument('--owner', default=os.environ.get('USER') or os.environ.get('USERNAME') or '', help='Owner attribution')
+    parser.add_argument('--owner', default=_default_owner(), help='Owner attribution')
     parser.add_argument('--tag', action='append', default=[], help='Tag (repeatable, e.g. --tag project:my-proj)')
     parser.add_argument('--external-ref', default='', help='Optional Jira/GitHub issue URL')
     parser.add_argument('--config', action='append', default=[], help='Config k=v pair for compare diff (repeatable)')
@@ -100,6 +133,9 @@ def main(argv=None):
         cmd = cmd[1:]
     if not cmd:
         parser.error('Provide a command after --')
+    if not args.url:
+        sys.stderr.write('[wrap_external] warning: no --url, LOOP_ANYTHING_URL, or spaces.json configured; running command without reporting.\n')
+        sys.stderr.flush()
 
     cfg = _parse_config_items(args.config)
     base_payload = {
@@ -133,6 +169,7 @@ def main(argv=None):
     hb_thread.start()
 
     rc = 1
+    proc = None
     try:
         proc = subprocess.Popen(cmd, stdout=None, stderr=subprocess.PIPE, text=True, errors='replace')
         if proc.stderr is not None:
@@ -142,6 +179,15 @@ def main(argv=None):
                 tail_lines.append(line.rstrip('\r\n'))
         rc = proc.wait()
     except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         rc = 130
     finally:
         stop_evt.set()

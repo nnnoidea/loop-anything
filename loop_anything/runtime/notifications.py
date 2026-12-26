@@ -1,11 +1,14 @@
 """Unified generic notification outlets (webhook or command transport) and durable outbox."""
 import copy
+import ipaddress
 import json
+import os
 import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from contextlib import nullcontext
 
 from loop_anything.runtime.model import Invalid, Conflict, digest, check_schema
 from loop_anything.runtime.store import Store, uid
@@ -13,6 +16,29 @@ from loop_anything.runtime.store import Store, uid
 RETRY_BACKOFF_SECONDS = (60, 300, 1800)
 EVENT_KINDS = frozenset({'fault', 'stall', 'waiting_user', 'completed', 'highlight', 'test'})
 _RESERVED_CHANNEL_IDS = frozenset({'workspace', 'default', 'user', 'external'})
+_HEADER_CTL_RE = re.compile(r'[\r\n\x00]')
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise NotificationNotSent(f'Webhook redirect (HTTP {code}) rejected for safety')
+
+
+def _validate_webhook_target(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise NotificationConfigurationError('Webhook outlet requires an http:// or https:// webhook_url')
+    if os.environ.get('LOOP_WEBHOOK_ALLOW_METADATA') == '1':
+        return
+    host = parsed.hostname.strip().lower()
+    if host in ('169.254.169.254', 'metadata.google.internal', 'metadata'):
+        raise NotificationConfigurationError('Webhook target cannot point to cloud metadata endpoints')
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local:
+            raise NotificationConfigurationError('Webhook target cannot point to link-local metadata addresses')
+    except ValueError:
+        pass
 
 
 class NotificationConfigurationError(Invalid):
@@ -24,20 +50,22 @@ class NotificationNotSent(Invalid):
 
 
 def deliver_webhook(adapter, payload):
-    """Built-in generic JSON HTTP POST webhook transport."""
+    """Built-in generic JSON HTTP POST webhook transport (no redirect following, CRLF-safe headers)."""
     url = str(adapter.get('webhook_url') or '').strip()
-    if not url.startswith(('http://', 'https://')):
-        raise NotificationConfigurationError('Webhook outlet requires an http:// or https:// webhook_url')
+    _validate_webhook_target(url)
     headers = {'Content-Type': 'application/json; charset=utf-8'}
     if isinstance(adapter.get('headers'), dict):
         for k, v in adapter['headers'].items():
             if isinstance(k, str) and isinstance(v, str):
+                if _HEADER_CTL_RE.search(k) or _HEADER_CTL_RE.search(v):
+                    raise NotificationConfigurationError('Webhook headers must not contain CR/LF/NUL characters')
                 headers[k] = v
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     timeout = float(adapter.get('timeout') or 15)
     req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, 'status', 200)
             raw = resp.read(4096).decode('utf-8', errors='replace')
             if status >= 400:
@@ -125,10 +153,13 @@ def validate_channels(channels):
             url = value['webhook_url']
             if not isinstance(url, str) or not url.strip().startswith(('http://', 'https://')):
                 raise Invalid('webhook_url must start with http:// or https://')
+            _validate_webhook_target(url.strip())
             if 'headers' in value:
                 hdrs = value['headers']
                 if not isinstance(hdrs, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in hdrs.items()):
                     raise Invalid('headers must be a string-to-string object')
+                if any(_HEADER_CTL_RE.search(k) or _HEADER_CTL_RE.search(v) for k, v in hdrs.items()):
+                    raise Invalid('headers must not contain CR/LF/NUL characters')
             if 'timeout' in value and (type(value['timeout']) not in (int, float) or value['timeout'] <= 0):
                 raise Invalid('timeout must be a positive number')
         else:
@@ -226,11 +257,15 @@ def upsert_named_outlet(store, body):
         'is_group': bool(body.get('is_group', False)),
         'owner': str(body.get('owner') or '').strip(),
     }
+    if body.get('webhook_url') and body.get('command'):
+        raise Invalid('Provide either webhook_url or command, not both')
     if body.get('webhook_url'):
         entry['webhook_url'] = str(body['webhook_url']).strip()
         if isinstance(body.get('headers'), dict) and body['headers']:
             entry['headers'] = dict(body['headers'])
-    elif body.get('command'):
+    elif body.get('command') is not None:
+        if not isinstance(body['command'], list) or not body['command']:
+            raise Invalid('command must be a non-empty argv list')
         entry['command'] = list(body['command'])
         if body.get('cwd'):
             entry['cwd'] = str(body['cwd'])
@@ -252,7 +287,7 @@ def normalize_topic_subscription(store, raw=None, *, owner='', _db=None):
         route = pool['owner_defaults'].get(str(owner).strip().lower(), '')
     info = outlet_info(store, route, _db=_db)
     preset = 'stop_loss' if (info['is_group'] or raw.get('preset') == 'stop_loss') else 'core'
-    highlight = bool(raw.get('highlight', False)) if not info['is_group'] else bool(raw.get('highlight', False))
+    highlight = bool(raw.get('highlight', False))
     return {
         'route': info['route'],
         'preset': preset,

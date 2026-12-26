@@ -34,7 +34,7 @@ def accepts_gzip(value):
 
 def serve(store, engine, port, initial_run=None, protection=None, open_browser=False, host='127.0.0.1', mailbox=None, public_url=None):
     from loop_anything.interfaces.platform_tools import PlatformTools
-    platform_tools = PlatformTools(store)
+    platform_tools = PlatformTools(store, engine=engine)
     space=getattr(store,'space','local')
     from loop_anything.runtime.tool_client import module
     personal_spaces=module('spaces')
@@ -106,8 +106,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 origin = (self.headers.get('Origin') or '').strip().lower()
                 proto = 'https' if origin.startswith('https://') else 'http'
             req_base = work_runtime.validate_host_header(self.headers.get('Host') or '', scheme=proto)
-            if req_base:
-                work_runtime.record_observed_web_base(store, req_base)
             return work_runtime.resolve_shareable_web_url(store, engine=engine, request_base=req_base, shareable_only=shareable_only)
 
         def do_GET(self):
@@ -117,13 +115,14 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'error': str(exc)}, 409)
             except Invalid as exc:
                 self.send({'error': str(exc)}, 404)
+            except Exception:
+                traceback.print_exc()
+                self.send({'error': 'Internal error; inspect engine console'}, 500)
 
         def get(self):
             parsed = urlsplit(self.path)
             parts = parsed.path.strip('/').split('/')
             query = {k:v[-1] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
-            if parts[:1] in (['api'], ['communication']):
-                self._observe_and_resolve_base()
             if len(parts) == 3 and parts[:2] == ['api', 'topics']:
                 from loop_anything.runtime import topic_view
                 self.send(topic_view.read_unified_topic(store, parts[2], engine=engine), compressible=True)
@@ -161,12 +160,21 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 loop_id = query.get('loop_id') or None
                 self.send(run_facts.loop_optimization_summary(store, loop_id=loop_id), compressible=True)
                 return
+            if parts == ['api', 'loop-optimization', 'handoff']:
+                from loop_anything.runtime import web_assignments
+                req_base = self._observe_and_resolve_base()
+                self.send(web_assignments.build_review_handoff(
+                    store,
+                    loop_id=query.get('loop_id') or None,
+                    mode=query.get('mode') or 'review',
+                    source_node=query.get('source_node') or None,
+                    event=query.get('event') or None,
+                    engine=engine,
+                    base_url=req_base,
+                ))
+                return
             if parts == ['api', 'executors']:
                 self.send({'executors': engine.executors.list()})
-                return
-            if len(parts)==4 and parts[:2]==['api','runs'] and parts[3]=='metrics':
-                from loop_anything.runtime.monitoring import charts_for_run
-                self.send({'charts':charts_for_run(store,parts[2])},compressible=True)
                 return
             if len(parts) == 6 and parts[:2] == ['api', 'runs'] and parts[3] == 'executions' and parts[5] in ('terminal','session'):
                 engine.execution(store.get(parts[2]), parts[4])
@@ -418,16 +426,29 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if parts == ['api', 'external', 'report']:
                     from loop_anything.runtime.external_reports import MAX_HTTP_REPORT_BYTES
                     if not self._external_report_authorized():
+                        if 0 < length <= 512 * 1024:
+                            self.rfile.read(length)
                         self.send({'ok': False, 'error': 'Unauthorized: invalid or missing Bearer token'}, 401)
                         return
                     if not 0 < length <= MAX_HTTP_REPORT_BYTES:
+                        if 0 < length <= 1024 * 1024:
+                            self.rfile.read(length)
                         self.send({'ok': False, 'error': f'External report payload must be <= {MAX_HTTP_REPORT_BYTES} bytes'}, 413)
                         return
                 if not 0 < length <= 35_000_000:
                     raise Invalid('JSON body exceeds request limit')
-                body = json.loads(self.rfile.read(length))
+                raw_bytes = self.rfile.read(length)
+                body = json.loads(raw_bytes)
                 if not isinstance(body, dict):
                     raise Invalid('JSON object required')
+                if parts == ['api', 'tools'] and body.get('tool') == 'report_external':
+                    from loop_anything.runtime.external_reports import MAX_HTTP_REPORT_BYTES
+                    if not self._external_report_authorized():
+                        self.send({'ok': False, 'error': 'Unauthorized: invalid or missing Bearer token'}, 401)
+                        return
+                    if length > MAX_HTTP_REPORT_BYTES:
+                        self.send({'ok': False, 'error': f'External report payload must be <= {MAX_HTTP_REPORT_BYTES} bytes'}, 413)
+                        return
                 self.post(parts, body)
             except Conflict as exc:
                 self.send({'error': str(exc)}, 409)
@@ -439,15 +460,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
 
         def post(self, parts, body):
             req_base = self._observe_and_resolve_base()
-            if parts==['api','assignments']:
-                from loop_anything.runtime.web_assignments import start
-                self.send(start(store,body))
-                return
-            if len(parts)==4 and parts[:2]==['api','assignments'] and parts[3] in ('reply','instruct'):
-                from loop_anything.runtime import web_assignments
-                result = web_assignments.follow_up(store, parts[2], body, instruction=parts[3]=='instruct')
-                self.send(result)
-                return
             if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.workspace_id:
                 raise Conflict('Request belongs to another platform workspace')
             if parts == ['api', 'notification-outlets']:
@@ -458,7 +470,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime import external_reports
                 self.send(external_reports.report(store, body, engine=engine, base_url=req_base))
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'notify-test', 'external-control', 'incident'):
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'notify-test', 'external-control'):
                 from loop_anything.runtime import external_reports, topic_alerts, topic_view
                 tid, act = parts[2], parts[3]
                 if act == 'subscribe':
@@ -472,7 +484,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if not self.personal_settings_allowed():
                     self.send({'error':'Personal spaces can only be configured on the local service'},403);return
                 if not isinstance(body.get('change'),dict):raise Invalid('Supply configuration change')
-                self.send({'space':space,'configuration':personal_spaces.configure(body['change']),'current_url':engine.web_url});return
+                try:
+                    updated=personal_spaces.configure(body['change'], revision=body.get('revision'))
+                except ValueError as exc:
+                    if 'revision' in str(exc).lower() or 'changed' in str(exc).lower():
+                        raise Conflict(str(exc)) from exc
+                    raise
+                self.send({'space':space,'configuration':updated,'current_url':engine.web_url});return
             if len(parts)==6 and parts[:2]==['api','runs'] and parts[3]=='executions' and parts[5]=='resume':
                 from loop_anything.runtime.native_sessions import resume
                 self.send(resume(engine,parts[2],parts[4],body));return
@@ -515,7 +533,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                                'service': service_info(), 'service_build': LOADED_BUILD,
                                'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     return
-                result = platform_tools.respond(body['tool'],body.get('arguments',{}))
+                result = platform_tools.respond(body['tool'],body.get('arguments',{}),base_url=req_base)
                 result['workspace_id'] = engine.workspace_id
                 result['service_build'] = LOADED_BUILD
                 if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):

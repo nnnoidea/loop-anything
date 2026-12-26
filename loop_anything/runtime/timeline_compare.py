@@ -95,13 +95,13 @@ def extract_metrics(db, timeline_id, definition=None):
     """Extract numeric metric trajectories from observations and business records."""
     metrics = {}
 
-    # 1. Explicit Run or Companion observation series (highest priority when present).
+    # 1. Explicit Run, pushed observation, or external observation series (highest priority when present).
     obs_rows = db.execute("""
         SELECT v.run_id, v.name, json_extract(v.document,'$.view.series') AS series
         FROM observation_views v
         LEFT JOIN observations o ON o.run_id=v.run_id AND o.name=v.name
         WHERE v.timeline_id=?
-          AND (o.run_id IS NOT NULL OR v.run_id LIKE 'external:%')
+          AND (o.run_id IS NOT NULL OR v.run_id LIKE 'external:%' OR json_extract(v.document,'$.source')='push')
           AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
                       WHERE json_array_length(l.value,'$.points')>0)
         ORDER BY json_extract(v.document,'$.at') ASC, v.name
@@ -453,7 +453,7 @@ def _select_timeline_ids(db, tag=None, loop_id=None, limit=8):
         SELECT w.id FROM work_timelines w
         {_ACTIVE_RUN_JOIN}
         {where}
-        ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(w.document,'$.created_at')) DESC, w.id DESC
+        ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(w.document,'$.external.last_report_at'), json_extract(w.document,'$.created_at')) DESC, w.id DESC
         LIMIT ?
     """, [*args, limit]).fetchall()
     return [r[0] for r in rows]
@@ -527,13 +527,13 @@ def compare_timelines(store, timeline_ids=None, run_ids=None, tag=None, loop_id=
 def search_timelines(store, query='', tag=None, loop_id=None, status=None, limit=10):
     if not isinstance(query, str):
         raise Invalid('query must be text')
-    if type(limit) is not int or not 1 <= limit <= 30:
-        raise Invalid('limit must be between 1 and 30')
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise Invalid('limit must be between 1 and 100')
     if tag is not None and (not isinstance(tag, str) or not tag.strip()):
         raise Invalid('tag must be non-empty text')
     if loop_id is not None and (not isinstance(loop_id, str) or not loop_id.strip()):
         raise Invalid('loop_id must be non-empty text')
-    if status is not None and status not in ('running', 'paused', 'completed', 'terminated', 'continued'):
+    if status is not None and status not in ('running', 'paused', 'completed', 'terminated', 'continued', 'failed', 'stalled', 'waiting_user', 'pending'):
         raise Invalid('Unknown Run status filter')
 
     needle = query.strip().lower()
@@ -581,7 +581,7 @@ def search_timelines(store, query='', tag=None, loop_id=None, status=None, limit
         """
         rows = db.execute(
             'SELECT w.id, count(*) OVER() AS total_count' + base + where +
-            " ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(w.document,'$.created_at')) DESC, w.id DESC LIMIT ?",
+            " ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(w.document,'$.external.last_report_at'), json_extract(w.document,'$.created_at')) DESC, w.id DESC LIMIT ?",
             [*args, limit],
         ).fetchall()
         total = rows[0][1] if rows else 0

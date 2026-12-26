@@ -89,7 +89,7 @@
 </section>
 
 <section id="rsi-page" class="assignment-page" hidden>
-  <div class="page-heading"><div><h2>复盘与演进</h2><p class="muted">基于团队真实执行轨迹对比 Loop 版本宏效率（v1 → v2），自动识别可固化为确定性规则的高频 Agent 决策分支，并管理深度复盘报告。</p></div><button class="primary" id="new-review">发起深度复盘</button></div>
+  <div class="page-heading"><div><h2>复盘与演进</h2><p class="muted">基于团队真实执行轨迹对比 Loop 版本宏效率（v1 → v2），自动识别可固化为确定性规则的高频 Agent 决策分支，并向你的本地 Agent 一键交接复盘或固化任务。</p></div><button class="primary" id="new-review">✦ 复制复盘指令给 Agent</button></div>
   <div id="loop-evolution-content" class="work-content" aria-live="polite"></div>
   <div id="review-items" class="work-content" aria-live="polite"></div>
 </section>
@@ -100,7 +100,7 @@
 </section>
 
 <section id="resources-page" hidden>
-  <div class="page-heading"><div><h2>共享资源</h2><p class="muted">团队共享的经验库、文档目录与外部记忆（MemoryProvider）入口，按需挂载给指定节点并在离线回放中只读复用。</p></div></div>
+  <div class="page-heading"><div><h2>共享资源</h2><p class="muted">团队共享的经验库与文档目录入口（路径 + 使用 Skill + 摘要预览），按需挂载给指定节点并在离线回放中只读复用。</p></div></div>
   <div id="resources-content" class="resources-content" aria-live="polite"></div>
 </section>
 
@@ -132,12 +132,6 @@
   <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存用例</button></div>
 </form></dialog>
 
-<dialog id="assignment-dialog" aria-labelledby="assignment-heading"><form id="assignment-form">
-  <div class="dialog-heading"><h2 id="assignment-heading"></h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
-  <div id="assignment-fields"></div><p class="assignment-error" role="alert" hidden></p>
-  <div class="dialog-tasks"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary"></button></div>
-</form></dialog>
-
 <dialog id="detail-dialog"><div class="dialog-heading"><h2 id="detail-title">执行记录</h2><button class="close-dialog" aria-label="关闭">×</button></div><div id="detail-content"></div></dialog>
 
 <dialog id="timeline-import-dialog" class="timeline-transfer-dialog" aria-labelledby="timeline-import-title">
@@ -164,11 +158,11 @@
 </dialog>
 
 <dialog id="handoff-dialog" class="timeline-transfer-dialog external-connect-dialog" aria-labelledby="handoff-heading">
-  <div class="dialog-heading"><h2 id="handoff-heading">向外部 Agent 移交 · 迁移为原生 Loop</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
-  <p class="timeline-transfer-intro">复制下方自举迁移指令发给你的本地 Coding Agent（Claude Code / Codex / OpenCode / Cursor）。Agent 将结合本地源码与下方已沉淀轨迹拆解出可编辑节点与确定性重试规则，并在原 Timeline 无缝接续。</p>
+  <div class="dialog-heading"><h2 id="handoff-heading">向外部 Agent 移交指令</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
+  <p id="handoff-intro" class="timeline-transfer-intro">复制下方自举指令发给你的本地 Coding Agent（Claude Code / Codex / Gemini / OpenCode / Cursor），由它结合本地代码库与平台沉淀轨迹推进处理。</p>
   <div id="handoff-context-pills" class="handoff-context-pills"></div>
   <textarea id="handoff-prompt-text" class="handoff-prompt-textarea" rows="13" readonly></textarea>
-  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">关闭</button><button type="button" id="handoff-copy-btn" class="primary">复制迁移指令</button></div>
+  <div class="timeline-transfer-actions"><button type="button" class="close-dialog">关闭</button><button type="button" id="handoff-copy-btn" class="primary">复制指令</button></div>
 </dialog>
 
 <dialog id="topic-sub-dialog" class="timeline-transfer-dialog" aria-labelledby="topic-sub-heading"><form id="topic-sub-form">

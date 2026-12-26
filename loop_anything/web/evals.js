@@ -666,36 +666,29 @@ function evalCasesHTML(cases, tagHref) {
 }
 
 function loopDiagnosticReviewHTML(loopId, items, canStartReview, reviewKey = '') {
-  const keyAttr = reviewKey ? ` data-review-key="${esc(reviewKey)}"` : '';
   const matched = (items || []).filter(i => i.scope?.loop_id === loopId);
   if (!matched.length) {
     return `<div class="eval-empty-card loop-diag-empty">
       <div class="eval-empty-body">
-        <h4>还没有运行复盘报告</h4>
-        <p class="muted">汇总此 Loop 近期的多次 Run，定位耗时、重复读取与待改进决策点；也可直接让 Agent 复盘并沉淀回归用例。</p>
+        <h4>还没有已发布的运行复盘报告</h4>
+        <p class="muted">复制复盘指令交给你的本地 Agent，结合真实 Run 轨迹定位耗时、重复读取与弱决策点，并沉淀下方离线回归用例。</p>
       </div>
-      ${canStartReview ? `<button type="button" class="btn-ghost" data-review-loop="${esc(loopId)}"${keyAttr}>发起复盘</button>` : ''}
+      ${canStartReview ? `<button type="button" class="btn-ghost" data-review-loop="${esc(loopId)}">✦ 复制复盘指令给 Agent</button>` : ''}
     </div>`;
   }
-  const session = matched.find(i => i.id);
-  const recent = matched[0];
-  const item = session && ['queued', 'running', 'needs_input', 'unknown'].includes(session.state) ? session : recent;
-  const report = matched.reduce((best, cur) => (cur.reported_at != null && (!best || cur.reported_at > best.reported_at) ? cur : best), null);
-  const reportLink = report?.report_url
-    ? `<a class="button" href="${esc(report.report_url)}" target="_blank" rel="noopener noreferrer">查看报告 →</a>`
-    : report && typeof navLink === 'function' ? navLink({type: 'timeline', id: report.timeline_id}, '查看复盘记录 →') : '';
+  const item = matched[0];
+  const reportLink = item.report_url
+    ? `<a class="button" href="${esc(item.report_url)}" target="_blank" rel="noopener noreferrer">查看报告 →</a>`
+    : typeof navLink === 'function' ? navLink({type: 'timeline', id: item.timeline_id}, '查看复盘记录 →') : '';
   const stateChip = typeof assignmentStatus === 'function' ? assignmentStatus(item.state) : `<span class="badge">${esc(item.state || '')}</span>`;
-  const replyAction = typeof replyButton === 'function' ? replyButton(item) : '';
   return `<article class="review-row loop-diag-row">
     <div>
       <header><h4>${esc(item.title || loopId)} · 最近诊断复盘</h4>${stateChip}</header>
       <small class="muted">${esc(runDate(item.reported_at ?? item.at))}${item.count == null ? '' : ' · 覆盖 ' + esc(item.count) + ' 个 Run'}</small>
-      ${item.error ? `<p class="assignment-error">${esc(item.error)}</p>` : ''}
     </div>
     <footer>
       ${reportLink}
-      ${replyAction}
-      ${canStartReview ? `<button type="button" class="btn-ghost" data-review-loop="${esc(loopId)}"${keyAttr}>发起复盘</button>` : ''}
+      ${canStartReview ? `<button type="button" class="btn-ghost" data-review-loop="${esc(loopId)}">✦ 复制复盘指令给 Agent</button>` : ''}
     </footer>
   </article>`;
 }

@@ -49,14 +49,11 @@ def run_command(command, request_text, timeout, cwd=None, stop=None, session=Non
     if env_overrides:
         env.update(env_overrides)
     if context is not None:
-        from loop_anything.runtime.tool_client import module, task_assistance_args
+        from loop_anything.runtime.tool_client import module
         env['LOOP_ANYTHING_WORK']=module('routing').bind_context(context, ledger_path=routing_ledger) or 'unavailable-work-origin'
         if context.get('platform_url'):
             defaults = {name: {k: context[k] for k in tool.get('bound', ()) if k in context}
                         for name, tool in (context.get('tools') or {}).items() if tool.get('bound')}
-            assistance = task_assistance_args(context)
-            if assistance:
-                defaults['collaborate'] = {**defaults.get('collaborate', {}), **assistance}
             if defaults:
                 env['LOOP_ANYTHING_TOOL_ARGS'] = json.dumps(defaults)
     if session is not None:

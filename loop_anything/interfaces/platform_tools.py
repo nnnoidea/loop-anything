@@ -169,8 +169,9 @@ def _merged(key, key_schema, schemas, overrides=None):
 class PlatformTools:
     instructions = WORKFLOW
 
-    def __init__(self, store):
+    def __init__(self, store, engine=None):
         self.store = store
+        self.engine = engine
         self.run_definitions = [d for d in RunTools(store, '', '').definitions() if d['name'] not in _SKIP_RUN_TOOLS]
 
     def _run_call(self, run_id, token, name, arguments):
@@ -224,7 +225,7 @@ class PlatformTools:
             ('manage_loop', 'Publish a validated draft, export a draft as a Loop ZIP, archive/restore a Loop or draft, or delete an unused Loop version or draft.', manage_loop_props, ['action'], False),
             ('loop_config', 'Read or update recipient Loop execution configuration (inputs, bindings, implementation overrides, skill_addendum) and Agent model preferences.', loop_config_props, ['action'], False),
             ('acquire_run', 'Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.', {'run_id': TEXT, 'task_id': TEXT}, ['run_id'], False),
-            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Supply timeline_id to reuse a Timeline (including upgrading an L0 companion Timeline to L1/L2 without losing history); continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; external_ref attaches an optional external tracker URL (Jira/GitHub Issue); subscription configures topic notification outlet and highlight alerts. Keep request_id stable on retries.', {'request_id': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'external_ref': {'oneOf': [{'type': 'null'}, TEXT, OBJ]}, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ}, ['request_id', 'key', 'title'], False),
+            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Supply timeline_id to reuse a Timeline (including migrating an external-push Timeline to a native Loop without losing history); continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; external_ref attaches an optional external tracker URL (Jira/GitHub Issue); subscription configures topic notification outlet and highlight alerts. Keep request_id stable on retries.', {'request_id': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'external_ref': {'oneOf': [{'type': 'null'}, TEXT, OBJ]}, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ}, ['request_id', 'key', 'title'], False),
             ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name, query searches titles/IDs/people/Loop names/objectives. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps.', {'view': {'enum': ['summary', 'revisions']}, 'known_revisions': {'type': 'array', 'items': object_schema({'id': TEXT, 'revision': INT, 'observation_stamp': {'type': ['string', 'null']}})}, 'run_ids': {'type': 'array', 'items': TEXT}, 'query': TEXT, 'status': TEXT, 'created_by': TEXT, 'loop_key': TEXT, 'loop_id': TEXT, 'created_from': {'type': 'number'}, 'created_to': {'type': 'number'}, 'active_from': {'type': 'number'}, 'active_to': {'type': 'number'}, 'sort': {'enum': ['created_at', 'last_activity_at']}, 'order': {'enum': ['asc', 'desc']}, 'archived': {'enum': ['exclude', 'include', 'only']}, 'root_only': BOOL, 'parent_run_id': TEXT, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}, 'offset': {'type': 'integer', 'minimum': 0}}, [], True),
         ]
         result = [{'name': n, 'description': d, 'inputSchema': object_schema(p, required), 'annotations': {'readOnlyHint': ro}}
@@ -245,9 +246,10 @@ class PlatformTools:
             result.append(d)
         return result
 
-    def respond(self, name, arguments):
+    def respond(self, name, arguments, *, base_url=''):
         try:
-            return dict(ok=True, **self.call(name, arguments))
+            result = self.call(name, arguments, base_url=base_url)
+            return {'ok': True, **(result if isinstance(result, dict) else {'result': result})}
         except (ValueError, KeyError, TypeError, StopIteration) as exc:
             return {'ok': False, 'error': {'code': 'conflict' if isinstance(exc, Conflict) else 'invalid_request', 'message': str(exc), **({'path': exc.path} if isinstance(exc, Invalid) and exc.path else {})}}
 
@@ -421,7 +423,7 @@ class PlatformTools:
         response.update(value=value, references=self._references(loop, selection))
         return response
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, *, base_url=''):
         definitions = {d['name']: d for d in self.definitions()}
         if name not in definitions:
             raise Invalid('Unknown platform tool')
@@ -442,7 +444,7 @@ class PlatformTools:
                     'usage': shared_resources.usage_counts(self.store)}
         from loop_anything.interfaces.work_tools import definitions as work_definitions, call as work_call
         if name in {d['name'] for d in work_definitions()}:
-            return work_call(self.store, name, a)
+            return work_call(self.store, name, a, engine=self.engine, base_url=base_url)
         from loop_anything.interfaces.executor_tools import definitions as executor_definitions, call as executor_call
         if name in {d['name'] for d in executor_definitions()}:
             return executor_call(self.store, name, a)

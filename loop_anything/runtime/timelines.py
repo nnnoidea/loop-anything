@@ -197,6 +197,8 @@ def update(db, ident, revision=None, change=None, message=''):
     if not change or set(change)-{'objective','constraints'} or any(not isinstance(v,str) for v in change.values()):
         raise Invalid('Only objective and constraints may be edited; both are text')
     value=get(db,ident)
+    if revision is not None and revision != value['revision']:
+        raise Conflict('Timeline changed; read it again before updating')
     before={k:value[k] for k in change}
     if before == change:return dict(timeline=value,changed=False)
     value.update(change);value['revision']+=1

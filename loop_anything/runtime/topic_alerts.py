@@ -201,14 +201,19 @@ def enqueue_topic_notice(db, timeline_id, meta, spec, *, now=None):
 
 
 def drain_topic_notices(store, *, engine=None, base_url='', runner=None, now=None, limit=16):
-    """Deliver pending and retry-due topic notices outside callers' HTTP/tool transactions."""
+    """Atomically claim and deliver pending/retry-due topic notices outside callers' transactions."""
     now = time.time() if now is None else float(now)
+    stale_lease_before = now - 120.0
     due = []
-    with store.connection() as db:
+    with work.transaction(store) as db:
         for row in work.rows(db, 'topic_notice'):
             st = row.get('status')
-            if st in ('pending', 'retry') and float(row.get('next_retry_at') or 0) <= now:
-                due.append(row)
+            is_ready = st in ('pending', 'retry') and float(row.get('next_retry_at') or 0) <= now
+            is_stale_lease = st == 'sending' and float(row.get('claimed_at') or 0) <= stale_lease_before
+            if is_ready or is_stale_lease:
+                claimed = dict(row, status='sending', claimed_at=now, updated_at=now)
+                work.put(db, 'topic_notice', claimed)
+                due.append(claimed)
                 if len(due) >= limit:
                     break
     results = []
@@ -221,6 +226,7 @@ def drain_topic_notices(store, *, engine=None, base_url='', runner=None, now=Non
         results.append(res)
         with work.transaction(store) as db:
             cur = dict(item)
+            cur.pop('claimed_at', None)
             cur['attempt'] = int(res.get('attempt') or (int(item.get('attempt') or 0) + 1))
             cur['updated_at'] = time.time()
             cur['last_result'] = res
@@ -254,7 +260,8 @@ def send_topic_test_notice(store, target_id, body=None, *, engine=None, base_url
         sub['route'] = str(body['route']).strip()
     meta = {'timeline_id': target_id if tl else '', 'title': title, 'owner': owner, 'subscription': sub}
     msg = str(body.get('message') or f'Loop Anything 测试通知：{title} 通知出口连通正常。').strip()
-    return notifications.send_topic_notice(
+    res = notifications.send_topic_notice(
         store, meta, {'event_kind': 'test', 'message': msg, 'force': True},
         engine=engine, base_url=base_url, runner=runner,
     )
+    return {**res, 'ok': bool(res.get('delivered'))}

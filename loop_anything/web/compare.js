@@ -153,14 +153,14 @@ function compareLeaderboardHTML(data, ordered) {
             const m = item.metrics?.[key];
             if (!m) return '<td class="compare-metric-cell muted">—</td>';
             const lower = isLowerBetter(key), best = bestMetricPoint(m, lower);
-            const isSota = ordered.length > 1 && winners.get(key) === best.value;
+            const isBest = ordered.length > 1 && winners.get(key) === best.value;
             const latestDiffers = m.latest !== best.value;
             const sub = [
               best.label ? best.label : `#${best.x}`,
               latestDiffers ? `最新 ${formatMetricNumber(m.latest)}` : ''
             ].filter(Boolean).join(' · ');
-            return `<td class="compare-metric-cell ${isSota ? 'is-sota' : ''}">
-              <strong>${esc(formatMetricNumber(best.value))}${isSota ? '<span class="sota-pill">最优</span>' : ''}</strong>
+            return `<td class="compare-metric-cell ${isBest ? 'is-best' : ''}">
+              <strong>${esc(formatMetricNumber(best.value))}${isBest ? '<span class="best-pill">最优</span>' : ''}</strong>
               ${sub ? `<small>${esc(sub)}</small>` : ''}
             </td>`;
           }).join('')}

@@ -424,7 +424,7 @@ def validate_view(view):
 def overview(db, timeline_id):
     views = [dict(name=r['name'], **json.loads(r['document'])) for r in db.execute(
         """WITH ranked AS (
-               SELECT name,document,row_number() OVER(PARTITION BY name ORDER BY job_id DESC) AS rn
+               SELECT name,document,row_number() OVER(PARTITION BY name ORDER BY coalesce(json_extract(document,'$.at'),0) DESC, job_id DESC) AS rn
                FROM observation_views WHERE timeline_id=?)
            SELECT name,document FROM ranked WHERE rn=1 ORDER BY name""", (timeline_id,))]
     arrangements = []
@@ -447,3 +447,31 @@ def refresh(db, run, name, confirmed_stopped=False):
         raise Invalid('Unknown observation')
     queue(db, sub, 'manual')
     return {'queued': True, 'run_id': run['id'], 'timeline_id': run['timeline_id']}
+
+
+def put_view(db, run, name, view):
+    """Push a derived observation view (summary, series, and/or image_png) directly onto a Run/Timeline."""
+    from loop_anything.runtime.model import Conflict
+    if run.get('identity_read_only') or run.get('status') in ('completed', 'terminated'):
+        raise Conflict('Cannot push observation view onto a read-only or ended Run')
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+        raise Invalid('Observation name must be 1..120 characters')
+    clean_name = name.strip()
+    if not isinstance(view, dict):
+        raise Invalid('view must be an object containing summary, series, and/or image_png')
+    validate_view(view)
+    now = time.time()
+    prev = db.execute(
+        'SELECT max(CASE WHEN typeof(job_id)=\'integer\' THEN job_id ELSE 0 END) FROM observation_views WHERE run_id=? AND name=?',
+        (run['id'], clean_name),
+    ).fetchone()
+    max_job = db.execute('SELECT coalesce(max(id), 0) FROM observation_jobs').fetchone()
+    next_id = max(int((prev[0] or 0) if prev else 0), int((max_job[0] or 0) if max_job else 0)) + 1
+    doc = {'run_id': run['id'], 'at': now, 'source': 'push', 'view': view}
+    db.execute(
+        """INSERT INTO observation_views(run_id, name, timeline_id, job_id, document) VALUES (?,?,?,?,?)
+           ON CONFLICT(run_id, name) DO UPDATE SET timeline_id=excluded.timeline_id,
+           job_id=excluded.job_id, document=excluded.document""",
+        (run['id'], clean_name, run['timeline_id'], next_id, encode(doc)),
+    )
+    return {'ok': True, 'run_id': run['id'], 'timeline_id': run['timeline_id'], 'name': clean_name, 'at': now, 'view': view}

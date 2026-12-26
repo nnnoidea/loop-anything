@@ -752,14 +752,16 @@ class RunFactsMacroAndGraduationTests(_BaseTempTestCase):
             self.assertEqual(c_eval['action_kind'], 'plan')
             self.assertEqual(c_eval['next_action'], 'retrain')
             self.assertEqual(c_eval['suggested_route']['plan'], 'retrain')
-            self.assertEqual(c_eval['suggested_route']['replaces_flow_agent_route'], 'after-eval')
+            self.assertEqual(c_eval['replaces_flow_agent_route'], 'after-eval')
+            self.assertNotIn('replaces_flow_agent_route', c_eval['suggested_route'])
             self.assertEqual(c_eval['run_count'], 4)
 
             c_check = by_route['after-check']
             self.assertEqual((c_check['decision_count'], c_check['consistent_count'], c_check['max_consecutive'], c_check['trailing_consecutive']), (4, 3, 3, 3))
             self.assertEqual(c_check['action_kind'], 'nodes')
             self.assertEqual(c_check['planned_nodes'], ['deploy'])
-            self.assertEqual(c_check['suggested_route']['target_nodes'], ['deploy'])
+            self.assertEqual(c_check['target_nodes'], ['deploy'])
+            self.assertNotIn('target_nodes', c_check['suggested_route'])
 
             c_deploy = by_route['after-deploy']
             self.assertEqual(c_deploy['action_kind'], 'decision')

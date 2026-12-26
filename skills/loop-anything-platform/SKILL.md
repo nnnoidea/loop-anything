@@ -38,12 +38,12 @@ Follow these steps when creating or revising a reusable Loop definition so that 
    ```sh
    loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-directory> --replace
    ```
-   (or `--sync-loops`). See [child Loops](references/loop-calls.md) and [shared resources](references/shared-resources.md) (including optional `MemoryProvider` extension hooks).
+   (or `--sync-loops`). See [child Loops](references/loop-calls.md) and [shared resources](references/shared-resources.md).
 
 ### 2. Run on Central Team Server & Timelines
 - **Discover & inspect:** List installed Loops (`list_loops`) or active work (`list_timelines`, `list_runs`, `list_timelines(view="search")`, `compare_timelines`, `manage_timeline(action="set_tags"|"set_external_ref")`). Use `project:<name>` tags for zero-input automatic grouping on the Team Overview.
 - **Launch & resume:** Start or continue Runs via `start_run` (supports per-Run `config` snapshot overrides including `skill_addendum`, `agent_executor` routing so unbound Agent nodes run on a teammate's machine while scripts stay on the server/compute host, and `external_ref` tracker links on Timelines).
-- **Live observations & executors:** Attach metric/summary observers or hot-swap a running method ([observations](references/observations.md)); manage headless client receivers via `executors` and `client local` ([team runtime](references/team-runtime.md), [headless executors](references/local-scheduling.md)).
+- **Live observations & executors:** Push summary/chart views directly onto a Run via `observations(action="put_view")`, or attach automated observers ([observations](references/observations.md)); start headless client receivers in one command via `loop-anything client local run --server <URL> --accept-kinds agent` and inspect live load via `executors(action="list")` ([team runtime](references/team-runtime.md), [headless executors](references/local-scheduling.md)).
 - **References:** [Timeline & startup](references/work.md), [Run operations](references/run.md).
 
 ### 3. Trajectory-Driven Loop Optimization (Review, Capture, Replay, Graduate)

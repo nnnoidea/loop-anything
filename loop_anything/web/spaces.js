@@ -53,7 +53,7 @@ function renderExecutorsSettings(list){
   if(!list.length){
     return `<section class="settings-card">
       <h2>已注册的接单执行端 (Executors)</h2>
-      <p class="small muted">团队成员在自己开发机或集群节点运行 <code>loop-anything client local</code> 即可按需接单执行 Agent 或训练脚本，无需把业务数据或密钥放到中央机。</p>
+      <p class="small muted">团队成员在自己开发机或集群节点运行 <code>loop-anything client local</code> 即可按需接单执行 Agent 或业务脚本，无需把业务数据或密钥放到中央机。</p>
       <p class="empty-inline">当前还没有在线或已注册的执行端。</p>
     </section>`;
   }

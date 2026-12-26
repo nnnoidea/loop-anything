@@ -159,7 +159,7 @@ Task 的 `parent_id` 指向所属的父 Task，顶层为 null；归属固定，�
 
 入口任务、运行异常兜底任务、由显式路由触发的决策任务和明确配置的 global_agent_node 具有全局操作资格。全局资格不意味着常驻；范围取得与释放使用同一套机制。Agent finish 可将就绪后续任务交给 Engine；它只释放自己的操作权。失败及进程恢复也按对应操作者处理。
 
-通知发送使用本 Run 的 `settings.notification_route` 或 `settings.notification_command`，复用平台命名出口（包括 `cc-connect` Bot 出口与自定义发送命令）；Loop 内不再配置 `$notifications`。首次发送时固定目标出口，重试保留原出口；未配置的出口可在补配后显式重试。通知载荷不包含内部执行 token 或发送命令。已配置外部出口时，Engine 进入完成终态生成一次完成通知；用户主动 terminate 不生成成功通知。
+通知发送使用本 Run 的 `settings.notification_route` 或 `settings.notification_command`，复用平台命名出口（通用 HTTP Webhook 或自定义 stdin/stdout 命令适配器）；Loop 内不再配置 `$notifications`。首次发送时固定目标出口，重试保留原出口；未配置的出口可在补配后显式重试。通知载荷不包含内部执行 token 或发送命令。已配置外部出口时，Engine 进入完成终态生成一次完成通知；用户主动 terminate 不生成成功通知。
 
 
 ## 明确的执行生命周期

@@ -33,9 +33,27 @@ class Executors:
         self.waiting={};self.completing=set();self.lock=threading.RLock();self._synced_controls={}
 
     def list(self):
-        with self.store.connection() as db:rows=[json.loads(r[0]) for r in db.execute('SELECT document FROM executors')]
-        return [dict(row,online=time.time()-row.get('heartbeat',0)<30,
-                     upgrade_required=bool(row.get('upgrade_required',False))) for row in rows]
+        with self.store.connection() as db:
+            db.execute('BEGIN')
+            rows = [json.loads(r[0]) for r in db.execute('SELECT document FROM executors')]
+            active_counts = {
+                r[0]: int(r[1])
+                for r in db.execute(
+                    "SELECT json_extract(document,'$.executor'), count(*) FROM executor_calls "
+                    "WHERE json_extract(document,'$.state') NOT IN ('completed','failed','unknown') GROUP BY 1"
+                )
+                if r[0]
+            }
+        now = time.time()
+        return [
+            dict(
+                row,
+                online=now - (row.get('heartbeat') or 0) < 30,
+                active=active_counts.get(row['id'], 0),
+                upgrade_required=bool(row.get('upgrade_required', False)),
+            )
+            for row in rows
+        ]
 
     def register(self, worker):
         ident=core.address(worker['id'])
@@ -179,9 +197,9 @@ class Executors:
                 if ident in self.completing:continue
                 job=self.get(ident)
                 self.refresh(job,session)
-                if job['state'] in FINAL and job['metadata'].get('kind') in ('task','communication','resume'):
+                if job['state'] in FINAL and job['metadata'].get('kind') in ('task', 'resume'):
                     self.completing.add(ident);self.waiting.pop(ident,None)
-                    self.engine.futures.add(self.engine.pool.submit(self.complete,job))
+                    self.engine.spawn(self.complete, job)
 
     def complete(self, job):
         try:self.engine.resume_remote(job)
@@ -193,7 +211,7 @@ class Executors:
         if session:
             cursor=session.doc.get('remote_cursor',0)
             if remote.get('pid') and session.process is None:
-                session.process=SimpleNamespace(pid=remote['pid'],poll=lambda:None if self.get(ident)['state'] not in FINAL else self.get(ident).get('result',{}).get('returncode',1))
+                session.process=SimpleNamespace(pid=remote['pid'],poll=lambda:None if self.get(ident)['state'] not in FINAL else (self.get(ident).get('result') or {}).get('returncode',1))
                 if session.on_started:session.on_started()
             for event in job.get('events',[]):
                 if event['id']>cursor:

@@ -43,16 +43,13 @@ def probe_workspace(url, timeout=2.0):
 
 
 FIELDS = {
-    'goal_id': 'goal', 'parent_goal_id': 'goal', 'consumer_timeline_id': 'timeline',
-    'need_id': 'need', 'result_id': 'goal_result', 'notice_id': 'goal_notice',
-    'run_id': 'run', 'active_run_id': 'run', 'source_run_id': 'run', 'continue_run_id': 'run', 'parent_run_id': 'run', 'collaboration_id': 'run',
+    'run_id': 'run', 'active_run_id': 'run', 'source_run_id': 'run', 'continue_run_id': 'run', 'parent_run_id': 'run',
     'timeline_id': 'timeline', 'external_key': 'external_key', 'draft_id': 'draft',
     'case_id': 'eval_case', 'eval_run_id': 'eval_run',
-    'script_id': 'script', 'resource_id': 'resource', 'group_id': 'group', 'agent_id': 'agent',
-    'context_id': 'context', 'space_id': 'space', 'binding_id': 'binding', 'loop_key': 'loop',
-    'loop_id': 'loop_id', 'executor': 'executor', 'call_id': 'call', 'session_id': 'session',
+    'resource_id': 'resource', 'loop_key': 'loop',
+    'loop_id': 'loop_id', 'executor': 'executor', 'call_id': 'call',
 }
-LIST_FIELDS = {'source_result_ids': 'goal_result', 'timeline_ids': 'timeline', 'run_ids': 'run', 'request_ids': 'request', 'case_ids': 'eval_case'}
+LIST_FIELDS = {'timeline_ids': 'timeline', 'run_ids': 'run', 'request_ids': 'request', 'case_ids': 'eval_case'}
 
 
 def references(tool, a):
@@ -83,21 +80,6 @@ def references(tool, a):
         add('run', a['source'].get('run_id'))
     if isinstance(a.get('loop'), dict):
         add('loop', a['loop'].get('key'))
-    if isinstance(a.get('dispatch'), dict):
-        add('agent', a['dispatch'].get('agent_id'))
-    if isinstance(a.get('target'), dict):
-        add('timeline', a['target'].get('timeline_id'))
-    if isinstance(a.get('record'), dict):
-        add('timeline', a['record'].get('timeline_id'))
-    if isinstance(a.get('change'), dict):
-        for ident in a['change'].get('timeline_ids', []):
-            add('timeline', ident)
-    if isinstance(a.get('sources'), dict):
-        for source in a['sources'].values():
-            if isinstance(source, dict) and source.get('kind') not in (None, 'schedule'):
-                add('run' if source.get('kind') == 'task' else source['kind'], source.get('id'))
-    if tool == 'communication_execute' and isinstance(a.get('arguments'), dict):
-        refs += references(a.get('tool'), a['arguments'])
     return list(dict.fromkeys(refs))
 
 
@@ -128,20 +110,15 @@ def resources(tool, result):
                 found.append((typ, value[field]))
     row(result)
     for key, kind in (
-        ('goals', 'goal'), ('ancestors', 'goal'), ('tree_goals', 'goal'), ('dependencies', 'need'),
-        ('results', 'goal_result'), ('needs', 'need'), ('notices', 'goal_notice'),
-        ('runs', 'run'), ('timelines', 'timeline'), ('drafts', 'draft'), ('sessions', 'session'),
-        ('monitors', 'monitor'), ('waits', 'wait'), ('calls', 'call'), ('scripts', 'script'),
-        ('requests', 'request'), ('resources', 'resource'), ('agents', 'agent'), ('groups', 'group'),
-        ('spaces', 'space'), ('executors', 'executor'), ('bindings', 'binding'), ('contexts', 'context'),
-        ('cases', 'eval_case'), ('eval_runs', 'eval_run'),
+        ('runs', 'run'), ('timelines', 'timeline'), ('drafts', 'draft'),
+        ('calls', 'call'), ('requests', 'request'), ('resources', 'resource'),
+        ('executors', 'executor'), ('cases', 'eval_case'), ('eval_runs', 'eval_run'),
     ):
         for item in result.get(key, []) if isinstance(result.get(key), list) else []:
             row(item, kind)
     for key, kind in (
-        ('goal', 'goal'), ('result', 'goal_result'), ('need', 'need'), ('run', 'run'),
-        ('timeline', 'timeline'), ('draft', 'draft'), ('session', 'session'), ('monitor', 'monitor'),
-        ('wait', 'wait'), ('call', 'call'), ('script', 'script'), ('request', 'request'), ('resource', 'resource'),
+        ('run', 'run'), ('timeline', 'timeline'), ('draft', 'draft'),
+        ('call', 'call'), ('request', 'request'), ('resource', 'resource'),
         ('case', 'eval_case'), ('eval_run', 'eval_run'),
     ):
         if isinstance(result.get(key), dict):
@@ -158,20 +135,6 @@ def resources(tool, result):
     if isinstance(result.get('loop'), dict):
         row(result['loop'], 'loop')
         row(result['loop'].get('loop_definition'), 'loop_id')
-    if isinstance(result.get('configuration'), dict):
-        config = result['configuration']
-        for field, kind in (('agents', 'agent'), ('groups', 'group'), ('spaces', 'space'), ('contexts', 'context')):
-            values = config.get(field, {})
-            if isinstance(values, dict):
-                for ident, value in values.items():
-                    found.append((kind, ident))
-                    row(value, kind)
-    if isinstance(result.get('directory'), dict):
-        found += resources('communication', result['directory'])
-    for space in result.get('shared_spaces', []) if isinstance(result.get('shared_spaces'), list) else []:
-        row(space, 'space')
-        for group in space.get('groups', []) if isinstance(space, dict) else []:
-            row(group, 'group')
     return list(dict.fromkeys(found))
 
 
@@ -408,18 +371,8 @@ def bind_context(context, ledger_path=None):
             identity = context.get('workspace_id') or (context.get('self') or {}).get('workspace_id')
             work = ledger.create(url.rstrip('/'), identity)
             refs = resources('', context)
-            refs += resources('', {'requests': context.get('assistance_results', [])})
             if isinstance(context.get('continued_from'), dict):
                 refs += resources('', context['continued_from'])
-            for wait in context.get('waits', []):
-                if not isinstance(wait, dict):
-                    continue
-                sources = wait.get('sources', {})
-                refs += references('wait_for', {'sources': sources})
-                for alias, source in sources.items():
-                    evidence = wait.get('evidence', {}).get(alias)
-                    if source.get('kind') == 'need' and isinstance(evidence, dict):
-                        refs += resources('', {'need': evidence})
             if context.get('loop_key'):
                 refs.append(('loop', context['loop_key']))
             ledger.remember(work, refs)

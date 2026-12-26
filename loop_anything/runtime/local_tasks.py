@@ -215,13 +215,40 @@ def registry_directory(database, *, local=True):
     return personal or str(Path(database).resolve()) + '.receivers'
 
 
+def _build_inline_definition(args, parser):
+    if not args.server:
+        parser.error('Provide either a definition JSON file or --server <HTTP_OR_NAS_URL>')
+    name = (args.name or socket.gethostname() or 'local-receiver').strip()
+    receiver = {'server': args.server.strip(), 'name': name, 'capacity': int(args.capacity)}
+    if args.accept_kinds:
+        kinds = [k.strip() for k in args.accept_kinds.split(',') if k.strip()]
+        if kinds:
+            receiver['accept_kinds'] = kinds
+    return {'name': name, 'every': float(args.every), 'receiver': receiver}
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description='Headless receiver manager (`loop-anything client local`).')
     parser.add_argument('--root', help='Explicit receiver registry directory')
     sub = parser.add_subparsers(dest='action', required=True)
-    register = sub.add_parser('register')
-    register.add_argument('definition')
-    register.add_argument('--id')
+
+    def _add_inline_flags(cmd):
+        cmd.add_argument('--id', help='Stable registration ID (updates existing definition if reused)')
+        cmd.add_argument('--server', help='Central server HTTP(S) or nas:/// URL (omit definition file when set)')
+        cmd.add_argument('--name', help='Display name for this executor')
+        cmd.add_argument('--capacity', type=int, default=2, help='Max concurrent jobs (1-8, default 2)')
+        cmd.add_argument('--accept-kinds', help='Comma-separated node kinds: agent,command,external (e.g. agent)')
+        cmd.add_argument('--every', type=float, default=2.0, help='Poll interval in seconds (default 2)')
+
+    register = sub.add_parser('register', help='Register a receiver from a JSON file or inline --server flags')
+    register.add_argument('definition', nargs='?', help='Optional JSON definition file path')
+    _add_inline_flags(register)
+
+    run_cmd = sub.add_parser('run', help='Register (or update) and immediately start a headless receiver in one step')
+    run_cmd.add_argument('definition', nargs='?', help='Optional JSON definition file path')
+    _add_inline_flags(run_cmd)
+    run_cmd.add_argument('--jobs', type=int, default=4)
+
     sub.add_parser('list')
     for name in ('show', 'stop'):
         sub.add_parser(name).add_argument('id')
@@ -234,7 +261,25 @@ def main(argv):
         args.root = registry_directory(default_database())
     registry = TaskRegistry(args.root)
     if args.action == 'register':
-        result = registry.register(read(Path(args.definition)), args.id)
+        defn = read(Path(args.definition)) if args.definition else _build_inline_definition(args, parser)
+        result = registry.register(defn, args.id)
+    elif args.action == 'run':
+        if not 1 <= args.jobs <= 32:
+            parser.error('--jobs must be 1–32')
+        defn = read(Path(args.definition)) if args.definition else _build_inline_definition(args, parser)
+        reg = registry.register(defn, args.id)
+        from loop_anything.runtime.executor_client import Receiver
+        rec = Receiver(reg['definition']['receiver'], registry.path(reg['id']))
+        print(json.dumps({'registered_id': reg['id'], 'executor_id': rec.ident, 'server': reg['definition']['receiver']['server']}, ensure_ascii=False), flush=True)
+        runtime = LocalRuntime(registry, [reg['id']], args.jobs)
+        previous = signal.signal(signal.SIGTERM, lambda *_: runtime.stop.set())
+        try:
+            runtime.run()
+        except KeyboardInterrupt:
+            runtime.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        result = registry.show(reg['id'])
     elif args.action == 'list':
         result = registry.list()
     elif args.action == 'show':

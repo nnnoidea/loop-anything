@@ -30,9 +30,10 @@ def export_timeline(store, timeline_id):
         db.execute('BEGIN')
         timeline=timelines.get(db,timeline_id)
         source={'timeline_id':timeline_id,'exported_at':time.time()}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='communication_settings'").fetchone():
-            identity=db.execute('SELECT document FROM communication_settings WHERE id=1').fetchone()
-            if identity:source['workspace_id']=json.loads(identity[0])['instance_id']
+        from loop_anything.runtime.machine_identity import workspace_info
+        ws_id = (workspace_info(store) or {}).get('workspace_id')
+        if ws_id:
+            source['workspace_id'] = ws_id
         entries=[pick(json.loads(r[0]),ENTRY_FIELDS) for r in db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence',(timeline_id,))]
         state=[pick(json.loads(r[0]),STATE_FIELDS) for r in db.execute('SELECT document FROM work_state WHERE timeline_id=? ORDER BY type,id,revision',(timeline_id,))]
         results=[pick(json.loads(r[0]),RESULT_FIELDS) for r in db.execute('SELECT document FROM work_results WHERE timeline_id=? ORDER BY id,revision',(timeline_id,))]

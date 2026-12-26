@@ -152,7 +152,7 @@ function renderEditor(){
   overview.innerHTML=overviewFlowHTML(editor);
   const frame=overview.querySelector('iframe');
   overview.classList.toggle('has-authored-flow',!!frame);
-  $('reader-flow-title').textContent=frame?'流程':'节点';
+  $('reader-flow-title').textContent=frame?'流程':'状态机拓扑图（自动生成）';
   $('reader-flow-tools').hidden=!frame;
   if(frame){
     setReaderFlowHeight(frame,editor.overviewHeight||Number(frame.height));

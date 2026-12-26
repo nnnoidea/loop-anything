@@ -309,6 +309,28 @@ class ExternalPushTests(unittest.TestCase):
             self.assertTrue(payload['ok'])
             tl_id = payload['timeline_id']
 
+            # 3b. /api/tools report_external must also enforce Bearer auth (401) and succeed with Bearer token
+            req_tools_unauth = Request(
+                f'{base}/api/tools',
+                data=json.dumps({'tool': 'report_external', 'arguments': {'external_key': 'http:tools-unauth'}}).encode(),
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with self.assertRaises(HTTPError) as ctx_tools_401:
+                urlopen(req_tools_unauth, timeout=5)
+            self.assertEqual(ctx_tools_401.exception.code, 401)
+
+            req_tools_ok = Request(
+                f'{base}/api/tools',
+                data=json.dumps({'tool': 'report_external', 'arguments': {'external_key': 'http:tools-ok', 'title': 'Tools OK', 'metrics': {'score': 0.88}}}).encode(),
+                headers={'Content-Type': 'application/json', 'Authorization': 'Bearer secret-test-token'},
+                method='POST',
+            )
+            with urlopen(req_tools_ok, timeout=5) as resp:
+                tools_payload = json.loads(resp.read().decode())
+            self.assertTrue(tools_payload['ok'])
+            self.assertIn('timeline_id', tools_payload)
+
             # 4. GET /api/external/snippets & GET /api/topics/<id>/handoff
             with urlopen(f'{base}/api/external/snippets', timeout=5) as resp:
                 snips = json.loads(resp.read().decode())
@@ -360,6 +382,207 @@ class ExternalPushTests(unittest.TestCase):
                 proc.kill()
             if proc.stderr:
                 proc.stderr.close()
+
+
+class AuditHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
+        self.db_path = Path(self.tmp.name) / 'audit.sqlite3'
+        self.store = Store(str(self.db_path))
+        self.tools = PlatformTools(self.store)
+
+    def tearDown(self):
+        self.store = None
+        self.tools = None
+        if os.name == 'nt':
+            gc.collect()
+        self.tmp.cleanup()
+
+    def test_respond_no_ok_collision_across_new_tools(self):
+        r1 = self.tools.respond('report_external', {
+            'external_key': 'audit:resp-1',
+            'title': 'Respond Check',
+            'metrics': {'score': 0.85},
+        })
+        self.assertTrue(r1['ok'], r1)
+        tl_id = r1['timeline_id']
+
+        r2 = self.tools.respond('manage_timeline', {
+            'action': 'subscribe',
+            'timeline_id': tl_id,
+            'route': 'workspace',
+            'preset': 'core',
+            'highlight': True,
+        })
+        self.assertTrue(r2['ok'], r2)
+
+        r3 = self.tools.respond('manage_timeline', {
+            'action': 'external_control',
+            'timeline_id': tl_id,
+            'operation': 'close',
+            'reason': 'done',
+        })
+        self.assertTrue(r3['ok'], r3)
+
+        # Start a native run and test observations(put_view) via respond()
+        from loop_anything.examples.loops import research
+        bp, impls = research()
+        pub = self.store.publish(bp, impls)
+        run = self.tools.call('start_run', {'request_id': 'req-obs-1', 'key': pub['key'], 'title': 'Obs Run'})
+        r4 = self.tools.respond('observations', {
+            'action': 'put_view',
+            'run_id': run['run_id'],
+            'name': 'Live Trend',
+            'view': {'summary': 'step 1', 'series': [{'label': 'score', 'points': [[1, 0.72], [2, 0.85]]}]},
+        })
+        self.assertTrue(r4['ok'], r4)
+        self.assertEqual(r4['view']['summary'], 'step 1')
+
+        # Monotonic integer job_id on repeated put_view
+        r5 = self.tools.respond('observations', {
+            'action': 'put_view',
+            'run_id': run['run_id'],
+            'name': 'Live Trend',
+            'view': {'summary': 'step 2', 'series': [{'label': 'score', 'points': [[1, 0.72], [2, 0.91]]}]},
+        })
+        self.assertTrue(r5['ok'], r5)
+        with self.store.connection() as db:
+            row = db.execute("SELECT job_id FROM observation_views WHERE run_id=? AND name='Live Trend'", (run['run_id'],)).fetchone()
+            self.assertIsInstance(row[0], int)
+            self.assertGreaterEqual(row[0], 2)
+
+        # Reject put_view on ended Run
+        with self.store.edit(run['run_id']) as current:
+            current['status'] = 'completed'
+        r6 = self.tools.respond('observations', {
+            'action': 'put_view',
+            'run_id': run['run_id'],
+            'name': 'Live Trend',
+            'view': {'summary': 'late'},
+        })
+        self.assertFalse(r6['ok'])
+        self.assertEqual(r6['error']['code'], 'conflict')
+
+    def test_ref_wildcard_rejection_and_pre_burn_gate_validation(self):
+        from loop_anything.interfaces.work_tools import _resolve_run_id_from_ref
+        from loop_anything.runtime.timeline_runtime import validate_pre_burn_gate
+        from loop_anything.runtime.model import Invalid
+
+        with self.assertRaises(Invalid):
+            _resolve_run_id_from_ref(self.store, ref='r-%%%%')
+        with self.assertRaises(Invalid):
+            _resolve_run_id_from_ref(self.store, ref='r-ab_1')
+        with self.assertRaises(Invalid):
+            _resolve_run_id_from_ref(self.store, ref='r-xyz1')
+
+        nodes = {'plan': {}, 'exec': {}}
+        validate_pre_burn_gate(True, nodes)
+        validate_pre_burn_gate({'enabled': True, 'seconds': 60, 'nodes': ['exec'], 'gate_label': 'High-Cost'}, nodes)
+        with self.assertRaises(Invalid):
+            validate_pre_burn_gate({'seconds': -5}, nodes)
+        with self.assertRaises(Invalid):
+            validate_pre_burn_gate({'seconds': float('nan')}, nodes)
+        with self.assertRaises(Invalid):
+            validate_pre_burn_gate({'nodes': ['nonexistent']}, nodes)
+        with self.assertRaises(Invalid):
+            validate_pre_burn_gate({'unknown_field': 1}, nodes)
+
+    def test_webhook_security_and_optimistic_concurrency(self):
+        from loop_anything.runtime import notifications, timelines, work
+        from loop_anything.runtime.model import Conflict, Invalid
+
+        with self.assertRaises(Invalid):
+            notifications.validate_channels({'bad-meta': {'webhook_url': 'http://169.254.169.254/latest/meta-data'}})
+        with self.assertRaises(Invalid):
+            notifications.validate_channels({'bad-hdr': {'webhook_url': 'https://example.com/hook', 'headers': {'X-Test': 'ok\r\nEvil: 1'}}})
+        with self.assertRaises(Invalid):
+            notifications.upsert_named_outlet(self.store, {'id': 'both', 'webhook_url': 'https://example.com/h', 'command': ['echo', '1']})
+        with self.assertRaises(Invalid):
+            notifications.upsert_named_outlet(self.store, {'id': 'badcmd', 'command': 'not-a-list'})
+
+        # Optimistic concurrency on notification_channels and timelines.update
+        self.store.notification_channels({'hook1': {'webhook_url': 'https://example.com/h'}}, revision=0)
+        with self.assertRaises(Conflict):
+            self.store.notification_channels({'hook2': {'webhook_url': 'https://example.com/h2'}}, revision=0)
+
+        with work.transaction(self.store) as db:
+            tl = timelines.create(db, 'obj1', 'con1', 'Rev Check')
+        with work.transaction(self.store) as db:
+            timelines.update(db, tl['id'], revision=tl['revision'], change={'objective': 'obj2'})
+        with self.assertRaises(Conflict):
+            with work.transaction(self.store) as db:
+                timelines.update(db, tl['id'], revision=tl['revision'], change={'objective': 'stale'})
+
+    def test_search_timelines_supports_external_statuses_and_large_limit(self):
+        self.tools.call('report_external', {
+            'external_key': 'audit:fail-ext',
+            'title': 'Failed Ext',
+            'status': 'failed',
+            'error': {'key': 'err1', 'summary': 'boom'},
+        })
+        res = self.tools.call('list_timelines', {'view': 'search', 'status': 'failed', 'limit': 50})
+        self.assertGreaterEqual(res['total'], 1)
+        self.assertTrue(any(t['title'] == 'Failed Ext' for t in res['timelines']))
+
+    def test_skill_docs_have_no_deleted_tool_references(self):
+        skill_root = REPO_ROOT / 'skills' / 'loop-anything-platform'
+        forbidden = (
+            'work_session', 'collaborate(', 'wait_for', 'manage_wait',
+            'lark-cli', 'cc-connect', 'base_readable', 'artifacts.md',
+        )
+        violations = []
+        for path in sorted(skill_root.rglob('*')):
+            if not path.is_file() or path.suffix not in ('.md', '.py'):
+                continue
+            text = path.read_text(encoding='utf-8', errors='replace')
+            for needle in forbidden:
+                if needle in text:
+                    violations.append(f'{path.relative_to(REPO_ROOT)} contains {needle!r}')
+        self.assertEqual(violations, [], '\n'.join(violations))
+
+    def test_native_run_deliver_supports_webhook_outlet(self):
+        from loop_anything.examples.loops import research
+        from loop_anything.runtime.engine import Engine
+        received = []
+
+        class _Hook(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', '0'))
+                received.append(json.loads(self.rfile.read(n).decode()))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), _Hook)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        engine = Engine(self.store)
+        try:
+            self.store.notification_channels({'team-hook': {'webhook_url': f'http://127.0.0.1:{srv.server_port}/hook'}}, revision=0)
+            bp, impls = research()
+            pub = self.store.publish(bp, impls)
+            created = self.tools.call('start_run', {
+                'request_id': 'req-wh-1', 'key': pub['key'], 'title': 'Webhook Native Run',
+                'notification_route': 'team-hook',
+            })
+            run_id = created['run_id']
+            with self.store.edit(run_id) as current:
+                notice = notifications.enqueue(self.store, current, 'n-wh-1', {'message': 'hello native webhook', 'route': 'team-hook'})
+                notice.update(status='sending', token='tok-wh-1', attempt=1)
+                snap = json.loads(json.dumps(current))
+                notice_copy = json.loads(json.dumps(notice))
+            engine.timeline_runtime.deliver(run_id, notice_copy, snap)
+            after = self.store.get(run_id)
+            row = next(n for n in after['notifications'] if n['id'] == 'n-wh-1')
+            self.assertEqual(row['status'], 'delivered', row)
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]['message'], 'hello native webhook')
+        finally:
+            engine.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':

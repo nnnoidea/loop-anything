@@ -485,7 +485,7 @@ class RunTools:
             'revision': {**integer, 'description': 'Current settings.revision from dispatch or read_run(view=snapshot).'},
             'change': {**obj, 'description': 'Patch Run settings: bindings, hooks, completion_rule, termination_signal, or notification_command.'},
             'execution_id': text,
-            'provider': {'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+            'provider': {'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
             'session_id': text, 'cwd': text,
         }
         defs = [
@@ -495,7 +495,7 @@ class RunTools:
             ('read_timeline_data', 'Read a committed output record by id (and optional revision), or page business state / formal results on this Run’s Timeline.', {'collection': {'enum': ['state', 'results']}, 'type': {'type': 'string', 'minLength': 1}, 'id': {'type': 'string', 'minLength': 1}, 'revision': {'type': 'integer', 'minimum': 1}, 'offset': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}}, [], True),
             ('read_task', 'Returns one Task’s input sources and values (the dispatched snapshot once executing), output contract, node Skill and declared event routes. Accepted reports can arrange plan Tasks automatically and return them in receipt.routes.', {'task_id': text}, ['task_id'], True),
             ('edit_tasks', 'Preview or atomically apply task edits. Supply changes=[{tool,arguments},...] for an atomic batch, or action=add_task|build_plan|change_task with its fields directly (for change_task pass operation=update|cancel|retry and reason). preview=true returns diffs without persisting. Requires a valid scoped execution identity.', edit_props, [], False),
-            ('notify', 'Queue one notification or question. Stable key deduplicates. Uses the Run default outlet unless route is supplied. Scripts need current execution_id/token and task_id; Agents need scope; runtime callers use their supplied execution identity; other thinking Agents do not block it. reply needs event/key/schema, and does not pause the Run.', {'key': text, 'message': text, 'route': text, 'reply': obj, 'task_id': text, 'execution_id': text}, ['key', 'message'], False),
+            ('notify', 'Queue one notification or question. Stable key deduplicates. Uses the Run default outlet unless route is supplied. Scripts need current execution_id/token and task_id; Agents need scope; runtime callers use their supplied execution identity; other thinking Agents do not block it. reply needs event/key/schema, and does not pause the Run.', {'key': text, 'message': text, 'route': text, 'event_kind': {'type': 'string', 'enum': ['fault', 'stall', 'waiting_user', 'completed', 'highlight', 'test']}, 'reply': obj, 'task_id': text, 'execution_id': text}, ['key', 'message'], False),
             ('send_event', 'Submit an external event or reply, independently of the notification channel. Stable event_id deduplicates; name/key identify the wait. Optional notification_id validates the question schema. Agents must own the target wait Task or global scope; user input without token is allowed.', {'event_id': text, 'name': text, 'payload': obj, 'key': text, 'notification_id': text, 'task_id': text}, ['event_id', 'name', 'payload'], False),
             ('report_task', 'Report an explicit lifecycle event. Scripts/monitors use their execution_id and token; Agents use their current execution identity. Use a stable report_id for retries. For completed, put every declared port under envelope.outputs, for example {"outputs":{"result":"..."}}. Inspect accepted=true; stale=true is a recorded late monitor report, not a new failure. Uncovered transitions are recorded as issues. finish separately releases Agent scope.', {'task_id': text, 'execution_id': text, 'report_id': text, 'event': text, 'envelope': envelope, 'detail': obj, 'external_id': text, 'poll_after': {'type': 'number'}}, ['task_id', 'report_id', 'event'], False),
             ('control_run', 'Control Run lifecycle (pause, resume, terminate, release_gate, retry_notification), patch authorized Run settings (change_settings), or register your execution’s native CLI session (register_session).', control_props, ['action'], False),
@@ -506,7 +506,8 @@ class RunTools:
 
     def respond(self, name, arguments):
         try:
-            return dict(ok=True, **self.call(name, arguments))
+            result = self.call(name, arguments)
+            return {'ok': True, **(result if isinstance(result, dict) else {'result': result})}
         except (ValueError, KeyError, TypeError, StopIteration) as exc:
             return {'ok': False, 'error': {'code': 'conflict' if isinstance(exc, Conflict) else 'invalid_request', 'message': str(exc)}}
 
@@ -570,7 +571,7 @@ class RunTools:
                         if self.token is not None and not self.token:
                             raise Conflict('Use the execution identity supplied by the platform to send notifications')
                         guard_write(run, self.token, task_id)
-                    notice = {k: arguments[k] for k in ('message', 'route', 'reply') if k in arguments}
+                    notice = {k: arguments[k] for k in ('message', 'route', 'event_kind', 'reply') if k in arguments}
                     row = enqueue(self.store, run, 'notice:' + arguments['key'], notice, task_id, e['id'] if e else None)
                     return {'notification_id': row['id'], 'status': row['status']}
                 if self.token:
@@ -616,7 +617,7 @@ class RunTools:
             owner = require_owner(run, self.token)
             if name == 'control_run' and arguments['action'] == 'register_session':
                 sub = {k: v for k, v in arguments.items() if k != 'action'}
-                contract(sub, object_schema({'execution_id': {'type': 'string'}, 'provider': {'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+                contract(sub, object_schema({'execution_id': {'type': 'string'}, 'provider': {'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
                                              'session_id': {'type': 'string'}, 'cwd': {'type': 'string'}}, ['execution_id', 'provider', 'session_id']), 'arguments')
                 target = execution(run, sub['execution_id'])
                 if target['implementation']['kind'] != 'agent' or target.get('token') != self.token or (owner.get('execution_id') is not None and owner['execution_id'] != target['id']):

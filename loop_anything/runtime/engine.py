@@ -1,7 +1,7 @@
 """Thin host for the Timeline scheduler; declared report routes use the Timeline writer."""
-from threading import Event
+from threading import Event, Lock
 from concurrent.futures import ThreadPoolExecutor
-from loop_anything.runtime.model import Conflict, Invalid
+from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.machine_identity import workspace_info
 from loop_anything.runtime.timeline_runtime import TimelineRuntime
 
@@ -10,6 +10,7 @@ class Engine:
     def __init__(self, store):
         self.store = store
         self.pool = ThreadPoolExecutor(max_workers=8)
+        self._futures_lock = Lock()
         self.futures = set()
         self.stopping = Event()
         self.identity = workspace_info(store)
@@ -24,6 +25,21 @@ class Engine:
         self.executors.completing.clear()
         from loop_anything.runtime.work import WorkRuntime
         self.work = WorkRuntime(self)
+
+    def spawn(self, fn, *args, **kwargs):
+        """Thread-safe pool submission with automatic done-callback cleanup (prevents set-mutation races & leaks)."""
+        fut = self.pool.submit(fn, *args, **kwargs)
+        with self._futures_lock:
+            self.futures.add(fut)
+        def _discard(done_fut):
+            with self._futures_lock:
+                self.futures.discard(done_fut)
+        fut.add_done_callback(_discard)
+        return fut
+
+    def prune_futures(self):
+        with self._futures_lock:
+            self.futures = {f for f in self.futures if not f.done()}
 
     def close(self):
         self.stopping.set()

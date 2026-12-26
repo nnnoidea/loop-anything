@@ -34,7 +34,7 @@ macOS 安装器默认安装并注册 launchd 用户服务；隔离测试或临�
 
 Agent 读取不修改 Run，也不记录读取版本。写入复用 `Store.edit` 短事务，检查实际执行身份、Task 子树范围、必需输入输出和依赖；失败整组回滚。相同 Task 与原生 CLI 会话的执行占用、尚未退出的本地或远端进程保护仍保留，避免重复执行实际工作。业务状态由 Loop 解释，平台保存内容、历史和精确引用。
 
-`client tool` 转交现有 `skills/loop-anything-platform/scripts/call.py`，`client local` 转交 `runtime/local_tasks.py`；客户端入口不创建 Store，不注册服务或自动启动任务。`client dispatch` 调用同一 Skill 下的 `scripts/dispatch.py`。Skill 工具客户端只在 `skills/loop-anything-platform/scripts/call.py` 维护；导出直接收集 Skill 目录，不另复制一套不同命名的源码。示例脚本位于 `loop_anything/examples/simulated_tasks.py`，随当前包发布。
+`client tool` 转交现有 `skills/loop-anything-platform/scripts/call.py`，`client local` 转交 `runtime/local_tasks.py`（支持 `client local run --server ... --accept-kinds ...` 一键启动接单执行端）；客户端入口不创建 Store，不注册服务或自动启动任务。Skill 工具客户端只在 `skills/loop-anything-platform/scripts/call.py` 维护；导出直接收集 Skill 目录，不另复制一套不同命名的源码。示例脚本位于 `loop_anything/examples/simulated_tasks.py`，随当前包发布。
 
 ## 验证
 

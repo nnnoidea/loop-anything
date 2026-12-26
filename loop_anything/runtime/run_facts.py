@@ -680,23 +680,20 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
                 'event': event,
                 'plan': rep['planned_plans'][0],
                 'values': {},
-                **({'replaces_flow_agent_route': route_id} if route_id else {}),
             }
         elif rep['action_kind'] == 'nodes':
             suggested_route = {
                 'id': suggested_id,
                 'event': event,
                 'plan': 'auto_' + '_'.join(rep['planned_nodes']),
-                'target_nodes': list(rep['planned_nodes']),
                 'values': {},
-                **({'replaces_flow_agent_route': route_id} if route_id else {}),
             }
         else:
             suggested_route = {
                 'id': suggested_id,
                 'event': event,
-                'next_action': rep['next_action'],
-                **({'replaces_flow_agent_route': route_id} if route_id else {}),
+                'plan': 'auto_' + str(rep['next_action']).replace(' ', '_'),
+                'values': {},
             }
         distinct_runs = sorted({o['run_id'] for o in matching})
         candidates.append({
@@ -705,6 +702,7 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
             'source_node': src_node,
             'event': event,
             'route_id': route_id,
+            'replaces_flow_agent_route': route_id or None,
             'decision_count': total_count,
             'consistent_count': dominant_count,
             'max_consecutive': max_consec,
@@ -716,6 +714,7 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
             'next_action': rep['next_action'],
             'planned_plans': list(rep['planned_plans']),
             'planned_nodes': list(rep['planned_nodes']),
+            'target_nodes': list(rep['planned_nodes']),
             'suggested_route': suggested_route,
             'sample_decisions': [
                 {

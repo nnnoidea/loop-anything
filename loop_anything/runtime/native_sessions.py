@@ -9,7 +9,7 @@ from loop_anything.runtime.model import Invalid, Conflict
 from loop_anything.runtime.store import Store, uid
 from loop_anything.runtime.host_runtime import run_command, CommandNotStopped
 
-PROVIDERS = ('codex', 'claude', 'custom')
+PROVIDERS = ('codex', 'claude', 'gemini', 'custom')
 
 
 def provider_for(config):
@@ -45,6 +45,7 @@ def default_resume(config, provider):
         executable = provider  # A wrapper needs an explicitly supplied resume command.
     if provider == 'codex':return [executable, 'resume', '{{session_id}}', '{{prompt}}']
     if provider == 'claude':return [executable, '--resume', '{{session_id}}', '{{prompt}}']
+    if provider == 'gemini':return [executable, '--resume', '{{session_id}}', '{{prompt}}']
     return []
 
 
@@ -207,11 +208,25 @@ def preparation(engine, run_id, execution_id):
     if not active and native:
         with engine.store.connection() as db:prior=active_native(db,native['provider'],native['id'],engine.store)
         if prior and (prior['run_id'],prior['execution_id'])==(run_id,execution_id):active=prior['id']
+    resume_cmd = execution.get('resume_command') or default_resume(execution['implementation'], provider)
+    cwd = execution.get('resume_cwd') or (native or {}).get('cwd') or execution['implementation'].get('cwd')
+    shell_command = ''
+    if native and resume_cmd:
+        import shlex
+        parts = [a.replace('{{session_id}}', native['id']).replace('{{prompt}}', '<你的继续指令>').replace('{{prompt_file}}', '<prompt.txt>') for a in resume_cmd]
+        cmd_str = ' '.join(shlex.quote(p) for p in parts)
+        shell_command = f'cd {shlex.quote(cwd)} && {cmd_str}' if cwd else cmd_str
+    handoff_prompt = (
+        f"请帮我接续处理 Run `{run_id}`（Timeline `{run.get('timeline_id', '')}`）中的节点任务 `{execution['task_id']}`（execution `{execution_id}`）：\n"
+        f"1. 调用 `read_timeline(timeline_id=\"{run.get('timeline_id', '')}\")` 与 `read_run(view=\"attempt\", run_id=\"{run_id}\", execution_id=\"{execution_id}\")` 查看该次执行完整上下文与结果。\n"
+        + (f"2. 如需参考原 {provider} 会话记录，原生 session ID 为 `{native['id']}`" + (f"（工作目录 `{cwd}`）" if cwd else '') + "。\n" if native else '')
+        + "3. 按我的补充要求继续分析或调整后续步骤。"
+    )
     return {'revision':run['revision'], 'native_session':native, 'provider':provider,
-            'resume_command':execution.get('resume_command') or default_resume(execution['implementation'],provider),
-            'cwd':execution.get('resume_cwd') or (native or {}).get('cwd') or execution['implementation'].get('cwd'), 'active_session':active,
+            'resume_command':resume_cmd, 'shell_command':shell_command, 'handoff_prompt':handoff_prompt,
+            'cwd':cwd, 'active_session':active,
             'can_resume':run['status'] in ('running','paused') and os.name == 'posix',
-            'notice':'恢复会启动 CLI，并携带最新任务上下文；已提交结果保留。请核对恢复命令中所需的模型、权限和配置参数。'}
+            'notice':'推荐直接复制本地恢复命令或交接指令给你的本机 Agent；在 macOS/Linux 上也可展开高级选项发起服务端交互式恢复。'}
 
 
 def resume(engine, run_id, execution_id, arguments):
@@ -315,21 +330,21 @@ def resume(engine, run_id, execution_id, arguments):
             if session.doc['state']=='starting':
                 session.doc.update(state='error',error=str(exc),ended_at=time.time());session.save()
         finally:
-            if deferred:return
-            with engine.store.edit(run_id) as latest:
-                owner=owner_for(latest,token)
-                attempt=engine.execution(latest,execution_id)
-                if not isinstance(error,CommandNotStopped) and attempt.get('worker_active')==session_id:
-                    attempt.pop('worker_active')
-                if owner:
-                    if isinstance(error,CommandNotStopped):
-                        if not (execution['implementation'].get('executor') and engine.stopping.is_set()):owner['recovery_required']=True
-                    else:release_in_run(latest,token)
-                Store.log(latest,'agent_resume_exit',str(error) if error else 'CLI continuation ended',execution_id,{'session_id':session_id,'error':bool(error)})
-            if execution['implementation'].get('executor'):
-                try:engine.executors.applied(session_id)
-                except Invalid:pass
-    try:engine.futures.add(engine.pool.submit(execute))
+            if not deferred:
+                with engine.store.edit(run_id) as latest:
+                    owner=owner_for(latest,token)
+                    attempt=engine.execution(latest,execution_id)
+                    if not isinstance(error,CommandNotStopped) and attempt.get('worker_active')==session_id:
+                        attempt.pop('worker_active')
+                    if owner:
+                        if isinstance(error,CommandNotStopped):
+                            if not (execution['implementation'].get('executor') and engine.stopping.is_set()):owner['recovery_required']=True
+                        else:release_in_run(latest,token)
+                    Store.log(latest,'agent_resume_exit',str(error) if error else 'CLI continuation ended',execution_id,{'session_id':session_id,'error':bool(error)})
+                if execution['implementation'].get('executor'):
+                    try:engine.executors.applied(session_id)
+                    except Invalid:pass
+    try:engine.spawn(execute)
     except RuntimeError:
         from loop_anything.interfaces.agent_tasks import release_in_run
         with engine.store.edit(run_id) as run:

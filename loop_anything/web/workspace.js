@@ -69,7 +69,7 @@ function renderRunLiveGraph(value){
     const nid=t.spec?.node;
     if(tasksByNode.has(nid))tasksByNode.get(nid).push(t);
   }
-  const firedRoutes=new Set();
+  const firedRoutes=new Set(value.fired_routes||[]);
   for(const h of (value.history||[])){
     if(h.kind==='route_fired'&&h.detail?.route_id)firedRoutes.add(h.detail.route_id);
   }
@@ -719,9 +719,8 @@ function taskDetails(item,pending,detailError){
     !ended&&cancellable?`<button data-task-cancel="${esc(t.id)}">${editable?'取消任务':'取消等待'}</button>`:'',
     !ended&&canRetry?`<button data-task-retry="${esc(t.id)}">${attempt?.observation_error?'恢复监控':'重试任务'}</button>`:'',
     agent&&attempt.implementation.terminal?`<button data-open-terminal="${esc(attempt.id)}">打开交互终端</button>`:'',
-    agent&&!ended?`<button data-agent-session="${esc(attempt.id)}">${attempt.worker_active?'打开会话':'恢复会话'}</button>`:'',
-    agent&&attempt?`<button data-capture-eval-run="${esc(run.id)}" data-capture-eval-task="${esc(t.id)}" data-capture-eval-label="${esc(taskLabel(t))}">存为回归用例</button>`:'',
-    `<button data-task-assistance="${esc(t.id)}">查看外援请求</button>`
+    agent&&!ended?`<button data-agent-session="${esc(attempt.id)}">${attempt.worker_active?'打开会话':'接续 / 恢复会话'}</button>`:'',
+    agent&&attempt?`<button data-capture-eval-run="${esc(run.id)}" data-capture-eval-task="${esc(t.id)}" data-capture-eval-label="${esc(taskLabel(t))}">存为回归用例</button>`:''
   ].filter(Boolean);
   return `<div class="task-detail-heading"><h2>${esc(taskLabel(t))}</h2>${taskBadge(item)}</div>
     ${item.round||t.spec.ref?`<p class="task-detail-reference small muted">${esc([item.round,t.spec.ref].filter(Boolean).join(' · '))}</p>`:''}
@@ -732,7 +731,6 @@ function taskDetails(item,pending,detailError){
     ${cancelled?`<section class="task-cancellation"><h3>取消原因</h3><p>${esc(taskSummary(item))}</p></section>`:
       `${taskError(attempt,t)}${taskWaitReasons(t)}
        ${pendingReply?(detailError?'':'<p class="small muted" role="status">正在读取等待条件…</p>'):waitDetails(attempt)}
-       ${t.assistance_wait?'<p class="small muted">正在等待外援回复。</p>':''}
        ${progress.length&&result!==attempt?readingsHTML(progress):''}`}
     ${childRunLink(attempt)}
     ${nodeDetailsHTML(t,pending&&!detailError)}

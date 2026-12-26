@@ -92,12 +92,29 @@ async function openExternalConnectDialog(tab='agent'){
   }
 }
 
-async function openMigrationHandoffDialog(timelineId){
+async function openAgentHandoffDialog({title,intro,pillsHtml,prompt,copyLabel='复制指令'}){
   const dlg=$('handoff-dialog');
   if(!dlg)return;
-  if($('handoff-context-pills'))$('handoff-context-pills').innerHTML='<span class="handoff-pill">正在汇总该 Timeline 轨迹上下文…</span>';
-  if($('handoff-prompt-text'))$('handoff-prompt-text').value='正在生成自举迁移指令…';
+  if($('handoff-heading'))$('handoff-heading').textContent=title||'向外部 Agent 移交指令';
+  if($('handoff-intro'))$('handoff-intro').textContent=intro||'复制下方指令发给你的本地 Coding Agent（Claude Code / Codex / Gemini / OpenCode / Cursor）。';
+  if($('handoff-context-pills'))$('handoff-context-pills').innerHTML=pillsHtml||'';
+  if($('handoff-prompt-text'))$('handoff-prompt-text').value=prompt||'';
+  if($('handoff-copy-btn'))$('handoff-copy-btn').textContent=copyLabel;
   if(!dlg.open)dlg.showModal();
+  if(prompt){
+    const copied=await copyTextReliable(prompt);
+    toast(copied?'指令已复制到剪贴板，可直接粘贴给你的外部 Agent':'已生成指令，请点击下方按钮复制');
+  }
+}
+
+async function openMigrationHandoffDialog(timelineId){
+  await openAgentHandoffDialog({
+    title:'向外部 Agent 移交 · 迁移为原生 Loop',
+    intro:'复制下方自举迁移指令发给你的本地 Coding Agent（Claude Code / Codex / Gemini / OpenCode / Cursor）。Agent 将结合本地源码与下方已沉淀轨迹拆解出可编辑节点与确定性重试规则，并在原 Timeline 无缝接续。',
+    pillsHtml:'<span class="handoff-pill">正在汇总该 Timeline 轨迹上下文…</span>',
+    prompt:'正在生成自举迁移指令…',
+    copyLabel:'复制迁移指令',
+  });
   try{
     const res=await api('topics/'+encodeURIComponent(timelineId)+'/handoff');
     const ctx=res.context||{};
@@ -108,10 +125,13 @@ async function openMigrationHandoffDialog(timelineId){
       ctx.observed_metrics?.length?`<span class="handoff-pill">指标: ${esc(ctx.observed_metrics.slice(0,4).join(', '))}</span>`:'',
       ctx.observed_failure_modes?.length?`<span class="handoff-pill is-warn">历史故障 ${ctx.observed_failure_modes.length} 类</span>`:'',
     ].filter(Boolean).join('');
-    if($('handoff-context-pills'))$('handoff-context-pills').innerHTML=pills;
-    if($('handoff-prompt-text'))$('handoff-prompt-text').value=res.prompt||'';
-    const copied=await copyTextReliable(res.prompt||'');
-    toast(copied?'迁移指令已复制到剪贴板，可直接粘贴给你的外部 Agent':'已生成迁移指令，请点击下方按钮复制');
+    await openAgentHandoffDialog({
+      title:'向外部 Agent 移交 · 迁移为原生 Loop',
+      intro:'复制下方自举迁移指令发给你的本地 Coding Agent（Claude Code / Codex / Gemini / OpenCode / Cursor）。Agent 将结合本地源码与下方已沉淀轨迹拆解出可编辑节点与确定性重试规则，并在原 Timeline 无缝接续。',
+      pillsHtml:pills,
+      prompt:res.prompt||'',
+      copyLabel:'复制迁移指令',
+    });
   }catch(err){
     if($('handoff-prompt-text'))$('handoff-prompt-text').value='生成迁移指令失败：'+err.message;
   }
@@ -1112,7 +1132,7 @@ document.addEventListener('click',event=>safely(async()=>{
   if(button.id==='handoff-copy-btn'){
     const text=$('handoff-prompt-text')?.value||'';
     const ok=await copyTextReliable(text);
-    toast(ok?'迁移指令已复制到剪贴板':'复制失败，请手动全选复制');return;
+    toast(ok?'指令已复制到剪贴板':'复制失败，请手动全选复制');return;
   }
   if(button.dataset.externalClose){await closeExternalTopic(button.dataset.externalClose,button);return;}
   if(button.dataset.topicSubscribe){await openTopicSubDialog(button.dataset.topicSubscribe);return;}
@@ -1122,8 +1142,9 @@ document.addEventListener('click',event=>safely(async()=>{
     statusEl.hidden=false;statusEl.className='topic-test-status';statusEl.textContent='正在发送测试通知…';
     try{
       const res=await api('topics/'+encodeURIComponent(tid)+'/notify-test',{route:$('topic-sub-outlet').value||'workspace'});
-      statusEl.className='topic-test-status '+(res.ok?'is-ok':'is-err');
-      statusEl.textContent=res.ok?`测试通知已送达（${res.delivery?.route||res.route||'默认'}）`:(res.error||'发送失败');
+      const delivered=Boolean(res.ok??res.delivered);
+      statusEl.className='topic-test-status '+(delivered?'is-ok':'is-err');
+      statusEl.textContent=delivered?`测试通知已送达（${res.delivery?.route||res.route||'默认'}）`:(res.error||res.delivery?.error||'发送失败');
     }catch(err){
       statusEl.className='topic-test-status is-err';statusEl.textContent='发送失败：'+err.message;
     }

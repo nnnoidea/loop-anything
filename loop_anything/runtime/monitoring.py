@@ -32,7 +32,7 @@ def run_charts(db, run):
             SELECT v.name,json_extract(v.document,'$.at') AS at,
                    json_extract(v.document,'$.view.summary') AS summary,
                    json_extract(v.document,'$.view.series') AS series
-            FROM observation_views v JOIN observations o ON o.run_id=v.run_id AND o.name=v.name WHERE v.run_id=?
+            FROM observation_views v WHERE v.run_id=?
             AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
                         WHERE json_array_length(l.value,'$.points')>0)
             ORDER BY v.name

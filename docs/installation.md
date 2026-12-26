@@ -156,17 +156,15 @@ curl -kfsS --max-time 5 https://服务器地址/api/health
 
 `--db` 是服务端的数据位置，可在服务器本地或其他持久目录；`--team-dir` 仅用于请求、回执、执行派发和传输分片。Loop 包、运行配置与结果留在服务端，接收端通过通信取得声明的脚本和 Skill。省略 `--db` 时，新部署使用本机默认数据库。已有数据库须通过 `--db` 明确指定；不提供旧格式转换。
 
-NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制，`agents/` 保存具名 Agent 目录、派单、求助和回复。服务端启动时自动连接 `agents/` 团队；具名 Agent 的职责与开放范围仍按用户确认配置。`client dispatch join` 和平台 `communication(action="config", operation="team", link=...)` 都填写同一个根目录或 `nas:///...` 链接，无需单独记子目录地址。
-
-NAS 团队只使用统一根目录下的 agents/ 布局，不识别旧平铺目录。新建或重新连接统一 NAS 入口时，用于后续 NAS 派单；飞书 Base 的优先级不变。已退出的具名通信团队不会因服务重启而被自动重新启用。
+NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平台调用和回执，`executors/` 保存客户端执行派发与会话控制。
 
 同一 NAS 收件箱只由一个服务处理，并绑定原平台身份。迁移服务器时，先停止旧服务并保留／恢复完整的平台数据（数据库及旁边的 packages、loop-configs、结果等目录），再连接原收件箱。NAS 消息不能代替数据库备份；客户端无需挂载服务端数据目录。
 
 ## 安装后的命令与 Skill
 
-安装一次即可用 `loop-anything tool` 操作平台、`loop-anything client local` 管理本机任务和接单、`loop-anything client dispatch` 通过团队链接派单和查结果，以及在接单端需更新时用 `loop-anything upgrade` 从服务端同步包版本。
+安装一次即可用 `loop-anything tool` 操作平台、`loop-anything client local run --server <URL> --accept-kinds agent` 一条命令启动本机无头接单执行端，以及在接单端需更新时用 `loop-anything upgrade` 从服务端同步包版本。
 
 导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录，支持 `python3 scripts/call.py sync` 按服务端 `build` 显式同步最新 Skill。如果希望日常按业务任务提问时就能让 Agent 直接定位并启动某个已安装的 Loop，可运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`（或 `--sync-loops`）导出极薄业务启动器 Skill。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
 
 
-当前工作区的工具 API revision 为 16（共 37 个收敛后的平台工具，含单工具协作目标 `goals`、跨 Timeline 横向对比 `compare_timelines` 与离线决策节点回归评测 `check_loop(mode="eval_cases" | "replay")`）。平台不为旧工具名或旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
+当前工作区的工具 API revision 为 19（共 30 个收敛后的平台工具，含外部工作流主动上报 `report_external`、直接推送观测视图 `observations(action="put_view")`、跨 Timeline 横向对比 `compare_timelines` 与离线决策节点回归评测 `check_loop(mode="eval_cases" | "replay")`）。平台不为旧工具名或旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。

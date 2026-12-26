@@ -113,7 +113,11 @@ def read_unified_topic(store, target_id, *, engine=None):
             st = 'continued'
         from loop_anything.runtime.monitoring import run_charts
         charts = run_charts(db, {'id': run_doc['id'], 'title': run_doc.get('title', ''), 'timeline_id': tl_id}) if run_doc else []
-        sparkline = _extract_sparkline(charts)
+        if ext:
+            ext_charts = _external_charts(db, tl_id, tl.get('title') or (run_doc or {}).get('title') or tl_id)
+            seen_names = {c.get('name') for c in charts}
+            charts = charts + [c for c in ext_charts if c.get('name') not in seen_names]
+        sparkline = _extract_sparkline(charts) or (ext.get('sparkline') if ext else None)
         primary_metric = {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None
         return {
             'topic_id': tl_id,
@@ -188,10 +192,12 @@ def subscribe_unified_topic(store, target_id, body, *, engine=None, base_url='')
         if tl.get('active_run_id') and persisted_sub['route']:
             row = db.execute('SELECT document FROM runs WHERE id=?', (tl['active_run_id'],)).fetchone()
             if row:
-                run_doc = json.loads(row[0])
-                if run_doc.get('status') not in ('completed', 'terminated'):
-                    run_doc.setdefault('settings', {})['notification_route'] = persisted_sub['route']
-                    db.execute('UPDATE runs SET document=? WHERE id=?', (json.dumps(run_doc, ensure_ascii=False), tl['active_run_id']))
+                run_preview = json.loads(row[0])
+                if run_preview.get('status') not in ('completed', 'terminated') and not run_preview.get('identity_read_only'):
+                    with store.edit(tl['active_run_id'], _db=db) as run_doc:
+                        run_doc.setdefault('settings', {})['notification_route'] = persisted_sub['route']
+                        store.log(run_doc, 'subscription_updated', 'Synced Timeline notification route to active Run',
+                                  detail={'route': persisted_sub['route']})
 
     return {
         'ok': True,

@@ -1,4 +1,4 @@
-"""Consolidated workspace tools for Timelines, Runs, observations, and external L0 companion watches."""
+"""Consolidated workspace tools for Timelines, Runs, observations, and external-push workflows."""
 from loop_anything.interfaces.agent_tasks import RunTools, object_schema
 from loop_anything.runtime.model import Invalid, Conflict, contract
 from loop_anything.runtime import timelines, work
@@ -67,7 +67,7 @@ _CONTROL_RUN_SCHEMAS = {
     'read_request': object_schema({'request_id': T}, ['request_id']),
     'register_session': object_schema({
         'run_id': T, 'token': TEXT, 'execution_id': TEXT,
-        'provider': {'type': 'string', 'enum': ['codex', 'claude', 'custom']},
+        'provider': {'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
         'session_id': TEXT, 'cwd': TEXT,
     }, ['run_id', 'execution_id', 'provider', 'session_id']),
 }
@@ -75,6 +75,7 @@ _CONTROL_RUN_SCHEMAS = {
 _OBSERVATION_SCHEMAS = {
     'read': object_schema({'timeline_id': T}, ['timeline_id']),
     'refresh': object_schema({'run_id': T, 'token': T, 'name': T}, ['run_id', 'token', 'name']),
+    'put_view': object_schema({'run_id': T, 'name': T, 'view': O, 'token': TEXT}, ['run_id', 'name', 'view']),
 }
 
 _REPORT_EXTERNAL_PROPS = {
@@ -129,9 +130,9 @@ def definitions():
 
     entries = [
         ('list_timelines',
-         'List or search Timelines by recent progress, tags, Loop, query or Run status. Default view=list returns paginated Timelines (limit 1..100) with Loop group counts and tag counts. view=search returns compact historical context for prior-work recall.',
+         'List or search Timelines by recent progress, tags, Loop, query or status (including external-push statuses). Default view=list returns paginated Timelines (limit 1..100) with Loop group counts and tag counts. view=search returns compact historical context for prior-work recall.',
          {'view': {'enum': ['list', 'search']}, 'loop_id': T, 'unbound': B, 'tag': T, 'query': TEXT,
-          'status': {'enum': ['running', 'paused', 'completed', 'terminated', 'continued']},
+          'status': {'enum': ['running', 'paused', 'completed', 'terminated', 'continued', 'failed', 'stalled', 'waiting_user', 'pending']},
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'offset': N},
          [], True),
         ('compare_timelines',
@@ -159,7 +160,7 @@ def definitions():
                       _TIMELINE_MANAGE_SCHEMAS),
          ['action'], False),
         ('append_timeline',
-         'Append a note, progress or decision. Stable key deduplicates. References identify evidence. For a Loop review supply review={loop_id,run_count} and standalone ReadableDocs HTML as review_html.',
+         'Append a note, progress or decision. Stable key deduplicates. References identify evidence. For a Loop review supply review={loop_id,run_count} and optional standalone HTML as review_html.',
          {'timeline_id': T, 'key': T, 'text': TEXT, 'kind': {'enum': ['note', 'progress', 'decision']},
           'refs': {'type': 'array', 'items': O},
           'review': object_schema({'loop_id': T, 'run_count': N}, ['loop_id']), 'review_html': T},
@@ -177,8 +178,8 @@ def definitions():
          'Control a Run: pause/resume/terminate/release_gate/retry_notification, change_settings, update_method, resolve_continuation, submit_request/read_request, or register_session.',
          control_props, ['action'], False),
         ('observations',
-         'Read saved observation views and arrangements for a Timeline (action=read), or trigger an immediate view refresh on a Run without sending notifications (action=refresh).',
-         _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
+         'Read saved observation views and arrangements for a Timeline (action=read), push a structured observation view directly onto a Run (action=put_view), or trigger an immediate view refresh on a Run without sending notifications (action=refresh).',
+         _merge_props({'type': 'string', 'enum': ['read', 'put_view', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
         ('report_external',
          'Push structured progress, metrics, config parameters, round records, artifacts, heartbeats, or failure alerts from an external Agent or script directly onto a first-class Timeline (idempotent via external_key and optional report_id; works over both HTTP and NAS mailboxes).',
@@ -190,24 +191,26 @@ def definitions():
 
 
 def _resolve_run_id_from_ref(store, run_id='', ref=''):
+    import re as _re
     if isinstance(run_id, str) and run_id.strip():
         return run_id.strip()
     clean_ref = str(ref or '').strip().strip('[]')
     if clean_ref.startswith('ref:'):
         clean_ref = clean_ref[4:].strip()
     if clean_ref.startswith('r-'):
-        short_hex = clean_ref[2:].split('/', 1)[0].strip()
-        if short_hex:
-            with store.connection() as db:
-                rows = db.execute("SELECT id FROM runs WHERE id LIKE ? ORDER BY rowid DESC", (f'run-{short_hex}%',)).fetchall()
-                if not rows:
-                    rows = db.execute("SELECT id FROM runs WHERE id LIKE ? ORDER BY rowid DESC", (f'%{short_hex}%',)).fetchall()
-            if rows:
-                return rows[0][0]
+        short_hex = clean_ref[2:].split('/', 1)[0].strip().lower()
+        if not _re.fullmatch(r'[a-f0-9]{4,32}', short_hex):
+            raise Invalid('ref must contain a valid 4..32 hex Run prefix (e.g. [ref:r-ab12cd])')
+        with store.connection() as db:
+            rows = db.execute("SELECT id FROM runs WHERE id LIKE ? ESCAPE '\\' ORDER BY rowid DESC LIMIT 2", (f'run-{short_hex}%',)).fetchall()
+        if len(rows) > 1:
+            raise Conflict('Ambiguous ref prefix; supply the full run_id')
+        if rows:
+            return rows[0][0]
     raise Invalid('Supply run_id (or a valid [ref:r-xxxxxx] reference)')
 
 
-def call(store, name, a):
+def call(store, name, a, *, engine=None, base_url=''):
     if name == 'list_timelines':
         view = a.get('view') or ('search' if 'status' in a else 'list')
         if view == 'search':
@@ -257,7 +260,7 @@ def call(store, name, a):
         contract(sub, _TIMELINE_MANAGE_SCHEMAS[action], 'arguments')
         if action == 'subscribe':
             from loop_anything.runtime import topic_view
-            return topic_view.subscribe_unified_topic(store, sub['timeline_id'], sub)
+            return topic_view.subscribe_unified_topic(store, sub['timeline_id'], sub, engine=engine, base_url=base_url)
         if action == 'external_control':
             from loop_anything.runtime import external_reports
             return external_reports.external_control(store, sub['timeline_id'], sub)
@@ -383,10 +386,16 @@ def call(store, name, a):
                 return overview(db, sub['timeline_id'])
         from loop_anything.runtime import observations as obs_runtime
         from loop_anything.interfaces.agent_tasks import guard_write
+        if action == 'put_view':
+            with work.transaction(store) as db:
+                run = store._load(db, sub['run_id'])
+                if sub.get('token'):
+                    guard_write(run, sub['token'])
+                return obs_runtime.put_view(db, run, sub['name'], sub['view'])
         with work.transaction(store) as db, store.edit(sub['run_id'], _db=db) as run:
             guard_write(run, sub['token'])
             return obs_runtime.refresh(db, run, sub['name'])
     if name == 'report_external':
         from loop_anything.runtime import external_reports
-        return external_reports.report(store, a)
+        return external_reports.report(store, a, engine=engine, base_url=base_url)
     raise Invalid('Unknown work tool')

@@ -1000,7 +1000,7 @@
 .compare-table tbody tr:first-child .compare-rank-col { color: var(--text); font-weight: 750; }
 /* Keep rank + task columns pinned while metric columns scroll horizontally */
 .compare-table tbody td { background: var(--surface); transition: background-color var(--dur) var(--ease); }
-.compare-table tbody tr:hover td:not(.is-sota) { background: var(--surface-hover); }
+.compare-table tbody tr:hover td:not(.is-best) { background: var(--surface-hover); }
 .compare-table .compare-rank-col { position: sticky; left: 0; z-index: 1; }
 .compare-table thead th.compare-rank-col + th, .compare-table td.compare-rank-col + td.compare-task-cell { position: sticky; left: 40px; z-index: 1; box-shadow: inset -1px 0 0 var(--border-subtle); }
 .compare-rank-col { width: 40px; min-width: 40px; padding-inline: 6px !important; text-align: center !important; color: var(--text-4); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -1028,14 +1028,14 @@
 .compare-metric-cell strong { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: var(--text); }
 .compare-metric-cell small { display: block; color: var(--text-4); font-size: var(--fs-xs); margin-top: 3px; }
 .compare-metric-cell.muted { color: var(--gray-400); }
-.compare-metric-cell.is-sota { background: var(--green-50); box-shadow: inset 2px 0 0 var(--green-500); }
-.compare-metric-cell.is-sota strong { color: var(--success-text); font-weight: 700; }
-.sota-pill {
+.compare-metric-cell.is-best { background: var(--green-50); box-shadow: inset 2px 0 0 var(--green-500); }
+.compare-metric-cell.is-best strong { color: var(--success-text); font-weight: 700; }
+.best-pill {
   display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px;
   border-radius: var(--r-pill); background: var(--green-600); color: #fff;
   font-size: var(--fs-2xs); font-weight: 650; letter-spacing: .02em; line-height: 15px;
 }
-.sota-pill::before { content: "★"; font-size: 9px; }
+.best-pill::before { content: "★"; font-size: 9px; }
 .compare-progress-cell { max-width: 340px; color: var(--text-2); line-height: 1.55; }
 
 .compare-metric-pills {
@@ -1265,8 +1265,8 @@
 }
 .eval-baseline-picker > span, .eval-baseline-picker > label { white-space: nowrap; flex-shrink: 0; }
 .eval-baseline-picker select {
-  padding: 4px 8px; font-size: var(--fs-xs); min-height: 28px;
-  border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  padding: 4px 28px 4px 8px; font-size: var(--fs-xs); min-height: 28px;
+  border-radius: var(--r-sm); border: 1px solid var(--border); background-color: var(--surface); color: var(--text);
 }
 .eval-file-changes { margin-bottom: 10px; }
 .eval-file-change-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }

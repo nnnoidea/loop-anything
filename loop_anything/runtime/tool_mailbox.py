@@ -39,7 +39,7 @@ class ToolMailbox:
         if packet.get('client_root') and name=='edit_loop' and args.get('action')=='set_implementation' and 'cwd' in args:
             from loop_anything.runtime.tool_client import module
             args=dict(args,cwd=module('platform_transport').mount_path(args['cwd'],[packet['client_root']],str(self.root)))
-        tools=PlatformTools(self.store)
+        tools=PlatformTools(self.store, engine=self.engine)
         if scope:
             raise ValueError('Unknown scoped request')
         if name=='_platform':
@@ -61,12 +61,12 @@ class ToolMailbox:
             return {'ok':True,'workspace_id':self.engine.workspace_id,
                     'service':service_info(),'filename':filename,'base64':base64.b64encode(data).decode('ascii'),'bytes':len(data)}
         from loop_anything.capabilities import LOADED_BUILD
-        result=tools.respond(name,args)
+        from loop_anything.runtime import work as work_runtime
+        base=work_runtime.preferred_http_base(getattr(self.engine,'platform_url',''),getattr(self.engine,'web_url',''))
+        result=tools.respond(name,args,base_url=base)
         if isinstance(result,dict):
             result.setdefault('service_build',LOADED_BUILD)
         if name=='start_run' and result.get('ok'):
-            from loop_anything.runtime import work as work_runtime
-            base=work_runtime.preferred_http_base(getattr(self.engine,'platform_url',''),getattr(self.engine,'web_url',''))
             work_runtime.attach_run_urls(self.store,result,base)
         return result
 

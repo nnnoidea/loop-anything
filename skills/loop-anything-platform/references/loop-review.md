@@ -11,10 +11,10 @@ Start a review on the user's request or an agreed trigger, scoped to the selecte
    - Inspect individual attempts with `read_run(view="attempt", run_id=..., execution_id=...)`. Compare the node's assigned instructions and input evidence against its produced output, accepted report, and the downstream Task that actually ran—checking diagnostics, notifications, and observations wherever involved.
    - Review *successful* Runs as well: a correct final output can still hide redundant file reads, retry loops, or unnecessary tool calls.
 
-3. **Inspect Agent session logs and delegated calls**:
+3. **Inspect Agent session logs and remote executor calls**:
    - Read Agent execution transcripts via `executors(action="read_session", run_id=..., execution_id=...)`, following `cursor` while `more` is `true`.
    - When the full transcript lives in native CLI session storage, pass `prepare: true` to retrieve the exact native session identity without launching the CLI, and inspect *only* that session's saved logs on the execution host (or an execution trace explicitly supplied for that attempt).
-   - For delegated cross-agent work, take the attempt's `communication_id` and call `collaborate(action="read")`—its details and logs point to the receiving session. If any portion of the activity is unavailable, state explicitly which parts you could verify.
+   - For remote executor calls, inspect receipts and status via `executors(action="read_call", id=...)`. If any portion of the activity is unavailable, state explicitly which parts you could verify.
 
 4. **Attribute root causes and propose improvements**:
    - Examine the exact files read, tool arguments passed, receipts returned, and retries triggered around each decision or failure.
@@ -25,8 +25,8 @@ Start a review on the user's request or an agreed trigger, scoped to the selecte
    - Suggest concrete improvements grounded in those findings, leaving final Loop changes to the user's decision.
 
 5. **Deliver or publish the review**:
-   - Answer ordinary conversational follow-ups directly.
-   - For a published review (web assignments supply the target `timeline_id`, scope, and report `key`), record your findings and evidence references on the optimization Timeline via `append_timeline`: pass `timeline_id`, `kind="progress"`, a stable `key`, findings in `text`, evidence in `refs`, and `review={"loop_id": "…", "run_count": N}` with the actual number of Runs reviewed. Author the editable source and standalone HTML report using the installed `ReadableDocs` Skill, verify the exported page, and submit its contents in `review_html` via `--arguments @file.json` (if HTML export is blocked, still commit the findings and call out the missing HTML deliverable).
+   - Answer ordinary conversational follow-ups directly (most reviews are driven by the user's own Coding Agent via the `#rsi` **Copy Review Prompt for Agent** handoff).
+   - To publish a review snapshot so teammates can view it on `#rsi` (`复盘与演进`), append a progress entry onto the optimization Timeline via `append_timeline`: pass `timeline_id`, `kind="progress"`, a stable `key`, concise findings in `text`, evidence in `refs`, and `review={"loop_id": "…", "run_count": N}` with the actual number of Runs reviewed. Optionally pass a self-contained HTML report in `review_html` (via `--arguments @file.json`, up to 1 MiB) to expose a clickable standalone report link alongside the Timeline entry.
 
 6. **Capture regression cases and verify edits with paired A/B replays**:
    - Whenever a review uncovers a weak or failed Agent decision, capture that historical `(run_id, task_id)` into the Loop's regression suite via `check_loop(mode="eval_cases", operation="capture")` with structured `assertions` and `notes` (the platform automatically snapshots any pre-execution local small files).

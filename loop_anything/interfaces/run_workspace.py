@@ -254,6 +254,10 @@ def read_workspace(store, runtime, run_id, query):
                       FROM timeline_parts WHERE run_id=? AND section='history'
                       AND json_type(document, '$.detail.tasks')='text'
                       AND json_type(document, '$.detail.before') NOT IN ('null', 'false')""", (run_id,))] if tab == 'task-history' else []
+        fired_routes = [row[0] for row in db.execute("""SELECT DISTINCT json_extract(document, '$.detail.route_id')
+                      FROM timeline_parts WHERE run_id=? AND section='history'
+                      AND json_extract(document, '$.kind')='route_fired'
+                      AND json_type(document, '$.detail.route_id')='text'""", (run_id,))] if tab == 'task-history' else []
         configs = node_details.specifications(db, run) if tab == 'task-history' else {}
         task = run['tasks'].get(task_id)
         config = configs.get(task['spec']['node']) if task else None
@@ -272,7 +276,7 @@ def read_workspace(store, runtime, run_id, query):
     dependencies = task_dependencies(run)
     view.update(status=public_status(run), task_dependencies=dependencies,
                 workspace_view={'tab': tab, 'task': '', 'offset': offset},
-                changed_tasks=changed, history=activity_summary(history, run) if history else [], history_total=total,
+                changed_tasks=changed, fired_routes=fired_routes, history=activity_summary(history, run) if history else [], history_total=total,
                 agent_tasks=attention_summary(attention), has_diagnostics=bool(run['diagnostics']),
                 controls_available=bool(run['notifications'] or any(f['status']=='held' for f in run['hook_firings'])),
                 agent_sessions=[pick(o, 'recovery_required', 'resume_execution') for o in run['agent_sessions']],

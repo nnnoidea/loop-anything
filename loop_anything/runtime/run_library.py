@@ -140,6 +140,8 @@ def update_run(store, run_id, metadata_revision=None, title=None, created_by=Non
 
 
 def update_run_in_run(store, run, metadata_revision=None, title=None, created_by=None, archived=None):
+    if metadata_revision is not None and metadata_revision != run.get('metadata_revision', 0):
+        raise Conflict('Run metadata changed; reload and try again')
     if title is not None and (not isinstance(title,str) or not title.strip()):
         raise Invalid('title must be nonempty text')
     if created_by is not None:created_by=user_name(created_by)
@@ -160,6 +162,8 @@ def delete_run(store, run_id, metadata_revision=None, _db=None):
     with (nullcontext(_db) if _db is not None else store.connection()) as db:
         if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
         run=store._load(db,run_id)
+        if metadata_revision is not None and metadata_revision != run.get('metadata_revision', 0):
+            raise Conflict('Run metadata changed; reload and try again')
         if run['status'] not in ('completed','terminated') or any(
                 process_active(e,include_caller=e.get('status')!='completed' or owner_for(run,e.get('token')) is not None)
                 for e in run['executions']):

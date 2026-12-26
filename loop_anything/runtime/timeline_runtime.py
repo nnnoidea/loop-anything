@@ -30,6 +30,36 @@ PENDING = {'planned', 'ready', 'blocked', 'held'}
 IN_FLIGHT = {'executing', 'decision', 'approval', 'waiting'}
 END = {'completed', 'cancelled', 'stale', 'skipped'}
 
+_PRE_BURN_GATE_KEYS = {'enabled', 'seconds', 'nodes', 'tasks', 'gate_label', 'why_pivoted', 'rationale', 'recipe_diff', 'route'}
+
+
+def validate_pre_burn_gate(pbg, nodes):
+    if pbg is None or isinstance(pbg, bool):
+        return
+    if not isinstance(pbg, dict):
+        raise Invalid('pre_burn_gate must be a boolean, object or null')
+    unknown = set(pbg) - _PRE_BURN_GATE_KEYS
+    if unknown:
+        raise Invalid('Unknown pre_burn_gate field(s): ' + ', '.join(sorted(unknown)))
+    if 'enabled' in pbg and type(pbg['enabled']) is not bool:
+        raise Invalid('pre_burn_gate.enabled must be a boolean')
+    if 'seconds' in pbg:
+        secs = pbg['seconds']
+        if type(secs) not in (int, float) or not math.isfinite(secs) or secs <= 0:
+            raise Invalid('pre_burn_gate.seconds must be a positive finite number')
+    if 'nodes' in pbg and pbg['nodes'] is not None:
+        if not isinstance(pbg['nodes'], list) or any(not isinstance(n, str) or n not in nodes for n in pbg['nodes']):
+            raise Invalid('pre_burn_gate.nodes must reference declared node IDs')
+    if 'tasks' in pbg and pbg['tasks'] is not None:
+        if not isinstance(pbg['tasks'], list) or any(not isinstance(t, str) or not t.strip() for t in pbg['tasks']):
+            raise Invalid('pre_burn_gate.tasks must be a list of non-empty task IDs')
+    for field in ('gate_label', 'why_pivoted', 'rationale', 'route'):
+        if field in pbg and pbg[field] is not None and not isinstance(pbg[field], str):
+            raise Invalid(f'pre_burn_gate.{field} must be text')
+    if 'recipe_diff' in pbg and pbg['recipe_diff'] is not None:
+        if not isinstance(pbg['recipe_diff'], list) or any(not isinstance(x, str) for x in pbg['recipe_diff']):
+            raise Invalid('pre_burn_gate.recipe_diff must be a list of strings')
+
 
 def initialize_run(run, bindings=None):
     run.update(schema_version=2, operator_protocol=1, agent_sessions=[], task_dispositions={}, user_requests=[], settings=settings_defaults(run['title']), records={}, tasks={},
@@ -264,11 +294,15 @@ class TimelineRuntime:
         from loop_anything.runtime import work as work_runtime
         from loop_anything.runtime.notifications import outlet_info
         link = work_runtime.topic_deep_link(self.store, run.get('timeline_id', ''), focus='next-move', engine=self.engine, shareable_only=True)
-        gpu_bit = (' ' + str(gate_cfg['gpu_label']).strip()) if gate_cfg.get('gpu_label') else ''
-        line1 = f'⏭ [{mins}m 后上卡{gpu_bit}] {run["title"]} · 拟启动 {task_title}'
-        line2 = f'转向依据：{rationale[:140]}'
-        line3 = f"配方 Δ：{', '.join(recipe_diff) if recipe_diff else '沿用当前配置'}" + (f' · 审阅：{link}' if link else '')
-        line4 = f'💬 原地回复：{mins}m 无操作自动放行｜回「暂停」拦截｜回「改 参数=值」微调参数 [ref:{ref}]'
+        label_bit = (' · ' + str(gate_cfg['gate_label']).strip()) if gate_cfg.get('gate_label') else ''
+        line1 = f'⏳ [{mins}m 后自动放行{label_bit}] {run["title"]} · 拟启动节点 {task_title}'
+        line2 = f'执行依据：{rationale[:140]}'
+        line3 = f"参数配置：{', '.join(recipe_diff) if recipe_diff else '沿用当前配置'}"
+        line4 = (
+            f'如需暂停或微调参数，请打开工作台或让 Agent 调用 control_run：{link} [ref:{ref}]'
+            if link else
+            f'如需暂停或微调参数，请打开工作台或让 Agent 调用 control_run(action="pause"|"adjust_gate", ref="{ref}")'
+        )
         msg = '\n'.join([line1, line2, line3, line4])
 
         tl_sub = (run.get('timeline') or {}).get('subscription')
@@ -617,10 +651,10 @@ class TimelineRuntime:
                 deliveries = [(notification, snapshot) for notification in deliveries]
                 jobs = [(e, snapshot, observe) for e, observe in jobs]
         for e, snapshot, observe in jobs:
-            self.engine.futures.add(self.engine.pool.submit(self.execute, run_id, e, snapshot, observe))
+            self.engine.spawn(self.execute, run_id, e, snapshot, observe)
         for notification, snapshot in deliveries:
-            self.engine.futures.add(self.engine.pool.submit(self.deliver, run_id, notification, snapshot))
-        self.engine.futures = {f for f in self.engine.futures if not f.done()}
+            self.engine.spawn(self.deliver, run_id, notification, snapshot)
+        self.engine.prune_futures()
 
     def end_run(self, run, reason):
         run['status'] = 'completed'
@@ -1090,44 +1124,44 @@ class TimelineRuntime:
                         if owner_for(run, e['token']).get('scope_task') is None:
                             run['attention_error'] = str(exc)
         finally:
-            if deferred:return
-            if (
-                implementation['kind'] == 'agent'
-                and not observe
-                and not (implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exit_error, CommandNotStopped))
-            ):
-                try:
-                    from loop_anything.packaging import file_snapshots
-                    prior_snap = before_file_snap
-                    if prior_snap is None and reconnect:
-                        prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
-                    if prior_snap is not None:
-                        latest_run = self.store.get(run_id)
-                        latest_attempt = self.engine.execution(latest_run, e['id'])
-                        file_snapshots.capture_execution_snapshot(
-                            self.store, latest_run, latest_attempt, 'after',
-                            config=implementation, prior_snapshot=prior_snap,
-                        )
-                except Exception:
-                    pass
-            with self.store.edit(run_id) as run:
-                current = self.engine.execution(run, e['id'])
-                if current.get('worker_active') == invocation and not isinstance(exit_error, CommandNotStopped):
-                    current.pop('worker_active', None)
-                    current.pop('call_reported', None)
-            if e['implementation']['kind'] == 'agent':
+            if not deferred:
+                if (
+                    implementation['kind'] == 'agent'
+                    and not observe
+                    and not (implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exit_error, CommandNotStopped))
+                ):
+                    try:
+                        from loop_anything.packaging import file_snapshots
+                        prior_snap = before_file_snap
+                        if prior_snap is None and reconnect:
+                            prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
+                        if prior_snap is not None:
+                            latest_run = self.store.get(run_id)
+                            latest_attempt = self.engine.execution(latest_run, e['id'])
+                            file_snapshots.capture_execution_snapshot(
+                                self.store, latest_run, latest_attempt, 'after',
+                                config=implementation, prior_snapshot=prior_snap,
+                            )
+                    except Exception:
+                        pass
                 with self.store.edit(run_id) as run:
-                    owner = owner_for(run, e['token'])
-                    if owner and not owner.get('recovery_required') and not (implementation.get('executor') and isinstance(exit_error,CommandNotStopped)):
-                        release_in_run(run, e['token'])
-                    if not owner_for(run, e['token']):
-                        previous = owner_for(snapshot, e['token'])
-                        if previous and not self.engine.stopping.is_set():
-                            agent_exited(run, self, exit_error, previous.get('scope_task'))
+                    current = self.engine.execution(run, e['id'])
+                    if current.get('worker_active') == invocation and not isinstance(exit_error, CommandNotStopped):
+                        current.pop('worker_active', None)
+                        current.pop('call_reported', None)
+                if e['implementation']['kind'] == 'agent':
+                    with self.store.edit(run_id) as run:
+                        owner = owner_for(run, e['token'])
+                        if owner and not owner.get('recovery_required') and not (implementation.get('executor') and isinstance(exit_error,CommandNotStopped)):
+                            release_in_run(run, e['token'])
+                        if not owner_for(run, e['token']):
+                            previous = owner_for(snapshot, e['token'])
+                            if previous and not self.engine.stopping.is_set():
+                                agent_exited(run, self, exit_error, previous.get('scope_task'))
 
-            if implementation.get('executor'):
-                try:self.engine.executors.applied(invocation)
-                except Invalid:pass
+                if implementation.get('executor'):
+                    try:self.engine.executors.applied(invocation)
+                    except Invalid:pass
 
     def deliver(self, run_id, notification, snapshot):
         from loop_anything.runtime.notifications import NotificationNotSent, RETRY_BACKOFF_SECONDS, deliver_command
@@ -1138,7 +1172,7 @@ class TimelineRuntime:
                 receipt = {'delivered': True, 'channel': 'workspace', 'reference': notification['id']}
             else:
                 adapter = notification.get('sender', {})
-                if not adapter.get('command'):
+                if not (adapter.get('command') or adapter.get('webhook_url')):
                     raise NotificationConfigurationError('No notification transport configured')
                 task = snapshot['tasks'].get(notification.get('tasks'), {})
                 payload = {k: v for k, v in notification.items() if k not in ('sender', 'token')}
@@ -1208,14 +1242,8 @@ class TimelineRuntime:
             raise Conflict('Run ended')
         if revision != run['settings']['revision']:
             raise Conflict('Programmable Timeline revision changed')
-        if 'pre_burn_gate' in change and change['pre_burn_gate'] is not None and type(change['pre_burn_gate']) is not bool:
-            pbg = change['pre_burn_gate']
-            if not isinstance(pbg, dict) or set(pbg) - {'enabled', 'seconds', 'nodes', 'tasks', 'gpu_label', 'why_pivoted', 'rationale', 'recipe_diff', 'route'}:
-                raise Invalid('pre_burn_gate must be boolean or {enabled, seconds, nodes, tasks, gpu_label, why_pivoted, recipe_diff, route}')
-            if 'seconds' in pbg and (type(pbg['seconds']) not in (int, float) or not math.isfinite(pbg['seconds']) or pbg['seconds'] <= 0):
-                raise Invalid('pre_burn_gate.seconds must be a positive number')
-            if 'nodes' in pbg and (not isinstance(pbg['nodes'], list) or any(not isinstance(n, str) or n not in run['loop_definition']['nodes'] for n in pbg['nodes'])):
-                raise Invalid('pre_burn_gate.nodes must reference declared nodes')
+        if 'pre_burn_gate' in change and change['pre_burn_gate'] is not None:
+            validate_pre_burn_gate(change['pre_burn_gate'], run['loop_definition']['nodes'])
         before = copy.deepcopy(run['settings'])
         candidate = dict(before, **copy.deepcopy(change))
         validate_settings(candidate)
@@ -1269,7 +1297,7 @@ class TimelineRuntime:
                 raise Invalid('Unknown notification_id')
             if row['status'] not in ('fault', 'delivery_unknown') and not waiting_configuration(row):
                 raise Conflict('Notification is not failed')
-            if not row.get('sender',{}).get('command') and row['route']!='workspace':row.pop('sender',None)
+            if not (row.get('sender',{}).get('command') or row.get('sender',{}).get('webhook_url')) and row['route']!='workspace':row.pop('sender',None)
             row.pop('next_retry_at', None)
             row['status'] = 'pending'
             return

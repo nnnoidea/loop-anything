@@ -16,13 +16,13 @@ function dateBound(value,end=false){
 }
 function runFilters(){
   const args={limit:30,offset:runOffset,sort:$('runs-sort').value,order:$('runs-order').value,archived:$('runs-archived').value};
-  for(const [id,key] of [['query','query'],['status','status'],['loop','loop_id'],['kind','kind']])if($('runs-'+id).value)args[key]=$('runs-'+id).value;
+  for(const [id,key] of [['query','query'],['status','status'],['loop','loop_id']])if($('runs-'+id).value)args[key]=$('runs-'+id).value;
   if($('runs-person').value!=='*')args.created_by=$('runs-person').value;
   for(const [id,key,end] of [['created-from','created_from',false],['created-to','created_to',true],['active-from','active_from',false],['active-to','active_to',true]]){
     const value=dateBound($('runs-'+id).value,end);if(value!==null)args[key]=value;
   }
   // Hierarchy is for ordinary browsing; an exact filter must not hide matching children.
-  args.root_only=args.archived==='exclude'&&!['query','status','loop_id','kind','created_by','created_from','created_to','active_from','active_to'].some(key=>Object.hasOwn(args,key));
+  args.root_only=args.archived==='exclude'&&!['query','status','loop_id','created_by','created_from','created_to','active_from','active_to'].some(key=>Object.hasOwn(args,key));
   return args;
 }
 function timelineRunLabel(status,isCurrent=true){

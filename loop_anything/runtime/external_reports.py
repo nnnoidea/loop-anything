@@ -75,8 +75,12 @@ def _check_rate_limit(key, status, now):
     if status in ('failed', 'completed'):
         return  # Always accept terminal transitions
     with _RATE_LOCK:
-        q = _RATE_BUCKETS[key]
         cutoff = now - 60.0
+        if len(_RATE_BUCKETS) > 1024:
+            stale_keys = [k for k, dq in _RATE_BUCKETS.items() if not dq or dq[-1] < cutoff]
+            for sk in stale_keys:
+                _RATE_BUCKETS.pop(sk, None)
+        q = _RATE_BUCKETS[key]
         while q and q[0] < cutoff:
             q.popleft()
         if len(q) >= MAX_RATE_PER_MINUTE:
@@ -229,7 +233,8 @@ def _upsert_external_metrics_view(db, timeline_id, new_metrics, *, step=None, po
         if metric_name not in existing_series and len(existing_series) >= MAX_METRICS:
             continue
         pts, plbls = existing_series.setdefault(metric_name, ([], []))
-        x_val = float(step) if isinstance(step, (int, float)) and not isinstance(step, bool) else (float(pts[-1][0] + 1) if pts else 1.0)
+        valid_step = isinstance(step, (int, float)) and not isinstance(step, bool) and math.isfinite(float(step))
+        x_val = float(step) if valid_step else (float(pts[-1][0] + 1) if pts else 1.0)
         replaced = False
         if point_label:
             for idx in range(len(plbls) - 1, -1, -1):
@@ -257,7 +262,7 @@ def _upsert_external_metrics_view(db, timeline_id, new_metrics, *, step=None, po
     }
     db.execute(
         'INSERT OR REPLACE INTO observation_views(run_id, timeline_id, name, job_id, document) VALUES (?,?,?,?,?)',
-        (run_key, timeline_id, 'external_metrics', f'seq-{seq}', json.dumps(view_doc, ensure_ascii=False)),
+        (run_key, timeline_id, 'external_metrics', int(seq), json.dumps(view_doc, ensure_ascii=False, allow_nan=False)),
     )
     sparkline = None
     if series_out:
@@ -621,10 +626,10 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
             for spec in notices_to_send:
                 queued_notices.append(enqueue_topic_notice(db, tl['id'], meta, spec, now=now))
 
-    # Deliver outside DB transaction (async via engine.pool when running server; sync if runner provided)
+    # Deliver outside DB transaction (async via engine.submit when running server; sync if runner provided)
     if queued_notices:
-        if engine is not None and getattr(engine, 'pool', None) is not None and runner is None:
-            engine.futures.add(engine.pool.submit(drain_topic_notices, store, engine=engine, base_url=base_url))
+        if engine is not None and hasattr(engine, 'submit') and runner is None:
+            engine.spawn(drain_topic_notices, store, engine=engine, base_url=base_url)
         else:
             drain_topic_notices(store, engine=engine, base_url=base_url, runner=runner, now=now)
 
@@ -703,7 +708,7 @@ def tick_watchdog(store, *, engine=None, base_url='', runner=None, now=None, for
             })
             tl['external'] = ext
             timelines.save(db, tl)
-            timelines.append(db, tl['id'], f'ext:stall:{int(now)}', summary, 'note', actor='platform')
+            timelines.append(db, tl['id'], f'ext:stall:{int(now * 1000)}', summary, 'note', actor='platform')
             stalled_count += 1
             if notices:
                 meta = {'timeline_id': tl['id'], 'title': tl.get('title') or tl['id'], 'owner': tl.get('owner') or '', 'subscription': tl.get('subscription') or {}}
@@ -735,7 +740,7 @@ def external_control(store, timeline_id, body, *, now=None):
             ext['active_incidents'] = {}
             reason = _clean_text(body.get('reason'), 'reason', 200) or '已手动标记结束'
             ext['headline'] = reason
-            timelines.append(db, tl['id'], f'ext:close:{int(now)}', reason, 'progress', actor='user')
+            timelines.append(db, tl['id'], f'ext:close:{int(now * 1000)}', reason, 'progress', actor='user')
         elif op == 'snooze':
             hours = float(body.get('hours') or body.get('snooze_hours') or 6.0)
             until = now + max(0.05, min(720.0, hours)) * 3600.0
@@ -781,7 +786,12 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
         tl = timelines.get(db, timeline_id)
         rounds = list_external_rounds(db, timeline_id, limit=30)
         installed_loops = []
-        for row in db.execute("SELECT key, document FROM loop_definitions WHERE coalesce(json_extract(document,'$.archived_at'),0)=0 ORDER BY rowid DESC LIMIT 20"):
+        for row in db.execute(
+            """SELECT d.key, d.document FROM loop_definitions d
+               LEFT JOIN loop_library l ON l.key=d.key
+               WHERE l.archived_at IS NULL
+               ORDER BY d.rowid DESC LIMIT 20"""
+        ):
             doc = json.loads(row[1])
             installed_loops.append({'key': row[0], 'id': doc.get('id'), 'name': doc.get('name') or doc.get('id'), 'version': doc.get('version')})
 
@@ -813,7 +823,7 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
 
     stages_line = ', '.join(context['observed_stages']) or '（请结合本地源码划分 2-4 个独立阶段节点）'
     metrics_line = ', '.join(context['observed_metrics']) or (context['primary_metric']['name'] if context['primary_metric'] else '（保持当前核心评测指标名）')
-    cfg_line = ', '.join(context['observed_config_keys']) or '（将路径、学习率/批次等提取为 Loop inputs）'
+    cfg_line = ', '.join(context['observed_config_keys']) or '（将路径、关键参数提取为 Loop inputs）'
     fail_line = '；'.join(context['observed_failure_modes'][:3]) or '无历史报错记录'
     hint = context['source_hint'] or {}
     hint_line = ' · '.join(f'{k}={v}' for k, v in hint.items() if v) or '当前本地工作区代码'
@@ -857,7 +867,7 @@ def quick_connect_snippets(store, *, engine=None, base_url=''):
         "LOOP_REPORT_TOKEN = os.environ.get('LOOP_EXTERNAL_REPORT_TOKEN', '')\n\n"
         "def report_to_loop(external_key, *, status='running', round_id=None, step=None,\n"
         "                   metrics=None, config=None, summary='', error=None, tags=None, title=None):\n"
-        "    if os.environ.get('RANK', '0') != '0':  # DDP 仅主卡上报，绝不阻塞训练\n"
+        "    if os.environ.get('RANK', '0') != '0':  # 分布式任务仅主进程上报，绝不阻塞主流程\n"
         "        return\n"
         "    payload = {'external_key': external_key, 'status': status, 'summary': summary}\n"
         "    if title: payload['title'] = title\n"
@@ -873,17 +883,17 @@ def quick_connect_snippets(store, *, engine=None, base_url=''):
         "        req = urllib.request.Request(LOOP_REPORT_URL, data=json.dumps(payload).encode(), headers=headers, method='POST')\n"
         "        with urllib.request.urlopen(req, timeout=3) as _: pass\n"
         "    except Exception:\n"
-        "        pass  # 失败静默降级，绝不影响主训练任务\n"
+        "        pass  # 失败静默降级，绝不影响主任务\n"
     )
 
     cli_wrapper = (
         f"python3 <loop-anything-platform>/scripts/wrap_external.py \\\n"
         f"  --url {platform_url} \\\n"
-        f"  --key \"my-team/exp-v1\" \\\n"
-        f"  --title \"我的外部脚本实验\" \\\n"
+        f"  --key \"my-team/job-v1\" \\\n"
+        f"  --title \"我的外部脚本工作流\" \\\n"
         f"  --tag \"project:my-project\" \\\n"
         f"  --metrics-file ./metrics.json \\\n"
-        f"  -- python3 train.py --lr 2e-5\n"
+        f"  -- python3 worker.py --step-limit 100\n"
         f"# 内网无 HTTP 的集群容器可把 --url 换成 --url nas:///挂载路径/team（经 ToolMailbox 异步投递）"
     )
 

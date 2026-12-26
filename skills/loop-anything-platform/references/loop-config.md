@@ -39,12 +39,12 @@ Substitute actual node and candidate IDs from `read_loop` and `loop_config(actio
 
 - **`inputs`:** Supplies startup parameters (consumed through mappings like `seed.inputs.*.run`) for dataset directories, service URLs, model names, and other environment settings. Authors must explicitly declare and pass these inputs so scripts and agents read them—adding an undeclared key to `config.inputs` does not rewrite commands, scripts, or downstream parameters. Merge precedence is **Loop defaults → `config.inputs` → explicit Run startup `inputs`**, replacing same-name top-level values whole without deep recursive merging.
 - **`implementations` (`node_id → candidate_id → execution overrides`):**
-  - Supported fields: `command` (`argv` stays an array, with no implicit shell or `$VAR` expansion), `observe`, `cwd` (relative paths resolve from the installed package directory), `timeout`, `executor`, `dispatch`, `agent_cli`, `model_flag`, `resume_command`, and `terminal`.
-  - Use `clear: ["dispatch"]` to remove inherited fields—for example, before replacing named/group `dispatch` with a local CLI `command` (`dispatch` and `executor` are mutually exclusive).
+  - Supported fields: `command` (`argv` stays an array, with no implicit shell or `$VAR` expansion), `observe`, `cwd` (relative paths resolve from the installed package directory), `timeout`, `executor`, `agent_cli`, `model_flag`, `resume_command`, and `terminal`.
+  - Use `clear: [...]` to remove inherited execution fields when switching candidate execution mode.
 - **Local candidates and `bindings`:**
   - Adding a new local candidate under an existing node requires `kind` (`"agent"`, `"command"`, or `"external"`), plus explicit selection in `bindings` (new candidates are never selected automatically, and existing package candidates cannot change `kind` here—pick or add another candidate ID instead).
   - Omitting `bindings` at Run startup inherits `config.bindings`. Passing explicit startup `bindings` replaces the entire map: `{}` uses Loop defaults, and setting a node to `null` leaves it unbound.
-- **Configuration boundaries:** Recipients can also customize execution fields for a Loop's declared `flow_agent` here. Edit nodes, contracts, Skills, routes, and lifecycles in the Loop definition itself; configure notification outlets, Bots, and team connections through their dedicated platform tools rather than duplicating them in `loop_config`.
+- **Configuration boundaries:** Recipients can also customize execution fields for a Loop's declared `flow_agent` here. Edit nodes, contracts, Skills, routes, and lifecycles in the Loop definition itself; configure notification outlets through `notifications_config` rather than duplicating them in `loop_config`.
 
 ### Agent models and per-node `skill_addendum`
 
@@ -55,7 +55,7 @@ Open **模型设置** on an installed Loop in the web UI to set a Loop-wide defa
 3. Model flag declared in the candidate's CLI `command`
 4. Optional environment fallback: `LOOP_ANYTHING_DEFAULT_MODEL` (when unset/blank, the CLI uses its own native default model)
 
-*(Manually acquired tasks run in the caller's active Agent session; named-agent `dispatch` uses the recipient's launch profile.)*
+*(Manually acquired tasks run in the caller's active Agent session.)*
 
 Model preferences live in recipient configuration under `"agent_models": {"default": "claude-sonnet", "nodes": {"review": "gpt-5"}}`:
 - Call `loop_config(action="read_models", key=...)` and `loop_config(action="set_models", key=..., revision=..., models=...)` to read or update `agent_models` without disturbing other config sections.

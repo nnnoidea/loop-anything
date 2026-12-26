@@ -43,12 +43,12 @@ python3 scripts/call.py list --space team
 
 **Discovery, tool execution, and continuing Runs**
 
-Loop editing, runtime operations, and team communication require no passphrase or unlock step; definition edits still enforce revision checks, and runtime tasks still validate scope, versions, and execution identity.
+Loop editing and runtime operations require no passphrase or unlock step; definition edits still enforce revision checks, and runtime tasks still validate scope, versions, and execution identity.
 
 1. **Check capabilities first:** Run `check`, then `list` and `read_capabilities`. `read_capabilities` reports the running service version, capability-to-tool mappings, reference docs, and supported schema keywords (`restart_required` means on-disk code differs from the running process, so new disk features are not active yet). Trust the live tool directory—if docs mention an absent field, check service versions rather than bypassing tools via the database or internal Python modules.
 2. **Pass arguments and verify receipts:** `--arguments` accepts inline JSON or `@UTF8_FILE`. Keep returned IDs, revisions, and tokens, and look up Loop keys via `list_loops`. Check `ok` on every tool response and `accepted` on every report (failures exit with code `2`). Connection and discovery calls never invoke models or create business Runs.
 3. **Report structured outcomes:** Script and monitor reporting uses the bundled client documented in [reporting](run.md#unified-event-and-result-reporting). Package wrappers may submit reports and call `finish` for you; direct tool callers must follow the lifecycle steps in `run.md`. Scheduling later work does not complete the current task, and a plain text reply never counts as a submission receipt.
-4. **Continue existing Runs:** Find active work with `list_runs`, then inspect its history with `read_timeline`. Ordinary platform calls can omit `token` (using the platform's internal operation identity), whereas managed nodes must keep the scoped identity supplied in their prompt—passing an invalid or expired explicit token fails rather than widening scope. WeChat, Feishu, and terminal sessions all share the same platform and Timeline; switching entry channels neither starts a new Run nor alters notification targets.
+4. **Continue existing Runs:** Find active work with `list_runs`, then inspect its history with `read_timeline`. Ordinary platform calls can omit `token` (using the platform's internal operation identity), whereas managed nodes must keep the scoped identity supplied in their prompt—passing an invalid or expired explicit token fails rather than widening scope. Agents connecting from different terminals or workspaces share the same platform and Timeline; switching entry points neither starts a new Run nor alters notification targets.
 
 ## Fixed HTTP health URL
 
