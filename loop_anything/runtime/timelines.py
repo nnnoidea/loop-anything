@@ -55,7 +55,33 @@ def normalize_tags(tags):
     return result
 
 
-def create(db, objective='', constraints='', title='', ident=None, tags=None, *, owner='', subscription=None, companion_id=None):
+def normalize_external_ref(ref):
+    if ref is None or ref == '':
+        return None
+    if isinstance(ref, str):
+        url = ref.strip()
+        if not url:
+            return None
+        if not url.startswith(('http://', 'https://')):
+            raise Invalid('external_ref url must start with http:// or https://')
+        return {'url': url}
+    if not isinstance(ref, dict):
+        raise Invalid('external_ref must be a URL string, object {url, label?, system?}, or null')
+    url = str(ref.get('url') or '').strip()
+    if not url:
+        return None
+    if not url.startswith(('http://', 'https://')):
+        raise Invalid('external_ref.url must start with http:// or https://')
+    out = {'url': url}
+    for k in ('label', 'system'):
+        if ref.get(k) is not None:
+            v = str(ref[k]).strip()
+            if v:
+                out[k] = v[:80]
+    return out
+
+
+def create(db, objective='', constraints='', title='', ident=None, tags=None, *, owner='', subscription=None, companion_id=None, external_ref=None):
     if not all(isinstance(s, str) for s in (objective, constraints, title)):
         raise Invalid('Timeline objective and constraints must be natural-language text')
     value = dict(id=ident or uid('timeline'), title=title, objective=objective, constraints=constraints,
@@ -64,14 +90,30 @@ def create(db, objective='', constraints='', title='', ident=None, tags=None, *,
         value['owner'] = owner.strip()
     if companion_id:
         value['companion_id'] = str(companion_id)
+    ext = normalize_external_ref(external_ref)
+    if ext is not None:
+        value['external_ref'] = ext
     if isinstance(subscription, dict):
         value['subscription'] = {
             'route': str(subscription.get('route') or ''),
             'preset': 'stop_loss' if subscription.get('preset') == 'stop_loss' else 'core',
-            'morning_digest': bool(subscription.get('morning_digest', True)),
+            'highlight': bool(subscription.get('highlight', False)),
         }
     save(db, value)
     return value
+
+
+def set_external_ref(db, ident, external_ref):
+    value = get(db, ident)
+    ext = normalize_external_ref(external_ref)
+    if value.get('external_ref') == ext:
+        return dict(timeline=value, changed=False)
+    if ext is None:
+        value.pop('external_ref', None)
+    else:
+        value['external_ref'] = ext
+    save(db, value)
+    return dict(timeline=value, changed=True)
 
 
 def set_subscription(db, ident, subscription=None, *, owner=None, companion_id=None):
@@ -439,9 +481,7 @@ def read(store, ident, after=0, limit=100, newest_first=False):
                 json_extract(document,'$.summary') AS summary,json_extract(document,'$.source_run_id') AS source_run_id,json_extract(document,'$.tasks') AS task_id,json_extract(document,'$.at') AS at
                 FROM work_results WHERE timeline_id=? ORDER BY rowid DESC LIMIT 51""",(ident,)).fetchall()
         from loop_anything.runtime.observations import overview as view_overview
-        from loop_anything.runtime.work_goals import for_timeline, need_summaries
-        goals = for_timeline(db, ident)
-        return dict(timeline=value,goals=goals,dependencies=need_summaries(db,consumer_timeline_id=ident),progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
+        return dict(timeline=value,progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
                     results={'records':[dict(r) for r in result_rows[:50]],
                              'complete':len(result_rows)<=50},
                     cursor=entries[-1]['sequence'] if entries else after,has_more=len(rows)>limit)

@@ -171,8 +171,7 @@ def client_main(argv):
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('tool', add_help=False, help='Call service tools over NAS/HTTP; tool --help lists connection options')
     commands.add_parser('spaces', add_help=False, help='View/configure personal local and team spaces')
-    commands.add_parser('dispatch', add_help=False, help='Dispatch to named agents and read results; dispatch --help lists operations')
-    commands.add_parser('local', add_help=False, help='Register, inspect, start or stop local jobs and receivers; local --help lists options')
+    commands.add_parser('local', add_help=False, help='Register, inspect, start or stop headless receivers; local --help lists options')
     if not argv or argv[0] in ('-h', '--help'):
         parser.print_help()
         return
@@ -183,10 +182,9 @@ def client_main(argv):
     if argv[0] == 'local':
         from loop_anything.runtime.local_tasks import main as local_main
         return local_main(argv[1:])
-    if argv[0] in ('tool', 'dispatch'):
+    if argv[0] == 'tool':
         import subprocess
-        script = 'dispatch.py' if argv[0] == 'dispatch' else 'call.py'
-        client = platform_skill_directory() / 'scripts' / script
+        client = platform_skill_directory() / 'scripts' / 'call.py'
         raise SystemExit(subprocess.call([sys.executable, str(client), *argv[1:]]))
     parser.parse_args(argv)
 
@@ -214,7 +212,6 @@ def main():
     start.add_argument('--team-dir',help='NAS request/receipt mailbox; --db independently selects server storage')
     start.add_argument('--no-web',action='store_true',help='Run the NAS service without an HTTP listener or webpage')
     start.add_argument('--public-url',help='Reachable HTTP URL for callbacks; NAS is used by default with --team-dir')
-    start.add_argument('--observed-schedules',help='Existing host schedule directory to display read-only in the workspace')
     for name in ('validate', 'publish'):
         cmd = commands.add_parser(name)
         cmd.add_argument('loop_definition')
@@ -431,7 +428,6 @@ def main():
         from loop_anything.runtime.engine import Engine
         engine = Engine(store)
         store.space=args.space
-        store.observed_schedules=getattr(args,'observed_schedules',None)
         mailbox=None
         if getattr(args,'public_url',None):engine.platform_url=args.public_url
         if team_dir:

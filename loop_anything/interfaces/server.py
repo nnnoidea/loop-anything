@@ -34,11 +34,8 @@ def accepts_gzip(value):
 
 def serve(store, engine, port, initial_run=None, protection=None, open_browser=False, host='127.0.0.1', mailbox=None, public_url=None):
     from loop_anything.interfaces.platform_tools import PlatformTools
-    from loop_anything.interfaces.schedules import ScheduleControls
     platform_tools = PlatformTools(store)
     space=getattr(store,'space','local')
-    schedules = ScheduleControls(store.filename, local=space=='local',
-                                 observed_directory=getattr(store,'observed_schedules',None))
     from loop_anything.runtime.tool_client import module
     personal_spaces=module('spaces')
     root = Path(__file__).resolve().parents[1] / 'web'
@@ -146,12 +143,17 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.capabilities import VERSION
                 self.send({'ok': True, 'service': 'loop-anything', 'version': VERSION})
                 return
-            if parts == ['api', 'schedules']:
-                self.send(schedules.list())
-                return
             if parts == ['api', 'workbench']:
                 from loop_anything.runtime.monitoring import workbench_runs
                 self.send(workbench_runs(store))
+                return
+            if parts == ['api', 'loop-optimization']:
+                from loop_anything.runtime import run_facts
+                loop_id = query.get('loop_id') or None
+                self.send(run_facts.loop_optimization_summary(store, loop_id=loop_id), compressible=True)
+                return
+            if parts == ['api', 'executors']:
+                self.send({'executors': engine.executors.list()})
                 return
             if parts == ['api', 'companions']:
                 from loop_anything.runtime import companion_watch
@@ -173,30 +175,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'companion': companion_watch.read_watch(store, parts[2]),
                            'outlets': companion_watch.available_outlets(store)})
                 return
-            if parts == ['api', 'monitoring']:
-                from loop_anything.runtime import monitoring
-                opts = {}
-                for k in ('offset', 'limit'):
-                    if k in query:
-                        try: opts[k] = int(query[k])
-                        except ValueError: raise Invalid(k + ' must be an integer')
-                for k in ('charts_only', 'include_charts', 'dashboard_only'):
-                    if k in query:
-                        if query[k] not in ('true', 'false'): raise Invalid(k + ' must be true or false')
-                        opts[k] = query[k] == 'true'
-                if 'run_group' in query:
-                    opts['run_group'] = query['run_group']
-                self.send(monitoring.overview(store, **opts), compressible=True)
-                return
             if len(parts)==4 and parts[:2]==['api','runs'] and parts[3]=='metrics':
                 from loop_anything.runtime.monitoring import charts_for_run
                 self.send({'charts':charts_for_run(store,parts[2])},compressible=True)
                 return
-            if len(parts)==5 and parts[0]=='communication' and parts[3:]==['api','tools']:
-                self.send(engine.communication.scoped_definitions(parts[1],parts[2]));return
-            if len(parts)==5 and parts[0]=='communication' and parts[3:]==['api','platform']:
-                if not engine.communication.authorized({'request_id':parts[1],'token':parts[2]}):raise Conflict('Invalid execution credential')
-                parts=['api','platform']
             if len(parts) == 6 and parts[:2] == ['api', 'runs'] and parts[3] == 'executions' and parts[5] in ('terminal','session'):
                 engine.execution(store.get(parts[2]), parts[4])
                 if parts[5]=='session':
@@ -219,7 +201,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 return
             if parts == ['api', 'tools']:
                 from loop_anything.capabilities import service_info
-                self.send({'workspace_id': engine.communication.settings()['instance_id'], 'service': service_info(), 'instructions': PlatformTools.instructions, 'tools': platform_tools.definitions()})
+                self.send({'workspace_id': engine.workspace_id, 'service': service_info(), 'instructions': PlatformTools.instructions, 'tools': platform_tools.definitions()})
                 return
             if parts == ['api', 'skills']:
                 from loop_anything.packaging.skill_bundle import bundle
@@ -267,7 +249,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             if parts == ['api', 'platform']:
                 import platform
                 from loop_anything.capabilities import service_info
-                self.send({'workspace_id':engine.communication.settings()['instance_id'], 'service': service_info(), 'space':space, 'system': platform.system(), 'database': str(Path(store.filename).resolve()),
+                self.send({'workspace_id': engine.workspace_id, 'service': service_info(), 'space': space, 'system': platform.system(), 'database': str(Path(store.filename).resolve()),
                            'keep_awake': power_status()})
             elif parts == ['api', 'resources']:
                 self.send(platform_tools.call('resources', {}))
@@ -464,13 +446,12 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime.web_assignments import start
                 self.send(start(store,body))
                 return
-            if len(parts)==4 and parts[:2]==['api','assignments'] and parts[3] in ('reply','instruct','stop'):
+            if len(parts)==4 and parts[:2]==['api','assignments'] and parts[3] in ('reply','instruct'):
                 from loop_anything.runtime import web_assignments
-                result=(web_assignments.stop_plan(store,parts[2]) if parts[3]=='stop'
-                        else web_assignments.follow_up(store,parts[2],body,instruction=parts[3]=='instruct'))
+                result = web_assignments.follow_up(store, parts[2], body, instruction=parts[3]=='instruct')
                 self.send(result)
                 return
-            if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.communication.settings()['instance_id']:
+            if body.get('expected_workspace') is not None and body['expected_workspace']!=engine.workspace_id:
                 raise Conflict('Request belongs to another platform workspace')
             if parts == ['api', 'notification-outlets']:
                 from loop_anything.runtime import notifications
@@ -486,7 +467,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime import companion_watch
                 self.send(companion_watch.register_watch(store, body, base_url=req_base, engine=engine), 200 if body.get('preview_only') else 201)
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident', 'notify-test'):
+            if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] in ('subscribe', 'reroot', 'incident', 'notify-test', 'draft-loop'):
                 from loop_anything.runtime import companion_watch
                 tid, act = parts[2], parts[3]
                 if act == 'subscribe':
@@ -496,6 +477,17 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.send(companion_watch.subscribe_unified_topic(store, tid, body, engine=engine, base_url=req_base))
                 elif act == 'notify-test':
                     self.send(companion_watch.send_topic_test_notice(store, tid, body, engine=engine, base_url=req_base))
+                elif act == 'draft-loop':
+                    self.send(companion_watch.build_l1_loop_draft(
+                        store, tid,
+                        loop_name=body.get('loop_name'),
+                        command=body.get('command'),
+                        resume_command=body.get('resume_command'),
+                        max_retries=body.get('max_retries'),
+                        include_review=body.get('include_review'),
+                        agent_command=body.get('agent_command'),
+                        node_skill=body.get('node_skill'),
+                    ), 201)
                 elif act == 'reroot':
                     if self._companion_mount_forbidden():
                         self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
@@ -505,7 +497,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 else:
                     self.send(companion_watch.companion_incident_action(store, dict(body, timeline_id=tid)))
                 return
-            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'reroot', 'incident', 'notify-test', 'analyze', 'delete'):
+            if len(parts) == 4 and parts[:2] == ['api', 'companions'] and parts[3] in ('sync', 'subscribe', 'reroot', 'incident', 'notify-test', 'draft-loop', 'delete'):
                 from loop_anything.runtime import companion_watch
                 cid, act = parts[2], parts[3]
                 if act == 'sync':
@@ -515,6 +507,17 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         self.send({'error': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1'}, 403)
                         return
                     self.send(companion_watch.subscribe_unified_topic(store, cid, body, engine=engine, base_url=req_base))
+                elif act == 'draft-loop':
+                    self.send(companion_watch.build_l1_loop_draft(
+                        store, cid,
+                        loop_name=body.get('loop_name'),
+                        command=body.get('command'),
+                        resume_command=body.get('resume_command'),
+                        max_retries=body.get('max_retries'),
+                        include_review=body.get('include_review'),
+                        agent_command=body.get('agent_command'),
+                        node_skill=body.get('node_skill'),
+                    ), 201)
                 elif act == 'reroot':
                     if self._companion_mount_forbidden():
                         self.send({'error': '非本机访问切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录'}, 403)
@@ -525,8 +528,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.send(companion_watch.companion_incident_action(store, dict(body, companion_id=cid)))
                 elif act == 'notify-test':
                     self.send(companion_watch.send_topic_test_notice(store, cid, body, engine=engine, base_url=req_base))
-                elif act == 'analyze':
-                    self.send(companion_watch.analyze_watch_with_agent(store, cid, body))
                 else:
                     self.send(companion_watch.delete_watch(store, cid))
                 return
@@ -535,12 +536,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.send({'error':'Personal spaces can only be configured on the local service'},403);return
                 if not isinstance(body.get('change'),dict):raise Invalid('Supply configuration change')
                 self.send({'space':space,'configuration':personal_spaces.configure(body['change']),'current_url':engine.web_url});return
-            if len(parts) == 4 and parts[:2] == ['api', 'schedules']:
-                self.send(schedules.control(parts[2], parts[3], body))
-                return
-            if len(parts)==5 and parts[0]=='communication' and parts[3:]==['api','tools']:
-                result=engine.communication.scoped_tool(parts[1],parts[2],body['tool'],body.get('arguments',{}))
-                self.send(dict(result,ok=not bool(result.get('pending'))));return
             if len(parts)==6 and parts[:2]==['api','runs'] and parts[3]=='executions' and parts[5]=='resume':
                 from loop_anything.runtime.native_sessions import resume
                 self.send(resume(engine,parts[2],parts[4],body));return
@@ -557,20 +552,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 store.keep_awake(body['enabled'])
                 self.send(power_status())
                 return
-            if parts == ['api', 'monitoring', 'dashboard']:
-                from loop_anything.runtime import monitoring
-                from loop_anything.interfaces.agent_tasks import object_schema
-                from loop_anything.runtime.model import contract
-                contract(body, object_schema({
-                    'offset': {'type': 'integer', 'minimum': 0},
-                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
-                    'run_group': {'enum': ['active', 'finished']},
-                    'charts_only': {'type': 'boolean'},
-                    'include_charts': {'type': 'boolean'},
-                    'dashboard_only': {'type': 'boolean'},
-                }, []), 'arguments')
-                self.send(monitoring.overview(store, **body), compressible=True)
-                return
             if parts == ['api', 'executors', 'poll']:
                 if not isinstance(body.get('worker'), dict):
                     raise Invalid('worker object required')
@@ -586,14 +567,14 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if body.get('tool') == '_skills':
                     from loop_anything.packaging.skill_bundle import bundle
                     data = bundle(None)
-                    self.send({'ok': True, 'workspace_id': engine.communication.settings()['instance_id'],
+                    self.send({'ok': True, 'workspace_id': engine.workspace_id,
                                'service': service_info(), 'service_build': LOADED_BUILD,
                                'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     return
                 if body.get('tool') == '_package':
                     from loop_anything.packaging.skill_bundle import build_wheel
                     filename, data = build_wheel()
-                    self.send({'ok': True, 'workspace_id': engine.communication.settings()['instance_id'],
+                    self.send({'ok': True, 'workspace_id': engine.workspace_id,
                                'service': service_info(), 'service_build': LOADED_BUILD,
                                'filename': filename, 'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     return
@@ -605,7 +586,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                             'code': 'forbidden',
                             'message': '非本机访问配置自定义 probe_command 需在服务端显式开启 LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1',
                         },
-                        'workspace_id': engine.communication.settings()['instance_id'],
+                        'workspace_id': engine.workspace_id,
                         'service_build': LOADED_BUILD,
                     }, 403)
                     return
@@ -616,24 +597,15 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                             'code': 'forbidden',
                             'message': '非本机访问接入或切换实验目录需在服务端配置 LOOP_COMPANION_ALLOWED_ROOTS 允许根目录',
                         },
-                        'workspace_id': engine.communication.settings()['instance_id'],
+                        'workspace_id': engine.workspace_id,
                         'service_build': LOADED_BUILD,
                     }, 403)
                     return
                 result = platform_tools.respond(body['tool'],body.get('arguments',{}))
-                result['workspace_id'] = engine.communication.settings()['instance_id']
+                result['workspace_id'] = engine.workspace_id
                 result['service_build'] = LOADED_BUILD
                 if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
-                    from loop_anything.runtime import work as work_runtime, timelines as tl_runtime
-                    if isinstance(tool_args.get('chat_context'), dict) and tool_args['chat_context']:
-                        from loop_anything.runtime.communication_conversations import remember_owner_session
-                        rem = remember_owner_session(store, tool_args['chat_context'], owner=str(tool_args.get('created_by') or '').strip())
-                        if rem and rem.get('route'):
-                            with work_runtime.transaction(store) as db:
-                                tl_doc = tl_runtime.get(db, result['timeline_id'])
-                                if not tl_doc.get('origin_route'):
-                                    tl_doc['origin_route'] = rem['route']
-                                    tl_runtime.save(db, tl_doc)
+                    from loop_anything.runtime import work as work_runtime
                     share_base = self._observe_and_resolve_base(shareable_only=True) or req_base
                     work_runtime.attach_run_urls(store, result, share_base)
                 self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400)
@@ -668,16 +640,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send(smoke(document, directory, configuration=configuration['config']))
             elif parts == ['api', 'runs']:
                 res = platform_tools.call('start_run', body)
-                if isinstance(body.get('chat_context'), dict) and body['chat_context'] and res.get('timeline_id'):
-                    from loop_anything.runtime import work as work_runtime, timelines as tl_runtime
-                    from loop_anything.runtime.communication_conversations import remember_owner_session
-                    rem = remember_owner_session(store, body['chat_context'], owner=str(body.get('created_by') or '').strip())
-                    if rem and rem.get('route'):
-                        with work_runtime.transaction(store) as db:
-                            tl_doc = tl_runtime.get(db, res['timeline_id'])
-                            if not tl_doc.get('origin_route'):
-                                tl_doc['origin_route'] = rem['route']
-                                tl_runtime.save(db, tl_doc)
                 self.send(res, 201)
             elif len(parts) == 4 and parts[:2] == ['api', 'runs']:
                 run_id, action = parts[2:]
@@ -766,7 +728,4 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
         server.serve_forever()
     finally:
         server.server_close()
-        try:
-            schedules.close()
-        finally:
-            runtime.close()
+        runtime.close()

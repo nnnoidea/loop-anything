@@ -10,7 +10,6 @@ from loop_anything.runtime.routing import ROUND_TEMPLATE
 from loop_anything.runtime import shared_resources
 from loop_anything.runtime.store import uid
 from loop_anything.runtime.implementations import options, default_id
-from loop_anything.interfaces.communication_tools import CHAT_CONTEXT
 
 WORKFLOW = ('Use drafts to author a Loop. edit_loop(action=create|copy) and read_loop provide authoring context. '
             'read_capabilities describes supported mechanisms and schema keywords. '
@@ -74,8 +73,7 @@ _EDIT_LOOP_SCHEMAS = {
         terminal=BOOL, agent_cli={'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
         model_flag={**TEXT, 'description': 'Optional CLI model flag (e.g. --model or -m) for custom or managed Agent CLIs.'},
         resume_command={**STRINGS, 'description': 'Resume argv with {{session_id}} and {{prompt}} or {{prompt_file}}.'},
-        executor={**TEXT, 'description': 'Registered headless receiver ID for an agent, command or external job. Mutually exclusive with dispatch.'},
-        dispatch={**OBJ, 'description': 'Named Agent in the Run group: location=group plus agent_id or capability.'},
+        executor={**TEXT, 'description': 'Registered headless receiver ID for an agent, command or external job.'},
         lifecycle={**OBJ, 'description': 'Replaces the initial state and from/event/to transitions, with optional conditions, notifications or retries.'},
         parameter_schema={**OBJ, 'description': 'Additional validation of Task parameters for this candidate.'},
         label=TEXT, description=TEXT,
@@ -152,8 +150,6 @@ _RESOURCES_SCHEMAS = {
 }
 
 _NOTIFICATIONS_CONFIG_SCHEMAS = {
-    'read_cc_connect': object_schema({}, []),
-    'configure_cc_connect': object_schema({'revision': INT, 'connection': {**OBJ, 'description': 'config_path is the actual running config. executable and data_dir are optional local overrides.'}}, ['connection']),
     'read_channels': object_schema({}, []),
     'set_channels': object_schema({'revision': INT, 'channels': OBJ}, ['channels']),
 }
@@ -211,13 +207,13 @@ class PlatformTools:
         notif_props = _merged(
             'action',
             {'type': 'string', 'enum': list(_NOTIFICATIONS_CONFIG_SCHEMAS),
-             'description': 'read_cc_connect: discover machine cc-connect Bots without secrets; configure_cc_connect: save shared cc-connect connection; read_channels: read named notification outlets and cc_connect Bot catalog; set_channels: replace local notification outlets.'},
+             'description': 'read_channels: read named notification outlets (generic webhook or command transport); set_channels: replace local notification outlets.'},
             _NOTIFICATIONS_CONFIG_SCHEMAS,
         )
 
         defs = [
             ('read_capabilities', 'Read platform capabilities, supported contract keywords and service version. An optional capability ID selects its guide, examples and tool names.', {'capability': TEXT}, [], True),
-            ('notifications_config', 'Discover and configure this machine’s cc-connect bridge and local named notification outlets.', notif_props, ['action'], False),
+            ('notifications_config', 'Read and configure named notification outlets (generic webhook or external command transport).', notif_props, ['action'], False),
             ('resources', 'List/read shared resources (default action=read), refresh an existing resource preview after writing to an external experience library (action=update_preview), or register/update a resource entry (action=set). Does not read files or fetch URLs.',
              _merged('action', {'type': 'string', 'enum': list(_RESOURCES_SCHEMAS), 'description': 'read (default): list all resources or read one with its preview and referencing Loops; update_preview: refresh only preview (summary/facts/sections/links) with optimistic revision lock; set: register or update full metadata (revision=0 to create).'}, _RESOURCES_SCHEMAS),
              [], False),
@@ -226,15 +222,13 @@ class PlatformTools:
             ('edit_loop', 'Create, copy, or author a Loop draft: metadata/handbook/state/observations (set_loop), nodes (put_node, remove_node), implementations (set_implementation), package files (put_asset), and plan steps (put_step, remove_step, connect_steps).', edit_loop_props, ['action'], False),
             ('check_loop', 'Validate a draft, preview a plan expansion, validate prospective Task parameters, run simulated author scenarios (test), run explicit real-Agent startup probes (smoke), manage saved offline regression eval cases (eval_cases), or run isolated offline decision-node replay against a draft or installed Loop (replay).', check_loop_props, ['mode'], False),
             ('manage_loop', 'Publish a validated draft, export a draft as a Loop ZIP, archive/restore a Loop or draft, or delete an unused Loop version or draft.', manage_loop_props, ['action'], False),
-            ('loop_config', 'Read or update recipient Loop execution configuration (inputs, bindings, implementation overrides) and Agent model preferences.', loop_config_props, ['action'], False),
+            ('loop_config', 'Read or update recipient Loop execution configuration (inputs, bindings, implementation overrides, skill_addendum) and Agent model preferences.', loop_config_props, ['action'], False),
             ('acquire_run', 'Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.', {'run_id': TEXT, 'task_id': TEXT}, ['run_id'], False),
-            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Registered session details are optional. Supply timeline_id to use saved work; continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; goal_id links the Timeline to a collaborative goal/subgoal in the same transaction; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; pre_burn_gate enables a 15m pre-GPU soft gate; subscription configures topic notification preset and 09:30 digest. A new Timeline uses objective/constraints and optional topic tags. Keep request_id stable on retries.', {'request_id': TEXT, 'session_id': TEXT, 'session_token': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'goal_id': {'type': 'string', 'minLength': 1}, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'chat_context': CHAT_CONTEXT, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ}, ['request_id', 'key', 'title'], False),
-            ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name (empty means unsigned), query searches titles/IDs/people/Loop names/objectives. Unix date bounds are inclusive from, exclusive to. Default last_activity_at desc excludes archived Runs. Reads and unchanged polling do not count as activity. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps. Pass the last complete inventory as known_revisions to page only changed/new Runs and see removed_run_ids. Follow next_offset. Continuing work never requires a new Run.', {'view': {'enum': ['summary', 'revisions']}, 'known_revisions': {'type': 'array', 'items': object_schema({'id': TEXT, 'revision': INT, 'observation_stamp': {'type': ['string', 'null']}})}, 'run_ids': {'type': 'array', 'items': TEXT}, 'query': TEXT, 'status': TEXT, 'created_by': TEXT, 'loop_key': TEXT, 'loop_id': TEXT, 'created_from': {'type': 'number'}, 'created_to': {'type': 'number'}, 'active_from': {'type': 'number'}, 'active_to': {'type': 'number'}, 'sort': {'enum': ['created_at', 'last_activity_at']}, 'order': {'enum': ['asc', 'desc']}, 'archived': {'enum': ['exclude', 'include', 'only']}, 'root_only': BOOL, 'parent_run_id': TEXT, 'kind': {'enum': ['workflow', 'collaboration']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}, 'offset': {'type': 'integer', 'minimum': 0}}, [], True),
+            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Supply timeline_id to reuse a Timeline (including upgrading an L0 companion Timeline to L1/L2 without losing history); continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; external_ref attaches an optional external tracker URL (Jira/GitHub Issue); subscription configures topic notification outlet and highlight alerts. Keep request_id stable on retries.', {'request_id': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'external_ref': {'oneOf': [{'type': 'null'}, TEXT, OBJ]}, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ}, ['request_id', 'key', 'title'], False),
+            ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name, query searches titles/IDs/people/Loop names/objectives. root_only groups child Runs under their parent; parent_run_id retrieves children. view=revisions returns Run IDs and change stamps.', {'view': {'enum': ['summary', 'revisions']}, 'known_revisions': {'type': 'array', 'items': object_schema({'id': TEXT, 'revision': INT, 'observation_stamp': {'type': ['string', 'null']}})}, 'run_ids': {'type': 'array', 'items': TEXT}, 'query': TEXT, 'status': TEXT, 'created_by': TEXT, 'loop_key': TEXT, 'loop_id': TEXT, 'created_from': {'type': 'number'}, 'created_to': {'type': 'number'}, 'active_from': {'type': 'number'}, 'active_to': {'type': 'number'}, 'sort': {'enum': ['created_at', 'last_activity_at']}, 'order': {'enum': ['asc', 'desc']}, 'archived': {'enum': ['exclude', 'include', 'only']}, 'root_only': BOOL, 'parent_run_id': TEXT, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}, 'offset': {'type': 'integer', 'minimum': 0}}, [], True),
         ]
         result = [{'name': n, 'description': d, 'inputSchema': object_schema(p, required), 'annotations': {'readOnlyHint': ro}}
                   for n, d, p, required, ro in defs]
-        from loop_anything.interfaces.communication_tools import definitions as communication_definitions
-        result.extend(communication_definitions())
         from loop_anything.interfaces.executor_tools import definitions as executor_definitions
         result.extend(executor_definitions())
         from loop_anything.interfaces.work_tools import definitions as work_definitions
@@ -452,9 +446,6 @@ class PlatformTools:
         from loop_anything.interfaces.executor_tools import definitions as executor_definitions, call as executor_call
         if name in {d['name'] for d in executor_definitions()}:
             return executor_call(self.store, name, a)
-        from loop_anything.interfaces.communication_tools import definitions as communication_definitions, call as communication_call
-        if name in {d['name'] for d in communication_definitions()}:
-            return communication_call(self.store, name, a)
         if name in {d['name'] for d in self.run_definitions}:
             return self._run_call(a.pop('run_id'), a.pop('token', None), name, a)
         if name == 'read_capabilities':
@@ -463,16 +454,9 @@ class PlatformTools:
         if name == 'notifications_config':
             action = a.pop('action')
             contract(a, _NOTIFICATIONS_CONFIG_SCHEMAS[action], 'arguments')
-            if action == 'read_cc_connect':
-                from loop_anything.runtime.cc_connect import read
-                return read()
-            if action == 'configure_cc_connect':
-                from loop_anything.runtime.cc_connect import configure
-                return configure(a.get('revision'), a['connection'])
             if action == 'read_channels':
-                from loop_anything.runtime.cc_connect import read
                 from loop_anything.runtime import notifications as notif_runtime
-                base_ch = dict(self.store.notification_channels(), cc_connect=read())
+                base_ch = dict(self.store.notification_channels())
                 pool = notif_runtime.available_outlets(self.store)
                 base_ch.update(outlets=pool['outlets'], owner_defaults=pool['owner_defaults'], channel_configs=base_ch['channels'])
                 return base_ch

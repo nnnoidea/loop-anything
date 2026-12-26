@@ -8,22 +8,22 @@ During design discussion, proactively select features relevant to the user goal 
 
 | Clue in the user goal | Available capability | Design suggestion | Details on demand |
 | --- | --- | --- | --- |
-| An existing Skill needs situational next-step decisions | Natural-language flow decisions alongside deterministic rules | Separate long work/waits, encode known transitions, and let a flow agent handle uncertain decisions. Gradually encode stable behavior from runtime records. | [Flow agent](flow-agent.md) |
+| An existing Skill needs situational next-step decisions | Natural-language flow decisions alongside deterministic rules | Separate long work/waits, encode known transitions, and let a flow agent handle uncertain decisions. Gradually graduate repeated consistent choices into deterministic routes via route_graduation_hints. | [Flow agent](flow-agent.md) |
 | A reusable Loop already handles part of the work | Nodes can call existing Loops | Configure target, inputs, and result mapping; the platform creates a child Run, waits, and returns results without custom startup/polling scripts. | [Loop calls](loop-calls.md) |
 | Long training, queues, or external results | Agents appear only when judgment is needed | Separate planning, automatic execution/waiting, and analysis. The platform runs short periodic query scripts or receives completion events, then advances to the next decision. | [Lifecycle/observation](#lifecycle), [durable waits](#waits) |
 | Experiment counts, branches, or next rounds depend on results | Results can generate later Tasks | Define reusable templates. Agents submit round parameters; the platform expands work and aggregates results. Explicit conditions determine another round or completion. | [Event routes](#event_routes), [plans](#plans), [termination](#termination) |
 | Work spans days, sessions, or entry points | Business state persists independently of chat | Divide long work into stages and persist goals/progress/results in Timeline; later agents read current facts to continue. | [Storage](#timeline_storage), [recovery](#execution_recovery) |
-| Different tools, compute, or machine environments | Mix execution methods in one Loop | Divide by responsibility/resource: prepare data on the platform host, train externally, use receiving clients for other environments, and dispatch specialists through the named directory when needed. | [Candidates](#implementation_selection), [executors](#headless_execution), [communication](#agent_communication) |
-| A team shares NAS and machines change often | Use one server and unified clients | The server keeps state machines/runtime facts; clients edit/run through NAS/HTTP tools and can explicitly start local receiving or personal jobs. | [Team service](#team_service), [execution](#headless_execution) |
-| Local timers or conditions should awaken an agent | Independent local scheduling | Register a timer/condition without building a Loop. Keep definitions; start only on explicit request. A different machine can inspect them without restarting them. | [Local scheduling](#local_scheduling) |
-| Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Read the relevant references on demand. | [Author Skills](#author_skills) |
-| Multiple Loops consult the same reference or knowledge base | Shared resources with their own usage Skills | Register the resource once, then declare its ID on the nodes that can benefit from it. Let the node decide when to query. | [Shared resources](shared-resources.md) |
-| Analysis occasionally needs papers or specialist advice | Temporary named helpers | Keep required steps in the main workflow. Request optional help during execution, suspend if needed, and resume the original session with results. | [Assistance](#agent_communication), [session resume](#assistance_session_resume) |
+| Different tools, compute, or machine environments | Mix execution methods in one Loop | Divide by responsibility/resource: run cluster scripts on compute hosts and route Agent nodes to personal devboxes via headless client receivers (`agent_executor`). | [Candidates](#implementation_selection), [executors](#headless_execution) |
+| A team shares a central server or NAS | One central server and lightweight clients | The server keeps state machines, Timelines, and trajectories; most teammates use the stdlib Skill + central web UI, and start headless receivers only where compute/Agents run. | [Team service](#team_service), [execution](#headless_execution) |
+| Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Customize per team with `skill_addendum` instead of forking. | [Author Skills](#author_skills), [Loop config](loop-config.md) |
+| Multiple Loops consult the same reference or knowledge base | Shared resources & MemoryProvider hooks | Register the resource once, then declare its ID on the nodes that can benefit from it. | [Shared resources](shared-resources.md) |
+| Existing external scripts or ad-hoc experiment folders | L0 read-only companion & L0->L1 upgrade | Watch existing directories read-only with `probes/` or `topic_status.json` for unified dashboard + cross-Timeline comparison, then generate an L1 Loop draft with built-in retry/resume on the same Timeline. | [Companion probe](companion-probe.md) |
+| Need to verify Skill/route edits safely before rolling out | Trajectory review & offline A/B replay | Capture historical decision points into `eval_cases` and run isolated baseline-vs-candidate A/B `replay` before publishing a new Loop version. | [Testing & replay](testing.md), [Loop review](loop-review.md) |
 | Research/debugging reveals new information or direction | Revise future work during a Run | Preserve existing facts/results and adjust future Tasks, parameters, or dependencies. The first plan need not enumerate every path. | [Task edits](#task_edits), [Run control](#run_control) |
 
-Respect actual integration prerequisites: external systems need submit/query scripts or event callbacks; dynamic work needs templates/routes/completion conditions; client receivers must be explicitly started and bound; named dispatch needs directory members (local help needs no team); exact resumption needs native session IDs and commands. Timeline business state does not restore arbitrary chat context. The platform waits between short queries, without resident agent/script polling loops. Combining event and polling fallback requires an explicit design; it is not the default.
+Respect actual integration prerequisites: external systems need submit/query scripts or event callbacks; dynamic work needs templates/routes/completion conditions; client receivers must be explicitly started and bound; exact resumption needs native session IDs and commands. Timeline business state does not restore arbitrary chat context. The platform waits between short queries, without resident agent/script polling loops.
 
-For “keep running experiments,” suggest “propose parameters → expand experiments → platform waits for training → agent analyzes → choose the next round from results.” For a one-off summary of existing results, handle that task without inventing loops, helpers, or waits.
+For "keep running experiments," suggest "propose parameters -> expand experiments -> platform waits for training -> agent analyzes -> choose the next round from results." For a one-off summary of existing results, handle that task without inventing loops or waits.
 
 Organize instructions by responsibility and read on demand to reduce irrelevant context and conflicting instructions. Loading every node Skill at once loses this benefit. Keep shared rules at Loop level and reference them from nodes. Clear short instructions need no split; do not require a new Skill per node, add nodes solely to shorten files, or promise zero context drift.
 
@@ -44,27 +44,17 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## persistent_work
 
 - Activation: operator
-- Platform handles: Persists independent goals, constraints, topic tags, Loop-defined business state, shared results, execution references, and collaborative goals/subgoals with derived status, composite candidates and blocking needs; Run/Loop changes preserve work without an Agent handoff workflow.
-- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_timeline_data; completed report envelopes can atomically commit state and task operations. Use goals for shared milestones/subgoals, progress/result publishing, composite candidates and blocking needs, and start_run.goal_id to link new work in one transaction. Use stable work_key for experiments. Keep startup request IDs and follow edit notices.
-- Configuration: `manage_timeline(action=create/update/set_tags)`, `start_run.timeline_id/continue_run_id/goal_id`, `goals(action=list/read/save/publish/need)`, `list_timelines`, `compare_timelines`
+- Platform handles: Persists independent Timelines with editable objective/constraints, topic tags (auto-grouped by project:* in workbench), optional external_ref tracker links, Loop-defined business state, and shared results. Run/Loop changes (including L0->L1 upgrades) preserve state and history on the same Timeline without a handoff workflow.
+- Author provides: Define Loop-owned state and optional Loop.state display metadata. Use read_timeline/read_timeline_data; completed report envelopes can atomically commit state and task operations. Use tags and optional external_ref to connect Timelines with existing team trackers. Use stable work_key for experiments. Keep startup request IDs and follow edit notices.
+- Configuration: `manage_timeline(action=create/update/set_tags/set_external_ref)`, `start_run.timeline_id/continue_run_id`, `list_timelines`, `compare_timelines`
 - Limits: No automatic task freeze or rearrangement. Routine multi-Run sharing is outside the current scope.
-- Tools: manage_timeline, list_timelines, compare_timelines, read_timeline, read_timeline_data, append_timeline, goals, control_run, work_session, start_run
-- Reference: [references/work.md](work.md)
-
-## work_waits
-
-- Activation: operator
-- Platform handles: Checks Run, Task, monitor and scheduled task conditions and resumes the exact native server session with evidence.
-- Author provides: For managed planning, register the current branch trigger with wait_for, explain the next action in message, finish scopes and exit. Use a script check for external signals. When no reliable trigger exists, agree any repeated Agent inspections with the user before scheduling. Acknowledge handled events.
-- Configuration: `wait_for`, `manage_wait(action=cancel/acknowledge)`, `work_session`
-- Limits: Active or unknown processes are never resumed concurrently. Failed or unavailable sessions need explicit recovery.
-- Tools: wait_for, manage_wait, work_session
+- Tools: manage_timeline, list_timelines, compare_timelines, read_timeline, read_timeline_data, append_timeline, control_run, start_run
 - Reference: [references/work.md](work.md)
 
 ## observations
 
 - Activation: operator
-- Platform handles: Hot-add observations without modifying scoring nodes. Read saved charts and effective arrangements on the Timeline.
+- Platform handles: Hot-add observations without modifying scoring nodes. Read saved charts, live sparklines, and cross-Timeline comparison curves.
 - Author provides: Use control_run(action=update_method) with an authorized Run operation scope. Use edit_loop(action=set_loop) observations for defaults. The platform step calls read_timeline_data for the records the user wants. A remote step receives the preceding step output in previous.
 - Configuration: `observations(action=read/refresh)`, `control_run(action=update_method)`
 - Limits: Run-local overrides follow existing work on its original platform.
@@ -74,31 +64,21 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## shared_resources
 
 - Activation: declared
-- Platform handles: Resolves shared resource IDs from the workspace directory and makes their location and usage Skill available to referencing tasks (including isolated offline replays), while displaying referencing Loops and clickable evidence previews in the workbench.
+- Platform handles: Resolves shared resource IDs from the workspace directory and makes their location and usage Skill available to referencing tasks (including isolated offline replays), while displaying referencing Loops and clickable evidence previews in the workbench. Optional MemoryProvider hooks inject read-time memory_context and capture write-time distillation events.
 - Author provides: Register external experience libraries or shared docs with resources(action=set) or CLI set-resource. Attach IDs to decision/summary nodes via edit_loop(action=put_node).resources. After writing new lessons into an external library, call resources(action=update_preview) with timeline_id or compare links so the workbench preview stays current.
 - Configuration: `resources(action=read/update_preview/set)`, `edit_loop(action=put_node).resources`, `read_task.resources`
 - Limits: A registration is metadata; the platform does not host or mutate external files. The execution machine needs access to registered paths or URLs. Offline replays receive resource metadata read-only and block resources mutations.
 - Tools: resources, edit_loop, read_task
 - Reference: [references/shared-resources.md](shared-resources.md)
 
-## shared_monitoring
-
-- Activation: operator
-- Platform handles: Executes optional registered or inline monitor definitions as independent parameterized instances and retains timestamped results.
-- Author provides: Supply a JSON-check script and explicit start/interval; Loop-owned scripts remain supported.
-- Configuration: `manage_monitor(action=register/start/stop/restart/set_visibility)`, `read_monitor`
-- Limits: Registration never starts execution. Stale or failed readings are unknown. Stopping monitoring does not stop the experiment.
-- Tools: manage_monitor, read_monitor
-- Reference: [references/work.md](work.md)
-
 ## run_facts
 
 - Activation: operator
-- Platform handles: Projects compact facts for selected Runs and computes counts and timings in the requested groups. The same filters retrieve the underlying rows.
-- Author provides: Follow the selected Runs from dispatch to outcome. Inspect recorded Agent actions for behavior claims, including successful attempts. Trigger it manually, by an agreed plan or on the requested schedule; save conclusions using ordinary Timeline entries.
+- Platform handles: Projects compact facts for selected Runs, computes counts and timings, aggregates Loop-version macro efficiency (version_efficiency), and detects repeated consistent Agent routing decisions ready to graduate into deterministic rules (route_graduation_hints).
+- Author provides: Follow the selected Runs from dispatch to outcome. Inspect recorded Agent actions for behavior claims, including successful attempts. Review version_efficiency and route_graduation_hints in the Loop Evolution view or via read_run(view=facts, source=runs); save conclusions using ordinary Timeline entries.
 - Configuration: `list_runs`, `read_run(view=facts/attempt)`, `append_timeline`
 - Limits: Run selection uses creation or activity dates. Attempt versions follow the executed method. Missing times stay unknown; external turnaround includes queueing.
-- Tools: list_runs, read_run, read_task, read_timeline, read_timeline_data, collaborate, observations, executors, append_timeline
+- Tools: list_runs, read_run, read_task, read_timeline, read_timeline_data, observations, executors, append_timeline
 - Reference: [references/loop-review.md](loop-review.md)
 
 ## offline_replay
@@ -107,7 +87,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Platform handles: Freezes point-in-time historical decision snapshots (Timeline state, results, entries, observations, resolved inputs, and historical baseline outputs/planned tasks) and replays a single Agent decision node against a Loop draft or installed version in an isolated throwaway store without touching live Runs, submitting external jobs, or delivering external notifications.
 - Author provides: Capture failed or notable historical Agent decisions with check_loop(mode=eval_cases, operation=capture) into a reusable regression suite, iterate on the draft Skill/prompt/node, and run check_loop(mode=replay) across individual cases or the entire suite (or dry_run=true for zero-token prompt inspection) to compare baseline vs candidate decisions.
 - Configuration: `check_loop(mode=eval_cases)`, `check_loop(mode=replay)`
-- Limits: Replays run only the selected local Agent decision node; downstream planned tasks are recorded as structured planned_tasks rather than executed. Eval cases remain in the platform database and are not bundled into exported Loop ZIPs.
+- Limits: Replays run only the selected local Agent decision node (supporting local_command/agent_command central overrides for remote-executor cases); downstream planned tasks are recorded as structured planned_tasks rather than executed. Eval cases remain in the platform database and are not bundled into exported Loop ZIPs.
 - Tools: check_loop, edit_loop, read_loop, read_run
 - Reference: [references/testing.md](testing.md)
 
@@ -134,38 +114,28 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## team_service
 
 - Activation: configured
-- Platform handles: One server persists team Loops, Runs, and state machines. --db selects its storage independently of the NAS --team-dir mailbox. Clients operate it over NAS/HTTP and optionally execute work locally; the server web UI is optional.
-- Author provides: Install once with python3 install.py, without choosing a role or deployment mode. Configure team operation after installation: select server storage with --db and one NAS root with --team-dir; api/, executors/, and agents/ separate tool calls, process work, and named-agent communication. The service connects agents/ automatically without publishing agents. Platform tools and client dispatch accept the same root link using each machine’s mount path.
+- Platform handles: One central server persists team Loops, Runs, and state machines. --db selects its storage independently of the optional NAS --team-dir mailbox (api/ and executors/). Clients operate it over HTTP or nas:/// mailbox and optionally run headless receivers; the server web UI is optional.
+- Author provides: Install once with python3 install.py. Configure team operation after installation: select server storage with --db and optional NAS root with --team-dir. Most teammates can connect directly via the portable stdlib Skill (call.py) and central web UI without installing the platform locally.
 - Configuration: `serve --team-dir`, `serve --no-web`, `client tool`, `call.py --url`, `call.py result`
-- Limits: Only one service opens the database, using DELETE journaling; a separate mailbox lock prevents different databases from consuming one directory. The server database is selected independently of the NAS mailbox. Platform data must be preserved when moving machines; NAS messages alone are not a backup. NAS must support locking/durable writes. Timeout does not cancel requests; a processing crash returns outcome_unknown without automatic replay. Validate real NAS behavior in deployment.
+- Limits: Only one service opens the database; a separate mailbox lock prevents different databases from consuming one directory. Platform data must be preserved when moving machines; NAS messages alone are not a backup. Validate real NAS locking behavior in deployment.
 - Tools: list_loops, list_runs, read_capabilities
 - Reference: [references/team-runtime.md](team-runtime.md)
 
 ## headless_execution
 
 - Activation: configured
-- Platform handles: The unified client can receive assigned processes and declared package resources, persist deduplication/results, and forward interactive terminals. Scripts and Skills are cached locally; the server package directory need not be shared. The service retains business state machines; exact sessions resume on their original executor.
-- Author provides: Use client local to register and explicitly start a receiver. Discover IDs with executors(action=list) and select implementation.executor on a node or named agent. Install required CLIs/environment on the receiving client.
-- Configuration: `client local --root register/start`, `executors(action=list/read_call/confirm_stopped)`, `implementation.executor`
-- Limits: Disconnection does not reassign/restart work. A restarted service reconnects to the original call; a restarted receiver does not replay accepted commands with unknown outcomes. Native session history must remain accessible on the original executor. NAS and Base use the same addressed dispatch protocol.
+- Platform handles: Unified clients can run a headless receiver via `client local` to execute assigned Agent/command/external processes on another machine while caching declared package assets locally. The central service retains state machine ownership, Timeline state, and trajectory snapshots.
+- Author provides: Use `client local` to register and explicitly start a receiver (`accept_kinds` optionally restricts to `["agent"]` on personal devboxes). Discover IDs with `executors(action=list)` and bind via `implementation.executor` or per-Run `start_run(agent_executor=...)`.
+- Configuration: `client local --root register/start`, `executors(action=list/read_call/confirm_stopped)`, `implementation.executor`, `start_run.agent_executor`
+- Limits: Disconnection does not reassign/restart work. A restarted service reconnects to the original call; a restarted receiver does not replay accepted commands with unknown outcomes. Native session history must remain accessible on the original executor.
 - Tools: executors, edit_loop
 - Reference: [references/team-runtime.md](team-runtime.md)
-
-## local_scheduling
-
-- Activation: operator
-- Platform handles: Shares a small scheduling, pure-transition, and process-management core for timers, script conditions, and local CLIs without a service, Run, or web UI.
-- Author provides: Use client local, optionally using NAS for persistent definitions; explicitly select IDs with client local start.
-- Configuration: `client local --root register/list/show/start/stop`
-- Limits: Definitions persist; processes stop with their machine. Loading/moving machines does not restart them. Intervals run after completion; conditions fire once by default. Optional until is the exclusive deadline for new checks and actions, separate from a command timeout. Failure stops with a saved error; receiver communication errors retry at the configured interval.
-- Tools: Provided by the runtime; no separate call required
-- Reference: [references/local-scheduling.md](local-scheduling.md)
 
 ## flow_agent
 
 - Activation: declared
-- Platform handles: Built-in flow decisions awaken on explicit event routes, reusing execution, sessions, wait/resume, and Timeline writes without extra authored flow nodes.
-- Author provides: At build time, declare the event and question for each decision. For remaining cases, use a condition complementary to the fixed plan routes. Put the next-step question and evidence criteria in the decision route’s instructions or its bound skill_path. Configure its executor separately.
+- Platform handles: Built-in flow decisions awaken on explicit event routes, reusing execution, sessions, wait/resume, and Timeline writes without extra authored flow nodes. Repeated consistent decisions surface automatically in route_graduation_hints.
+- Author provides: At build time, declare the event and question for each decision. For remaining cases, use a condition complementary to the fixed plan routes. Put the next-step question and evidence criteria in the decision route's instructions or its bound skill_path. Configure its executor separately.
 - Configuration: `Loop.flow_agent`, `nodes.*.routes.flow_agent`, `read_task.flow_decisions`, `edit_tasks/report_task/finish`
 - Limits: Configuring an executor alone does not trigger it. Without a matching route no agent is called. Decisions can arrange work across the Run. All matching routes fire. Read fired/skipped receipts and reuse tasks that the rules already created.
 - Tools: edit_loop, acquire_run, read_timeline, read_task, edit_tasks, report_task, finish, check_loop
@@ -174,8 +144,8 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## loop_configuration
 
 - Activation: configured
-- Platform handles: Ships config.example.json; recipient overrides persist separately, are snapshotted for new Runs, and survive retry/restart; start_run.config and start_run.agent_executor layer per-Run snapshot overrides (routing unbound Agent nodes/flow_agent and propagating agent_executor to child Loop Runs) without mutating shared disk configuration. Sharing excludes personal overrides.
-- Author provides: Expose paths/services as startup inputs with documented templates. Recipients use loop_config(action=read_config/set_config) and explicit bindings after adding local candidates, or start_run(config=..., agent_executor=...) for per-Run isolation.
+- Platform handles: Ships config.example.json; recipient overrides persist separately, are snapshotted for new Runs, and survive retry/restart; start_run.config and start_run.agent_executor layer per-Run snapshot overrides (routing unbound Agent nodes/flow_agent and propagating agent_executor to child Loop Runs) without mutating shared disk configuration. Supports codex, claude, gemini, and custom CLIs (model_flag) with LOOP_ANYTHING_DEFAULT_MODEL fallback.
+- Author provides: Expose paths/services as startup inputs with documented templates. Recipients use loop_config(action=read_config/set_config/read_models/set_models) and explicit bindings after adding local candidates, or start_run(config=..., agent_executor=...) for per-Run isolation.
 - Configuration: `config.example.json`, `loop_config(action=read_config/set_config/read_models/set_models)`, `start_run.config/agent_executor`
 - Limits: Does not change nodes/routes/lifecycles/Skills, probe availability, or rewrite hardcoded paths. Existing Runs ignore later configuration changes.
 - Tools: loop_config, read_loop, edit_loop, start_run
@@ -184,112 +154,12 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## flow_diagram
 
 - Activation: author-maintained
-- Platform handles: Ships ready-made drawing components/templates in the Skill. Saved package assets appear in the overall workflow view; actual IDs/unique names link diagram nodes to detail panels. Custom shapes can use data-loop-node.
+- Platform handles: Ships ready-made drawing components/templates in the Skill and renders both Loop topology diagrams and live Run state-machine flow canvases showing deterministic routes vs on-demand flow_agent edges.
 - Author provides: After initial construction or changes to nodes, branches, loops, or task generation, draw every defined node, including optional/fallback branches. Do not replace actual nodes with summary boxes; compare against the node list and preview before saving.
 - Configuration: `scripts/render_flow.py`, `assets/flow.md`, `docs/flow.md`, `docs/flow.html`, `edit_loop(action=put_asset)`
-- Limits: Rendering requires Node.js 20+, viewing does not. Diagrams do not change execution rules, awaken agents on page open/every round, or become save/run preflight gates.
+- Limits: Offline static rendering requires Node.js 20+; viewing diagrams and live Run state-machine canvases in the browser does not.
 - Tools: read_loop, edit_loop
 - Reference: [references/flow-diagram.md](flow-diagram.md)
-
-## machine_identity
-
-- Activation: automatic
-- Platform handles: Generates and persists a full machine UUID on demand, separate from platform identity. communication(action=status).self and awakening contexts expose both directly.
-- Author provides: Read self and address directory members using instance_id plus agent_id; do not infer identity from MAC, hostname, or session.
-- Configuration: `communication(action=status).self`, `context.self`, `communication(action=config,operation=identity)`
-- Limits: Identity belongs to the connected platform user environment. instance_id is the transport address of the platform. Moving/renaming preserves identity; copies need an explicitly new platform identity without historical takeover. Do not copy identity storage with a business database to another machine.
-- Tools: communication
-- Reference: [references/communication.md](communication.md)
-
-## cc_connect
-
-- Activation: configured/operator
-- Platform handles: Shares local cc-connect configuration, discovers existing Bots without returning credentials, and lets named agents select a Bot directly.
-- Author provides: Discover with notifications_config(action=read_cc_connect). If missing, call notifications_config(action=configure_cc_connect) with actual config/executable paths. Map notification_bot from returned project/platform; create a cc_connect outlet only for a fixed destination.
-- Configuration: `notifications_config(action=read_cc_connect/configure_cc_connect)`, `agent.notification_bot`, `channels.*.cc_connect`
-- Limits: Do not guess config directories, write per-Bot commands, or install/start Bots. Listing proves neither online status nor group membership. Ambiguity does not auto-select. Explicit references can be saved without availability preflight. Paths/secrets stay local.
-- Tools: notifications_config, communication
-- Reference: [references/cc-connect.md](cc-connect.md)
-
-## conversation_notifications
-
-- Activation: automatic/configured
-- Platform handles: Feishu-origin calls reply to the original conversation by default. Private chats use the entry Bot; group chats prefer the named agent's Bot while preserving the topic.
-- Author provides: Skill call.py carries chat_context only. The platform persists/reuses origin; the adapter retains the original entry, uses a known root with cc-connect, or passes an unresolved session unchanged. No Feishu permission/credential lookups. agent.notification_bot maps discovered local Bots; named Agents use notification_bot. Nested assistance inherits origin without rebuilding notification commands.
-- Configuration: `collaborate(action=request).chat_context`, `start_run.chat_context`, `communication(action=config,operation=agent)`, `persisted conversation binding`
-- Limits: Notification integration failure does not block business work. Fall back to the entry Bot only after definitive non-delivery (not started, not connected, or explicit rejection), not ambiguous failure. Preserve raw session_key; map an explicit topic to a root target in the same chat/topic, never to the main timeline. cc-connect owns actual delivery. Explicit outlets win; without origin use per-machine group outlets.
-- Tools: communication, collaborate, start_run
-- Reference: [references/cc-connect.md](cc-connect.md)
-
-## group_notification_priority
-
-- Activation: automatic/configured
-- Platform handles: Without chat origin, each group notification prefers the action machine, then the immediate requester; with neither outlet, record only in the platform.
-- Author provides: Bind outlets per machine and omit request.notification_route to use priority. Nested assistance falls back to its immediate requester.
-- Configuration: `communication(action=config,operation=group_notifications)`, `communication(action=status).groups[].notification_bindings`, `collaborate(action=read).notifications[].routing`
-- Limits: Fallback requires an absent/explicitly disabled outlet, not offline/failure/unknown delivery. Explicit outlets win; retries pin the original binding.
-- Tools: communication, collaborate
-- Reference: [references/communication.md](communication.md)
-
-## communication_context
-
-- Activation: automatic/operator
-- Platform handles: Queries default to compact status/full result. Base logs remain on the executor and paginate on demand (logs_pending means waiting). Resumption/follow-up preserve business context, results, and original session without embedding full communication archives.
-- Author provides: Read status/structured results first. Pass NAS paths only with confirmed shared access, even with Base communication. Use references/artifacts.md for optional cloud attachments when needed. Page through logs only for diagnostics.
-- Configuration: `collaborate(action=read).include_logs`, `collaborate(action=read).include_details`, `collaborate(action=read).max_chars`, `collaborate(action=read).after/offset`
-- Limits: Logs default to 4000 characters per page, maximum 16000. Successful native-session execution keeps no duplicate full terminal transcript. Scripts, failures, and sessionless execution retain diagnostics. Structured business results are not automatically shortened.
-- Tools: collaborate
-- Reference: [references/communication.md](communication.md)
-
-## standalone_collaboration
-
-- Activation: configured/operator
-- Platform handles: A built-in Loop handles standalone collaboration. Event waits record results; current sessions or named coordinators suspend/resume the same Task/session.
-- Author provides: collaborate(action=request) returns a collaboration Run; follow-ups continue it. Automatic resumption uses collaborate(action=start) with the actual local session, agent PID, and resume configuration; after collaborate(action=wait), finish and exit the original process.
-- Configuration: `collaborate(action=start/request/wait)`
-- Limits: Unknown external sessions receive result tracking/notification only. Never guess sessions or resume alongside a still-live original process.
-- Tools: collaborate, communication
-- Reference: [references/communication.md](communication.md)
-
-## confirmed_agent_directory
-
-- Activation: configured
-- Platform handles: Group directories share user-confirmed duties, capabilities, and availability. Unconfirmed descriptions do not accept group work.
-- Author provides: Ask about duties and confirm description/group exposure before communication(action=config, task_confirmed=true). Reconfirm changed descriptions or added groups.
-- Configuration: `communication(action=config/status)`
-- Limits: An agent-written description is not user confirmation.
-- Tools: communication
-- Reference: [references/communication.md](communication.md)
-
-## assistance_session_resume
-
-- Activation: configured/operator
-- Platform handles: Checks the native session/exact resume command before waiting; replies/deadlines resume that session and Task with results and fresh credentials.
-- Author provides: Configure the managed CLI and its resume command. Manually register a session ID when the host cannot capture it. finish only after collaborate(action=wait) succeeds; remote nodes also complete their execution request.
-- Configuration: `collaborate(action=wait)`, `control_run(action=register_session)`, `implementations.*.resume_command`
-- Limits: Original machine/agent/session stay fixed. Missing data or resume failure blocks explicitly, never starts a new conversation. Current resumption uses macOS/Linux terminals; retain CLI session files.
-- Tools: collaborate, control_run
-- Reference: [references/communication.md](communication.md)
-
-## group_notifications
-
-- Activation: configured/operator
-- Platform handles: Machines bind their own group outlets. The source durably creates notifications; the selected machine uses existing adapters such as cc-connect and returns receipts.
-- Author provides: Configure named local outlets, then group_notifications to bind each machine's group entry.
-- Configuration: `communication(action=config,operation=group_notifications)`, `notifications_config`
-- Limits: Commands/credentials do not enter team transport. Created notifications pin their outlet; old-policy requests finish under it. Verify unknown delivery before explicit retry.
-- Tools: communication, notifications_config, collaborate
-- Reference: [references/communication.md](communication.md)
-
-## agent_communication
-
-- Activation: configured/operator
-- Platform handles: Platform tools and client dispatch share the publication protocol. A running platform receives requests. Replies persist in full. Pass NAS artifacts only with shared access; native Feishu attachments are optional and automatically handle oversized inline messages. Base coalesces state, updates heartbeats in place, and archives acknowledged messages in the cloud. Requests/results remain for optional manual cleanup; clients do not auto-copy full bodies. One NAS/Base team link supplies directory/result views. NAS shares the platform --team-dir root; named-agent traffic lives under agents/, while api/ and executors/ keep their own protocols. Each request retains its original team association. Enabled Base wins; NAS is used only without Base, never to reroute failures. Existing Runs/requests retain transport. Names and IDs resolve through the directory; script wait timeouts do not cancel requests.
-- Author provides: Set the receiving default with communication(action=config, operation=team, link=...), then expose agents after user-confirmed duties. Use collaborate(action=request) on the connected platform, or client dispatch with a team link. Loop nodes retain scoped entries for registration/dispatch; collaborate(action=wait) then finish when needed.
-- Configuration: `communication(action=config)`, `implementations.*.dispatch`, `collaborate(action=request/wait)`
-- Limits: Dispatch fixes one machine/agent; receivers persist then execute without another source grant. The source owns the business Run. Recovery pins the original session; disconnection never auto-reruns work. Validate actual NAS/Base environments.
-- Tools: communication, collaborate
-- Reference: [references/communication.md](communication.md)
 
 ## timeline_storage
 
@@ -334,10 +204,10 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## workspace_inspection
 
 - Activation: automatic
-- Platform handles: Provides Loop structure, dependencies, execution state, results, input provenance, history, parameter editing tools, previews, and file-result display.
+- Platform handles: Provides Loop structure, dependencies, live state-machine Run canvases, task results, input provenance, execution history, cross-Timeline config diff comparison, and file-result display.
 - Author provides: Provide meaningful node names, schema title/description, explicit file outputs, and business results.
 - Configuration: `nodes.*.label`, `records.*.title`, `records.*.description`, `records.*.format`
-- Limits: The platform supports runtime operations; there is no separate sanitized team-only dashboard. Displaying a file does not prove artifact validity.
+- Limits: The platform supports runtime operations; displaying a file does not prove artifact validity.
 - Tools: read_run, read_loop
 - Reference: [references/build-reference.md](build-reference.md)
 
@@ -357,7 +227,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Platform handles: Streams output; with native sessions it keeps a bounded live tail, then session location after success. Failures/sessionless runs retain diagnostics. Optional terminals attach to the same CLI process, forwarding keyboard/size and closing after finish.
 - Author provides: Provide CLI, cwd, login, and permissions. Interactive commands receive context through {{prompt}} or {{prompt_file}}.
 - Configuration: `implementations.*.terminal`, `implementations.*.command`, `read_capabilities(agent_terminal)`
-- Limits: Ordinary command output is read-only; interactive terminals currently support macOS/Linux. After process restart, history/recovery follow existing operation rules without guaranteeing CLI session recovery. Terminal identity/execution checks and report_task/finish still apply. Do not duplicate logging/interaction services.
+- Limits: Ordinary command output is read-only; interactive terminals currently support macOS/Linux. After process restart, history/recovery follow existing operation rules without guaranteeing CLI session recovery. Terminal identity/execution checks and report_task/finish still apply.
 - Tools: edit_loop, read_task, executors
 - Reference: [references/terminal.md](terminal.md)
 
@@ -457,28 +327,18 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Platform handles: A generic state machine computes transitions independently; Timeline stores state/results/history and applies same-Task retry, observation failures, and configured fallback in the existing transaction.
 - Author provides: Adapters report bounded facts; lifecycle declares transitions/retry conditions/business repair methods. No business-specific transition functions or state stores are needed.
 - Configuration: `implementations.*.lifecycle`, `implementations.*.command/observe`, `Loop.fallback_node`
-- Limits: Existing Loops need no migration. waiting retains external identity, observation timing, and query errors. Healthy queuing/long duration is not automatically failure. Retry, deduplication, and atomicity remain unchanged.
+- Limits: waiting retains external identity, observation timing, and query errors. Healthy queuing/long duration is not automatically failure. Retry, deduplication, and atomicity remain unchanged.
 - Tools: edit_loop, report_task, edit_tasks
 - Reference: [references/build-reference.md](build-reference.md)
 
 ## waits
 
 - Activation: declared
-- Platform handles: Native timer/event/approval Tasks persist waits; external events match by name/correlation key.
+- Platform handles: Native timer/event/approval Tasks persist waits inside Loops; external events match by name/correlation key.
 - Author provides: Declare wait times, event keys, or approvals, and routes for subsequent work.
 - Configuration: `implementations.*.options.*.kind`, `implementations.*.options.*.wait`, `implementations.*.options.*.event`
-- Limits: Notifications alone do not pause work; waiting needs an explicit Task. Adapters connect chat replies/business event sources.
+- Limits: Notifications alone do not pause work; waiting needs an explicit Task.
 - Tools: edit_loop, send_event
-- Reference: [references/notifications.md](notifications.md)
-
-## notifications
-
-- Activation: configured
-- Platform handles: Queues, deduplicates, and records delivery receipts per outlet. Missing configuration waits; delivery failures remain visible.
-- Author provides: Configure actual send commands/destinations and declare content/question correlation keys.
-- Configuration: `notifications_config`, `settings.notification_route`, `lifecycle.transitions.*.notify`, `notify.reply`
-- Limits: A platform notification record is not external delivery. The platform does not install chat Bots automatically.
-- Tools: notify, notifications_config, send_event, control_run
 - Reference: [references/notifications.md](notifications.md)
 
 ## scopes
@@ -488,7 +348,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Author provides: Align ownership with responsibility and finish after completion/explicit waiting. Use an explicit global node for global decisions.
 - Configuration: `Task.parent_id`, `Loop.global_agent_node`, `execution identity/finish`
 - Limits: Dependency differs from ownership; ready descendants can run before the parent agent finishes.
-- Tools: read_timeline, finish, read_task, acquire_run, control_run
+- Tools: edit_tasks, finish
 - Reference: [references/run.md](run.md)
 
 ## run_control
@@ -505,7 +365,7 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 
 - Activation: declared
 - Platform handles: Closes the Run and stops remaining work through completion_rule or termination_signal.
-- Author provides: Declare a mechanical completion rule when possible. When a role decides closure, put its checks and settings action in that role’s instructions.
+- Author provides: Declare a mechanical completion rule when possible. When a role decides closure, put its checks and settings action in that role's instructions.
 - Configuration: `settings.completion_rule`, `settings.termination_signal`
 - Limits: Business output satisfied/status, an empty Task list, or finish does not end a Run by itself.
 - Tools: control_run, read_run
@@ -551,21 +411,41 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Tools: check_loop
 - Reference: [references/build.md](build.md)
 
+## companion_probe
+
+- Activation: operator
+- Platform handles: Read-only external directory onboarding (L0) via standardized topic_status.json manifests, custom probe_command scripts, built-in pluggable probes/ (hf_trainer, pytest_eval, batch_log), or domain-free log/metric fallback—with unified Timeline tracking, cross-Timeline comparison, and one-click L0->L1 Loop draft upgrade preserving the exact Timeline ID and adding built-in deterministic retry/resume.
+- Author provides: Attach external directories via manage_monitor(action=watch_dir), optionally provide topic_status.json or probe_command, and upgrade ready or failing jobs to managed Loops via manage_monitor(action=draft_loop) or the workbench one-click button.
+- Configuration: `manage_monitor(action=watch_dir/sync_dir/draft_loop/unwatch_dir)`, `read_monitor(view=companions)`, `probes/registry.json`
+- Limits: Strictly read-only on watched directories; remote HTTP probe_command execution requires LOOP_COMPANION_ALLOW_PROBE_COMMANDS=1 on the server.
+- Tools: manage_monitor, read_monitor
+- Reference: [references/companion-probe.md](companion-probe.md)
+
+## notifications
+
+- Activation: configured
+- Platform handles: Single unified event-level notification pipeline (fault, stall, waiting_user, completed, highlight) over generic HTTP webhook or stdin/stdout command outlets, with durable outbox receipts and backoff retries.
+- Author provides: Configure generic webhook_url or command outlets via notifications_config (or use optional contrib/transports/ adapters for IM providers). Select a Run or topic route and optional highlight/stop_loss preset.
+- Configuration: `notifications_config`, `settings.notification_route`, `lifecycle.transitions.*.notify`, `notify.reply`
+- Limits: A platform notification record is not external delivery. Core runtime contains zero vendor-specific IM code.
+- Tools: notify, notifications_config, send_event, control_run
+- Reference: [references/notifications.md](notifications.md)
+
 ## Common compositions
 
 ### flow_agent_decision
 
-An existing Skill needs situational decisions about what happens next. Get it running, then gradually encode stable rules; the building agent configures explicit points from user goals.
+An existing Skill needs situational decisions about what happens next. Get it running, then gradually graduate repeated consistent decisions into deterministic routes.
 
 ```json
 {
-  "use_when": "An existing Skill needs situational decisions about what happens next. Get it running, then gradually encode stable rules; the building agent configures explicit points from user goals.",
+  "use_when": "An existing Skill needs situational decisions about what happens next. Get it running, then gradually graduate repeated consistent decisions into deterministic routes.",
   "capabilities": [
     "flow_agent",
     "event_routes",
     "scopes"
   ],
-  "prerequisites": "The Loop handbook states the shared goal, constraints and expected outcome. Each decision route carries its own inline instructions or binds the applicable policy file. edit_loop(action=set_loop) accepts the loop fields below. Complete flow_agent with the actual user CLI or dispatch. With kind only, acquire_run(run_id,task_id) claims a pending decision; it will not run automatically. No extra node, port, or intermediary plan is required.",
+  "prerequisites": "The Loop handbook states the shared goal, constraints and expected outcome. Each decision route carries its own inline instructions or binds the applicable policy file. edit_loop(action=set_loop) accepts the loop fields below. Complete flow_agent with the actual user CLI or executor. With kind only, acquire_run(run_id,task_id) claims a pending decision; it will not run automatically. No extra node, port, or intermediary plan is required.",
   "loop": {
     "flow_agent": {
       "kind": "agent"
@@ -584,173 +464,6 @@ An existing Skill needs situational decisions about what happens next. Get it ru
     "check_loop",
     "read_task",
     "read_timeline_data"
-  ]
-}
-```
-
-### shared_space_onboarding
-
-Independently installed machines need to discover a shared team and expose named agents.
-
-```json
-{
-  "use_when": "Independently installed machines need to discover a shared team and expose named agents.",
-  "capabilities": [
-    "agent_communication"
-  ],
-  "configuration": [
-    "The receiver calls communication(action=config, operation=team, link=BASE_LINK_OR_NAS_DIRECTORY), returning the joined team ID and current default. Base is preferred; NAS is the fallback. A new NAS team needs create=true; Base tables are managed automatically.",
-    "operation=agent configures local CLI, cwd, resume_command, and team scope after the user confirms duties. Joining a team does not expose agents automatically.",
-    "client dispatch can join the same team link and submit work without running a local service.",
-    "Bind Loops to the team and retain scoped call entries. The web shows members, work, and results. Shared-space discovery and single-root team links use explicit identities."
-  ],
-  "loop_configuration": {
-    "tool": "read_capabilities",
-    "arguments": {
-      "capability": "loop_configuration"
-    },
-    "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
-  },
-  "author_provides": "A team link and access; local receiving CLI commands and user-confirmed duties.",
-  "verification": [
-    "communication"
-  ]
-}
-```
-
-### chat_origin_delivery
-
-A Feishu private chat/group topic requests local or remote help and needs results returned to that conversation.
-
-```json
-{
-  "use_when": "A Feishu private chat/group topic requests local or remote help and needs results returned to that conversation.",
-  "capabilities": [
-    "cc_connect",
-    "conversation_notifications",
-    "agent_communication",
-    "notifications"
-  ],
-  "configuration": [
-    "Skill call.py sends collaborate(action=request)/start_run with chat_context alongside the business request. The platform stores origin/available thread_root; the adapter reuses roots directly with cc-connect, without channel preflight.",
-    "Discover Bots through notifications_config(action=read_cc_connect) and select project/platform in the named agent notification_bot. Group confirmations/results prefer that Bot; private chats retain the entry Bot.",
-    "Preserve raw session_key/topic information. Use thread_root when present; otherwise pass the session unchanged to cc-connect. Agents need not query Feishu, supply secrets, or configure preflights. The bridge owns actual topic delivery/permissions. Unknown outcomes after sending are not automatically resent; notification failure does not block work."
-  ],
-  "loop_configuration": {
-    "tool": "read_capabilities",
-    "arguments": {
-      "capability": "loop_configuration"
-    },
-    "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
-  },
-  "author_provides": "A named-agent Bot reference (notification_bot) and existing cc-connect access. Loops do not need Bot credentials.",
-  "verification": [
-    "collaborate",
-    "communication"
-  ]
-}
-```
-
-### group_cc_connect_delivery
-
-Without chat origin, A requests B; notifications prefer the action machine, falling back to A only if no outlet exists.
-
-```json
-{
-  "use_when": "Without chat origin, A requests B; notifications prefer the action machine, falling back to A only if no outlet exists.",
-  "capabilities": [
-    "conversation_notifications",
-    "group_notifications",
-    "group_notification_priority",
-    "agent_communication",
-    "notifications"
-  ],
-  "configuration": [
-    "Configure the bridge on A/B with notifications_config(action=read_cc_connect/configure_cc_connect). Fixed outlets use cc_connect={project,platform} and explicit destination, without command assembly.",
-    "Each machine calls communication(action=config, operation=group_notifications) without overwriting other machines.",
-    "communication(action=status) exposes per-machine notification_bindings. Omit request.notification_route: execution/result events prefer B, then A if B has no outlet, otherwise platform records only."
-  ],
-  "loop_configuration": {
-    "tool": "read_capabilities",
-    "arguments": {
-      "capability": "loop_configuration"
-    },
-    "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
-  },
-  "author_provides": "The group and each machine's actual chat destination. Business agents need not implement queues, select senders, or invoke cc-connect themselves.",
-  "verification": [
-    "communication",
-    "collaborate"
-  ]
-}
-```
-
-### named_agent_assistance
-
-A current node or ordinary conversation needs temporary help locally or in an explicitly selected team.
-
-```json
-{
-  "use_when": "A current node or ordinary conversation needs temporary help locally or in an explicitly selected team.",
-  "capabilities": [
-    "agent_communication",
-    "agent_terminal",
-    "assistance_session_resume"
-  ],
-  "configuration": [
-    "communication(action=status) discovers exposed local agents/allowed groups. Disambiguate with agent_id and instance_id as needed.",
-    "collaborate(action=request) returns a durable ID readable by trusted platforms. Local requests need no NAS. A built-in Run tracks standalone collaboration; further requests use collaboration_id and follow-ups continue that Run.",
-    "Managed nodes register native sessions/resume configuration, then collaborate(action=wait) and finish. Reply/deadline resumes the same CLI session and Task on the original machine with new credentials/results. Inability to resume blocks explicitly, without a new session.",
-    "Helpers use scoped read_context for associated context and complete for results, without write authority over the original node."
-  ],
-  "loop_configuration": {
-    "tool": "read_capabilities",
-    "arguments": {
-      "capability": "loop_configuration"
-    },
-    "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
-  },
-  "author_provides": "The question, shared context, result requirements, and business choice if unavailable. Machine owners configure named CLIs/exposure.",
-  "verification": [
-    "communication",
-    "collaborate"
-  ]
-}
-```
-
-### group_agent_node
-
-A formal agent node needs to execute on another machine.
-
-```json
-{
-  "use_when": "A formal agent node needs to execute on another machine.",
-  "capabilities": [
-    "agent_communication",
-    "implementation_selection",
-    "lifecycle"
-  ],
-  "configuration": [
-    "Keep kind=agent, set dispatch.location=group plus agent_id or capability, and bind the Run group.",
-    "Dispatch fixes one machine/agent; the receiver persists then starts without a second source grant. The source retains the business Run. Other local nodes are not published.",
-    "Use read_task/report_task/finish through scoped platform_client/URL with the original contracts and scope."
-  ],
-  "loop_configuration": {
-    "tool": "read_capabilities",
-    "arguments": {
-      "capability": "loop_configuration"
-    },
-    "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
-  },
-  "author_provides": "Node business contracts/member selection; the executor supplies CLI, environment, and accessible artifacts.",
-  "verification": [
-    "communication",
-    "collaborate"
   ]
 }
 ```
@@ -851,7 +564,7 @@ An external submission needs repeated status queries, then result consumption.
       "capability": "loop_configuration"
     },
     "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
+    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration or per-Run overlays."
   },
   "author_provides": "External APIs, execution identity, status translation, artifact checks, and submission idempotency.",
   "verification": [
@@ -862,11 +575,11 @@ An external submission needs repeated status queries, then result consumption.
 
 ### question_then_continue
 
-Ask a question, wait for its correlated reply, then generate later work.
+Ask a question via a configured notification outlet, wait for its correlated reply, then generate later work.
 
 ```json
 {
-  "use_when": "Ask a question, wait for its correlated reply, then generate later work.",
+  "use_when": "Ask a question via a configured notification outlet, wait for its correlated reply, then generate later work.",
   "capabilities": [
     "notifications",
     "waits",
@@ -883,10 +596,37 @@ Ask a question, wait for its correlated reply, then generate later work.
       "capability": "loop_configuration"
     },
     "reference": "references/loop-config.md",
-    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration, without copying the workflow or building configuration loaders."
+    "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json."
   },
-  "author_provides": "Question text, notification outlet, reply bridge, and business handling of the answer.",
+  "author_provides": "Question text, generic webhook/command notification outlet, and business handling of the answer.",
   "verification": [
+    "check_loop"
+  ]
+}
+```
+
+### l0_to_l1_companion_upgrade
+
+A team already has an external script or experiment directory and wants zero-rewrite dashboard visibility first (L0), then one-click graduation into a managed Loop with retry/resume (L1) on the exact same Timeline.
+
+```json
+{
+  "use_when": "A team already has an external script or experiment directory and wants zero-rewrite dashboard visibility first (L0), then one-click graduation into a managed Loop with retry/resume (L1) on the exact same Timeline.",
+  "capabilities": [
+    "companion_probe",
+    "lifecycle",
+    "persistent_work",
+    "offline_replay"
+  ],
+  "configuration": [
+    "Attach the directory read-only with manage_monitor(action=\"watch_dir\", path=..., tags=[\"project:...\"]).",
+    "Drop topic_status.json, supply a custom probe_command, or let built-in probes/ (hf_trainer, pytest_eval, batch_log) auto-detect status, primary_metric, sparklines, and faults.",
+    "Call manage_monitor(action=\"draft_loop\", companion_id=..., max_retries=2) to generate an editable L1 draft with built-in deterministic retry lifecycle and review_and_decide node.",
+    "Publish and start_run(..., timeline_id=<existing_timeline_id>) so historical L0 snapshots and new L1 Runs live continuously on the same Timeline."
+  ],
+  "author_provides": "Existing script directory and optional topic_status.json / probe_command.",
+  "verification": [
+    "read_monitor",
     "check_loop"
   ]
 }

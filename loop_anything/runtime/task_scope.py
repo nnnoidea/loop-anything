@@ -23,28 +23,23 @@ def scope_for(run, task):
     node = task['spec']['node']
     from loop_anything.runtime.flow_agent import NODE as FLOW_AGENT
     from loop_anything.runtime.timelines import logical_node
-    if (logical_node(run,node) == FLOW_AGENT or task['origin'].get('entry') or task['origin'].get('fallback') or
+    if (logical_node(run, node) == FLOW_AGENT or task['origin'].get('entry') or task['origin'].get('fallback') or
             logical_node(run, node) == (run['settings'].get('global_agent_node') or run['settings'].get('fallback_node'))):
         return None
     return task['id']
 
 
 def scope_available(run, scope, token=None):
-    if scope is None:return True
-    if any(o['token'] != token and o.get('task_id') == scope for o in run.get('agent_sessions', [])):return False
+    if scope is None:
+        return True
+    if any(o['token'] != token and o.get('task_id') == scope for o in run.get('agent_sessions', [])):
+        return False
     return not any((not token or e.get('token') != token) and (process_active(e) or owner_for(run, e.get('token')))
                    for e in run['executions'] if e['task_id'] == scope)
 
 
 def process_active(execution, *, include_caller=True):
-    if execution.get('worker_active'):return True
-    if include_caller and execution.get('collaboration_caller_pid'):
-        from loop_anything.runtime.collaboration import caller_active
-        if caller_active(execution):return True
-    if execution.get('communication_id'):
-        from loop_anything.runtime.communication import END
-        return execution.get('communication_state') not in END
-    return False
+    return bool(execution.get('worker_active'))
 
 
 def require_scope(run, owner, task_id=None):

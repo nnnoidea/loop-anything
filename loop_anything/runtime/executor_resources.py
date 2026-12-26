@@ -70,14 +70,6 @@ def snapshot(store, metadata, *, command=(), cwd=None, asset_manifest=()):
                     selected.add(name)
         assets = {name:installed_asset(document,root,name) for name in selected}
         roots=[str(root)]
-    elif metadata.get('kind') == 'communication':
-        from loop_anything.runtime.communication import service
-        row = service(store).get(metadata['request_id'])
-        if not row.get('resource_root'):
-            return {'platform_skill': platform_skill_bundle()}
-        root = Path(row['resource_root'])
-        assets = collect_assets(root, row.get('context', {}).get('asset_manifest', []))
-        key, roots = metadata['request_id'], [str(root)]
     else:
         return None
     files = [{'path': name, 'base64': base64.b64encode(data).decode(), 'executable': executable}

@@ -290,8 +290,6 @@ def change_task_in_run(run, arguments, actor=None):
     elif op == 'retry':
         if tasks['status'] not in ('fault', 'stale', 'waiting_user', 'cancelled', 'retrying') or tasks.get('budget_error'):
             raise Conflict('Only failed/stale tasks can retry; budgets remain enforced')
-        if tasks.get('assistance_wait') and not tasks.get('assistance_resume'):
-            raise Conflict('Cannot retry assistance waiting without the original native CLI session; restore its session metadata first')
         from loop_anything.runtime.timeline_model import check_task
         spec = copy.deepcopy(tasks['spec'])
         for field in ('inputs', 'parameters', 'implementation', 'after'):
@@ -743,15 +741,12 @@ class RunTools:
                 item.pop('token', None)
             return {'run': result}
         if name == 'read_timeline':
-            from loop_anything.runtime.work_goals import for_timeline, need_summaries
             from loop_anything.runtime.business_state import overview
             with self.store.connection() as db:
                 db.execute('BEGIN')
-                goals = for_timeline(db, run['timeline_id'])
-                dependencies = need_summaries(db, consumer_timeline_id=run['timeline_id'])
                 rows = db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence DESC LIMIT 51', (run['timeline_id'],)).fetchall()
             entries = [json.loads(row[0]) for row in reversed(rows[:50])]
-            return {'goals': goals, 'dependencies': dependencies, 'entries': entries, 'entries_complete': len(rows) <= 50,
+            return {'entries': entries, 'entries_complete': len(rows) <= 50,
                     'business_state': overview(run['business_state'], run['loop_definition'].get('state') or run.get('timeline', {}).get('state_definition')),
                     'timeline_id': run['timeline_id'], 'timeline': run['timeline'],
                     'records': [{'id': rid, 'type': versions[-1]['type'], 'revision': versions[-1]['revision']} for rid, versions in run['records'].items() if versions],
@@ -783,7 +778,7 @@ class RunTools:
             attempt = execution(run, tasks['execution_id']) if tasks.get('execution_id') else {}
             if attempt:
                 values, sources, missing = copy.deepcopy(attempt['inputs']), copy.deepcopy(attempt['sources']), []
-            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active', 'communication_id', 'communication_state') if k in attempt}
+            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
                     'route_receipts': route_receipts(run, tasks['id']),

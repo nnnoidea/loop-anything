@@ -46,8 +46,6 @@ smoke 仍逐项报告所有候选的路径、命令及资源问题，不自动�
 
 兜底也通过声明节点的候选实现选择 Agent。Loop 的 fallback_node 可留空关闭，Run 可覆盖该选择；没有兜底配置时，平台不会遍历其他节点寻找 Agent。
 
-## 群组 Agent 执行
+## 远程执行端（Executor）
 
-Agent 候选可声明 `dispatch: {"location":"group","agent_id":"实际成员标识"}`（或指定唯一匹配的 `instance_id` / `capability` 由成员目录定向解析，不使用广播或抢单协议）。命令、cwd 和 CLI 登录配置由执行机器的具名 Agent 提供。Run 使用本机配置的群组绑定；未声明 dispatch 的节点保持原本机执行。
-
-远端仍承担同一个业务 Task，结果通过来源平台原有校验写回；它不会复制、调度整个 Run。临时外援另用 `collaborate(action="request")`，不要求添加节点。详见[通信说明](../skills/loop-anything-platform/references/communication.md)。
+任意 `agent` / `command` / `external` 候选都可声明 `executor: "<executor_id>"` 将任务路由到已注册的无头客户端执行端（或通过 `start_run(agent_executor=...)` 仅将未绑定的 Agent 节点与路由 Agent 分流到个人开发机）。需要调用另一个独立工作流时，请使用 `kind: "loop"` 子 Loop 调用。详见[团队运行说明](../skills/loop-anything-platform/references/team-runtime.md)。

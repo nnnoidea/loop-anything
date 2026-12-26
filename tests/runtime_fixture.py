@@ -1,5 +1,6 @@
 """Internal runtime fixtures for scoped execution tests."""
 from contextlib import contextmanager
+import gc
 import os
 from pathlib import Path
 import sys
@@ -75,7 +76,7 @@ def task_spec(id, node_id, inputs=None, outputs=None, **extra):
 
 class RuntimeFixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
         self.store = Store(Path(self.tmp.name) / 'runs.db')
         self.engine = engine.Engine(self.store)
         self.bp = {'schema_version': 2, 'id': 'neutral', 'version': '1', 'entry': 'init',
@@ -92,6 +93,8 @@ class RuntimeFixture(unittest.TestCase):
 
     def tearDown(self):
         self.engine.close()
+        if os.name == 'nt':
+            gc.collect()
         self.tmp.cleanup()
 
     def start(self):
@@ -138,8 +141,10 @@ class RuntimeFixture(unittest.TestCase):
 
 class WorkContextFixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
         self.addCleanup(self.tmp.cleanup)
+        if os.name == 'nt':
+            self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
         env.start()
@@ -148,12 +153,6 @@ class WorkContextFixture(unittest.TestCase):
         self.engine = Engine(self.store)
         self.addCleanup(self.engine.close)
         self.tools = PlatformTools(self.store)
-        self.session = self.tools.call('work_session', {
-            'action': 'register',
-            'native_session': {'provider': 'custom', 'id': 'test-native', 'cwd': str(self.root)},
-            'implementation': {'kind': 'agent', 'command': [sys.executable, '-c', 'print("unused")'],
-                               'resume_command': [sys.executable, '-c', 'print("resumed")', '{{session_id}}', '{{prompt}}']},
-            'process_id': os.getpid()})
         draft = self.tools.call('edit_loop', {'action': 'create', 'name': 'Continue work'})
         for name, args in [('set_loop', {'handbook': 'Continue objective using existing evidence.'}),
                            ('put_node', {'node_id': 'work', 'instructions': 'Wait', 'outputs': [{'name': 'value', 'type': 'string'}]}),
@@ -162,7 +161,7 @@ class WorkContextFixture(unittest.TestCase):
         self.key = self.tools.call('manage_loop', {'action': 'publish', 'draft_id': draft['draft_id'], 'revision': draft['revision']})['key']
 
     def start(self, **kwargs):
-        args = dict(self.session, key=self.key, title='work', request_id='start', objective='Finish the work', constraints='Local only', **kwargs)
+        args = dict(key=self.key, title='work', request_id='start', objective='Finish the work', constraints='Local only', **kwargs)
         return self.tools.call('start_run', args)
 
     def initialize(self, receipt):

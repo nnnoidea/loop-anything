@@ -1,8 +1,6 @@
-"""Consolidated workspace tools for Timelines, Runs, observations, monitors, sessions and waits."""
-import json
+"""Consolidated workspace tools for Timelines, Runs, observations, and external L0 companion watches."""
 from loop_anything.interfaces.agent_tasks import RunTools, object_schema
-from loop_anything.interfaces.communication_tools import CHAT_CONTEXT
-from loop_anything.runtime.model import Invalid, Conflict, contract, digest
+from loop_anything.runtime.model import Invalid, Conflict, contract
 from loop_anything.runtime import timelines, work
 
 T = {'type': 'string', 'minLength': 1}
@@ -11,25 +9,31 @@ O = {'type': 'object'}
 B = {'type': 'boolean'}
 N = {'type': 'integer', 'minimum': 0}
 LABEL = {'type': 'string', 'pattern': r'\S'}
-SESSION = {'session_id': T, 'session_token': T}
+
+_EXTERNAL_REF_SCHEMA = {
+    'oneOf': [
+        {'type': 'null'},
+        TEXT,
+        object_schema({'url': T, 'label': TEXT, 'system': TEXT}, ['url']),
+    ],
+    'description': 'Optional external tracker link (e.g. Jira/GitHub Issue URL).',
+}
 
 _TIMELINE_MANAGE_SCHEMAS = {
     'create': object_schema({'objective': TEXT, 'constraints': TEXT, 'title': TEXT,
-                             'tags': {'type': 'array', 'items': LABEL}}, []),
+                             'tags': {'type': 'array', 'items': LABEL},
+                             'external_ref': _EXTERNAL_REF_SCHEMA}, []),
     'update': object_schema({'timeline_id': T, 'revision': N, 'change': O, 'message': TEXT}, ['timeline_id', 'change']),
     'set_tags': object_schema({'timeline_id': T, 'tags': {'type': 'array', 'items': LABEL}}, ['timeline_id', 'tags']),
+    'set_external_ref': object_schema({'timeline_id': T, 'external_ref': _EXTERNAL_REF_SCHEMA}, ['timeline_id', 'external_ref']),
     'export': object_schema({'timeline_id': T}, ['timeline_id']),
     'import': object_schema({'document': O, 'request_id': T}, ['document', 'request_id']),
     'subscribe': object_schema({
         'timeline_id': T, 'companion_id': T,
         'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
-        'morning_digest': B, 'subscription': O,
-        'owner': TEXT, 'created_by': TEXT, 'chat_context': CHAT_CONTEXT,
+        'highlight': B, 'subscription': O,
+        'owner': TEXT, 'created_by': TEXT,
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
-    }, []),
-    'bind_chat': object_schema({
-        'owner': TEXT, 'created_by': TEXT, 'chat_context': CHAT_CONTEXT,
     }, []),
 }
 
@@ -67,33 +71,27 @@ _OBSERVATION_SCHEMAS = {
 }
 
 _MONITOR_MANAGE_SCHEMAS = {
-    'register': object_schema({'script_id': T, 'revision': N, 'script': O}, ['script_id', 'script']),
-    'start': object_schema({'request_id': T, 'script_id': T, 'script': O, 'parameters': O, 'run_id': T,
-                            'interval': {'type': 'number', 'exclusiveMinimum': 0}, 'show_on_dashboard': B},
-                           ['request_id', 'interval']),
-    'stop': object_schema({'monitor_id': T}, ['monitor_id']),
-    'restart': object_schema({'monitor_id': T, 'confirmed_stopped': B}, ['monitor_id']),
-    'set_visibility': object_schema({'monitor_id': T, 'show_on_dashboard': B}, ['monitor_id', 'show_on_dashboard']),
     'watch_dir': object_schema({
         'path': T, 'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
-        'chat_context': CHAT_CONTEXT,
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
         'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
         'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
         'subscription': O, 'preview_only': B,
         'probe_command': {'type': ['array', 'null'], 'items': T},
+        'probe_plugin': {'type': ['string', 'null']},
+        'disable_builtin_probes': B,
+        'external_ref': _EXTERNAL_REF_SCHEMA,
         'tags': {'type': 'array', 'items': LABEL},
     }, ['path']),
     'subscribe_dir': object_schema({
         'companion_id': T, 'timeline_id': T, 'ref': T,
         'title': TEXT, 'owner': TEXT, 'created_by': TEXT,
-        'chat_context': CHAT_CONTEXT,
         'route': TEXT, 'preset': {'type': 'string', 'enum': ['core', 'stop_loss']},
-        'morning_digest': B, 'subscription': O,
+        'highlight': B, 'subscription': O,
         'probe_command': {'type': ['array', 'null'], 'items': T},
+        'probe_plugin': {'type': ['string', 'null']},
+        'disable_builtin_probes': B,
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
         'debounce_seconds': {'type': 'number', 'minimum': 0, 'maximum': 3600},
         'interval': {'type': 'number', 'minimum': 5, 'maximum': 3600},
     }, []),
@@ -108,84 +106,19 @@ _MONITOR_MANAGE_SCHEMAS = {
         'snooze_hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
         'hours': {'type': 'number', 'minimum': 0.05, 'maximum': 720},
         'stall_minutes': {'type': 'number', 'minimum': 1, 'maximum': 1440},
-        'min_valid_rate': {'type': 'number', 'minimum': 0.05, 'maximum': 1.0},
     }, []),
     'sync_dir': object_schema({'companion_id': T}, ['companion_id']),
-    'analyze_dir': object_schema({
-        'companion_id': T, 'force': B,
-        'semantic_summary': TEXT, 'bottleneck_diagnosis': TEXT,
-        'next_action': TEXT, 'lane_notes': O,
-    }, ['companion_id']),
     'unwatch_dir': object_schema({'companion_id': T}, ['companion_id']),
     'draft_loop': object_schema({
         'companion_id': T, 'timeline_id': T,
         'loop_name': TEXT,
         'command': {'type': 'array', 'items': T},
+        'resume_command': {'type': 'array', 'items': T},
+        'max_retries': {'type': 'integer', 'minimum': 0, 'maximum': 10},
+        'include_review': B,
         'agent_command': {'type': 'array', 'items': T},
         'node_skill': TEXT,
     }, []),
-}
-
-_WORK_SESSION_SCHEMAS = {
-    'register': object_schema({'native_session': O, 'implementation': O, 'process_id': {'type': 'integer', 'minimum': 2}},
-                              ['native_session', 'implementation', 'process_id']),
-    'read': object_schema(SESSION, list(SESSION)),
-    'resume': object_schema(dict(SESSION, confirmed_stopped={'const': True}), [*SESSION, 'confirmed_stopped']),
-}
-
-_WAIT_MANAGE_SCHEMAS = {
-    'read': object_schema({'wait_id': T}, ['wait_id']),
-    'cancel': object_schema(dict(SESSION, wait_id=T), [*SESSION, 'wait_id']),
-    'acknowledge': object_schema(dict(SESSION, wait_id=T), [*SESSION, 'wait_id']),
-}
-
-_GOAL_MEMBER_SCHEMA = object_schema({'name': T, 'route': TEXT}, ['name'])
-_GOAL_RECORD_REF_SCHEMA = object_schema({'timeline_id': T, 'id': T, 'revision': {'type': 'integer', 'minimum': 1}},
-                                        ['timeline_id', 'id', 'revision'])
-_GOAL_CHANGE_SCHEMA = object_schema({
-    'title': T, 'objective': TEXT, 'constraints': TEXT, 'group_route': TEXT,
-    'timeline_ids': {'type': 'array', 'items': T},
-    'members': {'type': 'array', 'items': _GOAL_MEMBER_SCHEMA},
-}, [])
-_GOAL_SAVE_CREATE_SCHEMA = object_schema({
-    'key': T, 'title': T, 'objective': TEXT, 'constraints': TEXT,
-    'parent_goal_id': {'type': ['string', 'null']}, 'group_route': TEXT,
-    'timeline_ids': {'type': 'array', 'items': T},
-    'members': {'type': 'array', 'items': _GOAL_MEMBER_SCHEMA},
-}, ['key', 'title'])
-_GOAL_SAVE_UPDATE_SCHEMA = object_schema({
-    'goal_id': T, 'revision': {'type': 'integer', 'minimum': 1}, 'change': _GOAL_CHANGE_SCHEMA,
-}, ['goal_id', 'revision', 'change'])
-_GOAL_NEED_OP_SCHEMAS = {
-    'open': object_schema({
-        'goal_id': T, 'key': T, 'requester': T, 'text': T,
-        'target': {'type': ['object', 'null']},
-        'consumer_timeline_id': {'type': ['string', 'null']},
-        'result_id': {'type': ['string', 'null']},
-    }, ['goal_id', 'key', 'requester', 'text']),
-    'close': object_schema({
-        'need_id': T, 'resolution': TEXT,
-        'result_id': {'type': ['string', 'null']},
-        'status': {'type': 'string', 'enum': ['resolved', 'withdrawn']},
-    }, ['need_id']),
-    'retry_notice': object_schema({'notice_id': T, 'goal_id': T}, ['notice_id']),
-}
-_GOALS_SCHEMAS = {
-    'list': object_schema({'include_needs': B}, []),
-    'read': object_schema({'goal_id': T}, ['goal_id']),
-    'save_create': _GOAL_SAVE_CREATE_SCHEMA,
-    'save_update': _GOAL_SAVE_UPDATE_SCHEMA,
-    'publish': object_schema({
-        'goal_id': T, 'key': T, 'title': T, 'author': T, 'summary': T,
-        'kind': {'type': 'string', 'enum': ['result', 'progress', 'decision']},
-        'timeline_id': {'type': ['string', 'null']},
-        'record': {'type': ['object', 'null']},
-        'artifact': {'type': ['string', 'object', 'null']},
-        'source_result_ids': {'type': 'array', 'items': T},
-    }, ['goal_id', 'key', 'title', 'author', 'summary']),
-    'need_open': _GOAL_NEED_OP_SCHEMAS['open'],
-    'need_close': _GOAL_NEED_OP_SCHEMAS['close'],
-    'need_retry': _GOAL_NEED_OP_SCHEMAS['retry_notice'],
 }
 
 
@@ -205,29 +138,29 @@ def definitions():
     control_props['operation'] = {
         'type': 'string',
         'enum': ['retry_monitor', 'retry', 'cancel', 'command', 'update_run', 'delete_run', 'edit_tasks', 'follow_loop_updates', 'refresh_observation', 'set_task_rounds'],
-        'description': 'Sub-operation for resolve_continuation (retry_monitor|retry|cancel) or submit_request (command|update_run|delete_run|edit_tasks|follow_loop_updates|refresh_observation|set_task_rounds).',
+        'description': 'Sub-operation for resolve_continuation or submit_request.',
     }
     control_props['token'] = TEXT
 
     entries = [
         ('list_timelines',
-         'List or search Timelines by recent progress, tags, Loop, query or Run status. Default view=list returns paginated Timelines (limit 1..100) with Loop group counts and tag counts. view=search (or passing status) returns compact historical context (limit 1..30: objective, constraints, metric highs/lows and recent decisions) for prior-work recall.',
+         'List or search Timelines by recent progress, tags, Loop, query or Run status. Default view=list returns paginated Timelines (limit 1..100) with Loop group counts and tag counts. view=search returns compact historical context for prior-work recall.',
          {'view': {'enum': ['list', 'search']}, 'loop_id': T, 'unbound': B, 'tag': T, 'query': TEXT,
           'status': {'enum': ['running', 'paused', 'completed', 'terminated', 'continued']},
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'offset': N},
          [], True),
         ('compare_timelines',
-         'Compare multiple Timelines side by side by explicit timeline_ids/run_ids or by tag/loop_id. Returns auto-extracted numeric metric trajectories (from observations and business state), best/latest scores, decisions, state highlights and artifact references.',
+         'Compare multiple Timelines (both native Loop Runs and L0 companion directories) side by side by explicit timeline_ids/run_ids or by tag/loop_id. Returns auto-extracted numeric metric trajectories, best/latest scores, decisions, state highlights and input/config diffs.',
          {'timeline_ids': {'type': 'array', 'items': T}, 'run_ids': {'type': 'array', 'items': T},
           'tag': T, 'loop_id': T, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 12}},
          [], True),
         ('read_timeline',
-         'Read shared business progress, objective, constraints, business state overview, saved results and entries. Supply timeline_id (with optional after/newest_first/limit paging) OR run_id (with optional token for run-scoped read_only/scope_task metadata). Execution state belongs to read_run(view=snapshot).',
+         'Read shared business progress, objective, constraints, external_ref, business state overview, saved results and entries. Supply timeline_id OR run_id.',
          {'timeline_id': T, 'run_id': T, 'token': TEXT, 'after': N, 'newest_first': B,
           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}},
          [], True),
         ('read_timeline_data',
-         'Read Loop-defined business state or committed result records. Supply timeline_id OR run_id (optional token). collection=state pages/reads business state records (by type/id/revision); collection=results (default with run_id) reads a single exact result by id (+ optional revision) or pages formal results in commit order.',
+         'Read Loop-defined business state or committed result records. Supply timeline_id OR run_id.',
          {'collection': {'enum': ['state', 'results']}, 'timeline_id': T, 'run_id': T, 'token': TEXT,
           'type': {**T, 'description': 'Business state or result record type.'},
           'id': {**T, 'description': 'State record ID or committed output record ID.'},
@@ -235,19 +168,19 @@ def definitions():
           'offset': N, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}},
          [], True),
         ('manage_timeline',
-         'Create, update objective/constraints, replace tags, export/import a Timeline, subscribe a topic to Feishu/notification presets (action=subscribe), or bind the current Feishu chat session as owner default outlet and backfill open P0 alerts (action=bind_chat). action=update returns a check notice: inspect the Timeline and running tasks and report to the user without pausing or rescheduling.',
+         'Create, update objective/constraints, replace tags, set an optional external tracker link (external_ref), export/import a Timeline, or subscribe a topic to a notification outlet.',
          _merge_props({'type': 'string', 'enum': list(_TIMELINE_MANAGE_SCHEMAS),
-                       'description': 'create, update, set_tags, export, import, subscribe, or bind_chat.'},
+                       'description': 'create, update, set_tags, set_external_ref, export, import, or subscribe.'},
                       _TIMELINE_MANAGE_SCHEMAS),
          ['action'], False),
         ('append_timeline',
-         'Append a note, progress or decision. Stable key deduplicates. References identify evidence. For a Loop review supply review={loop_id,run_count} and the standalone ReadableDocs HTML as review_html. The HTML is served separately from the Timeline text.',
+         'Append a note, progress or decision. Stable key deduplicates. References identify evidence. For a Loop review supply review={loop_id,run_count} and standalone ReadableDocs HTML as review_html.',
          {'timeline_id': T, 'key': T, 'text': TEXT, 'kind': {'enum': ['note', 'progress', 'decision']},
           'refs': {'type': 'array', 'items': O},
           'review': object_schema({'loop_id': T, 'run_count': N}, ['loop_id']), 'review_html': T},
          ['timeline_id', 'key', 'text'], False),
         ('read_run',
-         'Read Run execution state, actionable work, references, execution attempts or multi-Run facts. view=snapshot (default) returns task statuses, counts, settings and handbook; full returns complete Run + history; plans returns batch templates; next returns actionable tasks/issues and waiting reasons; refs resolves authored Task refs; attempt reads one execution_id; facts queries aggregated/filtered facts across run_ids.',
+         'Read Run execution state, actionable work, references, execution attempts or multi-Run facts (including Loop version_efficiency and route_graduation_hints when source=runs).',
          {'view': {'enum': ['snapshot', 'full', 'plans', 'next', 'refs', 'attempt', 'facts']},
           'run_id': T, 'token': TEXT, 'refs': {'type': 'array', 'items': TEXT},
           'execution_id': T, 'run_ids': {'type': 'array', 'items': T},
@@ -256,46 +189,25 @@ def definitions():
           'offset': N, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}},
          [], True),
         ('control_run',
-         'Control a Run: pause/resume/terminate/release_gate/retry_notification, change_settings, update_method (hot-apply Loop version/observations), resolve_continuation, submit_request/read_request (synchronous external Run controls), or register_session (bind native CLI session).',
+         'Control a Run: pause/resume/terminate/release_gate/retry_notification, change_settings, update_method, resolve_continuation, submit_request/read_request, or register_session.',
          control_props, ['action'], False),
         ('observations',
          'Read saved observation views and arrangements for a Timeline (action=read), or trigger an immediate view refresh on a Run without sending notifications (action=refresh).',
          _merge_props({'type': 'string', 'enum': ['read', 'refresh']}, _OBSERVATION_SCHEMAS),
          ['action'], False),
         ('manage_monitor',
-         'Register reusable monitor scripts, start/stop/restart monitor instances, change web dashboard visibility (show_on_dashboard), watch/subscribe/reroot/sync/analyze/unwatch external read-only NAS/local experiment directories (preferring standardized topic_status.json or probe_command), handle Feishu incident actions, or generate an editable L1 Loop draft from a watched directory (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|analyze_dir|unwatch_dir|draft_loop).',
+         'Manage L0 read-only external directory watches (preferring standardized topic_status.json, probe_command, or built-in pluggable probes) and generate editable L1 Loop drafts with built-in deterministic retry/resume that preserve the same Timeline ID (action=watch_dir|subscribe_dir|reroot_dir|incident_action|sync_dir|unwatch_dir|draft_loop).',
          _merge_props({'type': 'string', 'enum': list(_MONITOR_MANAGE_SCHEMAS),
-                       'description': 'register, start, stop, restart, set_visibility, watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, analyze_dir, unwatch_dir, or draft_loop.'},
+                       'description': 'watch_dir, subscribe_dir, reroot_dir, incident_action, sync_dir, unwatch_dir, or draft_loop.'},
                       _MONITOR_MANAGE_SCHEMAS),
          ['action'], False),
         ('read_monitor',
-         'Read one monitor’s latest status or historical samples (view=latest|history with monitor_id), list monitor instances (view=list, optional run_id), list registered monitor scripts (view=scripts), or query external watched experiment directories, health, newly completed tasks, data volumes, deliverable paths, and sanitized file-content evidence (view=companions, optional companion_id, query, status, refresh, include_evidence).',
-         {'view': {'enum': ['latest', 'history', 'list', 'scripts', 'companions']}, 'monitor_id': T, 'run_id': T,
-          'companion_id': T, 'query': TEXT,
-          'status': {'enum': ['completed', 'latest', 'running', 'attention', 'failed', 'stalled', 'incomplete', 'waiting_primary', 'prepared', 'configured', 'pending']},
+         'Query L0 external watched directories, their probe status, metrics, alerts, and sanitized log evidence (view=companions, optional companion_id, query, status, refresh, include_evidence).',
+         {'view': {'enum': ['companions']}, 'companion_id': T, 'query': TEXT,
+          'status': {'enum': ['completed', 'latest', 'running', 'attention', 'failed', 'stalled', 'pending']},
           'refresh': B, 'include_evidence': B,
-          'metric': T, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 240}},
+          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 240}},
          [], True),
-        ('work_session',
-         'Register the current server Agent session and PID (action=register), inspect session and ready waits (action=read), or explicitly retry a failed/unknown wake after confirming the previous process stopped (action=resume).',
-         _merge_props({'type': 'string', 'enum': list(_WORK_SESSION_SCHEMAS)}, _WORK_SESSION_SCHEMAS),
-         ['action'], False),
-        ('wait_for',
-         'Persist a wait for named Run/Task/monitor/schedule sources and a deterministic condition. source={kind:run|task|monitor|schedule,id,task_id?,max_age?}; condition reads sources by alias using path/op/args. For a managed plan, use message to describe the trigger and next action. Keeps this exact session. Finish active Run turns and exit the Agent process so it can be resumed. Does not create a Loop.',
-         dict(SESSION, timeline_id=T, key=T, sources=O, condition=O, message=TEXT),
-         [*SESSION, 'timeline_id', 'key', 'sources', 'condition'], False),
-        ('manage_wait',
-         'Inspect wait state/evidence/error (action=read), cancel a wait without cancelling observed Runs or monitors (action=cancel), or acknowledge a handled ready wait (action=acknowledge).',
-         _merge_props({'type': 'string', 'enum': list(_WAIT_MANAGE_SCHEMAS)}, _WAIT_MANAGE_SCHEMAS),
-         ['action'], False),
-        ('goals',
-         'Collaborative goals, subgoals, progress/result contributions, composite release candidates and blocking needs. action=list lists goals (with derived subgoal counts; optional include_needs=true); action=read reads one goal tree with subgoals, linked Timelines/outputs, results, needs and notices; action=save creates (key, title, optional objective/constraints/parent_goal_id/group_route/timeline_ids/members) or updates (goal_id, revision, change); action=publish records a result or progress update (optional record/artifact/source_result_ids); action=need manages blocking requests (op=open|close|retry_notice).',
-         {**_merge_props({'type': 'string', 'enum': ['list', 'read', 'save', 'publish', 'need'],
-                          'description': 'list, read, save (create or update), publish (result/progress/composite), or need (op=open|close|retry_notice).'},
-                         _GOALS_SCHEMAS),
-          'op': {'type': 'string', 'enum': ['open', 'close', 'retry_notice'],
-                 'description': 'Operation for action=need (default open).'}},
-         ['action'], False),
     ]
     return [dict(name=n, description=d, inputSchema=object_schema(p, r), annotations={'readOnlyHint': ro})
             for n, d, p, r, ro in entries]
@@ -367,9 +279,6 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _TIMELINE_MANAGE_SCHEMAS[action], 'arguments')
-        if action == 'bind_chat':
-            from loop_anything.runtime import companion_watch
-            return companion_watch.bind_owner_chat(store, sub)
         if action == 'subscribe':
             target_id = sub.get('timeline_id') or sub.get('companion_id')
             if not target_id:
@@ -384,6 +293,8 @@ def call(store, name, a):
                 return {'timeline': timelines.create(db, **sub)}
             if action == 'set_tags':
                 return timelines.set_tags(db, sub['timeline_id'], sub['tags'])
+            if action == 'set_external_ref':
+                return timelines.set_external_ref(db, sub['timeline_id'], sub['external_ref'])
             return timelines.update(db, sub['timeline_id'], sub.get('revision'), sub['change'], sub.get('message', ''))
     if name == 'append_timeline':
         with work.transaction(store) as db:
@@ -503,176 +414,56 @@ def call(store, name, a):
         action = a['action']
         sub = {k: v for k, v in a.items() if k != 'action'}
         contract(sub, _MONITOR_MANAGE_SCHEMAS[action], 'arguments')
-        if action in ('watch_dir', 'subscribe_dir', 'reroot_dir', 'incident_action', 'sync_dir', 'analyze_dir', 'unwatch_dir', 'draft_loop'):
-            from loop_anything.runtime import companion_watch
-            if action == 'draft_loop':
-                target_id = sub.get('companion_id') or sub.get('timeline_id')
-                if not target_id:
-                    raise Invalid('draft_loop requires companion_id or timeline_id')
-                return companion_watch.build_l1_loop_draft(
-                    store,
-                    target_id,
-                    loop_name=sub.get('loop_name'),
-                    command=sub.get('command'),
-                    agent_command=sub.get('agent_command'),
-                    node_skill=sub.get('node_skill'),
-                )
-            if action == 'watch_dir':
-                return companion_watch.register_watch(store, sub)
-            if action == 'subscribe_dir':
-                target_id = sub.get('companion_id') or sub.get('timeline_id')
-                if not target_id and sub.get('ref'):
-                    with store.connection() as db:
-                        target_id = companion_watch._resolve_companion_by_id_or_ref(db, ref=sub['ref'])['id']
-                if not target_id:
-                    raise Invalid('subscribe_dir requires companion_id, timeline_id, or ref')
-                return companion_watch.subscribe_unified_topic(store, target_id, sub)
-            if action == 'reroot_dir':
-                target_id = sub.get('companion_id') or sub.get('timeline_id')
-                if not target_id:
-                    raise Invalid('reroot_dir requires companion_id or timeline_id')
-                return companion_watch.reroot_watch(store, target_id, new_path=sub.get('new_path') or sub.get('path') or '')
-            if action == 'incident_action':
-                if not (sub.get('operation') or sub.get('op')):
-                    raise Invalid('incident_action requires operation (or op)')
-                return companion_watch.companion_incident_action(store, sub)
-            if action == 'sync_dir':
-                return companion_watch.sync_watch(store, sub['companion_id'])
-            if action == 'analyze_dir':
-                cid = sub.pop('companion_id')
-                return companion_watch.analyze_watch_with_agent(store, cid, sub)
-            return companion_watch.delete_watch(store, sub['companion_id'])
-        if action == 'register':
-            return {'script': work.register_monitor(store, sub)}
-        if action == 'start':
-            return {'monitor': work.start_monitor(store, sub)}
-        with work.transaction(store) as db:
-            value = work.get(db, 'monitor', sub['monitor_id'])
-            if action == 'set_visibility':
-                value['show_on_dashboard'] = sub['show_on_dashboard']
-            elif action == 'stop':
-                value['status'] = 'stopped'
-            else:
-                value.update(status='running', call_id=None, next_at=0, error=None)
-            work.put(db, 'monitor', value)
-            return {'monitor': value}
-    if name == 'read_monitor':
-        view = a.get('view') or ('companions' if any(k in a for k in ('companion_id', 'query', 'status', 'refresh', 'include_evidence')) else ('latest' if 'monitor_id' in a else 'list'))
-        if view == 'companions':
-            extra = set(a) - {'view', 'companion_id', 'query', 'status', 'limit', 'refresh', 'include_evidence'}
-            if extra:
-                raise Invalid('Unexpected fields for view=companions: ' + ', '.join(sorted(extra)))
-            from loop_anything.runtime import companion_watch
-            return companion_watch.query_companions(
+        from loop_anything.runtime import companion_watch
+        if action == 'draft_loop':
+            target_id = sub.get('companion_id') or sub.get('timeline_id')
+            if not target_id:
+                raise Invalid('draft_loop requires companion_id or timeline_id')
+            return companion_watch.build_l1_loop_draft(
                 store,
-                companion_id=a.get('companion_id'),
-                query=a.get('query', ''),
-                status=a.get('status', ''),
-                limit=a.get('limit', 60),
-                refresh=a.get('refresh', True),
-                include_evidence=bool(a.get('include_evidence', False)),
+                target_id,
+                loop_name=sub.get('loop_name'),
+                command=sub.get('command'),
+                resume_command=sub.get('resume_command'),
+                max_retries=sub.get('max_retries'),
+                include_review=sub.get('include_review'),
+                agent_command=sub.get('agent_command'),
+                node_skill=sub.get('node_skill'),
             )
-        companion_only = {'companion_id', 'query', 'status', 'refresh', 'include_evidence'} & set(a)
-        if companion_only:
-            raise Invalid('Use view=companions with ' + ', '.join(sorted(companion_only)))
-        if view == 'history':
-            if 'run_id' in a:
-                raise Invalid('run_id is only used with view=list')
-            if 'monitor_id' not in a:
-                raise Invalid('view=history requires monitor_id')
-            from loop_anything.runtime import monitoring
-            return monitoring.history(store, a['monitor_id'], limit=a.get('limit', 120), metric=a.get('metric'))
-        with work.transaction(store) as db:
-            if view == 'scripts':
-                extra = set(a) - {'view'}
-                if extra:
-                    raise Invalid('Unexpected fields for view=scripts: ' + ', '.join(sorted(extra)))
-                return {'scripts': work.rows(db, 'monitor_script')}
-            if view == 'list':
-                extra = set(a) - {'view', 'run_id'}
-                if extra:
-                    raise Invalid('Unexpected fields for view=list: ' + ', '.join(sorted(extra)))
-                return {'monitors': [v for v in work.rows(db, 'monitor') if not a.get('run_id') or v.get('run_id') == a['run_id']]}
-            if 'run_id' in a:
-                raise Invalid('run_id is only used with view=list')
-            if 'monitor_id' not in a:
-                raise Invalid('view=latest requires monitor_id')
-            if 'limit' in a or 'metric' in a:
-                raise Invalid('Use view=history with limit or metric')
-            return {'monitor': work.get(db, 'monitor', a['monitor_id'])}
-    if name == 'work_session':
-        action = a['action']
-        sub = {k: v for k, v in a.items() if k != 'action'}
-        contract(sub, _WORK_SESSION_SCHEMAS[action], 'arguments')
-        if action == 'register':
-            return work.register_session(store, sub)
-        with work.transaction(store) as db:
-            session = work.session_auth(db, sub['session_id'], sub['session_token'])
-            if action == 'read':
-                return {'session': work.public_session(session),
-                        'waits': [v for v in work.rows(db, 'wait') if v['session_id'] == session['id']]}
-            work.retry_session(session, sub['confirmed_stopped'])
-            work.put(db, 'session', session)
-            return {'session': work.public_session(session)}
-    if name == 'wait_for':
-        result = work.register_wait(store, a)
-        return {'wait': work.poll_wait(store, result['id']),
-                'next': 'Finish current Run turns and exit; platform will resume the recorded session.'}
-    if name == 'manage_wait':
-        action = a['action']
-        sub = {k: v for k, v in a.items() if k != 'action'}
-        contract(sub, _WAIT_MANAGE_SCHEMAS[action], 'arguments')
-        with work.transaction(store) as db:
-            if action == 'read':
-                return {'wait': work.get(db, 'wait', sub['wait_id'])}
-            session = work.session_auth(db, sub['session_id'], sub['session_token'])
-            value = work.get(db, 'wait', sub['wait_id'])
-            if value['session_id'] != session['id']:
-                raise Conflict('Wait belongs to another session')
-            if action == 'acknowledge' and value['state'] not in ('ready', 'handled'):
-                raise Conflict('Wait is not ready')
-            value.pop('retained_sources', None)
-            value['state'] = 'cancelled' if action == 'cancel' else 'handled'
-            work.put(db, 'wait', value)
-            return {'wait': value}
-    if name == 'goals':
-        from loop_anything.runtime import work_goals
-        action = a['action']
-        sub = {k: v for k, v in a.items() if k != 'action'}
-        if action == 'list':
-            contract(sub, _GOALS_SCHEMAS['list'], 'arguments')
-            return work_goals.goal_list(store, include_needs=sub.get('include_needs', False))
-        if action == 'read':
-            contract(sub, _GOALS_SCHEMAS['read'], 'arguments')
-            return work_goals.read_goal(store, sub['goal_id'])
-        if action == 'save':
-            if 'goal_id' in sub:
-                contract(sub, _GOAL_SAVE_UPDATE_SCHEMA, 'arguments')
-                return work_goals.save_goal(store, sub, False)
-            contract(sub, _GOAL_SAVE_CREATE_SCHEMA, 'arguments')
-            cleaned = {k: v for k, v in sub.items() if not (k == 'parent_goal_id' and not v)}
-            return work_goals.save_goal(store, cleaned, True)
-        if action == 'publish':
-            contract(sub, _GOALS_SCHEMAS['publish'], 'arguments')
-            cleaned = {k: v for k, v in sub.items()
-                       if not (k in ('timeline_id', 'record', 'artifact') and (v is None or v == ''))}
-            if 'record' in cleaned:
-                contract(cleaned['record'], _GOAL_RECORD_REF_SCHEMA, 'record')
-            return work_goals.publish(store, cleaned)
-        if action == 'need':
-            op = sub.pop('op', 'open')
-            if op not in _GOAL_NEED_OP_SCHEMAS:
-                raise Invalid('Unknown goals need op')
-            contract(sub, _GOAL_NEED_OP_SCHEMAS[op], 'arguments')
-            if op == 'open':
-                cleaned = {k: v for k, v in sub.items()
-                           if not (k in ('target', 'consumer_timeline_id', 'result_id') and (v is None or v == ''))}
-                if 'target' in cleaned:
-                    contract(cleaned['target'], _GOAL_RECORD_REF_SCHEMA, 'target')
-                return work_goals.open_need(store, cleaned)
-            if op == 'close':
-                cleaned = {k: v for k, v in sub.items() if not (k == 'result_id' and (v is None or v == ''))}
-                return work_goals.close_need(store, cleaned)
-            return work_goals.retry_notice(store, sub['notice_id'], sub.get('goal_id'))
-        raise Invalid('Unknown goals action')
+        if action == 'watch_dir':
+            return companion_watch.register_watch(store, sub)
+        if action == 'subscribe_dir':
+            target_id = sub.get('companion_id') or sub.get('timeline_id')
+            if not target_id and sub.get('ref'):
+                with store.connection() as db:
+                    target_id = companion_watch._resolve_companion_by_id_or_ref(db, ref=sub['ref'])['id']
+            if not target_id:
+                raise Invalid('subscribe_dir requires companion_id, timeline_id, or ref')
+            return companion_watch.subscribe_unified_topic(store, target_id, sub)
+        if action == 'reroot_dir':
+            target_id = sub.get('companion_id') or sub.get('timeline_id')
+            if not target_id:
+                raise Invalid('reroot_dir requires companion_id or timeline_id')
+            return companion_watch.reroot_watch(store, target_id, new_path=sub.get('new_path') or sub.get('path') or '')
+        if action == 'incident_action':
+            if not (sub.get('operation') or sub.get('op')):
+                raise Invalid('incident_action requires operation (or op)')
+            return companion_watch.companion_incident_action(store, sub)
+        if action == 'sync_dir':
+            return companion_watch.sync_watch(store, sub['companion_id'])
+        return companion_watch.delete_watch(store, sub['companion_id'])
+    if name == 'read_monitor':
+        extra = set(a) - {'view', 'companion_id', 'query', 'status', 'limit', 'refresh', 'include_evidence'}
+        if extra:
+            raise Invalid('Unexpected fields for read_monitor: ' + ', '.join(sorted(extra)))
+        from loop_anything.runtime import companion_watch
+        return companion_watch.query_companions(
+            store,
+            companion_id=a.get('companion_id'),
+            query=a.get('query', ''),
+            status=a.get('status', ''),
+            limit=a.get('limit', 60),
+            refresh=a.get('refresh', True),
+            include_evidence=bool(a.get('include_evidence', False)),
+        )
     raise Invalid('Unknown work tool')

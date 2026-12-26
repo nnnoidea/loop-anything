@@ -15,7 +15,7 @@ class ToolMailbox:
         self.protection=None
         self.root.mkdir(parents=True,exist_ok=True)
         path=self.root/'team.json'
-        workspace=engine.communication.settings()['instance_id']
+        workspace=engine.workspace_id
         if not path.exists():core.atomic_json(path,{'version':1,'id':'service-'+uuid.uuid4().hex,'workspace_id':workspace})
         manifest=json.loads(path.read_text());self.ident=manifest['id']
         if manifest.get('workspace_id')!=workspace:
@@ -24,7 +24,6 @@ class ToolMailbox:
         manifest['roots']=list(dict.fromkeys([*manifest.get('roots',[]),str(Path(root).absolute()),str(self.root)]))
         core.atomic_json(path,manifest)
         engine.team_roots=manifest['roots'];engine.team_root=str(self.root)
-        self.agent_team=engine.communication.attach_nas_root(self.root)
         for part in ('requests','replies','history','rejected'):(self.root/'api'/part).mkdir(parents=True,exist_ok=True)
         with store.connection() as db:
             db.execute('CREATE TABLE IF NOT EXISTS tool_requests (id TEXT PRIMARY KEY, request TEXT NOT NULL, response TEXT)')
@@ -42,15 +41,10 @@ class ToolMailbox:
             args=dict(args,cwd=module('platform_transport').mount_path(args['cwd'],[packet['client_root']],str(self.root)))
         tools=PlatformTools(self.store)
         if scope:
-            if len(scope)!=3 or scope[0]!='communication':raise ValueError('Unknown scoped request')
-            if name=='_list':return self.engine.communication.scoped_definitions(scope[1],scope[2])
-            if name!='_platform':
-                result=self.engine.communication.scoped_tool(scope[1],scope[2],name,args)
-                return dict(result,ok=not bool(result.get('pending')))
-            if not self.engine.communication.authorized({'request_id':scope[1],'token':scope[2]}):raise ValueError('Invalid execution identity')
+            raise ValueError('Unknown scoped request')
         if name=='_platform':
             power=self.protection.status() if self.protection else {'requested':False,'active':False}
-            return {'workspace_id':self.engine.communication.settings()['instance_id'],'service':service_info(),'system':platform.system(),
+            return {'workspace_id':self.engine.workspace_id,'service':service_info(),'system':platform.system(),
                     'database':str(Path(self.store.filename).resolve()),'database_location':'server',
                     'mailbox':str(packet.get('client_root') or self.root),'keep_awake':power}
         if name=='_list':return {'ok':True,'service':service_info(),'instructions':tools.instructions,'tools':tools.definitions()}
@@ -58,13 +52,13 @@ class ToolMailbox:
             import base64
             from loop_anything.packaging.skill_bundle import bundle
             data=bundle(None)
-            return {'ok':True,'workspace_id':self.engine.communication.settings()['instance_id'],
+            return {'ok':True,'workspace_id':self.engine.workspace_id,
                     'service':service_info(),'base64':base64.b64encode(data).decode('ascii'),'bytes':len(data)}
         if name=='_package':
             import base64
             from loop_anything.packaging.skill_bundle import build_wheel
             filename,data=build_wheel()
-            return {'ok':True,'workspace_id':self.engine.communication.settings()['instance_id'],
+            return {'ok':True,'workspace_id':self.engine.workspace_id,
                     'service':service_info(),'filename':filename,'base64':base64.b64encode(data).decode('ascii'),'bytes':len(data)}
         from loop_anything.capabilities import LOADED_BUILD
         result=tools.respond(name,args)

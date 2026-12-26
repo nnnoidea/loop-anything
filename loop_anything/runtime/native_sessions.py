@@ -130,14 +130,6 @@ def active_execution(db,run_id,execution_id):
 
 
 def active_native(db, provider, ident, store):
-    # ponytail: resume is user-triggered; index native identity if large archives make this scan slow.
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='communication_requests'").fetchone():
-        config=json.loads(db.execute('SELECT document FROM communication_settings WHERE id=1').fetchone()[0])
-        for row in db.execute('SELECT document FROM communication_requests'):
-            request=json.loads(row[0]);native=request.get('native_session') or {}
-            if not request.get('mirror') and request.get('executor')==config['instance_id'] and request['state'] in ('starting','running','unknown','cancelling') and (native.get('provider'),native.get('id'))==(provider,ident):
-                return {'state':'external','id':None,'run_id':'','execution_id':request['id'],'communication_id':request['id']}
-    from loop_anything.runtime.collaboration import caller_active
     for row in db.execute('SELECT document FROM execution_sessions ORDER BY rowid DESC'):
         doc=json.loads(row[0]);native=doc.get('native_session') or {}
         if doc['state'] not in ('starting','running','interrupted'):continue
@@ -154,7 +146,7 @@ def active_native(db, provider, ident, store):
         for execution in run.get('executions',[]):
             native=execution.get('native_session') or {}
             if (native.get('provider'),native.get('id'))!=(provider,ident):continue
-            if caller_active(execution) or (owners and not execution['implementation'].get('dispatch') and execution.get('token') in owners):
+            if owners and execution.get('token') in owners:
                 return {'state':'external','id':None,'run_id':run['id'],'execution_id':execution['id']}
 
 
@@ -291,10 +283,11 @@ def resume(engine, run_id, execution_id, arguments):
             active_owner = owner_for(current,token)
             if not active_owner:raise Conflict('Resume ownership expired before startup')
             from loop_anything.paths import platform_skill_directory
+            from loop_anything.runtime.machine_identity import workspace_info
             context = dict(user_message=message, task_status=current['tasks'][execution['task_id']]['status'],
                            run_id=run_id, task_id=execution['task_id'], execution_id=execution_id,
                            source_execution_id=execution_id, scope_task=active_owner['scope_task'], token=token,
-                           self=engine.communication.self_info(), loop_key=current['loop_key'],
+                           self=workspace_info(engine.store), loop_key=current['loop_key'],
                            timeline_id=current['timeline_id'], platform_url=getattr(engine, 'platform_url', None),
                            platform_client=str(platform_skill_directory() / 'scripts/call.py'))
             detailed = TASK_TOOLS | ROUTING_TOOLS if execution['node'] == FLOW_AGENT else TASK_TOOLS

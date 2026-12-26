@@ -26,11 +26,12 @@ function cleanHumanSummaryText(text,fallback=''){
 }
 
 function triageTopicHref(item,focus=''){
-  if(typeof canonicalTopicHref==='function')return canonicalTopicHref(item,focus);
+  if(item.sourceKind==='companion'&&item.companion_id)return routeHash({type:'companion',id:item.companion_id,...(focus?{focus}:{})});
+  if(item.run_id)return routeHash({type:'run',id:item.run_id});
   const tlId=item.timeline_id||item.timeline?.id||'';
   if(tlId)return routeHash({type:'timeline',id:tlId,...(focus?{focus}:{})});
   if(item.companion_id)return routeHash({type:'companion',id:item.companion_id,...(focus?{focus}:{})});
-  if(item.run_id||item.id)return routeHash({type:'run',id:item.run_id||item.id});
+  if(item.id)return routeHash({type:'run',id:item.id});
   return '#work/timelines';
 }
 
@@ -136,6 +137,10 @@ function normalizeOverviewTriageData(runs){
       progressLine,
       subscribed,
       subLabel,
+      sparkline:raw.sparkline||null,
+      primary_metric:raw.primary_metric||null,
+      failure_count:Number(raw.failure_count||0),
+      external_ref:raw.external_ref||null,
       copyPath:ns?.champion?.output_path||ns?.primary_copy_path||raw.latest_completion?.output_path||'',
       lastActivityAt:raw.last_activity_at||0,
     };
@@ -244,27 +249,34 @@ function renderTriageItemHTML(item,isAttention=false){
   const metaParts=[item.loop_name,item.owner].filter(Boolean).join(' · ');
   const subTarget=item.timeline_id||item.companion_id||item.id;
   const subBadge=item.subscribed
-    ?`<button type="button" class="triage-sub-pill is-on" data-topic-subscribe="${esc(subTarget)}" data-companion-subscribe="${esc(item.companion_id||subTarget)}">🔔 ${esc(item.subLabel||'已看护')}</button>`
+    ?`<button type="button" class="triage-sub-pill is-on" data-topic-subscribe="${esc(subTarget)}">🔔 ${esc(item.subLabel||'已订阅')}</button>`
     :(isAttention||item.bucket==='active'
-      ?`<button type="button" class="triage-sub-pill is-alert" data-topic-subscribe="${esc(subTarget)}" data-companion-subscribe="${esc(item.companion_id||subTarget)}">🔕 未绑飞书告警</button>`
+      ?`<button type="button" class="triage-sub-pill" data-topic-subscribe="${esc(subTarget)}">🔕 订阅告警</button>`
       :'');
+  const sparkHtml=(typeof inlineSparklineSVG==='function'&&item.sparkline)?inlineSparklineSVG(item.sparkline):'';
+  const metricPill=item.primary_metric?`<span class="sparkline-metric-pill">${esc(item.primary_metric.name)} <strong>${esc(item.primary_metric.value)}</strong></span>`:'';
+  const extLink=item.external_ref?.url?`<a class="tag-chip tag-chip-sm" href="${esc(item.external_ref.url)}" target="_blank" rel="noopener noreferrer">↗ ${esc(item.external_ref.label||item.external_ref.system||'Issue')}</a>`:'';
+  const l1Btn=item.sourceKind==='companion'
+    ?`<button type="button" class="btn-ghost companion-mini-btn l1-upgrade-btn" data-draft-l1-loop="${esc(item.companion_id||item.id)}">${item.failure_count>=1||isAttention?`✦ 已异常 ${Math.max(1,item.failure_count||1)} 次 · 转 L1 自动重试`:'✦ 转为 L1 Loop'}</button>`
+    :'';
 
-  return `<li class="triage-card ${isAttention?(item.isDegraded?'is-degraded':'is-attention'):''}">
+  return `<li class="triage-card ${isAttention?'is-attention':''}">
     <div class="triage-card-top">
       <div class="triage-card-title-group">
         ${triageStatePillHTML(item)}
         <a class="triage-title-link" href="${esc(href)}" data-route-link>${esc(item.title)}</a>
         <span class="topic-source-badge ${item.sourceKind==='companion'?'is-readonly':'is-managed'}">${esc(item.sourceBadge)}</span>
         ${metaParts?`<small class="overview-run-meta">${esc(metaParts)}</small>`:''}
-        ${item.blastCount>0?`<span class="vital-blast-badge">💥 阻塞下游 ${item.blastCount} 项</span>`:''}
+        ${extLink}
       </div>
       <div class="triage-card-right">
+        ${metricPill}${sparkHtml}
+        ${l1Btn}
         ${subBadge}
-        ${item.copyPath?`<button type="button" class="btn-ghost companion-mini-btn" data-companion-copy="${esc(item.copyPath)}">复制产物路径</button>`:''}
         ${item.lastActivityAt?`<small class="muted mono">${esc(runDate(item.lastActivityAt))}</small>`:''}
       </div>
     </div>
-    ${isAttention&&item.topAnomaly?`<div class="triage-diagnosis-line">${item.isDegraded?'🟠':'🔴'} ${esc(item.topAnomaly)}</div>`:''}
+    ${isAttention&&item.topAnomaly?`<div class="triage-diagnosis-line">🔴 ${esc(item.topAnomaly)}</div>`:''}
     ${(item.northStarLine||item.progressLine)?`<p class="triage-summary-line">${esc(item.northStarLine||item.progressLine)}</p>`:''}
   </li>`;
 }
@@ -299,7 +311,7 @@ function renderTriageCompletedGroupHTML(group){
 function overviewChartsHTML(charts){
   if(!charts?.length)return '';
   return `<section class="overview-panel overview-charts">
-    <header><h2>运行指标走势</h2>${navLink({type:'monitors'},'全部监控 →')}</header>
+    <header><h2>实时观测走势</h2>${navLink({type:'compare'},'进入横向对比 →')}</header>
     <div class="overview-chart-grid">${charts.map(chart=>`<article class="overview-chart-card">
       <div class="overview-chart-head"><div><strong>${esc(chart.run_title)}</strong><small>${esc(chart.name)}</small></div>
       <a href="${esc(routeHash({type:'run',id:chart.run_id}))}" data-route-link>查看 Run →</a></div>
@@ -309,57 +321,74 @@ function overviewChartsHTML(charts){
   </section>`;
 }
 
-function overviewSchedule(job){
-  const {definition,runtime:{status,next_at,last_result:result}}=job;
-  return `<li><div><strong>${esc(definition.name)}</strong>
-    <span class="badge ${esc(status)}">${esc((typeof scheduleLabels==='object'&&scheduleLabels[status])||status)}</span></div>
-    ${status==='waiting'&&next_at?`<small>${definition.conditional?'下次检查':'下次执行'} ${esc(runDate(next_at))}</small>`:''}
-    ${result?.at?`<small>${result.returncode===0?'最近成功':'最近执行'} ${esc(runDate(result.at))}${result.returncode!=null&&result.returncode!==0?' · 失败':''}</small>`:''}
-  </li>`;
+function tagGroupsPulseHTML(groups){
+  if(!groups||!groups.length)return '';
+  return `<section class="overview-panel tag-pulse-panel" aria-label="按专题自动聚合">
+    <header><h2>专题 / 团队全局态势（零录入自动聚合）</h2><span class="small muted">按 Timeline 标签自动归组，无需维护手工项目管理表</span></header>
+    <div class="tag-pulse-grid">${groups.map(g=>{
+      const ext=g.external_refs?.[0];
+      return `<article class="tag-pulse-card ${g.attention_count?'has-attention':''}">
+        <div class="tag-pulse-head">
+          <a href="${esc(routeHash({type:'timelines',tag:g.tag}))}" data-route-link><strong>${esc(g.display_name||g.tag)}</strong></a>
+          <span class="tag-pulse-counts">
+            ${g.attention_count?`<span class="tp-dot is-attn">🔴 ${g.attention_count}</span>`:''}
+            ${g.active_count?`<span class="tp-dot is-act">🟢 ${g.active_count}</span>`:''}
+            ${g.completed_count?`<span class="tp-dot is-done">✅ ${g.completed_count}</span>`:''}
+          </span>
+        </div>
+        <p class="small muted tag-pulse-sub">${esc(g.latest_title||'')} ${g.latest_progress?'· '+esc(g.latest_progress):''}</p>
+        <div class="tag-pulse-foot">
+          <small class="muted">托管 ${g.native_count} · L0 伴随 ${g.l0_count}</small>
+          <div style="display:flex;gap:6px;align-items:center">
+            ${ext?.url?`<a class="small" href="${esc(ext.url)}" target="_blank" rel="noopener noreferrer">↗ 外部 Issue</a>`:''}
+            <a class="small" href="${esc(routeHash({type:'compare',tag:g.tag}))}" data-route-link>横向对比 →</a>
+          </div>
+        </div>
+      </article>`;
+    }).join('')}</div>
+  </section>`;
 }
 
-function workOverviewHTML(runs,schedules){
+function workOverviewHTML(runs){
   const triage=normalizeOverviewTriageData(runs||{});
   const onlyAttention=typeof activeRoute==='object'&&activeRoute?.filter==='attention';
-  const blockingGoalNeeds=Array.isArray(runs?.goal_needs)
-    ?runs.goal_needs.filter(n=>n&&n.status!=='resolved'&&n.status!=='withdrawn'&&n.status!=='reported'&&!n.report)
-    :[];
-  const hasExplicitGoalBanner=Boolean(runs?.goal_count>0&&blockingGoalNeeds.length>0);
 
-  const toolbarHTML=`<section class="triage-console-bar" aria-label="巡检控制台">
+  const toolbarHTML=`<section class="triage-console-bar" aria-label="团队态势控制台">
     <div class="triage-kpi-pills">
-      <span class="triage-kpi-pill ${triage.attention.length?'is-danger':''}">🔴/🟠 需介入与止损 <strong>${triage.attention.length}</strong></span>
-      <span class="triage-kpi-pill ${triage.active.length?'is-active':''}">🟢 活跃推进 / ⏳ 待上卡 <strong>${triage.active.length}</strong></span>
-      <span class="triage-kpi-pill">✅ 近期完结 <strong>${triage.totalCompleted}</strong></span>
-      ${onlyAttention?`<a class="tag-chip" href="#work/overview" data-route-link>显示全部课题 ×</a>`:''}
+      <span class="triage-kpi-pill ${triage.attention.length?'is-danger':''}">🔴 需介入排障 <strong>${triage.attention.length}</strong></span>
+      <span class="triage-kpi-pill ${triage.active.length?'is-active':''}">🟢 运行中 <strong>${triage.active.length}</strong></span>
+      <span class="triage-kpi-pill">✅ 近期完成 <strong>${triage.totalCompleted}</strong></span>
+      ${onlyAttention?`<a class="tag-chip" href="#work/overview" data-route-link>显示全部 ×</a>`:''}
     </div>
     <div class="triage-toolbar-actions">
-      ${hasExplicitGoalBanner?`<a class="triage-goal-pill" href="${esc(routeHash({type:'needs'}))}" data-route-link>🎯 协作目标 ${blockingGoalNeeds.length} 项卡点待协同 →</a>`:''}
+      ${navLink({type:'rsi'},'Loop 演进与规则固化 →')}
       ${navLink({type:'compare'},'横向对比 →')}
-      <button type="button" class="primary" data-companion-new>+ 接入实验目录</button>
+      <button type="button" class="primary" data-companion-new>+ 接入外部目录 (L0)</button>
     </div>
   </section>`;
 
+  const pulseHTML=!onlyAttention?tagGroupsPulseHTML(runs?.tag_groups):'';
+
   const bucket1HTML=triage.attention.length
-    ?`<section class="overview-panel triage-bucket is-bucket-attention" aria-label="需介入与止损">
-        <header><h2>🔴 / 🟠 需介入与止损 <span>${triage.attention.length}</span></h2></header>
+    ?`<section class="overview-panel triage-bucket is-bucket-attention" aria-label="需介入排障">
+        <header><h2>🔴 需介入排障 <span>${triage.attention.length}</span></h2></header>
         <ul class="triage-list">${triage.attention.map(it=>renderTriageItemHTML(it,true)).join('')}</ul>
       </section>`
     :'';
 
   const bucket2HTML=!onlyAttention
-    ?`<section class="overview-panel triage-bucket is-bucket-active" aria-label="活跃推进与待上卡">
-        <header><h2>进行中的任务 · GPU 活跃推进 / ⏳ 待上卡 <span>${triage.active.length}</span></h2>${navLink({type:'timelines'},'全部任务 →')}</header>
+    ?`<section class="overview-panel triage-bucket is-bucket-active" aria-label="运行中的课题">
+        <header><h2>🟢 运行中的课题 <span>${triage.active.length}</span></h2>${navLink({type:'timelines'},'全部课题与任务 →')}</header>
         ${triage.active.length
           ?`<ul class="triage-list">${triage.active.map(it=>renderTriageItemHTML(it,false)).join('')}</ul>`
-          :'<p class="muted">当前没有活跃推进或待上卡的课题。可在飞书/终端发起托管 Loop，或点击右上角「+ 接入实验目录」。</p>'}
+          :'<p class="muted">当前没有运行中的课题。可启动一个托管 Loop，或点击右上角「+ 接入外部目录 (L0)」。</p>'}
       </section>`
     :'';
 
   const hasCompleted=triage.completedGroups.length>0||triage.standaloneCompleted.length>0;
   const bucket3HTML=(!onlyAttention&&hasCompleted)
-    ?`<section class="overview-panel triage-bucket is-bucket-completed" aria-label="近期完结课题">
-        <header><h2>✅ 近期完结课题 <span>${triage.totalCompleted}</span></h2>${navLink({type:'compare'},'跨轮对比 →')}</header>
+    ?`<section class="overview-panel triage-bucket is-bucket-completed" aria-label="近期完成">
+        <header><h2>✅ 近期完成 <span>${triage.totalCompleted}</span></h2>${navLink({type:'compare'},'跨实验对比 →')}</header>
         <ul class="triage-list">
           ${triage.completedGroups.map(renderTriageCompletedGroupHTML).join('')}
           ${triage.standaloneCompleted.map(it=>renderTriageItemHTML(it,false)).join('')}
@@ -367,19 +396,12 @@ function workOverviewHTML(runs,schedules){
       </section>`
     :'';
 
-  const schedulesHTML=(!onlyAttention&&schedules?.length)
-    ?`<section class="overview-panel overview-schedules">
-        <header><h2>定时任务</h2>${navLink({type:'schedules'},'管理任务 →')}</header>
-        <ul>${schedules.slice(0,3).map(overviewSchedule).join('')}</ul>
-      </section>`
-    :'';
-
   return `${toolbarHTML}<div class="triage-overview-stack">
+    ${pulseHTML}
     ${bucket1HTML}
     ${bucket2HTML}
     ${!onlyAttention?overviewChartsHTML(runs?.active_charts):''}
     ${bucket3HTML}
-    ${schedulesHTML}
   </div>`;
 }
 
@@ -387,14 +409,10 @@ async function refreshWorkOverview(force=false){
   if(page!=='overview'||workOverviewBusy||(!force&&Date.now()-workOverviewLast<6000))return;
   workOverviewBusy=true;workOverviewLast=Date.now();
   try{
-    const [runs,schedules]=await Promise.all([
-      api('workbench',undefined,{signal:AbortSignal.timeout(runViewTimeout)}),
-      api('schedules',undefined,{signal:AbortSignal.timeout(runViewTimeout)}).catch(()=>null)
-    ]);
+    const runs=await api('workbench',undefined,{signal:AbortSignal.timeout(runViewTimeout)});
     if(runs?.outlets&&typeof companionCache==='object')companionCache.outlets=runs.outlets;
-    if(typeof updateGoalsTabState==='function')updateGoalsTabState(runs);
     if(page!=='overview')return;
-    const html=workOverviewHTML(runs,schedules?[...(schedules.observed||[]),...schedules.tasks]:null);
+    const html=workOverviewHTML(runs);
     if(html!==workOverviewSignature){
       $('work-overview-content').innerHTML=html;
       workOverviewSignature=html;
@@ -427,11 +445,11 @@ function syncTimelineCompareBar(){
 function timelineCards(items){
   return `<div class="progress-list">${items.map(t=>{
     const progress=t.progress,run=t.active_run;
-    const timelineUrl=esc(routeHash({type:'timeline',id:t.id}));
     const isCompanion=Boolean(t.companion_id||t.source_kind==='companion');
     const isManaged=Boolean(!isCompanion&&(run||t.active_run_id||t.loop_id||t.loop_name));
+    const timelineUrl=esc(routeHash(isCompanion&&!run&&!t.active_run_id?{type:'companion',id:t.companion_id}:{type:'timeline',id:t.id}));
     const sourceBadge=isCompanion
-      ?`<span class="topic-source-badge is-readonly">外部目录 · 只读</span>`
+      ?`<span class="topic-source-badge is-readonly">L0 外部伴随</span>`
       :(isManaged?`<span class="topic-source-badge is-managed">托管 Loop</span>`:`<span class="topic-source-badge is-pending">临时工作</span>`);
 
     const summaryText=cleanHumanSummaryText(
@@ -442,8 +460,8 @@ function timelineCards(items){
     const isLiveOrBroken=Boolean(t.top_anomaly||['running','executing','waiting','stalled','failed','incomplete','regressed','fault','paused','prepared'].includes(st));
     const isSubscribed=Boolean(t.subscribed||(t.subscription?.route&&t.subscription.route!=='workspace'));
     const unsubWarn=(!isSubscribed&&isLiveOrBroken&&(isCompanion||run||t.active_run_id))
-      ?`<span class="topic-unsub-warn" title="当前在途或存在异常，但尚未绑定飞书通知">🔕 无飞书告警</span>`
-      :(isSubscribed?`<span class="topic-sub-ok">🔔 ${esc(t.subscription_label||t.subscription?.label||'已看护')}</span>`:'');
+      ?`<span class="topic-unsub-warn" title="当前在途或存在异常，尚未订阅外部通知出口">🔕 未订阅告警</span>`
+      :(isSubscribed?`<span class="topic-sub-ok">🔔 ${esc(t.subscription_label||t.subscription?.label||'已订阅')}</span>`:'');
 
     const runLink=run
       ?`<a class="work-run-link" href="${esc(routeHash({type:'run',id:run.id}))}" data-route-link>${typeof timelineRunLabel==='function'?timelineRunLabel(run.status):'当前 Run'} · ${esc(run.title||run.id)} ${badge(run.status)}</a>`
@@ -861,11 +879,21 @@ function renderTimelineUnifiedChrome(data,id){
     }
     return;
   }
-  // Standalone work.js fallback when companion.js is not loaded in VM tests
   if(badgesEl){
     const hasComp=Boolean(data.companion||data.timeline?.companion_id);
     const hasRun=Boolean(data.runs?.length||data.timeline?.active_run_id);
-    badgesEl.innerHTML=`<span class="topic-source-badge ${hasComp?'is-readonly':(hasRun?'is-managed':'is-pending')}">${hasComp?'外部目录 · 只读':(hasRun?'托管 Loop Run':'待启动课题')}</span>`;
+    const ext=data.timeline?.external_ref||data.external_ref;
+    const extBadge=ext?.url?`<a class="tag-chip tag-chip-sm" href="${esc(ext.url)}" target="_blank" rel="noopener noreferrer">↗ ${esc(ext.label||ext.system||'外部链接')}</a>`:'';
+    badgesEl.innerHTML=`<span class="topic-source-badge ${hasComp&&!hasRun?'is-readonly':(hasRun?'is-managed':'is-pending')}">${hasComp&&!hasRun?'L0 外部伴随':(hasRun?'托管 Loop':'课题')}</span>${extBadge}`;
+  }
+  if(barEl){
+    const active=(data.runs||[]).find(r=>r.id===data.timeline?.active_run_id)||data.runs?.[0];
+    const compId=data.companion?.id||data.timeline?.companion_id;
+    barEl.innerHTML=`<button id="timeline-refresh" class="btn-ghost">刷新</button>
+      ${active?`<a class="button btn-ghost" href="${esc(routeHash({type:'run',id:active.id}))}" data-route-link>活状态机与执行过程 (Run) →</a>`:''}
+      ${compId&&!active?`<button type="button" class="primary l1-upgrade-btn" data-draft-l1-loop="${esc(compId)}">✦ 一键转为 L1 Loop</button>`:''}
+      <button type="button" class="btn-ghost" data-topic-subscribe="${esc(id)}">通知设置</button>
+      <button id="timeline-download" class="btn-ghost">下载 Timeline</button>`;
   }
 }
 

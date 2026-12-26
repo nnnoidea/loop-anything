@@ -24,7 +24,7 @@ loop-anything tool list_loops --space team
 loop-anything client local list
 ```
 
-- The platform Skill links to [dispatch](dispatch.md) and [local scheduling](local-scheduling.md) whenever a Loop design requires them.
+- The platform Skill links to [headless executors](local-scheduling.md) whenever a Loop design requires remote client execution.
 - `client tool` exposes the full transport options of `call.py`, while `client local` manages jobs through the local scheduler (receivers and personal jobs always require an explicit start).
 - Work origins stay bound by `workspace_id` (and rebind automatically if the same `workspace_id` rotates URLs or mixes HTTP and NAS endpoints). Exporting or syncing Skills never modifies personal addresses or default space settings.
 

@@ -131,7 +131,7 @@ macOS 若已启用本地后台服务，先执行 `loop-anything service stop`，
 
 **混合接入（HTTPS 网关 + 集群 NAS）注意**：当中央服务同时开启 HTTP 与 `--team-dir` NAS 入口，并通过办公网身份代理网关对外暴露 HTTPS 域名时，若集群计算容器无法访问该办公网网关域名，服务端**不得**将 `--public-url` 设为该网关域名——应保留团队模式默认的 NAS 回调地址供集群容器回调，而经 HTTP(S) 连接的个人开发机 `receiver` 会自动使用自身配置的 `server` URL 改写下发任务上下文中的 `platform_url` 与 `execution_url`。
 
-共享访问面向可信内部环境。多机 Agent 协作见[通信说明](../skills/loop-anything-platform/references/communication.md)。
+共享访问面向可信内部环境。中央服务与无头客户端执行端配置见[团队运行说明](../skills/loop-anything-platform/references/team-runtime.md)。
 
 ### 固定连接测试地址
 

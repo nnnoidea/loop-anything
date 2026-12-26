@@ -1092,9 +1092,9 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 current['status'] = 'running'
 
             from loop_anything.interfaces.platform_tools import PlatformTools
-            from loop_anything.runtime.communication import service as comm_service
+            from loop_anything.runtime.machine_identity import workspace_info
             iso_tools = PlatformTools(iso_store)
-            workspace_id = comm_service(iso_store).self_info()['workspace_id']
+            workspace_id = workspace_info(iso_store)['workspace_id']
 
             class _ReplayHandler(BaseHTTPRequestHandler):
                 def log_message(self, *args):

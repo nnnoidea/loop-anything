@@ -55,8 +55,6 @@ def _rewrite_http_callback_url(raw_url, base):
         if len(fparts) == 3 and fparts[0] == 'communication':
             return f'{base}/communication/{fparts[1]}/{fparts[2]}'
     parts = [p for p in parsed.path.split('/') if p]
-    if len(parts) >= 3 and parts[-3] == 'communication':
-        return f'{base}/communication/{parts[-2]}/{parts[-1]}'
     if clean.startswith(('http://', 'https://', '/')):
         return base
     return raw_url
@@ -67,8 +65,7 @@ def receiver_context(value, team_root=None, mounted_root=None, resource_root=Non
     from loop_anything.runtime.tool_client import module
     value=copy.deepcopy(value)
     root=Path(platform_skill_root) if platform_skill_root else platform_skill_directory()
-    helpers={'platform_client':root/'scripts/call.py','report_client':root/'scripts/report.py',
-             'client':root/'scripts/communication.py','dispatch_script':root/'scripts/dispatch.py'}
+    helpers={'platform_client':root/'scripts/call.py','report_client':root/'scripts/report.py'}
     for scope in (value, value.get('context')):
         if not isinstance(scope, dict):
             continue
@@ -147,7 +144,7 @@ def _node_skill_addendum(definition, node_id, logical_id=None):
 
 
 def author_context(store, key, definition, node_id=None, resources=None):
-    from loop_anything.runtime.communication import service
+    from loop_anything.runtime.machine_identity import workspace_info
     from loop_anything.runtime.shared_resources import resolve as resolve_resources
     from loop_anything.capabilities import service_info
     from loop_anything.authoring_guidance import authoring_context
@@ -155,9 +152,8 @@ def author_context(store, key, definition, node_id=None, resources=None):
     context = dict(loop_key=key, handbook=resolve_skill(store.filename, package, handbook) if package else handbook)
     if node_id is None:
         root = platform_skill_directory()
-        context.update(self=service(store).self_info(), capability_tool='read_capabilities',
+        context.update(self=workspace_info(store), capability_tool='read_capabilities',
                        platform_client=str(root / 'scripts/call.py'), platform_guide=str(root / 'references/run.md'),
-                       dispatch_script=str(root / 'scripts/dispatch.py'),
                        platform=service_info(), platform_responsibilities=authoring_context())
     else:
         node = definition['nodes'][node_id]
@@ -288,19 +284,13 @@ def tool_context(definitions, context, detailed=TASK_TOOLS):
 
 
 def task_context(store, run, execution, platform_url, scope_task):
-    from loop_anything.runtime.communication_views import summary
     from loop_anything.runtime.native_sessions import provider_for
-    from loop_anything.runtime.communication import service
+    from loop_anything.runtime.machine_identity import workspace_info
     from loop_anything.runtime.shared_resources import query_memory_context
     from loop_anything.runtime.timelines import logical_node
     from loop_anything.interfaces.platform_tools import PlatformTools
     task = run['tasks'][execution['task_id']]
     context = task_material(store, run, execution)
-    from loop_anything.runtime.work_goals import for_timeline
-    with store.connection() as db:
-        goals = for_timeline(db, run['timeline_id'])
-    if goals:
-        context['goals'] = goals
     memory_items = query_memory_context(
         store=store,
         loop_key=run.get('loop_key', ''),
@@ -317,23 +307,15 @@ def task_context(store, run, execution, platform_url, scope_task):
     if memory_items:
         context['memory_context'] = memory_items
     root = platform_skill_directory()
-    context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=service(store).self_info(),
+    context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=workspace_info(store),
                    platform_client=str(root / 'scripts/call.py'))
     if execution['implementation'].get('prompt'):
         context.update(platform_guide=str(root / 'references/run.md'), capability_tool='read_capabilities')
     context.update(run_id=run['id'], created_by=run.get('created_by', ''), execution_id=execution['id'],
                    token=execution['token'], scope_task=scope_task, platform_url=platform_url,
                    execution_executor=execution['implementation'].get('executor'),
-                   communication={'group_id': service(store).run_group(run), 'discovery_tool': 'communication',
-                                  'request_tool': 'collaborate'},
                    execution_session={'provider': provider_for(execution['implementation']),
                                       'native_session': execution.get('native_session'),
                                       'registration_tool': 'control_run'})
-    if execution.get('assistance_resume'):
-        resume = execution['assistance_resume']
-        context.update(assistance_results=[summary(r) for r in task.get('assistance_results', [])],
-                       assistance_resume={'previous_execution_id': resume['execution_id'],
-                                          'native_session': resume['native_session'],
-                                          'instruction': 'Continue the registered session with these replies and the current token.'})
     context.update(tool_context(PlatformTools(store).definitions(), context))
     return context

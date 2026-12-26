@@ -1,44 +1,75 @@
-"""Standardized external-Loop telemetry probe protocol and L0->L1 Loop migration bridge.
-
-External Loops can publish a lightweight canonical JSON manifest (`topic_status.json` or
-`.loop-anything-probe.json`) or supply a read-only `probe_command` that prints the same
-schema to stdout. This avoids central hardcoded directory heuristics and provides a
-one-step L0 (read-only watch) -> L1 (editable Loop draft) adoption funnel.
-"""
+"""Standardized `topic_probe` v1 protocol, built-in pluggable probe runner, generic fallback, and L0->L1 Loop draft generator."""
 import copy
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 
-from loop_anything.runtime.host_runtime import run_command
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.store import uid
 from loop_anything.runtime import work
 
-PROBE_SCHEMA_VERSION = '1'
+PROBE_SCHEMA_VERSION = 1
 PROBE_FILENAMES = ('topic_status.json', '.loop-anything-probe.json')
 MAX_PROBE_BYTES = 2 * 1024 * 1024
-DEFAULT_PROBE_TIMEOUT = 15.0
+PROBE_TIMEOUT_SECONDS = 15.0
 
-_VALID_STATUSES = {
-    'completed', 'running', 'stalled', 'degraded', 'incomplete',
-    'waiting_primary', 'prepared', 'configured', 'failed', 'regressed', 'pending',
-}
-_STATUS_TO_FIVE_STATE = {
-    'running': 'healthy',
-    'completed': 'healthy',
-    'degraded': 'degraded',
-    'regressed': 'degraded',
-    'stalled': 'slow',
-    'failed': 'stopped',
-    'incomplete': 'stopped',
-    'pending': 'queued',
-    'prepared': 'queued',
-    'waiting_primary': 'queued',
-    'configured': 'queued',
-}
+_VALID_STATUSES = frozenset({'running', 'completed', 'failed', 'stalled', 'pending'})
+_ERROR_LINE_RE = re.compile(r'(Traceback \(most recent call last\)|^\w*Error:|^\w*Exception:|\bFATAL\b|\bKilled\b|exit code [1-9])', re.I)
+
+
+def _probes_root():
+    return Path(__file__).resolve().parents[2] / 'probes'
+
+
+def list_builtin_probes():
+    """Load built-in probe plugin descriptors from `probes/registry.json` (zero domain words in core)."""
+    root = _probes_root()
+    reg_file = root / 'registry.json'
+    if not reg_file.is_file():
+        return []
+    try:
+        entries = json.loads(reg_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for item in (entries if isinstance(entries, list) else []):
+        if not isinstance(item, dict) or not item.get('id') or not item.get('script'):
+            continue
+        script_path = (root / str(item['script'])).resolve()
+        if script_path.parent != root.resolve() or not script_path.is_file():
+            continue
+        out.append({
+            'id': str(item['id']),
+            'label': str(item.get('label') or item['id']),
+            'script': str(script_path),
+            'markers': [str(m) for m in (item.get('markers') or []) if isinstance(m, str) and m.strip()],
+        })
+    return out
+
+
+def match_builtin_probe(root, explicit_plugin=None):
+    """Deterministically select a built-in probe plugin by explicit ID or directory marker files."""
+    root_path = Path(root)
+    plugins = list_builtin_probes()
+    if explicit_plugin:
+        for p in plugins:
+            if p['id'] == explicit_plugin:
+                return p
+        raise Invalid('Unknown built-in probe plugin: ' + str(explicit_plugin))
+    if not root_path.is_dir():
+        return None
+    for p in plugins:
+        for marker in p['markers']:
+            if any(ch in marker for ch in ('*', '?', '[')):
+                if any(root_path.glob(marker)):
+                    return p
+            elif (root_path / marker).is_file():
+                return p
+    return None
 
 
 def validate_probe_command(probe_command):
@@ -71,18 +102,9 @@ def _normalize_status(value, default='running'):
     if s in _VALID_STATUSES:
         return s
     aliases = {
-        'done': 'completed',
-        'success': 'completed',
-        'succeeded': 'completed',
-        'finished': 'completed',
-        'ok': 'completed',
-        'error': 'failed',
-        'crashed': 'failed',
-        'aborted': 'failed',
-        'idle': 'stalled',
-        'queued': 'pending',
-        'in_progress': 'running',
-        'active': 'running',
+        'done': 'completed', 'success': 'completed', 'succeeded': 'completed', 'finished': 'completed', 'ok': 'completed',
+        'error': 'failed', 'crashed': 'failed', 'aborted': 'failed',
+        'idle': 'stalled', 'queued': 'pending', 'in_progress': 'running', 'active': 'running',
     }
     return aliases.get(s, default)
 
@@ -96,7 +118,7 @@ def _normalize_metric(raw_metric):
         higher = raw_metric.get('higher_is_better')
         if not isinstance(higher, bool):
             low = name.lower()
-            higher = not any(tok in low for tok in ('loss', 'error', 'wer', 'cer', 'perplexity', 'latency'))
+            higher = not any(tok in low for tok in ('error', 'latency', 'duration', 'cost', 'time'))
         return {'name': name, 'value': val, 'higher_is_better': higher}
     val = _safe_float(raw_metric)
     if val is not None:
@@ -104,8 +126,8 @@ def _normalize_metric(raw_metric):
     return None
 
 
-def normalize_probe_payload(payload, root, *, probe_source='manifest', now=None, probe_file=None):
-    """Convert canonical `topic_probe` JSON into the raw snapshot schema consumed by observability."""
+def normalize_probe_payload(payload, root, *, probe_source='manifest', probe_plugin=None, probe_label=None, now=None, probe_file=None):
+    """Convert canonical `topic_probe` v1 JSON into the uniform topic snapshot schema."""
     if not isinstance(payload, dict):
         raise Invalid('topic_probe payload must be a JSON object')
     now = time.time() if now is None else float(now)
@@ -117,255 +139,313 @@ def normalize_probe_payload(payload, root, *, probe_source='manifest', now=None,
     metric_name = primary_metric['name'] if primary_metric else None
     higher_is_better = primary_metric['higher_is_better'] if primary_metric else True
 
-    raw_rounds = payload.get('rounds')
-    rounds_list = raw_rounds if isinstance(raw_rounds, list) else []
-    raw_edges = payload.get('edges')
-    edges_list = raw_edges if isinstance(raw_edges, list) else []
-    raw_incidents = payload.get('incidents')
-    incidents_list = raw_incidents if isinstance(raw_incidents, list) else []
-    raw_artifacts = payload.get('artifacts')
-    artifacts_list = raw_artifacts if isinstance(raw_artifacts, list) else []
+    rounds = []
+    series_values = []
+    latest_mtime = _safe_float(payload.get('updated_at')) or 0.0
+    if probe_file is not None:
+        try:
+            latest_mtime = max(latest_mtime, float(Path(probe_file).stat().st_mtime))
+        except OSError:
+            pass
 
-    items = []
-    graph_nodes = []
-    graph_edges = []
-    seen_edge_pairs = set()
-    best_item = None
-    best_val = None
-
-    for idx, r in enumerate(rounds_list):
-        if not isinstance(r, dict):
+    for idx, item in enumerate(payload.get('rounds') or []):
+        if not isinstance(item, dict):
             continue
-        rid = str(r.get('id') or f'r{idx}').strip() or f'r{idx}'
-        label = str(r.get('label') or rid).strip() or rid
-        parent_id = str(r.get('parent_id') or '').strip() or None
-        r_status = _normalize_status(r.get('status'), default='completed')
-        r_metric_obj = _normalize_metric(r.get('metric'))
-        if r_metric_obj is not None and metric_name and r_metric_obj['name'] == 'metric':
-            r_metric_obj['name'] = metric_name
-            r_metric_obj['higher_is_better'] = higher_is_better
-        r_val = r_metric_obj['value'] if r_metric_obj else None
-        r_mname = r_metric_obj['name'] if r_metric_obj else (metric_name or 'metric')
-        if r_val is not None:
-            if metric_name is None:
-                metric_name = r_mname
-                higher_is_better = r_metric_obj['higher_is_better']
-            is_better = best_val is None or (r_val > best_val if higher_is_better else r_val < best_val)
-            if is_better:
-                best_val = r_val
-                best_item = (rid, label, r_val, r_mname, str(r.get('output_path') or '').strip())
-
-        output_path = str(r.get('output_path') or '').strip()
-        recipe = r.get('recipe') if isinstance(r.get('recipe'), dict) else {}
-        metrics_map = {r_mname: r_val} if r_val is not None else {}
-        if isinstance(r.get('metrics'), dict):
-            for mk, mv in r['metrics'].items():
-                fv = _safe_float(mv)
-                if fv is not None:
-                    metrics_map[str(mk)] = fv
-
-        item = {
-            'name': rid,
-            'label': label,
-            'kind': 'probe_round',
-            'status': r_status,
-            'five_state': _STATUS_TO_FIVE_STATE.get(r_status, 'healthy'),
-            'parent_id': parent_id,
-            'metrics': metrics_map,
-            'primary_metric_name': r_mname if r_val is not None else None,
-            'primary_metric_value': r_val,
-            'metric_text': f'{r_mname} {r_val:.4g}' if r_val is not None else '',
-            'output_path': output_path,
-            'recipe': copy.deepcopy(recipe),
-            'updated_at': _safe_float(r.get('updated_at')) or now,
-            'note': str(r.get('note') or '').strip(),
-        }
-        items.append(item)
-        graph_nodes.append({
+        rid = str(item.get('id') or f'r{idx + 1}').strip()
+        label = str(item.get('label') or rid).strip()
+        r_status = _normalize_status(item.get('status'), default='completed')
+        m_val = _safe_float(item.get('metric'))
+        if m_val is None and isinstance(item.get('metrics'), dict) and metric_name:
+            m_val = _safe_float(item['metrics'].get(metric_name))
+        upd = _safe_float(item.get('updated_at')) or latest_mtime or now
+        latest_mtime = max(latest_mtime, upd)
+        if m_val is not None:
+            series_values.append(m_val)
+        rounds.append({
             'id': rid,
             'label': label,
+            'parent_id': str(item.get('parent_id') or '').strip() or None,
             'status': r_status,
-            'five_state': item['five_state'],
-            'metric': r_val,
-            'metric_name': r_mname if r_val is not None else None,
-            'metric_text': item['metric_text'],
-            'output_path': output_path,
-            'parent_id': parent_id,
+            'metric': m_val,
+            'summary': str(item.get('summary') or '').strip()[:240],
+            'updated_at': upd,
         })
-        if parent_id:
-            pair = (parent_id, rid)
-            if pair not in seen_edge_pairs:
-                seen_edge_pairs.add(pair)
-                graph_edges.append({'from': parent_id, 'to': rid, 'label': str(r.get('edge_label') or '').strip()})
 
-    for e in edges_list:
-        if not isinstance(e, dict):
-            continue
-        src = str(e.get('from') or e.get('source') or '').strip()
-        dst = str(e.get('to') or e.get('target') or '').strip()
-        if src and dst and (src, dst) not in seen_edge_pairs:
-            seen_edge_pairs.add((src, dst))
-            graph_edges.append({'from': src, 'to': dst, 'label': str(e.get('label') or '').strip()})
+    if latest_mtime <= 0.0:
+        latest_mtime = now
 
-    # Determine overall status
-    if payload.get('status'):
-        overall_status = _normalize_status(payload.get('status'), default='running')
-    elif any(it['status'] == 'failed' for it in items):
-        overall_status = 'failed'
-    elif any(it['status'] == 'stalled' for it in items):
-        overall_status = 'stalled'
-    elif any(it['status'] == 'degraded' for it in items):
-        overall_status = 'degraded'
-    elif any(it['status'] == 'running' for it in items):
-        overall_status = 'running'
-    elif items and all(it['status'] == 'completed' for it in items):
-        overall_status = 'completed'
-    else:
-        overall_status = 'running'
-
-    # Champion & primary metric summary
-    best_metric = None
-    champion = None
-    if primary_metric is not None and (best_val is None or (primary_metric['value'] > best_val if higher_is_better else primary_metric['value'] < best_val)):
-        best_metric = {'name': primary_metric['name'], 'value': primary_metric['value'], 'higher_is_better': higher_is_better}
-    elif best_item is not None:
-        best_metric = {'name': best_item[3], 'value': best_item[2], 'higher_is_better': higher_is_better}
-    if best_item is not None:
-        champion = {
-            'name': best_item[0],
-            'label': best_item[1],
-            'metric_name': best_item[3],
-            'metric_value': best_item[2],
-            'output_path': best_item[4],
-        }
-        for it in items:
-            if it['name'] == best_item[0]:
-                it['is_champion'] = True
-
-    deliverables = []
-    for a in artifacts_list:
-        if not isinstance(a, dict):
-            continue
-        apath = str(a.get('path') or '').strip()
-        if not apath:
-            continue
-        deliverables.append({
-            'label': str(a.get('label') or Path(apath).name).strip(),
-            'path': apath,
-            'kind': str(a.get('kind') or 'artifact').strip(),
-        })
-    if not deliverables and champion and champion.get('output_path'):
-        deliverables.append({'label': champion['label'], 'path': champion['output_path'], 'kind': 'champion'})
-
-    probe_incidents = []
-    for idx, inc in enumerate(incidents_list):
+    # Normalize incidents (fault / stall)
+    incidents = []
+    for idx, inc in enumerate(payload.get('incidents') or []):
         if not isinstance(inc, dict):
             continue
-        summary = str(inc.get('summary') or inc.get('issue') or '').strip()
+        summary = str(inc.get('summary') or inc.get('message') or '').strip()
         if not summary:
             continue
-        ikind = str(inc.get('kind') or 'error').strip().lower()
-        probe_incidents.append({
-            'key': str(inc.get('key') or f'probe:{idx}:{ikind}').strip(),
-            'kind': ikind,
-            'summary': summary[:240],
-            'rerun_hint': str(inc.get('rerun_hint') or '').strip(),
-            'path': str(inc.get('path') or str(root_path)).strip(),
+        raw_kind = str(inc.get('kind') or 'fault').strip().lower()
+        kind = 'stall' if raw_kind in ('stall', 'stalled', 'timeout') else 'fault'
+        incidents.append({
+            'key': str(inc.get('key') or f'probe-inc-{idx + 1}').strip(),
+            'kind': kind,
+            'summary': summary[:300],
+            'excerpt': str(inc.get('excerpt') or '').strip()[:800],
         })
 
+    # Normalize generic domain-emitted events (e.g. highlight milestones)
+    events = []
+    for idx, ev in enumerate(payload.get('events') or []):
+        if not isinstance(ev, dict):
+            continue
+        msg = str(ev.get('message') or ev.get('summary') or '').strip()
+        if not msg:
+            continue
+        ek = str(ev.get('kind') or 'highlight').strip().lower()
+        if ek not in ('fault', 'stall', 'waiting_user', 'completed', 'highlight'):
+            ek = 'highlight'
+        events.append({
+            'kind': ek,
+            'dedupe_key': str(ev.get('dedupe_key') or f'ev-{ek}-{idx + 1}').strip(),
+            'message': msg[:300],
+        })
+
+    # Normalize deliverables
+    deliverables = []
+    for d in (payload.get('deliverables') or []):
+        if isinstance(d, dict) and d.get('path'):
+            deliverables.append({'label': str(d.get('label') or Path(str(d['path'])).name), 'path': str(d['path'])})
+        elif isinstance(d, str) and d.strip():
+            deliverables.append({'label': Path(d.strip()).name, 'path': d.strip()})
+
+    overall_status = _normalize_status(payload.get('status'), default='failed' if incidents else 'running')
     headline = str(payload.get('headline') or '').strip()
     if not headline:
-        done_cnt = sum(1 for it in items if it['status'] == 'completed')
-        parts = [f'{done_cnt}/{len(items)} 轮已完成'] if items else [overall_status]
-        if best_metric:
-            parts.append(f"最优 {best_metric['name']}={best_metric['value']:.4g}")
-        headline = ' · '.join(parts)
+        bits = [overall_status]
+        if primary_metric:
+            bits.append(f"{primary_metric['name']}={primary_metric['value']}")
+        if rounds:
+            bits.append(f'{len(rounds)} rounds')
+        headline = ' · '.join(bits)
 
-    entry_command = None
-    raw_entry = payload.get('entry_command')
-    if isinstance(raw_entry, list) and raw_entry and all(isinstance(x, str) and x.strip() for x in raw_entry):
-        entry_command = list(raw_entry)
+    sparkline = None
+    if len(series_values) >= 2:
+        sparkline = {
+            'label': metric_name or 'metric',
+            'values': series_values[-20:],
+            'latest': series_values[-1],
+            'higher_is_better': higher_is_better,
+        }
+
+    entry_cmd = payload.get('entry_command') if isinstance(payload.get('entry_command'), list) else None
+    resume_cmd = payload.get('resume_command') if isinstance(payload.get('resume_command'), list) else None
 
     return {
-        'mode': 'probe',
-        'probe_schema_version': str(payload.get('schema_version') or PROBE_SCHEMA_VERSION),
+        'schema_version': int(payload.get('schema_version') or PROBE_SCHEMA_VERSION),
+        'root_path': str(root_path),
         'probe_source': probe_source,
-        'probe_file': str(probe_file) if probe_file else None,
-        'overall_status': overall_status,
-        'headline': headline,
+        'probe_plugin': probe_plugin,
+        'probe_label': probe_label or ({
+            'manifest': 'topic_status.json',
+            'command': '自定义探针',
+            'builtin': probe_plugin or '内置探针',
+            'fallback': '通用目录观测',
+        }.get(probe_source, '外部目录')),
         'inferred_title': title,
         'inferred_owner': owner,
-        'items': items,
-        'rounds': items,
-        'shards': [],
-        'stages': ['probe'],
-        'best_metric': best_metric,
-        'champion': champion,
+        'overall_status': overall_status,
+        'headline': headline,
+        'primary_metric': primary_metric,
+        'rounds': rounds,
+        'sparkline': sparkline,
+        'incidents': incidents,
+        'events': events,
         'deliverables': deliverables,
-        'probe_incidents': probe_incidents,
-        'research_graph': {
-            'kind': 'probe',
-            'nodes': graph_nodes,
-            'edges': graph_edges,
-        },
-        'entry_command': entry_command,
-        'upgrade_hint': {
-            'current_stage': 'L0',
-            'next_stage': 'L1',
-            'action': 'manage_monitor(action="draft_loop")',
-            'message': '当前为外部只读伴随（L0）；可通过 draft_loop 一键生成 L1 托管 Loop 草稿，解锁可控编辑、状态机续跑与离线轨迹回放调优。',
-        },
-        'latest_mtime': max([it['updated_at'] for it in items], default=now),
-        'last_activity_at': max([it['updated_at'] for it in items], default=now),
+        'latest_mtime': latest_mtime,
+        'last_activity_at': latest_mtime,
+        'stopped_seconds': max(0, int(now - latest_mtime)) if overall_status in ('running', 'stalled') else 0,
+        'log_excerpt': str(payload.get('log_excerpt') or '').strip()[:1200],
+        **({'entry_command': [str(x) for x in entry_cmd if isinstance(x, str) and x.strip()]} if entry_cmd else {}),
+        **({'resume_command': [str(x) for x in resume_cmd if isinstance(x, str) and x.strip()]} if resume_cmd else {}),
     }
 
 
-def probe_directory(root, *, probe_command=None, now=None, stall_seconds=1800.0, timeout=DEFAULT_PROBE_TIMEOUT):
-    """Attempt standardized topic_probe telemetry before falling back to heuristic directory scans.
+def _run_probe_subprocess(argv, root_path):
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(root_path),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise Invalid(f'probe_command timed out after {int(PROBE_TIMEOUT_SECONDS)}s') from exc
+    except OSError as exc:
+        raise Invalid(f'probe_command could not start: {exc}') from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or '').strip()[:300]
+        raise Invalid(f'probe_command exited with code {proc.returncode}: {err}')
+    raw = (proc.stdout or '').encode('utf-8')
+    if len(raw) > MAX_PROBE_BYTES:
+        raise Invalid('probe_command output exceeded 2 MiB limit')
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise Invalid('probe_command must output valid JSON on stdout') from exc
+    if not isinstance(payload, dict):
+        raise Invalid('probe_command stdout JSON must be an object')
+    return payload
 
-    Returns normalized raw snapshot dict when a probe command or manifest is present, or None
-    when the directory does not provide a standard probe interface.
+
+def _generic_directory_fallback(root_path, *, stall_minutes=30.0, now=None):
+    """Domain-free L0 fallback: mtime liveness/stall, generic log tail error scan, and generic metrics.json."""
+    now = time.time() if now is None else float(now)
+    latest_mtime = 0.0
+    newest_log = None
+    newest_log_mtime = 0.0
+    try:
+        latest_mtime = float(root_path.stat().st_mtime)
+    except OSError:
+        latest_mtime = now
+
+    try:
+        entries = list(root_path.iterdir())[:200]
+    except OSError:
+        entries = []
+
+    for child in entries:
+        try:
+            if child.is_symlink():
+                continue
+            st = child.stat()
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+            if child.is_file() and child.suffix.lower() in ('.log', '.txt', '.err', '.out') and st.st_size > 0:
+                if st.st_mtime >= newest_log_mtime:
+                    newest_log_mtime = st.st_mtime
+                    newest_log = child
+        except OSError:
+            continue
+
+    incidents = []
+    log_excerpt = ''
+    if newest_log is not None:
+        try:
+            size = newest_log.stat().st_size
+            with newest_log.open('rb') as fh:
+                if size > 16384:
+                    fh.seek(size - 16384)
+                tail_text = fh.read().decode('utf-8', errors='replace')
+            lines = [ln.rstrip() for ln in tail_text.splitlines() if ln.strip()]
+            log_excerpt = '\n'.join(lines[-12:])[:1000]
+            err_lines = [ln for ln in lines[-40:] if _ERROR_LINE_RE.search(ln)]
+            if err_lines:
+                incidents.append({
+                    'key': f'log-error:{newest_log.name}',
+                    'kind': 'fault',
+                    'summary': f'{newest_log.name}: {err_lines[-1][:200]}',
+                    'excerpt': '\n'.join(lines[-10:])[:800],
+                })
+        except OSError:
+            pass
+
+    primary_metric = None
+    metrics_file = root_path / 'metrics.json'
+    if metrics_file.is_file() and not metrics_file.is_symlink():
+        try:
+            if metrics_file.stat().st_size <= MAX_PROBE_BYTES:
+                m_doc = json.loads(metrics_file.read_text(encoding='utf-8'))
+                if isinstance(m_doc, dict):
+                    for k, v in m_doc.items():
+                        fv = _safe_float(v)
+                        if fv is not None:
+                            primary_metric = _normalize_metric({'name': str(k), 'value': fv})
+                            break
+        except (OSError, ValueError):
+            pass
+
+    idle_sec = max(0.0, now - latest_mtime)
+    stalled = idle_sec >= float(stall_minutes) * 60.0 and not incidents
+    status = 'failed' if incidents else ('stalled' if stalled else 'running')
+    if stalled:
+        incidents.append({
+            'key': 'dir-stall',
+            'kind': 'stall',
+            'summary': f'No file updates for {int(idle_sec // 60)} min (threshold {int(stall_minutes)} min)',
+        })
+
+    headline = (
+        incidents[0]['summary'] if incidents
+        else (f"{primary_metric['name']}={primary_metric['value']}" if primary_metric else f'Active ({int(idle_sec)}s since last write)')
+    )
+    return normalize_probe_payload(
+        {
+            'schema_version': PROBE_SCHEMA_VERSION,
+            'title': root_path.name,
+            'status': status,
+            'headline': headline,
+            'primary_metric': primary_metric,
+            'incidents': incidents,
+            'log_excerpt': log_excerpt,
+            'updated_at': latest_mtime,
+        },
+        root_path,
+        probe_source='fallback',
+        probe_label='通用目录观测',
+        now=now,
+    )
+
+
+def probe_directory(root, *, probe_command=None, probe_plugin=None, disable_builtin_probes=False, stall_minutes=30.0, now=None):
+    """Inspect an external directory in strict priority order:
+    1. Manifest (`topic_status.json` / `.loop-anything-probe.json`)
+    2. Explicit `probe_command` (argv)
+    3. Built-in pluggable `probes/*` matched deterministically via `probes/registry.json`
+    4. Generic domain-free fallback (mtime liveness + generic log tail + `metrics.json`)
     """
     root_path = Path(root)
     now = time.time() if now is None else float(now)
 
-    if probe_command is not None:
-        cmd = validate_probe_command(probe_command)
-        res = run_command(cmd, '', timeout=float(timeout), cwd=str(root_path))
-        if res.returncode != 0:
-            err_tail = (res.stderr or res.stdout or '').strip()[-400:]
-            raise Invalid(f'probe_command exited with code {res.returncode}: {err_tail}')
-        raw_out = (res.stdout or '').strip()
-        if not raw_out:
-            raise Invalid('probe_command produced empty stdout; expected canonical topic_probe JSON')
-        if len(raw_out.encode('utf-8', errors='replace')) > MAX_PROBE_BYTES:
-            raise Invalid('probe_command output exceeds 2 MiB limit')
-        try:
-            payload = json.loads(raw_out)
-        except json.JSONDecodeError as exc:
-            raise Invalid(f'probe_command stdout is not valid JSON: {exc}') from exc
-        return normalize_probe_payload(payload, root_path, probe_source='command', now=now)
-
+    # 1. Explicit manifest in directory
     for fname in PROBE_FILENAMES:
         candidate = root_path / fname
         try:
-            if not candidate.is_file() or candidate.is_symlink():
-                continue
-            if candidate.stat().st_size > MAX_PROBE_BYTES:
+            if not candidate.is_file() or candidate.is_symlink() or candidate.stat().st_size > MAX_PROBE_BYTES:
                 continue
             payload = json.loads(candidate.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
         if isinstance(payload, dict):
             return normalize_probe_payload(payload, root_path, probe_source='manifest', now=now, probe_file=candidate)
-    return None
+
+    # 2. Explicit probe_command
+    if probe_command is not None:
+        argv = validate_probe_command(probe_command)
+        payload = _run_probe_subprocess(argv, root_path)
+        return normalize_probe_payload(payload, root_path, probe_source='command', now=now)
+
+    # 3. Built-in pluggable probe (unless explicitly disabled)
+    if not disable_builtin_probes:
+        plugin = match_builtin_probe(root_path, explicit_plugin=probe_plugin)
+        if plugin is not None:
+            payload = _run_probe_subprocess([sys.executable, plugin['script'], str(root_path)], root_path)
+            return normalize_probe_payload(
+                payload,
+                root_path,
+                probe_source='builtin',
+                probe_plugin=plugin['id'],
+                probe_label=plugin['label'],
+                now=now,
+            )
+
+    # 4. Domain-free generic fallback
+    return _generic_directory_fallback(root_path, stall_minutes=stall_minutes, now=now)
 
 
 def _slug_loop_id(title):
     cleaned = re.sub(r'[^a-zA-Z0-9_-]+', '-', str(title or '').strip()).strip('-').lower()
-    if not cleaned:
-        cleaned = 'external-loop'
-    return f'l1-{cleaned[:40]}-{uid("lp")[-6:]}'
+    return f'l1-{(cleaned[:40] or "external-loop")}-{uid("lp")[-6:]}'
 
 
 def _infer_external_command(watch_path, snapshot, explicit_command=None):
@@ -376,10 +456,10 @@ def _infer_external_command(watch_path, snapshot, explicit_command=None):
         return list(snap['entry_command'])
     root = Path(watch_path)
     if root.is_dir():
-        for name in ('run.sh', 'train.sh', 'run_experiment.sh', 'run.py', 'train.py', 'main.py'):
+        for name in ('run.sh', 'run.py', 'main.py', 'pipeline.sh', 'pipeline.py'):
             if (root / name).is_file():
                 return ['bash', name] if name.endswith('.sh') else ['python3', name]
-    return ['python3', '-c', 'print("Replace run_external command with your external Loop entry script")']
+    return ['python3', '-c', 'print("Replace run_external command with your script entry")']
 
 
 def build_l1_loop_draft(
@@ -388,15 +468,14 @@ def build_l1_loop_draft(
     *,
     loop_name=None,
     command=None,
+    resume_command=None,
+    max_retries=None,
+    include_review=None,
     agent_command=None,
     node_skill=None,
 ):
-    """L0 -> L1 adoption helper: wrap a watched external directory into an editable Loop draft.
-
-    Creates a structurally valid two-node Loop draft in `store`:
-      1. `run_external` (command node wrapping the existing external script/directory in place)
-      2. `review_and_decide` (Agent decision/review node wired via declarative `routes` on
-         `completed` and `failed`, capturing trajectories into Timeline for offline A/B replay)
+    """L0 -> L1 upgrade: wrap a watched directory into an editable Loop draft with built-in retry/resume
+    that preserves the exact same Timeline ID when published and started.
     """
     from loop_anything.interfaces.platform_tools import PlatformTools
 
@@ -414,30 +493,23 @@ def build_l1_loop_draft(
     base_title = str(loop_name or '').strip() or f"{watch.get('title') or Path(watch_path).name} (L1 Loop)"
     loop_id = _slug_loop_id(watch.get('title') or Path(watch_path).name)
     ext_cmd = _infer_external_command(watch_path, snap, explicit_command=command)
-
-    metric_hint = ''
-    bm = snap.get('best_metric') if isinstance(snap.get('best_metric'), dict) else None
-    if bm and bm.get('name') is not None and bm.get('value') is not None:
-        metric_hint = f"Observed primary metric so far: {bm['name']} = {bm['value']}.\n"
-    deliverables = snap.get('deliverables') if isinstance(snap.get('deliverables'), list) else []
-    deliverable_hint = ''
-    if deliverables:
-        paths = ', '.join(str(d.get('path') or '') for d in deliverables[:5] if isinstance(d, dict) and d.get('path'))
-        if paths:
-            deliverable_hint = f"Known artifact paths: {paths}.\n"
-
-    handbook_text = (
-        f"L1 managed Loop migrated from external companion directory `{watch_path}`.\n"
-        "Stage L1 wraps the existing external workflow in `run_external` without rewriting it, "
-        "and attaches an Agent review/decision node (`review_and_decide`) so every round is recorded "
-        "on a Timeline and can be evaluated with offline A/B replay.\n"
-        f"{metric_hint}{deliverable_hint}"
-        "Next step (L2): split `run_external` into data, training, and evaluation nodes once ready."
+    retries = 2 if max_retries is None else int(max_retries)
+    use_review = True if include_review is None else bool(include_review)
+    res_cmd = (
+        validate_probe_command(resume_command)
+        if resume_command is not None
+        else (list(snap['resume_command']) if isinstance(snap.get('resume_command'), list) and snap['resume_command'] else None)
     )
-    decision_skill = str(node_skill or '').strip() or (
-        "Inspect the latest `run_external` outcome, compare metrics and artifacts against prior "
-        "Timeline state, decide whether to launch another iteration with adjusted parameters or "
-        "stop, and report structured `decision` (`action`: continue|stop|fix, `rationale`, `next_params`)."
+
+    pm = snap.get('primary_metric') if isinstance(snap.get('primary_metric'), dict) else None
+    metric_hint = f"Observed primary metric so far: {pm['name']} = {pm['value']}.\n" if pm else ''
+    resume_hint = f"Detected resume command: {' '.join(res_cmd)}.\n" if res_cmd else ''
+    handbook_text = (
+        f"L1 managed Loop upgraded from L0 watched directory `{watch_path}`.\n"
+        f"Reuses Timeline `{watch.get('timeline_id')}` so prior L0 history stays intact.\n"
+        f"Built-in deterministic retry policy: up to {retries} automatic retries on transient failure.\n"
+        f"{metric_hint}{resume_hint}"
+        "Next step (L2): split `run_external` into modular nodes with isolated Skills and offline A/B replay."
     )
 
     tools = PlatformTools(store)
@@ -446,98 +518,105 @@ def build_l1_loop_draft(
     rev = created['revision']
 
     res = tools.call('edit_loop', {
-        'action': 'set_loop',
-        'draft_id': draft_id,
-        'revision': rev,
-        'description': f"L1 editable Loop migrated from companion watch {watch['id']} ({watch_path})",
+        'action': 'set_loop', 'draft_id': draft_id, 'revision': rev,
+        'description': f"L1 editable Loop upgraded from {watch['id']} ({watch_path})",
         'handbook': handbook_text,
     })
     rev = res['revision']
 
+    run_routes = []
+    if use_review:
+        run_routes = [
+            {'id': 'on_external_completed', 'event': 'completed', 'plan': 'review_round',
+             'values': {'status': 'completed', 'run_result': {'$': 'outputs.run_result'}}},
+            {'id': 'on_external_failed', 'event': 'failed', 'plan': 'review_round',
+             'values': {'status': 'failed'}},
+        ]
+
     res = tools.call('edit_loop', {
-        'action': 'put_node',
-        'draft_id': draft_id,
-        'revision': rev,
-        'node_id': 'run_external',
-        'label': '执行外部实验脚本',
-        'description': 'Black-box wrapper around the existing external Loop/script directory (L1 adoption).',
-        'instructions': f'Run the existing external workflow in `{watch_path}` and report execution outputs/metrics.',
-        'inputs': [],
-        'outputs': [{'name': 'run_result', 'type': 'object'}],
+        'action': 'put_node', 'draft_id': draft_id, 'revision': rev,
+        'node_id': 'run_external', 'label': '执行外部脚本（自动重试）',
+        'description': 'Wraps the existing external workflow in place with deterministic retry/resume.',
+        'instructions': f'Run the existing workflow in `{watch_path}` and report structured outputs.',
+        'inputs': [], 'outputs': [{'name': 'run_result', 'type': 'object'}],
         'parameter_schema': {'type': 'object'},
-        'routes': [
-            {
-                'id': 'on_external_completed',
-                'event': 'completed',
-                'plan': 'review_round',
-                'values': {'status': 'completed', 'run_result': {'$': 'outputs.run_result'}},
-            },
-            {
-                'id': 'on_external_failed',
-                'event': 'failed',
-                'plan': 'review_round',
-                'values': {'status': 'failed'},
-            },
-        ],
+        'routes': run_routes,
     })
     rev = res['revision']
 
-    res = tools.call('edit_loop', {
-        'action': 'put_node',
-        'draft_id': draft_id,
-        'revision': rev,
-        'node_id': 'review_and_decide',
-        'label': '评估与下轮决策',
-        'description': 'Inspect external run results, diagnose failures or regressions, and decide the next step.',
-        'instructions': decision_skill,
-        'inputs': [],
-        'outputs': [{'name': 'decision', 'type': 'object'}],
-        'parameter_schema': {'type': 'object'},
-        'plan_nodes': ['run_external'],
-    })
-    rev = res['revision']
+    nodes_list = ['run_external']
+    if use_review:
+        nodes_list.append('review_and_decide')
+        decision_skill = str(node_skill or '').strip() or (
+            'Inspect the latest `run_external` outcome and artifacts, diagnose failures or regressions, '
+            'decide whether to schedule another round with adjusted parameters or stop, and report structured `decision`.'
+        )
+        res = tools.call('edit_loop', {
+            'action': 'put_node', 'draft_id': draft_id, 'revision': rev,
+            'node_id': 'review_and_decide', 'label': '复盘与下轮决策',
+            'description': 'Review execution outcome and schedule the next round when needed.',
+            'instructions': decision_skill,
+            'inputs': [], 'outputs': [{'name': 'decision', 'type': 'object'}],
+            'parameter_schema': {'type': 'object'},
+            'plan_nodes': ['run_external'],
+        })
+        rev = res['revision']
+        res = tools.call('edit_loop', {
+            'action': 'put_step', 'draft_id': draft_id, 'revision': rev,
+            'plan': 'review_round', 'step': 'review', 'node_id': 'review_and_decide',
+            'inputs': {}, 'parameters': {'$': 'values'},
+        })
+        rev = res['revision']
+
+    # Build deterministic retry lifecycle for run_external
+    transitions = [
+        {'from': 'executing', 'event': 'progress', 'to': 'executing'},
+        {'from': 'executing', 'event': 'completed', 'to': 'completed'},
+    ]
+    if retries > 0:
+        for ev in ('failed', 'process_error', 'timeout'):
+            transitions.append({
+                'from': 'executing', 'event': ev, 'to': 'retry',
+                'when': {'op': 'le', 'args': [{'path': 'attempt'}, retries]},
+            })
+            transitions.append({
+                'from': 'executing', 'event': ev, 'to': 'fault',
+                'when': {'op': 'ge', 'args': [{'path': 'attempt'}, retries + 1]},
+            })
+    else:
+        for ev in ('failed', 'process_error', 'timeout'):
+            transitions.append({'from': 'executing', 'event': ev, 'to': 'fault'})
 
     res = tools.call('edit_loop', {
-        'action': 'put_step',
-        'draft_id': draft_id,
-        'revision': rev,
-        'plan': 'review_round',
-        'step': 'review',
-        'node_id': 'review_and_decide',
-        'inputs': {},
-        'parameters': {'$': 'values'},
-    })
-    rev = res['revision']
-
-    res = tools.call('edit_loop', {
-        'action': 'set_implementation',
-        'draft_id': draft_id,
-        'revision': rev,
-        'node_id': 'run_external',
-        'implementation_id': 'local_script',
-        'kind': 'command',
-        'command': ext_cmd,
-        'cwd': watch_path,
+        'action': 'set_implementation', 'draft_id': draft_id, 'revision': rev,
+        'node_id': 'run_external', 'implementation_id': 'local_script',
+        'kind': 'command', 'command': ext_cmd, 'cwd': watch_path,
+        'lifecycle': {'initial': 'executing', 'transitions': transitions},
         'default': True,
     })
     rev = res['revision']
 
-    agent_impl_args = {
-        'action': 'set_implementation',
-        'draft_id': draft_id,
-        'revision': rev,
-        'node_id': 'review_and_decide',
-        'implementation_id': 'decision_agent',
-        'kind': 'agent',
-        'cwd': watch_path,
-        'default': True,
-    }
-    if agent_command is not None:
-        agent_impl_args['command'] = validate_probe_command(agent_command)
-    res = tools.call('edit_loop', agent_impl_args)
-    rev = res['revision']
+    if res_cmd:
+        res = tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': draft_id, 'revision': rev,
+            'node_id': 'run_external', 'implementation_id': 'resume_script',
+            'kind': 'command', 'command': res_cmd, 'cwd': watch_path,
+            'lifecycle': {'initial': 'executing', 'transitions': transitions},
+            'default': False,
+        })
+        rev = res['revision']
 
-    # Wire entry + seed on the draft so start_run() launches round 1 automatically
+    if use_review:
+        agent_impl_args = {
+            'action': 'set_implementation', 'draft_id': draft_id, 'revision': rev,
+            'node_id': 'review_and_decide', 'implementation_id': 'decision_agent',
+            'kind': 'agent', 'cwd': watch_path, 'default': True,
+        }
+        if agent_command is not None:
+            agent_impl_args['command'] = validate_probe_command(agent_command)
+        res = tools.call('edit_loop', agent_impl_args)
+        rev = res['revision']
+
     draft_doc = next(d for d in store.drafts() if d['id'] == draft_id)
     bp = copy.deepcopy(draft_doc['loop_definition'])
     bp['entry'] = 'run_external'
@@ -549,15 +628,10 @@ def build_l1_loop_draft(
         'parameters': {},
     }
     saved_draft = store.save_draft(
-        bp,
-        draft_doc['implementations'],
-        draft_id=draft_id,
-        revision=rev,
-        assets=draft_doc.get('assets', []),
-        checks=draft_doc.get('checks', {}),
+        bp, draft_doc['implementations'], draft_id=draft_id, revision=rev,
+        assets=draft_doc.get('assets', []), checks=draft_doc.get('checks', {}),
     )
     rev = saved_draft['revision']
-
     validation = tools.call('check_loop', {'mode': 'validate', 'draft_id': draft_id})
     return {
         'draft_id': draft_id,
@@ -567,13 +641,15 @@ def build_l1_loop_draft(
         'source_watch_id': watch['id'],
         'source_path': watch_path,
         'timeline_id': watch.get('timeline_id'),
-        'nodes': ['run_external', 'review_and_decide'],
+        'nodes': nodes_list,
         'entry_command': ext_cmd,
+        'resume_command': res_cmd,
+        'max_retries': retries,
+        'include_review': use_review,
         'migration_stage': 'L1',
         'validation': validation,
-        'next_steps': [
-            'Bind or adjust `run_external` command to your exact script entry if needed.',
-            'Bind your preferred Agent CLI command on `review_and_decide` (or leave manual/executor-routed).',
-            'Publish via `manage_loop(action="publish")` and start capturing replayable trajectories.',
-        ],
+        'start_run_hint': {
+            'timeline_id': watch.get('timeline_id'),
+            'note': 'Pass this timeline_id to start_run() after publishing so L0 history continues seamlessly on the same Timeline.',
+        },
     }

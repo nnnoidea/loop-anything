@@ -166,8 +166,6 @@ def save_results(db,run,store):
             'type':record['type'],'revision':record['revision'],'task_id':record.get('tasks'),
             'node':run.get('retained_nodes',{}).get(node,{}).get('node_id',node)})
         db.execute('INSERT INTO work_results VALUES (?,?,?,?)',(run['timeline_id'],record['id'],record['revision'],json.dumps(record,ensure_ascii=False,allow_nan=False)))
-        from loop_anything.runtime.work_goals import result_committed
-        result_committed(db, store, run['timeline_id'], record)
 
 
 def arrangements(db,timeline_id,tasks=None):

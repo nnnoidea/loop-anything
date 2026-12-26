@@ -151,9 +151,6 @@ class Executors:
                         self.engine.execution(current,attempt['id']).pop('worker_active',None)
                         from loop_anything.runtime.store import Store
                         Store.log(current,'stop_confirmed','Remote process explicitly confirmed stopped',attempt['id'])
-            elif meta.get('kind')=='communication':
-                comm=self.engine.communication;row=comm.get(meta['request_id'],db)
-                comm.confirm_execution_stopped(db,row);comm.save(db,row)
             row=db.execute('SELECT document FROM execution_sessions WHERE id=?',(ident,)).fetchone()
             if row:
                 doc=json.loads(row[0]);doc.update(state='released',stop_confirmed_at=time.time())

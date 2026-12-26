@@ -148,7 +148,7 @@ class Store:
             db.commit()
         return {'id': draft_id, 'revision': revision, 'updated_at': now, 'loop_definition': loop_definition, 'implementations': implementations, **extra}
 
-    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, conversation_id=None, chat_context=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None):
+    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None):
         import re
         from loop_anything.runtime.run_library import user_name
         if agent_executor is not None and not isinstance(agent_executor, str):
@@ -161,16 +161,6 @@ class Store:
                 if not has_exec_table or not check_db.execute('SELECT 1 FROM executors WHERE id=? LIMIT 1', (agent_executor,)).fetchone():
                     raise Invalid(f'Unknown executor: {agent_executor}; register a receiver on this platform first (see executors(action=list))')
         created_by = user_name(created_by or '')
-        if chat_context and not conversation_id and notification_route is None and notification_command is None:
-            from loop_anything.runtime.communication import service
-            from loop_anything.runtime.communication_conversations import from_source
-            conversation_id=from_source(service(self),chat_context)['id']
-        inherit_conversation=bool(conversation_id and notification_route is None and notification_command is None)
-        if conversation_id:
-            from loop_anything.runtime.communication import service
-            from loop_anything.runtime.communication_conversations import resolve
-            captured=resolve(service(self),conversation_id,include_sender=True)
-            if inherit_conversation:notification_command=captured['sender'].get('command',[])
         if type(acquire) is not bool:
             raise Invalid('acquire must be boolean')
         item = next((c for c in self.catalog() if c['key'] == key), None)
@@ -229,7 +219,6 @@ class Store:
                 run['run_overlay']['config'] = copy.deepcopy(run_config)
         elif run_config and configuration is None:
             run['run_overlay'] = {'config': copy.deepcopy(run_config)}
-        if inherit_conversation:run['notification_conversation_id']=conversation_id
         from loop_anything.runtime.timeline_runtime import initialize_run
         from loop_anything.runtime.flow_agent import materialize
         materialize(run, run.get('configuration', {}).get('package_root'))
@@ -252,14 +241,6 @@ class Store:
             run['settings']['global_agent_node'] = global_agent_node or None
         from loop_anything.runtime.timeline_model import validate_global_agent
         validate_global_agent(loop_definition, run['implementations'], run['settings'].get('global_agent_node'))
-        with self.connection() as comm_db:
-            if comm_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='communication_settings'").fetchone():
-                comm_settings=json.loads(comm_db.execute('SELECT document FROM communication_settings WHERE id=1').fetchone()[0])
-                from loop_anything.runtime.team_transport import default_team
-                selected=default_team(comm_settings.get('groups',{}),comm_settings.get('default_team'))
-                run['communication_group']=comm_settings.get('loop_groups',{}).get('loop:'+key,selected)
-            else:
-                run['communication_group']=None
         if acquire:
             from loop_anything.interfaces.agent_tasks import acquire_in_run
             acquire_in_run(run, 'interactive', task_id=run['loop_definition'].get('seed',{}).get('id'))
@@ -349,8 +330,6 @@ class Store:
                                    agent_model_default=DEFAULT_MODEL if overlay_config and 'agent_models' in overlay_config else None,
                                    run_config=overlay_config, agent_executor=overlay_executor)
             run.update({k: configured[k] for k in ('loop_definition', 'implementations')})
-        from loop_anything.runtime.collaboration import materialize as materialize_collaboration
-        materialize_collaboration(run)
         from loop_anything.runtime.flow_agent import materialize
         materialize(run, run.get('configuration', {}).get('package_root'))
 

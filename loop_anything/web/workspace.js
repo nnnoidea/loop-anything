@@ -57,6 +57,123 @@ function taskSummary(item){
 function taskFailureText(task,attempt){
   return attempt?.failure_summary||task?.failure_summary||(task?.status==='stale'?'状态待确认，请核对后台进程是否仍在运行。':'本次执行失败，可重试或在对话中让 Agent 排查。');
 }
+function renderRunLiveGraph(value){
+  const nodes=value?.loop_definition?.nodes||{};
+  const nodeIds=Object.keys(nodes);
+  if(!nodeIds.length)return '';
+  const attempts=new Map((value.executions||[]).map(e=>[e.id,e]));
+  const tasksByNode=new Map(nodeIds.map(id=>[id,[]]));
+  const flowDecisionsCount=Object.values(value.tasks||{}).filter(t=>t.origin?.flow_agent).length;
+  for(const t of Object.values(value.tasks||{})){
+    const nid=t.spec?.node;
+    if(tasksByNode.has(nid))tasksByNode.get(nid).push(t);
+  }
+  const firedRoutes=new Set();
+  for(const h of (value.history||[])){
+    if(h.kind==='route_fired'&&h.detail?.route_id)firedRoutes.add(h.detail.route_id);
+  }
+
+  // Collect edges (deterministic plan routes vs on-demand flow_agent routes)
+  const plans=value.loop_definition?.plans||{};
+  const edges=[];
+  const edgeSeen=new Set();
+  for(const nid of nodeIds){
+    const n=nodes[nid];
+    for(const r of (n.routes||[])){
+      if(r.flow_agent){
+        const key=`${nid}::flow::${r.id||r.event}`;
+        if(!edgeSeen.has(key)){
+          edgeSeen.add(key);
+          edges.push({from:nid,to:null,kind:'flow_agent',event:r.event||'completed',label:'按需唤醒 Agent 决策',fired:firedRoutes.has(r.id)||flowDecisionsCount>0});
+        }
+      }else if(r.plan&&plans[r.plan]){
+        const targets=[...new Set(Object.values(plans[r.plan].steps||{}).map(s=>s.node).filter(Boolean))];
+        for(const to of targets){
+          const key=`${nid}->${to}::${r.event}`;
+          if(!edgeSeen.has(key)){
+            edgeSeen.add(key);
+            edges.push({from:nid,to,kind:'rule',event:r.event||'completed',label:r.event||'completed',fired:firedRoutes.has(r.id)||(tasksByNode.get(nid)?.length>0&&tasksByNode.get(to)?.length>0)});
+          }
+        }
+      }
+    }
+    for(const pn of (n.plan_nodes||[])){
+      const key=`${nid}->${pn}::plan_node`;
+      if(nodes[pn]&&!edgeSeen.has(key)){
+        edgeSeen.add(key);
+        edges.push({from:nid,to:pn,kind:'plan_node',event:'schedule',label:'动态排程',fired:tasksByNode.get(pn)?.length>0});
+      }
+    }
+  }
+
+  // Topological sort for crisp left-to-right flow
+  const indeg=new Map(nodeIds.map(id=>[id,0]));
+  const adj=new Map(nodeIds.map(id=>[id,[]]));
+  for(const e of edges){
+    if(e.to&&e.to!==e.from&&indeg.has(e.to)){
+      adj.get(e.from).push(e.to);
+      indeg.set(e.to,indeg.get(e.to)+1);
+    }
+  }
+  const ordered=[];
+  const q=nodeIds.filter(id=>indeg.get(id)===0);
+  const visited=new Set();
+  while(q.length){
+    const u=q.shift();
+    if(visited.has(u))continue;
+    visited.add(u);ordered.push(u);
+    for(const v of adj.get(u)){
+      indeg.set(v,indeg.get(v)-1);
+      if(indeg.get(v)===0)q.push(v);
+    }
+  }
+  for(const id of nodeIds)if(!visited.has(id))ordered.push(id);
+
+  const rankState=status=>({executing:0,fault:1,waiting_user:2,approval:2,decision:3,waiting:4,retrying:4,ready:5,planned:6,completed:7}[status]??8);
+  const cards=ordered.map((nid,idx)=>{
+    const node=nodes[nid];
+    const list=tasksByNode.get(nid)||[];
+    const sorted=[...list].sort((a,b)=>rankState(a.status)-rankState(b.status));
+    const lead=sorted[0]||null;
+    const att=lead&&lead.execution_id?attempts.get(lead.execution_id):null;
+    const status=lead?lead.status:'idle';
+    const impl=att?.implementation||value.implementations?.[nid]?.options?.[value.implementations?.[nid]?.default||'default']||{};
+    const kindTag=impl.kind==='agent'?'Agent':(impl.kind==='external'?'外部作业':(impl.kind==='loop'?'子 Loop':'脚本'));
+    const execTag=impl.executor?` · ${impl.executor}`:'';
+    const readout=lead?taskReadout({tasks:lead,attempts:att?[att]:[]},att)[0]:null;
+    const outEdge=edges.filter(e=>e.from===nid);
+    const arrowHtml=idx<ordered.length-1?(()=>{
+      const nextId=ordered[idx+1];
+      const match=outEdge.find(e=>e.to===nextId)||outEdge.find(e=>e.kind==='flow_agent')||null;
+      const isAgent=match?.kind==='flow_agent';
+      const isActive=Boolean(match?.fired);
+      return `<div class="live-flow-arrow ${isAgent?'is-agent':'is-rule'} ${isActive?'is-fired':''}" title="${esc(match?match.label:'流转')}">
+        <span class="live-arrow-tag">${isAgent?'✦ Agent 决策':(match?.kind==='plan_node'?'排程':'规则 · '+(match?.event||'next'))}</span>
+        <span class="live-arrow-line" aria-hidden="true">→</span>
+      </div>`;
+    })():'';
+    return `<button type="button" class="live-node-card is-${esc(status)}" data-node="${esc(nid)}" title="点击筛选该节点的所有执行记录">
+      <div class="live-node-top">
+        <span class="live-node-dot"></span>
+        <span class="live-node-kind">${esc(kindTag+execTag)}</span>
+        ${list.length?`<span class="live-node-count">${list.length} 轮</span>`:'<span class="live-node-count">待触发</span>'}
+      </div>
+      <strong class="live-node-name">${esc(node.label||nid)}</strong>
+      <div class="live-node-foot">
+        <span class="badge ${esc(status)}">${esc(labels[status]||'未触发')}</span>
+        ${readout?`<span class="live-node-metric">${esc(readingText(readout))}</span>`:''}
+      </div>
+    </button>${arrowHtml}`;
+  }).join('');
+
+  const ruleCount=edges.filter(e=>e.kind==='rule').length;
+  const agentRouteCount=edges.filter(e=>e.kind==='flow_agent').length;
+  return `<div class="live-graph-header">
+    <div><strong>活状态机流程图</strong><small class="muted">每个节点独立上下文执行 · 确定性规则 ${ruleCount} 条 · 按需 Agent 路由 ${agentRouteCount} 条（点节点筛选上下文）</small></div>
+    <div class="live-graph-legend"><span><i class="leg-dot is-executing"></i>执行中</span><span><i class="leg-dot is-completed"></i>已完成</span><span><i class="leg-dot is-fault"></i>异常</span><span><i class="leg-line is-rule"></i>确定性规则</span><span><i class="leg-line is-agent"></i>Agent 决策</span></div>
+  </div><div class="live-flow-strip">${cards}</div>`;
+}
+
 function runningNodesHTML(value){
   if(value.identity_read_only||value.superseded_by||!['running','paused'].includes(value.status))return '';
   const attempts=new Map(value.executions.map(attempt=>[attempt.id,attempt]));

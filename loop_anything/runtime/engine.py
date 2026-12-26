@@ -1,9 +1,8 @@
 """Thin host for the Timeline scheduler; declared report routes use the Timeline writer."""
-import time
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 from loop_anything.runtime.model import Conflict, Invalid
-from loop_anything.runtime.store import Store
+from loop_anything.runtime.machine_identity import workspace_info
 from loop_anything.runtime.timeline_runtime import TimelineRuntime
 
 
@@ -14,15 +13,16 @@ class Engine:
         self.companion_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='companion-watch')
         self.futures = set()
         self.stopping = Event()
+        self.identity = workspace_info(store)
+        self.workspace_id = self.identity['workspace_id']
         self.timeline_runtime = TimelineRuntime(self)
         from loop_anything.runtime.terminal import TerminalSessions
         self.terminals = TerminalSessions(store)
         from loop_anything.runtime.executors import service as executors
-        self.executors=executors(store);self.executors.engine=self
-        self.executors.waiting.clear();self.executors.completing.clear()
-        from loop_anything.runtime.communication import service
-        self.communication = service(store)
-        self.communication.engine = self
+        self.executors = executors(store)
+        self.executors.engine = self
+        self.executors.waiting.clear()
+        self.executors.completing.clear()
         from loop_anything.runtime.work import WorkRuntime
         self.work = WorkRuntime(self)
 
@@ -32,20 +32,22 @@ class Engine:
         self.companion_pool.shutdown(wait=True)
 
     def mounted_path(self, value):
-        if not getattr(self,'team_root',None):return value
+        if not getattr(self, 'team_root', None):
+            return value
         from loop_anything.runtime.tool_client import module
-        return module('platform_transport').mount_path(value,self.team_roots,self.team_root)
+        return module('platform_transport').mount_path(value, self.team_roots, self.team_root)
 
     def implementation(self, value):
-        value=dict(value)
-        if 'cwd' in value:value['cwd']=self.mounted_path(value['cwd'])
+        value = dict(value)
+        if 'cwd' in value:
+            value['cwd'] = self.mounted_path(value['cwd'])
         # Authors explicitly mark team-relative argv; ordinary arguments stay verbatim.
-        for key in ('command','observe','resume_command'):
-            if key in value and getattr(self,'team_root',None):
-                value[key]=[s.replace('{{team_root}}',self.team_root) for s in value[key]] if not value.get('executor') else value[key]
+        for key in ('command', 'observe', 'resume_command'):
+            if key in value and getattr(self, 'team_root', None):
+                value[key] = [s.replace('{{team_root}}', self.team_root) for s in value[key]] if not value.get('executor') else value[key]
         if value.get('kind') == 'agent' and value.get('agent_model') and value.get('command'):
             from loop_anything.runtime.agent_models import launch_command
-            value['command']=launch_command(value['command'],value['agent_model'],config=value)
+            value['command'] = launch_command(value['command'], value['agent_model'], config=value)
         return value
 
     @staticmethod
@@ -60,9 +62,8 @@ class Engine:
 
     def tick(self, run_id):
         self.executors.advance()
-        if self.store.get(run_id).get('identity_read_only'):return
-        if self.communication.identity_conflict:
-            raise Invalid('Copied workspace or mismatched machine identity; configure a new workspace identity before starting new work')
+        if self.store.get(run_id).get('identity_read_only'):
+            return
         self.current(run_id)
         return self.timeline_runtime.tick(run_id)
 
@@ -86,29 +87,25 @@ class Engine:
             receive_event(run, event_id, name, payload, key)
 
     def recover(self):
-        if self.communication.identity_conflict:return
-        claims=[j for j in self.executors.pending() if j['metadata'].get('kind') in ('task','communication','resume')]
-        self.remote_claims={j['id']:j for j in claims}
-        pending=[j for j in claims if j['state']!='unknown']
-        self.remote_recovery={j['id']:j for j in pending}
+        claims = [j for j in self.executors.pending() if j['metadata'].get('kind') in ('task', 'resume')]
+        self.remote_claims = {j['id']: j for j in claims}
+        pending = [j for j in claims if j['state'] != 'unknown']
+        self.remote_recovery = {j['id']: j for j in pending}
         self.terminals.recover(self.remote_recovery)
-        self.communication.recover()
         for summary in self.store.list():
             if summary.get('identity_read_only'):
                 continue
             with self.store.edit(summary['id']) as run:
                 self.timeline_runtime.recover(run)
         for job in pending:
-            self.futures.add(self.pool.submit(self.resume_remote,job))
+            self.futures.add(self.pool.submit(self.resume_remote, job))
 
     def resume_remote(self, job):
-        metadata=job['metadata']
-        if metadata['kind']=='task':
-            run=self.store.get(metadata['run_id']);execution=self.execution(run,metadata['execution_id'])
-            self.timeline_runtime.execute(run['id'],execution,run,metadata.get('observe',False),job['id'],True)
-        elif metadata['kind']=='communication':
-            ident=metadata['request_id'];self.communication.live[ident]=True
-            self.communication.execute(ident,reconnect=True)
+        metadata = job['metadata']
+        if metadata['kind'] == 'task':
+            run = self.store.get(metadata['run_id'])
+            execution = self.execution(run, metadata['execution_id'])
+            self.timeline_runtime.execute(run['id'], execution, run, metadata.get('observe', False), job['id'], True)
         else:
             from loop_anything.runtime.executors import reattach_resume
-            reattach_resume(self,job)
+            reattach_resume(self, job)

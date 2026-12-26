@@ -225,6 +225,27 @@ def extract_metrics(db, timeline_id, definition=None):
         summary = _summarize_series('result', pts)
         if summary:
             metrics[key] = summary
+
+    # 3. L0 companion probe metrics (rounds + primary_metric) so external and native Timelines compare seamlessly.
+    comp_row = db.execute(
+        "SELECT document FROM work_objects WHERE kind='companion' AND json_extract(document,'$.timeline_id')=? LIMIT 1",
+        (timeline_id,),
+    ).fetchone()
+    if comp_row:
+        comp_doc = json.loads(comp_row[0])
+        snap = comp_doc.get('snapshot') or {}
+        pm = snap.get('primary_metric') if isinstance(snap.get('primary_metric'), dict) else None
+        pm_name = str((pm or {}).get('name') or 'metric').strip() or 'metric'
+        if pm_name not in metrics:
+            pts = []
+            for idx, r in enumerate(snap.get('rounds') or []):
+                if isinstance(r, dict) and _is_number(r.get('metric')):
+                    pts.append({'x': idx + 1, 'y': float(r['metric']), 'label': str(r.get('label') or r.get('id') or f'r{idx + 1}')})
+            if not pts and pm and _is_number(pm.get('value')):
+                pts.append({'x': 1, 'y': float(pm['value']), 'label': 'latest'})
+            summary = _summarize_series('companion_probe', pts)
+            if summary:
+                metrics[pm_name] = summary
     return metrics
 
 
@@ -370,25 +391,39 @@ def _build_entry(db, timeline_id, *, compact=False):
 
     entry['metrics'] = metrics
     entry['highlights'] = highlights
+    entry['external_ref'] = value.get('external_ref')
+    cfg = {}
+    if active_doc:
+        l_row = db.execute("SELECT json_extract(document,'$.version') FROM loop_definitions WHERE key=?", (active_doc.get('loop_key'),)).fetchone()
+        if l_row and l_row[0]:
+            cfg['loop_version'] = f"v{l_row[0]}"
+        for ik, iv in (active_doc.get('inputs') or {}).items():
+            if isinstance(iv, (str, int, float, bool)):
+                cfg[f'input.{ik}'] = str(iv)
+        overlay = active_doc.get('run_overlay') or {}
+        if overlay.get('agent_executor'):
+            cfg['agent_executor'] = str(overlay['agent_executor'])
+    comp_row = db.execute(
+        "SELECT document FROM work_objects WHERE kind='companion' AND (id=? OR json_extract(document,'$.timeline_id')=?) LIMIT 1",
+        (value.get('companion_id') or '', timeline_id),
+    ).fetchone()
+    comp_doc = json.loads(comp_row[0]) if comp_row else None
+    if comp_doc and not active_doc:
+        snap = comp_doc.get('snapshot') or {}
+        cfg['source'] = 'L0 外部伴随'
+        if snap.get('probe_label'):
+            cfg['probe'] = str(snap['probe_label'])
+    entry['config_summary'] = cfg
     artifacts = _extract_artifacts(db, timeline_id)
-    if not artifacts and value.get('companion_id'):
-        comp_row = db.execute(
-            "SELECT document FROM work_objects WHERE kind='companion' AND id=?",
-            (value['companion_id'],),
-        ).fetchone()
-        if comp_row:
-            comp_doc = json.loads(comp_row[0])
-            ns = ((comp_doc.get('snapshot') or {}).get('north_star') or {})
-            copy_path = str(ns.get('primary_copy_path') or '').strip()
-            if copy_path:
-                champ = ns.get('champion') if isinstance(ns.get('champion'), dict) else None
-                art_label = f"最优产物 · {champ['name']}" if (champ and champ.get('name')) else '最优产物'
+    if not artifacts and comp_doc:
+        for d in ((comp_doc.get('snapshot') or {}).get('deliverables') or [])[:5]:
+            if isinstance(d, dict) and d.get('path'):
                 artifacts.append({
-                    'label': art_label[:120],
-                    'ref': copy_path,
+                    'label': str(d.get('label') or '产物')[:120],
+                    'ref': str(d['path']),
                     'run_id': None,
                     'task_id': None,
-                    'at': comp_doc.get('last_synced_at') or comp_doc.get('created_at'),
+                    'at': comp_doc.get('updated_at') or comp_doc.get('created_at'),
                 })
     entry['artifacts'] = artifacts
     return entry
@@ -483,9 +518,17 @@ def compare_timelines(store, timeline_ids=None, run_ids=None, tag=None, loop_id=
             for key in item['metrics']:
                 coverage[key] = coverage.get(key, 0) + 1
         metric_keys = sorted(coverage, key=lambda k: (-(coverage[k] > 1), -coverage[k], k))
+        all_cfg_keys = sorted({k for item in entries for k in (item.get('config_summary') or {})})
+        config_diffs = []
+        if len(entries) > 1:
+            for k in all_cfg_keys:
+                vals = [item.get('config_summary', {}).get(k, '—') for item in entries]
+                if len(set(vals)) > 1:
+                    config_diffs.append({'key': k, 'values': vals})
         return {
             'scope': {'tag': None if explicit else tag_val, 'loop_id': None if explicit else loop_val, 'timeline_ids': resolved},
             'metric_keys': metric_keys,
+            'config_diffs': config_diffs,
             'timelines': entries,
             'tags': _all_tags(db),
         }

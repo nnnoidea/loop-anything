@@ -521,14 +521,8 @@ class TimelineRuntime:
                     if self.apply_hooks(run, tasks, 'before'):
                         tasks['status'] = 'held'
                         continue
-                    implementation = tasks.get('assistance_resume',{}).get('implementation') or selected(run, tasks)[1]
+                    implementation = selected(run, tasks)[1]
                     if implementation['kind'] == 'agent':
-                        coordinator=run.get('collaboration',{}).get('agent_id') if tasks['id']=='coordinate' else None
-                        if coordinator:
-                            from loop_anything.runtime.communication import service
-                            comm=service(self.store)
-                            capacity=comm.settings()['agents'].get(coordinator,{}).get('capacity',1)
-                            if comm.agent_load(coordinator,running_only=True,exclude_run=run['id'])>=capacity:continue
                         if 'task:' + tasks['id'] in run.get('task_dispositions', {}):
                             continue
                         if not scope_available(run, tasks['id']):
@@ -545,7 +539,7 @@ class TimelineRuntime:
                     # A called Run has no inline starter. Leave its manual entry
                     # claimable, just like a decision with no automatic executor.
                     manual_entry = run.get('parent_call') and tasks['origin'].get('entry')
-                    if implementation['kind'] == 'agent' and (implementation.get('command') or implementation.get('dispatch') or
+                    if implementation['kind'] == 'agent' and (implementation.get('command') or
                             not (manual_entry or tasks['origin'].get('flow_agent'))):
                         acquire_in_run(run, 'background', e['token'], e['id'])
                     if implementation['kind']=='loop':
@@ -942,27 +936,11 @@ class TimelineRuntime:
         from loop_anything.runtime.executors import RemotePending
         from loop_anything.runtime.agent_prompt import DEFAULTS, process_prompt
         implementation = self.engine.implementation(e['implementation'])
-        if implementation.get('dispatch'):
-            try:
-                self.engine.communication.submit_node(run_id, e, snapshot)
-            except Exception as exc:
-                with self.store.edit(run_id) as current_run:
-                    current = self.engine.execution(current_run, e['id'])
-                    self.report_in_run(current_run,current,{'event':'process_error','report_id':'dispatch:'+e['id'],'detail':{'message':str(exc)}},'engine')
-                    if owner_for(current_run,e['token']):release_in_run(current_run,e['token'])
-            return
         exit_error = None
         deferred=False
         before_file_snap = None
         invocation = invocation or uid('call')
         try:
-            if e.get('assistance_resume'):
-                from loop_anything.runtime.native_sessions import resume_config,active_native
-                native=e['assistance_resume']['native_session']
-                implementation=self.engine.implementation(resume_config(e['assistance_resume']['implementation'],native))
-                with self.store.connection() as db:active=active_native(db,native['provider'],native['id'],self.store)
-                if active and (active['run_id'],active['execution_id'])!=(run_id,e['id']):
-                    raise Conflict('The original CLI session is still active or its stop is unconfirmed')
             if reconnect:
                 # finish may already have released the scope before the service stopped.
                 # The existing process needs its receipt, not a newly constructed prompt.
@@ -975,7 +953,7 @@ class TimelineRuntime:
             else:
                 from loop_anything.runtime.shared_resources import resolve as resolve_resources
                 node = node_for(snapshot, e['node'])
-                request = {'workspace_id':self.engine.communication.settings()['instance_id'],'run_id': run_id, 'execution_id': e['id'], 'task_id': e['task_id'], 'token': e['token'],
+                request = {'workspace_id':self.engine.workspace_id,'run_id': run_id, 'execution_id': e['id'], 'task_id': e['task_id'], 'token': e['token'],
                            'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
                            'inputs': e['inputs'], 'parameters': e['parameters'], 'external_id': e.get('external_id'),
                            'timeline': snapshot, 'handbook': snapshot['loop_definition']['handbook'],
@@ -1377,13 +1355,11 @@ class TimelineRuntime:
         for owner in run.get('agent_sessions', []):
             if owner.get('execution_id') and owner['execution_id'] not in remote:
                 primary = self.engine.execution(run, owner['execution_id'])
-                if primary['implementation'].get('command') and not primary['implementation'].get('dispatch') or owner.get('resume_session'):
+                if primary['implementation'].get('command') or owner.get('resume_session'):
                     owner['recovery_required'] = True
         for e in run['executions']:
             if e['id'] in remote:continue
             if e['status'] == 'executing':
-                if e['implementation'].get('dispatch'):
-                    continue  # Remote process state belongs to the communication assignment.
                 if e['implementation']['kind'] == 'external' and e.get('external_id'):
                     e.update(status='waiting', wake_at=0)
                     run['tasks'][e['task_id']]['status'] = 'waiting'

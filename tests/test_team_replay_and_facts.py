@@ -439,7 +439,7 @@ class CentralOverrideReplayTests(_BaseTempTestCase):
             self.assertTrue(dry['passed'] and dry['results'][0]['dry_run'])
             self.assertEqual(dry['results'][0]['replay_mode'], 'central_override')
 
-    def test_strips_executor_when_command_runnable_locally_and_handles_dispatch_override(self):
+    def test_strips_executor_when_command_runnable_locally(self):
         runnable_agent = self._write_agent('runnable_agent.py', 'NEW_STRATEGY')
         remote_runnable_impl = {
             'kind': 'agent',
@@ -456,28 +456,6 @@ class CentralOverrideReplayTests(_BaseTempTestCase):
             self.assertEqual(item['replay_mode'], 'central_override')
             self.assertEqual(item['original_executor'], 'teammate-gpu')
             self.assertEqual(item['candidate']['outputs']['decision']['strategy'], 'NEW_STRATEGY')
-
-        # Now test group dispatch node: refused without local_command, succeeds with local_command
-        dispatch_impl = {'kind': 'agent', 'dispatch': {'location': 'group', 'agent_id': 'peer-agent'}}
-        d_draft = self.tools.call('edit_loop', {'action': 'copy', 'key': key, 'new_version': True})
-        self.tools.call('edit_loop', {
-            'action': 'set_implementation', 'draft_id': d_draft['draft_id'], 'revision': d_draft['revision'],
-            'node_id': 'decide', 'kind': 'agent', 'dispatch': dispatch_impl['dispatch'], 'clear': ['command', 'executor'],
-        })
-
-        no_cmd = self.tools.call('check_loop', {'mode': 'replay', 'draft_id': d_draft['draft_id'], 'case_id': case_id, 'timeout': 20})
-        self.assertFalse(no_cmd['passed'])
-        self.assertEqual(no_cmd['results'][0]['replay_mode'], 'central_override')
-        self.assertEqual(no_cmd['results'][0]['original_dispatch'], dispatch_impl['dispatch'])
-        self.assertIn('dispatch', no_cmd['results'][0]['error'])
-
-        with_cmd = self.tools.call('check_loop', {
-            'mode': 'replay', 'draft_id': d_draft['draft_id'], 'case_id': case_id,
-            'local_command': [sys.executable, str(runnable_agent)], 'timeout': 20,
-        })
-        self.assertTrue(with_cmd['passed'], with_cmd)
-        self.assertEqual(with_cmd['results'][0]['replay_mode'], 'central_override')
-        self.assertEqual(with_cmd['results'][0]['original_dispatch'], dispatch_impl['dispatch'])
 
     def test_local_replay_mode_and_paired_ab_baseline_with_central_override(self):
         agent_old = self._write_agent('agent_old.py', 'OLD_STRATEGY')

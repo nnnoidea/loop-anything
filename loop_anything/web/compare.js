@@ -311,7 +311,24 @@ function renderCompareView() {
   $('compare-scope-bar').innerHTML = `<div class="compare-tag-bar">${tagPills}</div>
     <label class="compare-loop-filter"><span class="sr-only">按 Loop 对比</span><select id="compare-loop-select">${loopOptions}</select></label>`;
 
-  $('compare-content').innerHTML = compareHeroHTML(data, ordered) + compareLeaderboardHTML(data, ordered) + compareOverlaySectionHTML(data, ordered) + compareCardsHTML(ordered);
+  const configDiffHTML = (() => {
+    const diffs = data.config_diffs || [];
+    if (!diffs.length || ordered.length < 2) return '';
+    const idxMap = new Map(data.timelines.map((t, i) => [t.timeline_id, i]));
+    return `<section class="compare-section compare-config-diff">
+      <div class="compare-section-head"><div><h3>差异配置高亮</h3><small class="muted">自动标出本次对比中不同的 Loop 版本、输入参数、执行端或探针来源，建立改动与指标变化的因果联系。</small></div></div>
+      <div class="compare-table-wrap"><table class="compare-table config-diff-table">
+        <thead><tr><th>差异项</th>${ordered.map((t, i) => `<th><span class="compare-color-dot" style="background:${COMPARE_COLORS[i % COMPARE_COLORS.length]}"></span> ${esc(t.title)}</th>`).join('')}</tr></thead>
+        <tbody>${diffs.map(d => `<tr><th scope="row"><code>${esc(d.key)}</code></th>${ordered.map(t => {
+          const origIdx = idxMap.get(t.timeline_id);
+          const val = origIdx != null ? d.values[origIdx] : '—';
+          return `<td class="config-diff-val">${esc(val)}</td>`;
+        }).join('')}</tr>`).join('')}</tbody>
+      </table></div>
+    </section>`;
+  })();
+
+  $('compare-content').innerHTML = compareHeroHTML(data, ordered) + compareLeaderboardHTML(data, ordered) + configDiffHTML + compareOverlaySectionHTML(data, ordered) + compareCardsHTML(ordered);
 }
 
 async function showComparePage(route, background = false) {

@@ -296,23 +296,28 @@ class DefaultModelAndMultiCliTests(unittest.TestCase):
         self.assertEqual(updated_models['nodes']['plan']['models']['gemini'], 'gemini-2.5-pro')
 
     def test_web_assignments_graceful_when_default_model_none_or_env_set(self):
+        doc = _sample_doc()
+        key = install(self.store, make_archive(doc))['key']
+        self.store.create(key, 'review target run')
         # Unset env -> model is None and --model is omitted on launch
-        created = web_assignments.start(self.store, {'kind': 'plan', 'text': 'Check queue', 'request_id': 'req-none'})
+        created = web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-none'})
         with self.store.connection() as db:
             session = work.get(db, 'session', created['id'])
         self.assertIsNone(session['assignment']['model'])
         cfg, _ = web_assignments.launch(self.store, session, {})
         self.assertNotIn('--model', cfg['command'])
 
-        # Explicit invalid model still rejected
+        # Removed 'plan' kind and explicit invalid models are rejected
         with self.assertRaises(Invalid):
-            web_assignments.start(self.store, {'kind': 'plan', 'text': 'Bad', 'request_id': 'req-bad', 'model': ''})
+            web_assignments.start(self.store, {'kind': 'plan', 'text': 'Check queue', 'request_id': 'req-plan'})
         with self.assertRaises(Invalid):
-            web_assignments.start(self.store, {'kind': 'plan', 'text': 'Bad', 'request_id': 'req-bad2', 'model': '--flag'})
+            web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-bad', 'model': ''})
+        with self.assertRaises(Invalid):
+            web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-bad2', 'model': '--flag'})
 
         # Env-backed default model -> picked up live and passed to launch
         with patch.dict(os.environ, {DEFAULT_MODEL_ENV: 'gpt-5.4-mini'}):
-            created_env = web_assignments.start(self.store, {'kind': 'plan', 'text': 'Check env', 'request_id': 'req-env'})
+            created_env = web_assignments.start(self.store, {'kind': 'review', 'loop_key': key, 'created_to': 9999999999, 'request_id': 'req-env'})
             with self.store.connection() as db:
                 session_env = work.get(db, 'session', created_env['id'])
             self.assertEqual(session_env['assignment']['model'], 'gpt-5.4-mini')

@@ -8,7 +8,7 @@ function hasTextSelection(element){
   return Boolean(selection?.rangeCount&&!selection.isCollapsed&&selection.getRangeAt(0).intersectsNode(element));
 }
 function updateMarkup(element,markup,preserveSelection=false){
-  if(element.lastMarkup===markup||preserveSelection&&hasTextSelection(element))return;
+  if(!element||element.lastMarkup===markup||preserveSelection&&hasTextSelection(element))return;
   element.innerHTML=markup;
   element.lastMarkup=markup;
 }
@@ -18,7 +18,6 @@ function nodePurposeHTML(node){
   if(!description)return '';
   return `<section class="node-purpose"><h3>职责与目的</h3><p>${esc(description)}</p></section>`;
 }
-// getRandomValues also works on ordinary HTTP inside the team network.
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 const labels = {planned:'已安排',waiting_user:'等你处理',stale:'状态待确认',continued:'已接续',waiting_configuration:'待配置',skipped:'已跳过',running:'运行中',ready:'待执行',executing:'执行中',waiting:'等待中',completed:'已完成',paused:'已暂停',terminated:'已终止',cancelled:'已取消',fault:'执行失败',retrying:'等待重试',blocked:'等待前置',decision:'等待 Agent',approval:'等你确认',unresolved:'路由待决策'};
 const badge = status => `<span class="badge ${esc(status)}">${esc(labels[status] || status)}</span>`;
@@ -38,7 +37,7 @@ $('platform-power-switch').onchange=()=>safely(async()=>{
   finally{powerPending=false;await refresh();}
 });
 let promptDefaults={};
-let progressSignature = '', listSignature = '', inspectSignature = '';
+let progressSignature = '', liveGraphSignature = '', listSignature = '', inspectSignature = '';
 let runViewRequest=null, runViewFailure=null;
 const runViewTimeout=25000;
 const time = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12:false});
@@ -108,40 +107,34 @@ function refreshRunWorkspace(){
 }
 function showPage() {
   if(page!=='runs')runMetricsRequest?.abort();
-  if(page!=='monitors')metricRequest?.abort();
-  $('settings-page').hidden=!['settings','schedules'].includes(page);
+  $('settings-page').hidden=page!=='settings';
   if($('settings-body'))$('settings-body').hidden=page!=='settings';
-  const settingsTab=page==='schedules'?'schedules':activeRoute.tab||'general';
+  const settingsTab=activeRoute.tab||'general';
   document.querySelectorAll('[data-settings-tab]').forEach(el=>{
-    const active=['settings','schedules'].includes(page)&&el.dataset.settingsTab===settingsTab;
+    const active=page==='settings'&&el.dataset.settingsTab===settingsTab;
     el.classList.toggle('active',active);
     if(active)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
   });
-  $('monitoring-page').hidden=page!=='monitors';
-  $('schedules-page').hidden=page!=='schedules';
   $('resources-page').hidden=page!=='resources';
-  if($('communication-page'))$('communication-page').hidden=page!=='communication';
   $('workspace').hidden = page !== 'runs' || !run;
   $('runs-page').hidden=page!=='run-list';
   $('work-overview-page').hidden=page!=='overview';
-  if($('goals-section'))$('goals-section').hidden=page!=='goals'&&page!=='needs';
-  if($('goals-page'))$('goals-page').hidden=page!=='goals';
-  if($('needs-page'))$('needs-page').hidden=page!=='needs';
   $('timelines-page').hidden=page!=='timelines';
   $('timeline-page').hidden=page!=='timeline';
   if($('companion-page'))$('companion-page').hidden=page!=='companion';
   if($('compare-page'))$('compare-page').hidden=page!=='compare';
-  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs','monitors','goals','needs'].includes(page);
+  const inWork=['overview','companion','timelines','timeline','compare','run-list','runs'].includes(page);
   $('workbench-header').hidden=!inWork;
-  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs'||((page==='goals'||page==='needs')&&Boolean(activeRoute.id)));
+  $('workbench-header').classList.toggle('workbench-detail',page==='timeline'||page==='companion'||page==='runs');
   $('workbench-nav').classList.toggle('active',inWork);
-  const tab=['companion','timelines','timeline','runs','run-list'].includes(page)?'tasks':page==='needs'?'goals':page;
-  document.querySelectorAll('[data-work-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.workTab===tab);if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
-  if(typeof syncGoalsWorkTab==='function')syncGoalsWorkTab();
-  $('plans-page').hidden=page!=='plans';$('plans-nav')?.classList.toggle('active',page==='plans');
+  const tab=['companion','timelines','timeline','runs','run-list'].includes(page)?'tasks':page;
+  document.querySelectorAll('[data-work-tab]').forEach(el=>{
+    el.classList.toggle('active',el.dataset.workTab===tab);
+    if(el.dataset.workTab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
+  });
   $('rsi-page').hidden=page!=='rsi';
   if($('evals-page'))$('evals-page').hidden=page!=='evals';
-  $('loop-parent').hidden=!['catalog','resources'].includes(page);
+  $('loop-parent').hidden=!['catalog','rsi','evals','resources'].includes(page);
   document.querySelectorAll('[data-loop-tab]').forEach(el=>{
     const active=el.dataset.loopTab===page;
     el.classList.toggle('active',active);
@@ -151,27 +144,22 @@ function showPage() {
   if($('loop_definition-editor'))$('loop_definition-editor').hidden=page!=='editor';
   $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','rsi','evals','resources'].includes(page));
   if(typeof updateNavigationUI==='function')updateNavigationUI();
-
 }
 async function refresh({initialBoot=false}={}) {
   if(!initialBoot){
-    if(page==='plans'||page==='rsi')safely(()=>refreshAssignments());
+    if(page==='rsi')safely(()=>refreshAssignments());
     if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
     if(page==='timeline')safely(refreshObservations);
     if(page==='companion'&&typeof refreshCompanionPage==='function')safely(refreshCompanionPage);
     if(page==='timelines')safely(()=>showWorkLibrary(true));
     if(page==='compare')safely(()=>showComparePage(activeRoute,true));
     if(page==='overview')refreshWorkOverview();
-    if(page==='goals'&&typeof refreshGoals==='function')safely(refreshGoals);
-    if(page==='needs'&&typeof refreshNeedsBoard==='function')safely(refreshNeedsBoard);
-    if(page==='monitors')refreshMonitoring();
-    if(page==='schedules')refreshSchedules();
     if(page==='runs'&&selected)refreshRunMetrics(selected);
   }
   if (loading) return;
   loading = true;
   try {
-    if(!initialBoot&&(page==='run-list'||page==='communication'))await refreshRunLibrary();
+    if(!initialBoot&&page==='run-list')await refreshRunLibrary();
     $('engine-status').textContent = '服务在线';
     if(!initialBoot&&selected&&page==='runs')await refreshRunWorkspace();
     const platform=await api('platform'),power=platform.keep_awake;
@@ -210,6 +198,15 @@ function renderRun({preserveSelection=false}={}) {
   $('pause-run').textContent = run.status === 'paused' ? '▷ 恢复' : 'Ⅱ 暂停';
   $('pause-run').hidden = $('stop-run').hidden = Boolean(run.superseded_by);
   $('pause-run').disabled = $('stop-run').disabled = ended;
+  if(typeof renderRunLiveGraph==='function'){
+    const liveHtml=renderRunLiveGraph(run);
+    const liveEl=$('run-live-graph');
+    if(liveEl&&liveGraphSignature!==liveHtml&&(!preserveSelection||!hasTextSelection(liveEl))){
+      liveEl.innerHTML=liveHtml;
+      liveEl.hidden=!liveHtml;
+      liveGraphSignature=liveHtml;
+    }
+  }
   const progress=runningNodesHTML(run);
   if(progressSignature!==progress&&(!preserveSelection||!hasTextSelection($('run-progress')))){
     $('run-progress').innerHTML=progress;
@@ -274,7 +271,6 @@ document.addEventListener('click',event=>safely(async()=>{
     case 'node-contract':$('detail-title').textContent=nodeLabel(filterNode)+' · Contract';$('detail-content').innerHTML=`<pre>${esc(pretty(run.loop_definition.nodes[filterNode]))}</pre>`;$('detail-dialog').showModal();break;
     case 'pause-run':await api(`runs/${runId}/command`,{action:run.status==='paused'?'resume':'pause'});await refresh();break;
     case 'stop-run':if(confirm('确定要终止这次 Run 吗？终止后将停止后续推进，但已触发的外部任务不会被撤销。')){await api(`runs/${runId}/command`,{action:'terminate'});await refresh();}break;
-
   }
 }));
 
@@ -309,7 +305,7 @@ async function loadCatalog({includeEvals=true}={}){
 }
 window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
   const initialRoute=parseRoute(location.hash);
-  if(['catalog','loop','editor','evals'].includes(initialRoute.type)){
+  if(['catalog','loop','editor','evals','rsi'].includes(initialRoute.type)){
     await loadCatalog({includeEvals:true});
     await navigateTo(initialRoute,{replace:true,skipCatalogReload:true});
   }else{
@@ -318,7 +314,7 @@ window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
     await navDone;
   }
   await refresh({initialBoot:true});
-  setInterval(()=>{if(!document.hidden)refresh();},1500);
+  setInterval(()=>{if(!document.hidden)refresh();},2500);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 }));
 

@@ -1,4 +1,5 @@
 """Run library queries, deletion & cross-Run cleanup, direct Run controls, and composable Run facts."""
+import gc
 import importlib.util
 import io
 import json
@@ -15,7 +16,6 @@ from loop_anything.interfaces.agent_tasks import RunTools
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.packaging.packages import install, installed_assets, load_installed, make_archive
 from loop_anything.runtime import run_methods, work
-from loop_anything.runtime.collaboration import ensure_loop, reconcile
 from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.run_library import delete_run, list_runs, manage_loop, update_run
 from loop_anything.runtime.store import Store
@@ -24,8 +24,10 @@ from tests.runtime_fixture import RuntimeFixture, WorkContextFixture, client_wor
 
 class RunLibraryTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
         self.addCleanup(self.tmp.cleanup)
+        if os.name == 'nt':
+            self.addCleanup(gc.collect)
         self.env = patch.dict(os.environ, LOOP_ANYTHING_IDENTITY_DIR=self.tmp.name + '/identity')
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -108,9 +110,6 @@ class RunLibraryTests(unittest.TestCase):
             run['executions'][0].pop('worker_active')
 
         with self.store.connection() as db:
-            db.execute('CREATE TABLE communication_requests (id TEXT PRIMARY KEY,document TEXT)')
-            req = {'id': 'req-1', 'state': 'completed', 'collaboration': {'run_id': child, 'task_id': 'collect'}, 'result': {'answer': 'ok'}}
-            db.execute('INSERT INTO communication_requests VALUES (?,?)', ('req-1', json.dumps(req)))
             db.execute('CREATE TABLE executor_calls (id TEXT PRIMARY KEY,document TEXT NOT NULL)')
             job = {'state': 'completed', 'applied': False, 'metadata': {'kind': 'task', 'run_id': child}}
             db.execute('INSERT INTO executor_calls VALUES (?,?)', ('remote-1', json.dumps(job)))
@@ -133,11 +132,7 @@ class RunLibraryTests(unittest.TestCase):
         delete_run(self.store, child, 0)
         delete_run(self.store, parent, 0)
         with self.store.connection() as db:
-            retained_req = json.loads(db.execute('SELECT document FROM communication_requests').fetchone()[0])
-            self.assertTrue(retained_req['collaboration']['deleted'])
             self.assertIn('retained-native', db.execute('SELECT document FROM execution_sessions').fetchone()[0])
-        reconcile(SimpleNamespace(store=self.store, requests=lambda: [dict(req, origin='local')],
-                                  settings=lambda: {'instance_id': 'local'}, get=lambda _: retained_req))
 
     def test_loop_and_draft_deletion_package_cache_call_references_and_client_profile(self):
         # Draft revision conflict & deletion
@@ -156,7 +151,7 @@ class RunLibraryTests(unittest.TestCase):
         manage_loop(self.store, draft_id=caller['draft_id'], revision=caller['revision'], delete=True)
         manage_loop(self.store, draft_id=self.draft['draft_id'], revision=self.draft['revision'], delete=True)
 
-        # Package cache cleanup & reinstallability + builtin collaboration recreation
+        # Package cache cleanup & reinstallability
         document, root = load_installed(self.store.filename, self.key)
         raw = make_archive(document, installed_assets(document, root))
         cache = root / '__pycache__' / 'mod.pyc'
@@ -166,10 +161,6 @@ class RunLibraryTests(unittest.TestCase):
         self.assertFalse(root.exists())
         self.assertFalse(res['package_files_retained'])
         self.assertEqual(install(self.store, raw)['key'], self.key)
-
-        collab_key = ensure_loop(self.store)
-        manage_loop(self.store, key=collab_key, delete=True)
-        self.assertEqual(ensure_loop(self.store), collab_key)
 
         # Client profile inheritance and broken profile resilience
         spec = importlib.util.spec_from_file_location('run_profile_client', 'skills/loop-anything-platform/scripts/call.py')

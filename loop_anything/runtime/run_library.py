@@ -176,26 +176,12 @@ def delete_run(store, run_id, metadata_revision=None, _db=None):
         tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'execution_sessions' in tables and db.execute("SELECT 1 FROM execution_sessions WHERE run_id=? AND json_extract(document,'$.state') IN ('starting','running','interrupted') LIMIT 1",(run_id,)).fetchone():
             raise Conflict('Run still has an active or unconfirmed execution session')
-        linked_ids=set()
-        if 'communication_requests' in tables:
-            from loop_anything.runtime.communication import END
-            linked=[]
-            for row in db.execute('SELECT id,document FROM communication_requests'):
-                request=json.loads(row['document'])
-                if any((request.get(field) or {}).get('run_id')==run_id for field in ('source','source_reference','collaboration')):
-                    linked_ids.add(row['id'])
-                    if request['state'] not in END:raise Conflict('Run still has an unfinished assistance request')
-                    if request.get('collaboration',{}).get('run_id')==run_id:
-                        request['collaboration']['deleted']=True;linked.append((json.dumps(request),row['id']))
-            db.executemany('UPDATE communication_requests SET document=? WHERE id=?',linked)
         if 'executor_calls' in tables:
-            for job in db.execute("SELECT json_extract(document,'$.metadata.run_id') AS run_id,json_extract(document,'$.metadata.request_id') AS request_id FROM executor_calls WHERE json_extract(document,'$.applied') IS NOT 1"):
-                if job['run_id']==run_id or job['request_id'] in linked_ids:
+            for job in db.execute("SELECT json_extract(document,'$.metadata.run_id') AS run_id FROM executor_calls WHERE json_extract(document,'$.applied') IS NOT 1"):
+                if job['run_id']==run_id:
                     raise Conflict('Wait for the remote execution receipt to be applied before deleting this Run')
         if run.get('timeline_id'):
             timeline=timelines.get(db,run['timeline_id'])
-            from loop_anything.runtime import work
-            work.retain_wait_sources(db,run,timeline)
             if timeline.get('active_run_id')==run_id:
                 definition=run['loop_definition']
                 timeline.update(active_run_id=None,loop_id=definition['id'],loop_name=definition.get('name') or definition['id'])

@@ -66,42 +66,18 @@ Agent 任务卡片提供「打开会话 / 恢复会话」。平台单独保存 C
 
 完整配置、限制和验收见 [终端接入说明](../skills/loop-anything-platform/references/terminal.md)。组件本地打包，运行时不访问 CDN。
 
-## 可选聊天桥接与通知适配
+## 可选通知适配
 
-用户可选择任意能调用本机 Agent 的聊天桥接。桥接负责聊天接入和 Agent 会话；Agent 通过同一组平台工具操作 Run，平台通过通用命令接口发送通知。终端使用不需要桥接。
-
-完整契约见[通知接口](../skills/loop-anything-platform/references/notifications.md)。平台提供 [cc-connect 适配器](../skills/loop-anything-platform/references/cc-connect.md)作为第一个可用示例；其他实现按相同输入和回执契约接入，无需修改 Engine、Loop 或注册插件。个人接收目标保存在 Run 设置中，不随 Loop 包共享。
-
-通信群组按机器独立绑定通知入口。没有聊天来源的新群组请求，通知默认优先动作发生方，其次直接请求发起方，均无入口则仅记录；来源继续持久生成、去重并保存回执。发送失败或结果未知不自动切换机器。详见[群组通知优先级](../skills/loop-anything-platform/references/communication.md#per-machine-group-outlets-and-priority)。
+用户可配置通用 HTTP Webhook（`webhook_url`）或标准 stdin/stdout 命令通知出口（`command`），由平台统一事件管道投递 `fault` / `stall` / `waiting_user` / `completed` / `highlight` 通知；IM 渠道适配脚本按需放在 `contrib/transports/`，核心引擎不含任何特定厂商 IM 逻辑。完整契约见[通知接口](../skills/loop-anything-platform/references/notifications.md)。
 
 ## 跨入口继续同一 Run
 
-终端或聊天桥接背后的 Agent 连接同一个平台实例。`list_runs` 定位已有运行；`read_timeline` / `read_run(view="next")` / `read_task` / `read_timeline_data` / `read_run(view="plans")` 无 token 时仅从当前快照读取，不取得写入权。客户端通过 `control_run(action="submit_request")` 提交修改；托管执行使用提供的身份和原有工具，完成后 `finish`。托管节点使用唤醒身份，错误或过期 token 不会自动放宽范围。`read_timeline` 的 `read_only=true` 明确表示没有操作权，带令牌读取仍按原范围展示。显式无效令牌报错。Run 目标、约束、决定、结果和任务是共同上下文，聊天记录与通知目的地不承担状态同步。
+不同终端或客户端上的 Agent 连接同一个中央平台实例。`list_runs` 定位已有运行；`read_timeline` / `read_run(view="next")` / `read_task` / `read_timeline_data` / `read_run(view="plans")` 无 token 时仅从当前快照读取，不取得写入权。客户端通过 `control_run(action="submit_request")` 提交修改；托管执行使用提供的身份和原有工具，完成后 `finish`。托管节点使用唤醒身份，错误或过期 token 不会自动放宽范围。Run 目标、约束、决定、结果和任务是共同上下文，聊天记录与通知目的地不承担状态同步。
 
-## 本机具名外援与群组远端 Agent
+## 远程执行端（Headless Executors）
 
-使用通信群组时，每台机器保留独立平台与数据库。正式远程节点通过 Agent dispatch 接入；临时外援和普通对话通过统一 `collaborate(action="request")` 接口调用本机具名目录或明确群组。已有本机 Agent 不会因为加入群组而被远端启动。
-
-远端上下文提供本机 platform_client 和限定的 platform_url，原 `read_task` / `report_task` / `finish` 工具经此入口回到来源 Run；模型/CLI 配置不被平台替换。结果仍需结构化提交。消息尚未确认的 pending 回执不等于成功。包内资源分块传递并核验，业务产物使用可访问的共享引用。详细配置见[通信说明](../skills/loop-anything-platform/references/communication.md)。
-
-### Agent 的轻量入口与通信读取
-
-平台 Skill 指导构建、验证和日常平台操作，按需链接通信和本机调度参考；常用业务 Loop 可按需导出薄启动器 Skill。升级后更新 Agent 实际加载的 Skill。
-
-通信查询默认返回精简状态和结果；仅排错时设置 `collaborate(action="read")` 的 `include_logs`（4000 字符默认、16000 上限），沿 `log_cursor`/`log_offset` 继续；`include_details` 单独请求原始上下文和历史。追问保留原始业务上下文及最近结果，外援续跑不携带完整通信档案；原 session 身份与结果契约保持不变。
-
-## 聊天入口通知
-
-飞书入口经 Skill 客户端自动保存原会话；私聊由入口 Bot 回复，群聊的执行确认和结果优先使用具名 Agent 的 `notification_bot={project,platform}` 所映射 Bot，并保持原话题。发送前明确不可用才回退入口，发送结果未知不自动换 Bot。嵌套外援继承原来源；显式通知出口覆盖，无聊天来源保留按机器优先级。先用 `notifications_config(action="read_cc_connect" | "configure_cc_connect")` 接入本机桥接并发现 Bot，再用 `communication(action="config")` 设置具名 Agent 的映射；无需自行拼接命令。接入、直接发送及 API 用法见平台 Skill 的 `references/cc-connect.md`；话题需开启 cc-connect 话题隔离并保留 root session key。
+团队共用中央平台时，可将需要特定环境或算力的节点绑定到无头客户端执行端（`implementation.executor` 或单次 Run 的 `start_run(agent_executor=...)`）。客户端通过 `loop-anything client local` 注册并显式启动 `receiver`；服务端保留状态机、Timeline 与轨迹快照，执行端只负责运行进程并回传结果。详见[团队运行说明](../skills/loop-anything-platform/references/team-runtime.md)。
 
 ## 编辑与运行范围
 
 Loop 编辑可直接使用平台工具，无需口令或解锁。废弃的 `edit_protection` / `loop_edit_protection` 字段与能力要求不再支持，导入时明确拒绝；草稿 revision 冲突检查、包完整性和已有 Run 快照继续保留。Timeline 写入在同一短事务内按实际执行身份检查 Task 子树范围、当前执行状态、必需输入输出结构与报告去重。
-
-## 通知接入职责
-
-`call.py` 只将聊天入口的渠道、Bot project 和完整 session key 作为 `chat_context` 随 `collaborate(action="request")` / `start_run` 传递；不探测 cc-connect、读取配置或查询飞书，也不提前注册会话。平台保存并复用来源、选择出口与回退，发送适配器直接调用 cc-connect，不自行查询飞书、读取 Bot 凭据或预检渠道权限。配置或桥接不可用仅形成通知错误，任务仍可执行。显式通知出口独立于聊天入口；原话题不静默改投，未知送达不重复发送。
-
-## 向具名 Agent 派单
-
-已连接平台的会话可直接用 `communication(action="status")` 找成员、`collaborate(action="request")` 派单、`collaborate(action="read")` 查结果。只有团队链接时，同一个客户端也可以通过 NAS 或飞书 Base 提交请求。托管节点使用随任务下发的限定工具，平台据此关联当前 Task，并在等待结束后恢复原 session。详见[派单与结果](../skills/loop-anything-platform/references/dispatch.md)。

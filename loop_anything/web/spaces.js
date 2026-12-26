@@ -1,5 +1,5 @@
 'use strict';
-const settingsLabels={general:'常规',notifications:'通知',schedules:'定时任务',connections:'团队连接',agents:'协作 Agent'};
+const settingsLabels={general:'常规与空间',executors:'执行端 (Executors)',notifications:'通知出口'};
 
 async function readSpaces(){
   const spaceSettings=await api('spaces');
@@ -10,14 +10,14 @@ async function readSpaces(){
 function personalSettings(config){
   const root=$('settings-personal');
   if(!config){root.replaceChildren();return;}
-  root.innerHTML=`<section class="settings-card"><h2 id="remote-address-label">远端服务器地址</h2>
+  root.innerHTML=`<section class="settings-card"><h2 id="remote-address-label">团队中央服务器地址</h2>
     <form id="spaces-form">
     <div class="settings-input-row"><input id="space-team-url" aria-labelledby="remote-address-label" type="text" spellcheck="false" placeholder="https://team.example 或 nas:///挂载目录" value="${esc(config.team_url||'')}"><button class="primary">保存地址</button></div>
     <div id="space-web-field"><label for="space-team-web">团队网页地址（可选）</label><input id="space-team-web" placeholder="https://team.example" value="${esc(config.team_web_url||'')}"></div>
     <p class="settings-error" role="status"></p></form></section>
-    <details class="settings-card settings-preference"><summary>Agent 与启动器偏好</summary>
+    <details class="settings-card settings-preference"><summary>默认空间偏好</summary>
     <form id="default-platform-form"><label for="space-default">新任务默认运行平台</label>
-    <p class="small muted">供 Agent、命令行和下次打开启动器时使用。</p>
+    <p class="small muted">供 Agent、命令行和下次启动时使用。</p>
     <div class="settings-input-row"><select id="space-default"><option value="auto">自动（优先团队）</option><option value="local">本地平台</option><option value="team">团队平台</option></select><button>保存偏好</button></div>
     <p class="settings-error" role="status"></p></form></details>`;
   const address=$('space-team-url'),web=$('space-team-web'),preference=$('space-default');
@@ -42,11 +42,47 @@ function personalSettings(config){
     const change={team_url:team};
     if(!team && config.default_space==='team')change.default_space='auto';
     if(!team || !$('space-web-field').hidden)change.team_web_url=team?(web.value.trim()||null):null;
-    save(event,change,team?'远端服务器地址已保存':change.default_space?'远端地址已清除，新任务恢复自动选择':'远端服务器地址已清除').then(()=>{
+    save(event,change,team?'团队服务器地址已保存':'远端服务器地址已清除').then(()=>{
       if(!team && !config.team_url){web.value='';showWebField();}
     });
   };
-  $('default-platform-form').onsubmit=event=>save(event,{default_space:preference.value},'启动偏好已保存');
+  $('default-platform-form').onsubmit=event=>save(event,{default_space:preference.value},'默认空间偏好已保存');
+}
+
+function renderExecutorsSettings(list){
+  if(!list.length){
+    return `<section class="settings-card">
+      <h2>已注册的接单执行端 (Executors)</h2>
+      <p class="small muted">团队成员在自己开发机或集群节点运行 <code>loop-anything client local</code> 即可按需接单执行 Agent 或训练脚本，无需把业务数据或密钥放到中央机。</p>
+      <p class="empty-inline">当前还没有在线或已注册的执行端。</p>
+    </section>`;
+  }
+  return `<section class="settings-card">
+    <h2>已注册的接单执行端 (Executors)</h2>
+    <p class="small muted">通过 <code>start_run(agent_executor=&lt;id&gt;)</code> 将未绑定 Agent 节点路由到个人机，同时保持数据与脚本留在中央/集群。</p>
+    <div class="metric-matrix"><table><thead><tr><th>ID / 名称</th><th>状态</th><th>负责人 / 主机</th><th>可接类型</th><th>并发容量</th></tr></thead><tbody>
+      ${list.map(ex=>`<tr>
+        <td><strong>${esc(ex.name||ex.id)}</strong><br><small class="muted"><code>${esc(ex.id)}</code></small></td>
+        <td>${badge(ex.online?'running':'paused')} <small>${ex.online?'在线':'离线'}</small></td>
+        <td>${esc([ex.owner,ex.machine].filter(Boolean).join(' · ')||'—')}</td>
+        <td>${(ex.accept_kinds||['agent','command','external']).map(k=>`<span class="tag-chip tag-chip-sm">${esc(k)}</span>`).join(' ')}</td>
+        <td>${esc(ex.active||0)} / ${esc(ex.capacity||1)}</td>
+      </tr>`).join('')}
+    </tbody></table></div>
+  </section>`;
+}
+
+function renderNotificationsSettings(outlets){
+  const list=unifiedNotificationOutlets(outlets).filter(o=>o.id!=='workspace');
+  return `<section class="settings-card">
+    <div class="settings-row">
+      <div><h2>通用通知出口（Webhook / 命令适配器）</h2><p class="small muted">支持任意 HTTP JSON Webhook 或自定义命令脚本（标准输入 JSON → 标准输出 <code>{"delivered": true}</code>；随仓 <code>contrib/transports/</code> 提供 Slack / 飞书示例脚本）。</p></div>
+      <button type="button" class="primary" id="notification-outlets">配置通知出口</button>
+    </div>
+    ${list.length?`<div class="metric-matrix" style="margin-top:12px"><table><thead><tr><th>名称 / ID</th><th>类型</th><th>负责人默认</th><th>目标</th></tr></thead><tbody>
+      ${list.map(o=>`<tr><td><strong>${esc(o.label)}</strong><br><small class="muted"><code>${esc(o.id)}</code></small></td><td><span class="tag-chip tag-chip-sm">${esc(o.kind||'webhook')}${o.is_group?' · 群':''}</span></td><td>${esc(o.owner||'—')}</td><td><code class="small">${esc(o.destination||'—')}</code></td></tr>`).join('')}
+    </tbody></table></div>`:'<p class="empty-inline">当前仅使用平台站内通知区；点击右上角可添加 Webhook 或自定义适配器。</p>'}
+  </section>`;
 }
 
 async function renderSettings(tab){
@@ -61,34 +97,12 @@ async function renderSettings(tab){
   if(tab==='general'){
     const config=await readSpaces();
     if(activeRoute===route)personalSettings(config);
+  }else if(tab==='executors'){
+    const data=await api('executors');
+    if(activeRoute===route)content.innerHTML=renderExecutorsSettings(data.executors||[]);
   }else if(tab==='notifications'){
     const outlets=await loadNotificationChannels();
-    if(activeRoute!==route)return;
-    const cc=outlets.cc_connect||{};
-    const ccBots=cc.bots||[];
-    const ccState=cc.configured?(cc.error?{cls:'fault',text:'连接异常'}:{cls:'completed',text:'已连接'}):{cls:'waiting',text:'尚未连接'};
-    const names=Object.entries(outlets.channels||{}).map(([id,c])=>c.label||id);
-    content.innerHTML=`
-      <section class="settings-card">
-        <div class="settings-row">
-          <div class="settings-title-group"><h2>飞书 / 聊天接入（cc-connect）</h2><span class="badge ${ccState.cls}">${ccState.text}</span></div>
-          <button type="button" class="${cc.configured?'':'primary'}" data-open-cc-connect>${cc.configured?'调整接入':'连接 cc-connect'}</button>
-        </div>
-        <p class="small muted">配好本机 cc-connect 后，在飞书等聊天里发起的任务会自动把进展、待确认事项和网页链接发回原对话，无需额外配置固定出口。</p>
-        ${cc.error?`<p class="settings-error" role="alert">${esc(cc.error)}</p>`:''}
-        ${cc.configured?`<dl class="cc-summary">
-          <div><dt>配置文件</dt><dd><code>${esc(cc.connection?.config_path||'')}</code></dd></div>
-          <div><dt>已发现 Bot</dt><dd>${ccBots.length?ccBots.map(b=>`<span class="tag-chip tag-chip-sm">${esc(b.label)}${b.selectable?'':'（重复）'}</span>`).join(' '):'<span class="muted">未在配置中发现 Bot</span>'}</dd></div>
-        </dl>`:''}
-      </section>
-      <section class="settings-card">
-        <div class="settings-row"><h2>固定通知出口（可选）</h2><button id="notification-outlets">管理固定出口</button></div>
-        <p class="small muted">仅当需要把通知固定推到指定群聊或自定义通知脚本时才需配置。</p>
-        <p class="muted">当前可用：${esc(['平台通知区',...names].join('、'))}</p>
-      </section>`;
-  }else{
-    if(tab==='connections')await refreshRunLibrary();
-    if(activeRoute===route)await renderCommunication();
+    if(activeRoute===route)content.innerHTML=renderNotificationsSettings(outlets);
   }
 }
 window.addEventListener('DOMContentLoaded',()=>safely(readSpaces));

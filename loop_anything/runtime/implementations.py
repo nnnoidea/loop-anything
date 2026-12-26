@@ -29,18 +29,16 @@ def validate_implementation(implementation):
             raise Invalid('loop.seed must be a child Task specification',path=['loop','seed'])
         if any(k in call and not isinstance(call[k],dict) for k in ('inputs','result')):
             raise Invalid('Loop inputs/result mappings must be objects',path=['loop'])
-        if set(implementation)&{'command','observe','cwd','timeout','executor','dispatch','event','wait'}:
-            raise Invalid('Loop calls use the service scheduler; clear command/observe/cwd/timeout/executor/dispatch/event/wait')
+        if set(implementation)&{'command','observe','cwd','timeout','executor','event','wait'}:
+            raise Invalid('Loop calls use the service scheduler; clear command/observe/cwd/timeout/executor/event/wait')
     elif 'loop' in implementation:raise Invalid('loop configuration belongs to kind=loop',path=['loop'])
     if 'executor' in implementation:
-        if implementation['kind'] not in ('agent','command','external') or 'dispatch' in implementation:
-            raise Invalid('executor belongs to a command/Agent/external implementation without group dispatch')
+        if implementation['kind'] not in ('agent','command','external'):
+            raise Invalid('executor belongs to a command/Agent/external implementation')
         if not isinstance(implementation['executor'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',implementation['executor']):
             raise Invalid('executor must be an ID returned by executors(action=list)')
     if 'dispatch' in implementation:
-        value = implementation['dispatch']
-        if implementation['kind'] != 'agent' or not isinstance(value, dict) or set(value) - {'location','agent_id','instance_id','capability'} or value.get('location') != 'group' or not (value.get('agent_id') or value.get('capability')):
-            raise Invalid('Agent dispatch requires group location and agent_id or capability')
+        raise Invalid('Peer-to-peer group dispatch has been removed; use executor or kind=loop instead')
     if 'wait' in implementation or implementation['kind']=='timer':
         wait=implementation.get('wait',{})
         if implementation['kind'] not in ('event','timer') or not isinstance(wait,dict) or set(wait)-{'seconds','until','timeout','key','outputs'}:
