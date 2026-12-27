@@ -426,12 +426,14 @@ def read(store, ident, after=0, limit=100, newest_first=False):
 
         runs=[]
         for row in db.execute("""SELECT r.document, json_extract(l.document,'$.id') AS loop_id,
-                    json_extract(l.document,'$.name') AS loop_name
+                    json_extract(l.document,'$.name') AS loop_name,
+                    json_extract(l.document,'$.version') AS loop_version
                 FROM runs r LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
                 WHERE json_extract(r.document,'$.timeline_id')=? ORDER BY json_extract(r.document,'$.created_at') DESC,r.id""",(ident,)):
             run=json.loads(row[0])
-            item={k:run.get(k) for k in ('id','title','continued_from','superseded_by')}
-            runs.append(dict(item,status=public_status(run),loop_id=row[1] or run.get('loop_key'),loop_name=row[2] or row[1]))
+            item={k:run.get(k) for k in ('id','title','continued_from','superseded_by','created_at','last_activity_at')}
+            runs.append(dict(item,status=public_status(run),loop_id=row[1] or run.get('loop_key'),
+                             loop_name=row[2] or row[1],loop_version=row[3] or ''))
         from loop_anything.runtime import business_state
         current=db.execute("SELECT l.document FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key') WHERE r.id=?",(value.get('active_run_id'),)).fetchone()
         definition=(json.loads(current[0]).get('state') if current else None) or value.get('state_definition')
@@ -458,10 +460,15 @@ def attach(db, run, ident=None):
     run['arrangements']=business_state.arrangements(db,value['id']) if value.get('active_run_id') else {}
     for destination in run['tasks'].get(run['loop_definition'].get('seed',{}).get('id'),{}).get('spec',{}).get('outputs',{}).values():
         if destination['id'] in run['records']:destination['expected_revision']=run['records'][destination['id']][-1]['revision']
+    prev_active_id = value.get('active_run_id')
+    prev_ended = False
+    if prev_active_id and prev_active_id != run['id']:
+        prow = db.execute("SELECT json_extract(document,'$.status') FROM runs WHERE id=?", (prev_active_id,)).fetchone()
+        prev_ended = prow is None or prow[0] in ('completed', 'terminated')
+    if not prev_active_id or prev_ended:
+        value['active_run_id'] = run['id']
     save(db,value)
     project(run,value)
-    if not value.get('active_run_id'):
-        value['active_run_id']=run['id'];save(db,value)
     append(db,value['id'],'run:'+run['id'],'Run 已关联','action',[{'run_id':run['id']}],actor='platform')
 
 

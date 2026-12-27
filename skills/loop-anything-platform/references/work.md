@@ -4,6 +4,11 @@ A **Timeline** persists independently of individual Runs. It captures user inten
 
 ## Begin or resume work
 
+**Choosing when to reuse vs. create a Timeline** (domain-neutral boundary):
+- **Reuse the same Timeline (`start_run(timeline_id=...)`)**: When running the next bounded cycle or serial continuation of the same objective, constraints, and comparability baseline (e.g., recurring periodic runs, resuming after interruption, or upgrading to a new Loop version on the same ongoing track). Prefer one bounded Run per cycle rather than one unbounded Run running indefinitely.
+- **Create a new Timeline (sharing a `tag`)**: When forking a parallel or competing approach that should stay isolated from existing state and be compared side-by-side via `compare_timelines`.
+- **Start a fresh Timeline (closing/archiving the old one)**: When the core objective, constraints, or evaluation baseline changes in a way that makes prior state or metrics incomparable (reference the predecessor Timeline ID in the new `objective` for lineage).
+
 When working with an existing resource, read its Run, Timeline, or Loop by its known ID first; the client resolves its originating platform automatically and returns `work_id`. Pass `--work WORK_ID` when registering a new session or creating linked work so a changed default space never splits one workflow across servers. For brand-new standalone work, your first discovery or creation call uses the default space and returns its `work_id`. Managed platform wake-ups already carry this binding automatically—no server-address copying is needed.
 
 1. **Check prior explorations**: Before starting new work on a recurring topic or benchmark, call `list_timelines` (with `view="search"`, `tag`, `loop_id`, `status`, or `query`) or `compare_timelines` to review historical scores, decisions, and approaches that already succeeded or failed.

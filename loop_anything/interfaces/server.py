@@ -265,9 +265,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     if k in query:
                         try:query[k]=float(query[k])
                         except ValueError:raise Invalid(k+' must be a Unix timestamp')
-                if 'root_only' in query:
-                    if query['root_only'] not in ('true','false'):raise Invalid('root_only must be true or false')
-                    query['root_only']=query['root_only']=='true'
+                for flag in ('root_only', 'latest_per_timeline'):
+                    if flag in query:
+                        if query[flag] not in ('true','false'):raise Invalid(flag + ' must be true or false')
+                        query[flag]=query[flag]=='true'
                 self.send(platform_tools.call('list_runs',query))
             elif len(parts) == 3 and parts[:2] == ['api', 'runs']:
                 if query.get('view') == 'workspace':

@@ -21,37 +21,27 @@ function runFilters(){
   for(const [id,key,end] of [['created-from','created_from',false],['created-to','created_to',true],['active-from','active_from',false],['active-to','active_to',true]]){
     const value=dateBound($('runs-'+id).value,end);if(value!==null)args[key]=value;
   }
-  // Hierarchy is for ordinary browsing; an exact filter must not hide matching children.
+  // Hierarchy is for ordinary browsing; an exact filter must not hide matching children or older cycles.
   args.root_only=args.archived==='exclude'&&!['query','status','loop_id','created_by','created_from','created_to','active_from','active_to'].some(key=>Object.hasOwn(args,key));
+  const foldEl=typeof $==='function'?$('runs-fold'):null;
+  if(args.root_only && (!foldEl || foldEl.value!=='flat'))args.latest_per_timeline=true;
   return args;
 }
 function timelineRunLabel(status,isCurrent=true){
   if(!isCurrent)return '历史 Run';
   return ['completed','terminated'].includes(status)?'最近一次 Run':'当前 Run';
 }
-function runSummaryHTML(row){
+function runSummaryHTML(row,opts={}){
   const counts=row.task_counts || {};
   const countText=Object.entries(counts).map(([status,n])=>n+' '+(labels[status]||status)).join(' · ');
   const check=row.timeline_id?`<input type="checkbox" class="compare-check" data-select-run="${esc(row.id)}" data-select-run-timeline="${esc(row.timeline_id)}" aria-label="选择对比 ${esc(row.title)}" ${selectedCompareRuns.has(row.id)?'checked':''}>`:'';
-  return `<div class="run-item-wrap">${check}<button class="run-item" data-run="${esc(row.id)}"><span class="run-row-main"><strong>${esc(row.title)}</strong><small>${esc(row.loop_name||'Loop')}${row.timeline_id?' · 所属 Timeline：'+esc(row.timeline_title||row.objective||row.timeline_id):''}${row.parent_run_id?' · 子 Run':''}${row.archived_at?' · 已归档':''}</small>${row.user_action?`<span class="work-action-note">等待你处理 · ${esc(row.user_action.label)}</span>`:''}${countText?`<span class="run-count-summary">${esc(countText)}</span>`:''}</span><span class="run-row-status">${row.timeline_id?esc(timelineRunLabel(row.status,row.active_run_id===row.id)):''} ${badge(row.status)}</span><span class="run-row-time"><small>最近活跃</small>${esc(runDate(row.last_activity_at))}</span><span class="row-arrow" aria-hidden="true">›</span></button></div>${row.child_count?`<details class="run-children" data-run-children="${esc(row.id)}"><summary>子 Run · ${row.child_count}</summary><div class="run-child-list"></div></details>`:''}`;
+  const verBit=row.loop_version?` v${row.loop_version}`:'';
+  const extraRuns=!opts.nested && row.timeline_id && (row.timeline_run_count||0)>1 ? row.timeline_run_count-1 : 0;
+  return `<div class="run-item-wrap">${check}<button class="run-item" data-run="${esc(row.id)}"><span class="run-row-main"><strong>${esc(row.title)}</strong><small>${esc((row.loop_name||'Loop')+verBit)}${row.timeline_id?' · 所属 Timeline：'+esc(row.timeline_title||row.objective||row.timeline_id):''}${row.parent_run_id?' · 子 Run':''}${row.archived_at?' · 已归档':''}</small>${row.user_action?`<span class="work-action-note">等待你处理 · ${esc(row.user_action.label)}</span>`:''}${countText?`<span class="run-count-summary">${esc(countText)}</span>`:''}</span><span class="run-row-status">${row.timeline_id?esc(timelineRunLabel(row.status,row.active_run_id===row.id)):''} ${badge(row.status)}</span><span class="run-row-time"><small>最近活跃</small>${esc(runDate(row.last_activity_at))}</span><span class="row-arrow" aria-hidden="true">›</span></button></div>${row.child_count?`<details class="run-children" data-run-children="${esc(row.id)}"><summary>子 Run · ${row.child_count}</summary><div class="run-child-list"></div></details>`:''}${extraRuns?`<details class="loop-run-history" data-timeline-runs="${esc(row.timeline_id)}" data-lead-run="${esc(row.id)}"><summary>该课题其余 ${extraRuns} 次历史 Run ▾</summary><div class="timeline-run-list"></div></details>`:''}`;
 }
-function runHistoryCards(items,fold){
-  if(!fold)return items.map(runSummaryHTML).join('');
-  const history=new Map(),current=[];
-  for(const row of items){
-    if(!row.timeline_id || !row.active_run_id || row.active_run_id===row.id){current.push(row);continue;}
-    const key=row.loop_id||row.loop_name;
-    if(!history.has(key))history.set(key,[]);
-    history.get(key).push(row);
-  }
-  return current.map(runSummaryHTML).join('')+[...history.values()].map(group=>{
-    const first=group[0],id=JSON.stringify([first.created_by,first.loop_id||first.loop_name]);
-    return `<details class="loop-run-history" data-run-history="${esc(id)}"><summary>${esc(first.loop_name||first.loop_id||'Loop')} · 历史 Run ${group.length}</summary>${group.map(runSummaryHTML).join('')}</details>`;
-  }).join('');
-}
-function groupedRunsHTML(rows,groups=[],fold=true){
+function groupedRunsHTML(rows,groups=[]){
   const people=new Map();for(const row of rows){const name=row.created_by||'';if(!people.has(name))people.set(name,[]);people.get(name).push(row);}
-  return [...people].map(([name,items])=>`<details class="run-person" data-run-person="${esc(name)}" open><summary>${esc(name||'未署名')} <span>本页 ${items.length} / 共 ${groups.find(g=>g.created_by===name)?.count??items.length}</span></summary>${runHistoryCards(items,fold)}</details>`).join('')||'<p class="small muted">没有符合条件的 Run。</p>';
+  return [...people].map(([name,items])=>`<details class="run-person" data-run-person="${esc(name)}" open><summary>${esc(name||'未署名')} <span>本页 ${items.length} / 共 ${groups.find(g=>g.created_by===name)?.count??items.length}</span></summary>${items.map(r=>runSummaryHTML(r)).join('')}</details>`).join('')||'<p class="small muted">没有符合条件的 Run。</p>';
 }
 async function refreshRunLibrary(){
   const serial=++runQuerySerial,args=runFilters(),key=JSON.stringify(args);
@@ -68,19 +58,38 @@ async function refreshRunLibrary(){
   const selector=$('runs-loop'),loop=selector.value;
   const loopHTML='<option value="">全部 Loop</option>'+[...knownRunLoops].map(([id,name])=>`<option value="${esc(id)}">${esc(name)}</option>`).join('');
   if(selector.innerHTML!==loopHTML){selector.innerHTML=loopHTML;selector.value=loop;}
-  const html=groupedRunsHTML(runs,result.groups,args.root_only);
+  const html=groupedRunsHTML(runs,result.groups);
   if(html!==listSignature){
-    const expanded=new Set([...$('run-list').querySelectorAll('[data-run-history][open]')].map(el=>el.dataset.runHistory));
+    const tlExpanded=new Map([...$('run-list').querySelectorAll('[data-timeline-runs][open]')].map(el=>[el.dataset.timelineRuns,el.dataset.tlOffset||'0']));
     const closed=new Set([...$('run-list').querySelectorAll('.run-person:not([open])')].map(el=>el.dataset.runPerson));
     const children=new Map([...$('run-list').querySelectorAll('.run-children[open]')].map(el=>[el.dataset.runChildren,el.dataset.childOffset||'0']));
     $('run-list').innerHTML=html;listSignature=html;
-    for(const el of $('run-list').querySelectorAll('[data-run-history]'))el.open=expanded.has(el.dataset.runHistory);
+    for(const el of $('run-list').querySelectorAll('[data-timeline-runs]'))if(tlExpanded.has(el.dataset.timelineRuns)){el.dataset.tlOffset=tlExpanded.get(el.dataset.timelineRuns);el.open=true;}
     for(const el of $('run-list').querySelectorAll('.run-person'))if(closed.has(el.dataset.runPerson))el.open=false;
     for(const el of $('run-list').querySelectorAll('.run-children'))if(children.has(el.dataset.runChildren)){el.dataset.childOffset=children.get(el.dataset.runChildren);el.open=true;}
   }
   $('runs-page-number').textContent=result.total?`${runOffset+1}–${runOffset+runs.length} / ${result.total}`:'0 条';
   $('runs-prev').disabled=runOffset===0;$('runs-next').disabled=runNext===null;
-  await Promise.all([...$('run-list').querySelectorAll('.run-children[open]')].map(element=>showRunChildren(element)));
+  await Promise.all([
+    ...[...$('run-list').querySelectorAll('.run-children[open]')].map(element=>showRunChildren(element)),
+    ...[...$('run-list').querySelectorAll('[data-timeline-runs][open]')].map(element=>showTimelineRuns(element)),
+  ]);
+}
+async function showTimelineRuns(element,offset){
+  if(offset===undefined&&element.dataset.tlLoading==='true')return;
+  offset??=Number(element.dataset.tlOffset||0);
+  const tid=element.dataset.timelineRuns,leadId=element.dataset.leadRun||'';
+  const serial=Number(element.dataset.tlRequest||0)+1;element.dataset.tlRequest=String(serial);
+  element.dataset.tlOffset=String(offset);element.dataset.tlLoading='true';
+  try{
+    const data=await api('runs?'+new URLSearchParams({timeline_id:tid,archived:$('runs-archived')?.value||'exclude',limit:20,offset}));
+    if(!element.isConnected||element.dataset.tlRequest!==String(serial))return;
+    const items=(data.runs||[]).filter(r=>r.id!==leadId);
+    const container=element.querySelector('.timeline-run-list');
+    const html=(items.length?items.map(r=>runSummaryHTML(r,{nested:true})).join(''):'<p class="small muted">本页无其他历史 Run。</p>')+
+      `<div class="run-pagination">${offset?`<button type="button" data-timeline-run-page="${Math.max(0,offset-20)}">上一页</button>`:''}<small>共 ${Math.max(0,(data.total||0)-(leadId?1:0))} 条历史</small>${data.next_offset!==null?`<button type="button" data-timeline-run-page="${data.next_offset}">下一页</button>`:''}</div>`;
+    if(container.dataset.signature!==html){container.innerHTML=html;container.dataset.signature=html;}
+  }finally{if(element.dataset.tlRequest===String(serial))element.dataset.tlLoading='false';}
 }
 async function showRunChildren(element,offset){
   if(offset===undefined&&element.dataset.childLoading==='true')return;
@@ -109,6 +118,7 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('toggle',event=>{
   if(event.target.matches?.('[data-run-children]')&&event.target.open)safely(()=>showRunChildren(event.target));
+  if(event.target.matches?.('[data-timeline-runs]')&&event.target.open)safely(()=>showTimelineRuns(event.target));
 },true);
 document.addEventListener('change',event=>{
   if(event.target.id==='show-archived-loops')safely(loadCatalog);
@@ -131,6 +141,7 @@ document.addEventListener('click',event=>safely(async()=>{
   }
   if(target.id==='runs-prev'||target.id==='runs-next'){runOffset=target.id==='runs-prev'?Math.max(0,runOffset-30):runNext??runOffset;await refreshRunLibrary();}
   if(target.dataset.childPage!==undefined)await showRunChildren(target.closest('[data-run-children]'),Number(target.dataset.childPage));
+  if(target.dataset.timelineRunPage!==undefined)await showTimelineRuns(target.closest('[data-timeline-runs]'),Number(target.dataset.timelineRunPage));
   if(target.id==='archive-run'&&run){await platformCall('control_run',{action:'submit_request',request_id:randomKey(),run_id:run.id,operation:'update_run',arguments:{metadata_revision:run.metadata_revision||0,archived:!run.archived_at}});runOffset=0;await refresh();}
   if(target.id==='delete-run'&&run&&confirm('确定删除这次 Run 的执行记录吗？所属 Timeline 的目标、进展和正式结果都会保留，正在跑的外部任务不受影响。')){
     await platformCall('control_run',{action:'submit_request',request_id:randomKey(),run_id:run.id,operation:'delete_run',arguments:{metadata_revision:run.metadata_revision||0}});run=null;selected=null;runOffset=0;await navigateTo({type:'run-list'});await refresh();

@@ -252,6 +252,7 @@ function normalizeOverviewTriageData(runs){
       sparkline:raw.sparkline||null,
       primary_metric:raw.primary_metric||null,
       failure_count:Number(raw.failure_count||0),
+      run_count:Number(raw.run_count||1),
       external_ref:raw.external_ref||null,
       can_migrate_to_loop:Boolean(raw.can_migrate_to_loop||sourceKind==='external_push'),
       lastActivityAt:raw.last_activity_at||0,
@@ -326,7 +327,7 @@ function triageStatePillHTML(item){
 
 function renderTriageItemHTML(item,isAttention=false){
   const href=triageTopicHref(item,isAttention?'diagnosis':'');
-  const metaParts=[item.loop_name,item.owner].filter(Boolean).join(' · ');
+  const metaParts=[item.loop_name,item.owner,item.run_count>1?`${item.run_count} 次运行`:''].filter(Boolean).join(' · ');
   const subTarget=item.timeline_id||item.id;
   const subBadge=subTarget?(item.subscribed
     ?`<button type="button" class="triage-sub-pill is-on" data-topic-subscribe="${esc(subTarget)}">🔔 ${esc(item.subLabel||'已订阅')}</button>`
@@ -914,18 +915,40 @@ function workEntryHTML(e,id,data){
   return `<article class="work-entry"><div class="work-entry-meta"><strong>${esc(workEntryLabels[e.kind]||e.kind)}</strong><time>${esc(runDate(e.at))}</time></div><p>${esc(cleanHumanSummaryText(e.text))}</p>${evidenceHTML(e.refs,id,data,e.source_timeline_id)}</article>`;
 }
 
+const timelineHistoryPages=new Map();
+const TIMELINE_HISTORY_PAGE_SIZE=10;
+
+function renderTimelineHistoryRunsHTML(others,id,duplicates){
+  if(!others.length)return '';
+  const totalPages=Math.max(1,Math.ceil(others.length/TIMELINE_HISTORY_PAGE_SIZE));
+  const cur=Math.min(totalPages-1,Math.max(0,timelineHistoryPages.get(id)||0));
+  const slice=others.slice(cur*TIMELINE_HISTORY_PAGE_SIZE,(cur+1)*TIMELINE_HISTORY_PAGE_SIZE);
+  const rowHTML=r=>{
+    const ver=r.loop_version?`<span class="tag-chip tag-chip-sm">v${esc(r.loop_version)}</span>`:'';
+    const ts=r.last_activity_at||r.created_at;
+    return `<a class="timeline-run-link" href="${esc(routeHash({type:'run',id:r.id}))}" data-route-link>
+      <span>${esc(r.title||r.id)}${r.title&&duplicates.has(r.title)?` <code>${esc(r.id)}</code>`:''}</span>
+      ${ver}
+      ${ts?`<time class="small muted mono">${esc(runDate(ts))}</time>`:''}
+      ${badge(r.status)} <span aria-hidden="true">›</span>
+    </a>`;
+  };
+  const pager=totalPages>1
+    ?`<div class="run-pagination">${cur>0?`<button type="button" data-tl-history-page="${cur-1}" data-tl-history-id="${esc(id)}">上一页</button>`:''}<small>第 ${cur+1} / ${totalPages} 页 · 共 ${others.length} 次历史 Run</small>${cur<totalPages-1?`<button type="button" data-tl-history-page="${cur+1}" data-tl-history-id="${esc(id)}">下一页</button>`:''}</div>`
+    :'';
+  return `<section class="timeline-linked"><h3>历史 Run（${others.length}）</h3><details class="loop-run-history" ${others.length<=5?'open':''}><summary>查看历史执行记录 · ${others.length} 次</summary>${slice.map(rowHTML).join('')}${pager}</details></section>`;
+}
+
 function timelineSections(data,id){
   const runs=data.runs||[];
   const active=runs.find(r=>r.id===data.timeline?.active_run_id)||runs[0]||null;
   const titles=new Set(),duplicates=new Set();
   for(const r of runs){if(titles.has(r.title))duplicates.add(r.title);titles.add(r.title);}
-  const runLink=r=>`<a class="timeline-run-link" href="${esc(routeHash({type:'run',id:r.id}))}" data-route-link><span>${esc(r.title||r.id)}${r.title&&duplicates.has(r.title)?` <code>${esc(r.id)}</code>`:''}</span>${badge(r.status)} <span aria-hidden="true">›</span></a>`;
+  const runLink=r=>{
+    const ver=r.loop_version?` <span class="tag-chip tag-chip-sm">v${esc(r.loop_version)}</span>`:'';
+    return `<a class="timeline-run-link" href="${esc(routeHash({type:'run',id:r.id}))}" data-route-link><span>${esc(r.title||r.id)}${r.title&&duplicates.has(r.title)?` <code>${esc(r.id)}</code>`:''}</span>${ver}${badge(r.status)} <span aria-hidden="true">›</span></a>`;
+  };
   const others=runs.filter(r=>r!==active);
-  const loopHistory=new Map();
-  for(const r of others){
-    if(!loopHistory.has(r.loop_id))loopHistory.set(r.loop_id,[]);
-    loopHistory.get(r.loop_id).push(r);
-  }
   const p=data.progress;
   const featured=p?.kind==='view' && data.observations?.views?.some(v=>v.name===p.name)?p.name:null;
   const isExternalPush=data?.source_kind==='external_push';
@@ -950,7 +973,7 @@ function timelineSections(data,id){
     'work-trail':trail.length?`<section class="work-history progress-trail"><h3>近期工作脉络</h3>${trail.map(e=>workEntryHTML(e,id,data)).join('')}</section>`:'',
     'work-state':businessStateCards(data.business_state,id,data),
     'work-results':savedResultsHTML(data,id),
-    'work-runs':others.length?`<section class="timeline-linked"><h3>历史 Run</h3>${[...loopHistory.values()].map(group=>`<details class="loop-run-history"><summary>${esc(group[0].loop_name||group[0].loop_id||'关联运行')} · ${group.length} 次运行</summary>${group.map(runLink).join('')}</details>`).join('')}</section>`:'',
+    'work-runs':renderTimelineHistoryRunsHTML(others,id,duplicates),
     'work-source':importSourceHTML(data)
   };
 }
@@ -1164,6 +1187,11 @@ document.addEventListener('click',event=>safely(async()=>{
     button.parentElement.querySelector('.business-record-detail').innerHTML=resultView(data.records[0]?.value)+readerJSON('记录与来源',data.records[0]||{})+evidenceHTML(data.records[0]?.refs,button.dataset.businessTimeline);
   }
   if(button.dataset.timelinePage!==undefined)await loadTimelineGroup(button.closest('[data-timeline-group]'),Number(button.dataset.timelinePage));
+  if(button.dataset.tlHistoryPage!==undefined){
+    const tid=button.dataset.tlHistoryId||activeRoute.id;
+    timelineHistoryPages.set(tid,Number(button.dataset.tlHistoryPage)||0);
+    await showWorkTimeline(tid);return;
+  }
   if(button.id==='timeline-import')openTimelineImport();
   if(button.id==='timeline-download')await downloadTimeline(button);
   if(button.id==='timeline-import-confirm')await importSelectedTimeline();

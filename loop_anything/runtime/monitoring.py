@@ -142,7 +142,7 @@ def _external_timeline_triage_item(store, db, tl_doc):
     }
 
 
-def _native_run_item(store, db, row, tl_doc, charts=None):
+def _native_run_item(store, db, row, tl_doc, charts=None, run_count=1):
     """Project a native Run using its exact deterministic state machine status."""
     from loop_anything.runtime.notifications import outlet_info
     tl_doc = tl_doc or {}
@@ -214,6 +214,7 @@ def _native_run_item(store, db, row, tl_doc, charts=None):
         'subscription_label': o_info.get('label', ''),
         'subscription': sub_obj,
         'can_migrate_to_loop': False,
+        'run_count': int(run_count or 1),
         'last_activity_at': row.get('last_activity_at') or 0.0,
     }
 
@@ -279,16 +280,33 @@ def workbench_runs(store):
         total = db.execute("SELECT count(*)" + active).fetchone()[0]
         all_active = [dict(r) for r in db.execute(header + active + " ORDER BY last_activity_at DESC,id LIMIT 30")]
         attention = [dict(r) for r in db.execute(header + active + " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 8")]
-        all_recent = [dict(r) for r in db.execute(RUN_HEADER + ',0 AS attention_count' + WORKBENCH_EXTRA + finished + " ORDER BY last_activity_at DESC,id LIMIT 24")]
+        all_recent = [dict(r) for r in db.execute(
+            "WITH ranked_recent AS (" + RUN_HEADER + ",0 AS attention_count" + WORKBENCH_EXTRA
+            + ", row_number() OVER (PARTITION BY coalesce(NULLIF(json_extract(runs.document,'$.timeline_id'),''), runs.id) "
+            + "ORDER BY " + RUN_ACTIVITY + " DESC, id DESC) AS _rn"
+            + finished + ") SELECT * FROM ranked_recent WHERE _rn=1 ORDER BY last_activity_at DESC, id LIMIT 24"
+        )]
+        for row in all_recent:
+            row.pop('_rn', None)
 
         tl_ids = {r['timeline_id'] for r in (all_active + attention + all_recent) if r.get('timeline_id')}
         tl_docs = {}
+        tl_run_counts = {}
         if tl_ids:
+            tl_ids_json = json.dumps(sorted(tl_ids))
             for trow in db.execute(
                 "SELECT id, document FROM work_timelines WHERE id IN (SELECT value FROM json_each(?))",
-                (json.dumps(sorted(tl_ids)),),
+                (tl_ids_json,),
             ):
                 tl_docs[trow[0]] = json.loads(trow[1])
+            for crow in db.execute(
+                "SELECT json_extract(document,'$.timeline_id'), count(*) FROM runs "
+                "WHERE json_extract(document,'$.archived_at') IS NULL "
+                "AND json_extract(document,'$.timeline_id') IN (SELECT value FROM json_each(?)) GROUP BY 1",
+                (tl_ids_json,),
+            ):
+                if crow[0]:
+                    tl_run_counts[crow[0]] = int(crow[1])
 
         charts_by_run = {}
         for row in all_active + all_recent:
@@ -307,7 +325,8 @@ def workbench_runs(store):
         seen_tl = set()
         for row in all_active + all_recent:
             tl_id = row.get('timeline_id')
-            item = _native_run_item(store, db, row, tl_docs.get(tl_id), charts=charts_by_run.get(row['id']))
+            item = _native_run_item(store, db, row, tl_docs.get(tl_id), charts=charts_by_run.get(row['id']),
+                                    run_count=tl_run_counts.get(tl_id, 1) if tl_id else 1)
             dedup_key = tl_id or row['id']
             if dedup_key not in seen_tl:
                 seen_tl.add(dedup_key)

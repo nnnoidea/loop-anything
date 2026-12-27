@@ -584,6 +584,78 @@ class AuditHardeningTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_per_timeline_run_folding_and_overview_dedup_before_limit(self):
+        from loop_anything.examples.loops import research
+        bp1, impls1 = research()
+        bp1['version'] = '1'
+        pub1 = self.store.publish(bp1, impls1)
+        bp2, impls2 = research()
+        bp2['version'] = '2'
+        pub2 = self.store.publish(bp2, impls2)
+
+        # Teammate's older completed Run on its own Timeline
+        peer = self.tools.call('start_run', {
+            'request_id': 'req-peer-1', 'key': pub1['key'], 'title': 'Peer Task', 'created_by': 'bob',
+        })
+        with self.store.edit(peer['run_id']) as r:
+            r['status'] = 'completed'
+            r['last_activity_at'] = 1000.0
+
+        # Busy recurring Timeline with 26 sequential Runs (v1 -> v2)
+        first = self.tools.call('start_run', {
+            'request_id': 'req-busy-0', 'key': pub1['key'], 'title': 'Cycle 0', 'created_by': 'alice',
+        })
+        busy_tl = first['timeline_id']
+        with self.store.edit(first['run_id']) as r:
+            r['status'] = 'completed'
+            r['last_activity_at'] = 2000.0
+        last_run_id = first['run_id']
+        for idx in range(1, 26):
+            key = pub2['key'] if idx >= 20 else pub1['key']
+            created = self.tools.call('start_run', {
+                'request_id': f'req-busy-{idx}', 'key': key, 'title': f'Cycle {idx}',
+                'created_by': 'alice', 'timeline_id': busy_tl,
+            })
+            last_run_id = created['run_id']
+            with self.store.edit(last_run_id) as r:
+                r['status'] = 'completed'
+                r['last_activity_at'] = 2000.0 + idx
+
+        # 1. Default folded list_runs(latest_per_timeline=True) prevents crowding out Peer Task!
+        folded = self.tools.call('list_runs', {'latest_per_timeline': True, 'limit': 10})
+        self.assertEqual(folded['total'], 2)
+        self.assertEqual(len(folded['runs']), 2)
+        by_tl = {row['timeline_id']: row for row in folded['runs']}
+        self.assertIn(peer['timeline_id'], by_tl)
+        self.assertEqual(by_tl[busy_tl]['id'], last_run_id)
+        self.assertEqual(by_tl[busy_tl]['timeline_run_count'], 26)
+        self.assertEqual(by_tl[busy_tl]['loop_version'], '2')
+
+        # 2. Lazy-load historical Runs for busy_tl via timeline_id filter
+        hist = self.tools.call('list_runs', {'timeline_id': busy_tl, 'limit': 10, 'offset': 0})
+        self.assertEqual(hist['total'], 26)
+        self.assertEqual(len(hist['runs']), 10)
+        self.assertEqual(hist['next_offset'], 10)
+
+        # 3. workbench_runs deduplicates BEFORE LIMIT 24 so Peer Task is still visible!
+        wb = monitoring.workbench_runs(self.store)
+        triage_by_tl = {it['timeline_id']: it for it in wb['topics_triage']}
+        self.assertIn(peer['timeline_id'], triage_by_tl)
+        self.assertIn(busy_tl, triage_by_tl)
+        self.assertEqual(triage_by_tl[busy_tl]['run_count'], 26)
+
+        # 4. timelines.read exposes loop_version and timestamps for each Run
+        tl_read = timelines.read(self.store, busy_tl)
+        self.assertEqual(len(tl_read['runs']), 26)
+        versions = {r['loop_version'] for r in tl_read['runs']}
+        self.assertEqual(versions, {'1', '2'})
+        self.assertTrue(all(r.get('created_at') is not None for r in tl_read['runs']))
+
+        # 5. Direct store.create on a Timeline whose prior active Run ended advances active_run_id
+        fresh_run = self.store.create(pub2['key'], 'Cycle 26 Direct', created_by='alice', timeline_id=busy_tl)
+        tl_after = timelines.read(self.store, busy_tl)
+        self.assertEqual(tl_after['timeline']['active_run_id'], fresh_run['id'])
+
 
 if __name__ == '__main__':
     unittest.main()

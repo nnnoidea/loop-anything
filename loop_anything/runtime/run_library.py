@@ -39,15 +39,18 @@ def initialize(db):
 def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id='',
               created_from=None, created_to=None, active_from=None, active_to=None,
               sort='last_activity_at', order='desc', archived='exclude', parent_run_id=None,
-              root_only=False, kind='', limit=50, offset=0, run_ids=None, view='summary', known_revisions=None):
+              timeline_id=None, root_only=False, latest_per_timeline=False, kind='',
+              limit=50, offset=0, run_ids=None, view='summary', known_revisions=None):
     if sort not in ('created_at', 'last_activity_at') or order not in ('asc', 'desc'):
         raise Invalid('Sort by created_at or last_activity_at, with asc or desc order')
     if archived not in ('exclude', 'include', 'only'):
         raise Invalid('archived must be exclude, include or only')
     if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or offset < 0:
         raise Invalid('limit must be 1..200 and offset must be nonnegative')
-    if type(root_only) is not bool or kind not in ('', 'workflow', 'collaboration'):
-        raise Invalid('Invalid root_only or kind')
+    if type(root_only) is not bool or type(latest_per_timeline) is not bool or kind not in ('', 'workflow', 'collaboration'):
+        raise Invalid('Invalid root_only, latest_per_timeline or kind')
+    if timeline_id is not None and not isinstance(timeline_id, str):
+        raise Invalid('timeline_id must be text')
     j = lambda key: "json_extract(r.document,'$."+key+"')"
     status_sql="CASE WHEN "+j('superseded_by')+" IS NOT NULL THEN 'continued' ELSE "+j('status')+" END"
     author = "coalesce("+j('created_by')+",'')"
@@ -55,7 +58,7 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
     if run_ids is not None:
         filters.append('r.id IN (SELECT value FROM json_each(?))')
         args.append(json.dumps(run_ids))
-    for key, value in [('status', status), ('loop_key', loop_key), ('parent_call.run_id', parent_run_id)]:
+    for key, value in [('status', status), ('loop_key', loop_key), ('parent_call.run_id', parent_run_id), ('timeline_id', timeline_id)]:
         if value is not None and value != '': filters.append((status_sql if key=='status' else j(key))+'=?'); args.append(value)
     if loop_id: filters.append("json_extract(l.document,'$.id')=?"); args.append(loop_id)
     if created_by is not None: filters.append(author+'=?'); args.append(user_name(created_by))
@@ -78,13 +81,16 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
     fields=['r.id AS id']+[(status_sql if k=='status' else j(k))+' AS '+k for k in ('title','status','loop_key','created_at','last_activity_at','archived_at','revision')]
     fields += [author+' AS created_by', "coalesce("+j('metadata_revision')+",0) AS metadata_revision",
                "json_extract(l.document,'$.name') AS loop_name", "json_extract(l.document,'$.id') AS loop_id",
+               "json_extract(l.document,'$.version') AS loop_version",
                j('parent_call.run_id')+' AS parent_run_id', "json_extract(w.document,'$.title') AS timeline_title",
                "json_extract(w.document,'$.active_run_id') AS active_run_id", objective+' AS objective', j('timeline_id')+' AS timeline_id',
                "CASE WHEN "+j('collaboration')+" IS NULL THEN 'workflow' ELSE 'collaboration' END AS kind",
                "(SELECT count(*) FROM timeline_parts p WHERE p.run_id=r.id AND p.section='attempts') AS execution_count"]
+    fold_by_timeline = bool(latest_per_timeline and not timeline_id and not parent_run_id and run_ids is None and view != 'revisions' and known_revisions is None)
     with store.connection() as db:
         db.execute('BEGIN')
-        total=db.execute('SELECT count(*)'+base+where,args).fetchone()[0]
+        if not fold_by_timeline:
+            total=db.execute('SELECT count(*)'+base+where,args).fetchone()[0]
         if view=='revisions' or known_revisions is not None:
             # Compare lightweight Run/observation identities, without reading task
             # or history partitions. Page changes after comparing the full scope.
@@ -112,9 +118,41 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
                 total=len(changed)
                 rows=changed[offset:offset+limit]
             return dict(result,runs=rows,total=total,next_offset=offset+len(rows) if offset+len(rows)<total else None)
-        groups=[dict(row) for row in db.execute('SELECT '+author+' AS created_by,count(*) AS count,max('+j('last_activity_at')+') AS last_activity_at'+base+where+' GROUP BY '+author+' ORDER BY last_activity_at DESC,created_by',args)]
-        loops=[dict(row) for row in db.execute("SELECT json_extract(l.document,'$.id') AS loop_id,json_extract(l.document,'$.name') AS name,max("+j('created_at')+") AS created_at"+base+where+" GROUP BY json_extract(l.document,'$.id') ORDER BY name,loop_id",args)]
-        rows=[dict(row) for row in db.execute('SELECT '+','.join(fields)+base+where+' ORDER BY '+j(sort)+' '+order+',r.id '+order+' LIMIT ? OFFSET ?',args+[limit,offset])]
+        if fold_by_timeline:
+            tl_group = "coalesce(NULLIF(" + j('timeline_id') + ",''), 'run:'||r.id)"
+            active_rank = (
+                "CASE "
+                "WHEN " + j('timeline_id') + " IS NOT NULL AND r.id=json_extract(w.document,'$.active_run_id') AND " + status_sql + " IN ('running','paused') THEN 0 "
+                "WHEN " + status_sql + " IN ('running','paused') THEN 1 "
+                "WHEN " + j('timeline_id') + " IS NOT NULL AND r.id=json_extract(w.document,'$.active_run_id') THEN 2 "
+                "ELSE 3 END"
+            )
+            cte = (
+                "WITH ranked AS (SELECT " + ','.join(fields) + ", "
+                + "count(*) OVER (PARTITION BY " + tl_group + ") AS timeline_run_count, "
+                + "row_number() OVER (PARTITION BY " + tl_group + " ORDER BY " + active_rank + " ASC, "
+                + "coalesce(" + j('last_activity_at') + "," + j('created_at') + ") DESC, " + j('created_at') + " DESC, r.id DESC) AS _rn"
+                + base + where + ") "
+            )
+            total = db.execute(cte + "SELECT count(*) FROM ranked WHERE _rn=1", args).fetchone()[0]
+            groups = [dict(row) for row in db.execute(
+                cte + "SELECT created_by, count(*) AS count, max(last_activity_at) AS last_activity_at FROM ranked WHERE _rn=1 GROUP BY created_by ORDER BY last_activity_at DESC, created_by",
+                args,
+            )]
+            loops = [dict(row) for row in db.execute(
+                cte + "SELECT loop_id, loop_name AS name, max(created_at) AS created_at FROM ranked WHERE _rn=1 GROUP BY loop_id ORDER BY name, loop_id",
+                args,
+            )]
+            rows = [dict(row) for row in db.execute(
+                cte + f"SELECT * FROM ranked WHERE _rn=1 ORDER BY {sort} {order}, id {order} LIMIT ? OFFSET ?",
+                args + [limit, offset],
+            )]
+            for row in rows:
+                row.pop('_rn', None)
+        else:
+            groups=[dict(row) for row in db.execute('SELECT '+author+' AS created_by,count(*) AS count,max('+j('last_activity_at')+') AS last_activity_at'+base+where+' GROUP BY '+author+' ORDER BY last_activity_at DESC,created_by',args)]
+            loops=[dict(row) for row in db.execute("SELECT json_extract(l.document,'$.id') AS loop_id,json_extract(l.document,'$.name') AS name,max("+j('created_at')+") AS created_at"+base+where+" GROUP BY json_extract(l.document,'$.id') ORDER BY name,loop_id",args)]
+            rows=[dict(row) for row in db.execute('SELECT '+','.join(fields)+base+where+' ORDER BY '+j(sort)+' '+order+',r.id '+order+' LIMIT ? OFFSET ?',args+[limit,offset])]
         for row in rows:
             row['task_counts'] = dict(db.execute("""SELECT json_extract(document,'$.status'),count(*)
                 FROM timeline_parts WHERE run_id=? AND section='tasks' GROUP BY 1""",(row['id'],)))
