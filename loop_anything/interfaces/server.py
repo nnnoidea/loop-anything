@@ -31,6 +31,37 @@ def accepts_gzip(value):
     return False
 
 
+def resolve_artifact_file(store, run, attempt, port, path):
+    from loop_anything.packaging.packages import load_installed
+    from loop_anything.runtime import timelines
+    node = timelines.node_for_attempt(run, attempt)
+    schemas = timelines.schemas_for_attempt(run, attempt)
+    schema = schemas[node['outputs'][port]['record_type']]
+    value = attempt['outputs'][port]
+    for key in path:
+        if isinstance(schema, dict) and schema.get('type') == 'array' and type(key) is int:
+            schema, value = schema['items'], value[key]
+        elif isinstance(schema, dict) and schema.get('type') == 'object' and isinstance(key, str):
+            schema, value = schema['properties'][key], value[key]
+        else:
+            raise Invalid('Invalid artifact field')
+    if not isinstance(schema, dict) or schema.get('format') != 'file' or not isinstance(value, str):
+        raise Invalid('This output is not a declared file')
+    artifact_origin = ((attempt.get('continuation_record_refs') or {}).get(port) or {}).get('artifact_origin')
+    if artifact_origin:
+        resource_key, raw_cwd = artifact_origin['loop_key'], artifact_origin.get('cwd')
+    else:
+        resource_key, _ = timelines.resources_for_attempt(run, attempt)
+        raw_cwd = attempt['implementation'].get('cwd')
+    _, package_root = load_installed(store.filename, resource_key)
+    directory = Path(raw_cwd or package_root)
+    base = (directory if directory.is_absolute() else Path(package_root) / directory).resolve()
+    target = (base / value).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
+        raise Invalid('Artifact is missing or outside this execution working directory')
+    return target
+
+
 def serve(store, engine, port, initial_run=None, protection=None, open_browser=False, host='127.0.0.1', mailbox=None, public_url=None):
     from loop_anything.interfaces.platform_tools import PlatformTools
     platform_tools = PlatformTools(store, engine=engine)
@@ -315,32 +346,11 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 current['status']=public_status(current)
                 self.send(current, compressible=True)
             elif len(parts) == 4 and parts[:2] == ['api', 'runs'] and parts[3] == 'artifact':
-                from loop_anything.packaging.packages import load_installed
                 try:
                     query = parse_qs(urlsplit(self.path).query)
                     run = store.get(parts[2])
                     attempt = engine.execution(run, query['execution'][0])
-                    port = query['output'][0]
-                    node = run['loop_definition']['nodes'][attempt['node']]
-                    schema = run['loop_definition']['records'][node['outputs'][port]['record_type']]
-                    value = attempt['outputs'][port]
-                    for key in json.loads(query.get('path', ['[]'])[0]):
-                        if schema['type'] == 'array' and type(key) is int:
-                            schema, value = schema['items'], value[key]
-                        elif schema['type'] == 'object' and isinstance(key, str):
-                            schema, value = schema['properties'][key], value[key]
-                        else:
-                            raise Invalid('Invalid artifact field')
-                    if schema.get('format') != 'file' or not isinstance(value, str):
-                        raise Invalid('This output is not a declared file')
-                    from loop_anything.runtime.timelines import task_resources
-                    resource_key,_=task_resources(run,attempt['node'])
-                    _, package_root = load_installed(store.filename, resource_key)
-                    directory = Path(attempt['implementation'].get('cwd') or package_root)
-                    base = (directory if directory.is_absolute() else Path(package_root) / directory).resolve()
-                    target = (base / value).resolve()
-                    if not target.is_relative_to(base) or not target.is_file():
-                        raise Invalid('Artifact is missing or outside this execution working directory')
+                    target = resolve_artifact_file(store, run, attempt, query['output'][0], json.loads(query.get('path', ['[]'])[0]))
                     mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
                     inline = mime in ('image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf')
                     if mime.startswith('text/') or target.suffix in ('.md', '.json', '.log', '.csv'):
@@ -362,9 +372,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             elif len(parts) == 5 and parts[:2] == ['api', 'runs'] and parts[3] == 'snapshot':
                 run = store.get(parts[2])
                 execution = engine.execution(run, parts[4])
-                from loop_anything.interfaces.agent_tasks import node_for
+                from loop_anything.runtime import timelines
                 self.send({'snapshot': run, 'execution_id': execution['id'], 'token': execution.get('token'),
-                           'settings_revision': execution['settings_revision'], 'output_contract': node_for(run, execution['node'])['outputs']})
+                           'settings_revision': execution['settings_revision'], 'output_contract': timelines.node_for_attempt(run, execution)['outputs']})
             else:
                 if parts == ['favicon.ico']:
                     self.send_response(204)

@@ -186,10 +186,28 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
         raise Invalid('Offline replay currently supports Agent decision tasks only')
 
     bp = run['loop_definition']
-    node_id = timelines.logical_node(run, task['spec']['node'])
-    node_spec = bp.get('nodes', {}).get(node_id, {}) or bp.get('nodes', {}).get(task['spec']['node'], {})
+    contract_doc = timelines.attempt_contract(run, execution)
+    node_id = execution['node']
+    node_spec = contract_doc['node'] if contract_doc is not None else bp.get('nodes', {}).get(node_id, {})
+    source_loop_key = contract_doc['loop_key'] if contract_doc is not None else (execution.get('loop_key') or run.get('loop_key', ''))
+    source_loop_version = (contract_doc.get('loop_version') if contract_doc is not None else None) or ''
     loop_id = bp['id']
     loop_name = bp.get('name') or loop_id
+    if source_loop_key == run.get('loop_key'):
+        source_loop_version = source_loop_version or bp.get('version', '')
+    elif source_loop_key:
+        with store.connection() as vdb:
+            vrow = vdb.execute(
+                "SELECT json_extract(document,'$.id'), json_extract(document,'$.name'), json_extract(document,'$.version') "
+                "FROM loop_definitions WHERE key=?",
+                (source_loop_key,),
+            ).fetchone()
+            if vrow:
+                loop_id = vrow[0] or loop_id
+                loop_name = vrow[1] or loop_id
+                source_loop_version = source_loop_version or vrow[2] or bp.get('version', '')
+            else:
+                source_loop_version = source_loop_version or bp.get('version', '')
     node_label = node_spec.get('label') or node_id
     timeline_id = run.get('timeline_id', '')
     exec_id = execution['id']
@@ -348,8 +366,10 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'task_id': task_id,
             'execution_id': exec_id,
             'attempt': execution.get('attempt', 1),
-            'loop_key': run.get('loop_key', ''),
+            'loop_key': source_loop_key,
             'captured_at': now,
+            **({'implementation_id': execution['implementation_id']} if execution.get('implementation_id') is not None else {}),
+            **({'contract_id': execution['contract_id']} if execution.get('contract_id') else {}),
             **({'executor': impl['executor']} if impl.get('executor') else {}),
         },
         'snapshot': {
@@ -366,10 +386,10 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'observations': obs_views,
             'task': {
                 'id': task_id,
-                'spec': copy.deepcopy(task['spec']),
+                'spec': copy.deepcopy(execution.get('task_spec') or task['spec']),
                 'origin': copy.deepcopy(task.get('origin') or {}),
                 'resolved_inputs': copy.deepcopy(execution.get('inputs') or {}),
-                'parameters': copy.deepcopy(execution.get('parameters') or task['spec'].get('parameters') or {}),
+                'parameters': copy.deepcopy(execution.get('parameters') or (execution.get('task_spec') or task['spec']).get('parameters') or {}),
                 'record_refs': copy.deepcopy(execution.get('record_refs') or {}),
             },
             'run_inputs': copy.deepcopy(run.get('inputs') or {}),
@@ -377,8 +397,10 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             **({'files': before_files} if has_before_files else {}),
         },
         'baseline': {
-            'loop_key': run.get('loop_key', ''),
-            'loop_version': bp.get('version', ''),
+            'loop_key': source_loop_key,
+            'loop_version': source_loop_version,
+            **({'implementation_id': execution['implementation_id']} if execution.get('implementation_id') is not None else {}),
+            **({'contract_id': execution['contract_id']} if execution.get('contract_id') else {}),
             'status': execution.get('status') or task.get('status'),
             'lifecycle_state': execution.get('lifecycle_state'),
             'outputs': copy.deepcopy(execution.get('outputs') or {}),

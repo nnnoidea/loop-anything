@@ -2,60 +2,169 @@
 import copy
 
 from loop_anything.runtime import observations, timelines
+from loop_anything.runtime.implementations import options
 from loop_anything.runtime.model import Conflict, Invalid
+
+TERMINAL_TASK_STATUSES = ('completed', 'cancelled', 'skipped', 'stale')
+
+
+def _validate_active_routes(old, new_bp, new_impls):
+    """Reject hot-updates atomically when an active task's route is structurally incompatible with the new Loop."""
+    new_plans = new_bp.get('plans', {})
+    new_nodes = new_bp.get('nodes', {})
+    for task in old['tasks'].values():
+        if task['status'] in TERMINAL_TASK_STATUSES:
+            continue
+        existing = timelines.task_contract(old, task)
+        # Cross-Run continuation proxies expand routes against their original source Run, not this Run's new Loop.
+        if existing is not None and existing.get('source_run_id') != old['id']:
+            continue
+        node = timelines.node_for_task(old, task)
+        node_id = task['spec']['node']
+        for route in node.get('routes', []):
+            route_id = route.get('id', '?')
+            if route.get('flow_agent'):
+                if '$flow_agent' not in new_nodes:
+                    has_frozen = bool(task.get('flow_agent_contract_id') and task['flow_agent_contract_id'] in (old.get('historical_contracts') or {}))
+                    has_old = '$flow_agent' in old['loop_definition']['nodes'] and bool(options(old['implementations'].get('$flow_agent')).get('default'))
+                    if not (has_frozen or has_old):
+                        raise Conflict(
+                            f"Cannot update Loop: active task {task['id']!r} (node {node_id!r}) route {route_id!r} "
+                            f"requires flow_agent which is unavailable"
+                        )
+                continue
+            plan_name = route.get('plan')
+            new_plan = new_plans.get(plan_name)
+            if new_plan is None:
+                raise Conflict(
+                    f"Cannot update Loop: active task {task['id']!r} (node {node_id!r}) route {route_id!r} "
+                    f"references plan {plan_name!r} which does not exist in target Loop version"
+                )
+            route_steps = route.get('steps')
+            if isinstance(route_steps, dict) and set(route_steps) != {'$'}:
+                unknown_steps = sorted(set(route_steps) - set(new_plan.get('steps', {})))
+                if unknown_steps:
+                    raise Conflict(
+                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} overrides missing "
+                        f"step(s) {', '.join(unknown_steps)} in plan {plan_name!r}"
+                    )
+            param_schema = new_plan.get('parameters', {'type': 'object'})
+            if param_schema is False:
+                raise Conflict(
+                    f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
+                    f"plan {plan_name!r}: plan parameters are forbidden by schema"
+                )
+            route_values = route.get('values')
+            if isinstance(param_schema, dict) and isinstance(route_values, dict) and set(route_values) != {'$'}:
+                missing_req = [k for k in param_schema.get('required', []) if k not in route_values]
+                if missing_req:
+                    raise Conflict(
+                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} is missing required "
+                        f"parameter(s) {', '.join(missing_req)} for plan {plan_name!r}"
+                    )
+                if param_schema.get('additionalProperties') is False:
+                    extra = sorted(set(route_values) - set(param_schema.get('properties', {})))
+                    if extra:
+                        raise Conflict(
+                            f"Cannot update Loop: active task {task['id']!r} route {route_id!r} supplies undeclared "
+                            f"parameter(s) {', '.join(extra)} for plan {plan_name!r}"
+                        )
 
 
 def apply(store,run,key):
     if key==run['loop_key']:return
     from loop_anything.packaging.packages import load_installed
-    from loop_anything.packaging.configuration import effective, path_for, read_file
+    from loop_anything.packaging.configuration import effective, path_for, read_file, reconcile_run_overlay
     from loop_anything.runtime.agent_models import DEFAULT_MODEL
+    from loop_anything.runtime.flow_agent import materialize
     document,root=load_installed(store.filename,key)
     if document['loop_definition']['id']!=run['loop_definition']['id']:
         raise Invalid('Choose a version of this Loop')
     settings=read_file(document,root,path_for(store.filename,key))
     if settings.get('error'):raise Invalid(settings['error'])
-    configured=effective(document,root,settings['config'],agent_model_default=DEFAULT_MODEL)
+    overlay_config = (run.get('configuration') or {}).get('run_overlay')
+    if overlay_config is None:
+        overlay_config = (run.get('run_overlay') or {}).get('config')
+    overlay_executor = (run.get('run_overlay') or {}).get('agent_executor')
+    pruned_overlay = reconcile_run_overlay(document, settings['config'], overlay_config)
+    configured=effective(document,root,settings['config'],agent_model_default=DEFAULT_MODEL,
+                         run_config=pruned_overlay,agent_executor=overlay_executor)
+    candidate={'loop_definition':configured['loop_definition'],'implementations':configured['implementations']}
+    materialize(candidate,root)
+    next_bindings=dict(configured.get('bindings',{}))
+    candidate_nodes=candidate['loop_definition']['nodes']
+    for node,choice in run['settings'].get('bindings',{}).items():
+        if node not in candidate_nodes:continue
+        if choice is None or choice in options(candidate['implementations'].get(node)):next_bindings[node]=choice
+    _validate_active_routes(run,candidate['loop_definition'],candidate['implementations'])
+
     old=copy.deepcopy(run)
     run['loop_key']=key
     run['configuration']={k:settings[k] for k in ('path','revision','config')}
     run['configuration'].update(package_root=str(root),agent_model_default=DEFAULT_MODEL)
-    run.update({k:configured[k] for k in ('loop_definition','implementations')})
-    from loop_anything.runtime.flow_agent import materialize
-    materialize(run,root)
+    if pruned_overlay is not None:
+        run['configuration']['run_overlay']=pruned_overlay
+    if overlay_executor:
+        run['run_overlay']={'agent_executor':overlay_executor}
+    else:
+        run.pop('run_overlay',None)
+    run.update({k:candidate[k] for k in ('loop_definition','implementations')})
+
+    # Freeze every pre-update attempt under its own node/implementation contract without touching already-frozen attempts.
     for attempt in run['executions']:
-        attempt.setdefault('loop_key', old['loop_key'])
-    for task in run['tasks'].values():
-        task.setdefault('loop_key', old['loop_key'])
-        if task['status'] in ('completed','cancelled','skipped','stale'):
+        if attempt.get('contract_id'):
             continue
-        spec = old['tasks'][task['id']]['spec']
-        pinned=timelines.retain_node(run,old,spec,task.get('execution_id'))
-        task['spec']['node']=pinned
-        task['spec'].pop('implementation',None)
-        if task.get('execution_id'):
-            for attempt in run['executions']:
-                if attempt['id'] == task['execution_id']:
-                    attempt['node'] = pinned
-    if '$flow_agent' not in run['loop_definition']['nodes'] and '$flow_agent' in old['loop_definition']['nodes']:
-        if any(r.get('flow_agent') for item in run.get('retained_nodes', {}).values()
-               for r in item.get('node', {}).get('routes', [])):
-            run.setdefault('retained_nodes', {})['$flow_agent'] = {
-                'node': copy.deepcopy(old['loop_definition']['nodes']['$flow_agent']),
-                'schemas': {'$flow_agent.decision': copy.deepcopy(old['loop_definition']['records'].get('$flow_agent.decision', {}))},
-                'implementation': copy.deepcopy(old['implementations']['$flow_agent']['options']['default']),
-                'loop_key': old['loop_key'], 'source_run_id': old['id'], 'node_id': '$flow_agent',
-            }
-    timelines.materialize_retained(run)
-    from loop_anything.runtime.implementations import options
-    bindings=dict(configured.get('bindings',{}))
-    for node,choice in old['settings'].get('bindings',{}).items():
-        if choice in options(run['implementations'].get(node,{})):bindings[node]=choice
-    run['settings']['bindings']=bindings
-    for field in ('fallback_node','global_agent_node'):
-        selected = run['settings'].get(field)
-        if selected and selected not in run['loop_definition']['nodes']:
-            run['settings'][field]=run['loop_definition'].get(field)
+        cid = timelines.freeze_contract(
+            run, old, attempt['node'],
+            implementation_id=attempt.get('implementation_id'),
+            implementation=attempt.get('implementation'),
+        )
+        attempt['contract_id'] = cid
+        attempt.setdefault('loop_key', old['loop_key'])
+
+    # Freeze every pre-update task (including completed/cancelled/skipped/stale and zero-attempt tasks).
+    for task in run['tasks'].values():
+        if not task.get('contract_id'):
+            old_task = old['tasks'][task['id']]
+            task['contract_id'] = timelines.freeze_task_contract(run, old, old_task)
+        if task['status'] not in ('completed', 'skipped') and '$flow_agent' not in run['loop_definition']['nodes']:
+            node = timelines.node_for_task(run, task)
+            if any(r.get('flow_agent') for r in node.get('routes', [])) and not task.get('flow_agent_contract_id'):
+                if '$flow_agent' in old['loop_definition']['nodes'] and options(old['implementations'].get('$flow_agent')).get('default'):
+                    fa_impl = old['implementations']['$flow_agent']['options']['default']
+                    task['flow_agent_contract_id'] = timelines.freeze_contract(
+                        run, old, '$flow_agent', implementation_id='default', implementation=fa_impl,
+                    )
+
+    entry_node = run['loop_definition'].get('entry')
+    entry = (next((t for t in run['tasks'].values() if t['origin'].get('entry') and not t.get('contract_id') and t['spec']['node'] == entry_node), None)
+             or next((t for t in run['tasks'].values() if t['origin'].get('entry') and t['spec']['node'] == entry_node), None))
+    if entry and run['loop_definition'].get('seed'):
+        run['loop_definition']['seed']['id'] = entry['id']
+
+    run['settings']['bindings']=next_bindings
+    from loop_anything.runtime.timeline_model import validate_fallback, validate_global_agent
+    for field, validator in (('fallback_node', validate_fallback), ('global_agent_node', validate_global_agent)):
+        selected_node = run['settings'].get(field)
+        if selected_node:
+            try:
+                validator(run['loop_definition'], run['implementations'], selected_node)
+            except Invalid:
+                run['settings'][field] = run['loop_definition'].get(field)
+    live_nodes = run['loop_definition']['nodes']
+    run['settings']['hooks'] = [
+        h for h in run['settings'].get('hooks', [])
+        if not h.get('target', {}).get('node') or h['target']['node'] in live_nodes
+    ]
+    pbg = run['settings'].get('pre_burn_gate')
+    if isinstance(pbg, dict) and isinstance(pbg.get('nodes'), list) and pbg['nodes']:
+        kept_nodes = [n for n in pbg['nodes'] if n in live_nodes]
+        if kept_nodes:
+            pbg['nodes'] = kept_nodes
+        else:
+            pbg.pop('nodes', None)
+            if not (isinstance(pbg.get('tasks'), list) and pbg['tasks']):
+                pbg['enabled'] = False
     # A customization of an inherited view ends when the author removes that view.
     # A complete Run-local arrangement still has its own steps.
     for name in old['loop_definition'].get('observations', {}):
@@ -95,9 +204,19 @@ def published(store,receipt):
                     WHERE json_extract(l.document,'$.id')=? AND json_extract(r.document,'$.follow_loop_updates')=1
                     AND json_extract(r.document,'$.superseded_by') IS NULL
                     AND json_extract(r.document,'$.status') IN ('running','paused')""",(receipt['loop_definition_id'],)).fetchall()
-            for row in rows:
-                with store.edit(row[0],_db=db) as run:
-                    apply(store,run,key)
-                    observations.sync(db,run)
+            for index, row in enumerate(rows):
+                sp = f'follow_update_{index}'
+                db.execute(f'SAVEPOINT {sp}')
+                try:
+                    with store.edit(row[0],_db=db) as run:
+                        apply(store,run,key)
+                        observations.sync(db,run)
+                    db.execute(f'RELEASE SAVEPOINT {sp}')
+                except (Invalid, Conflict) as exc:
+                    db.execute(f'ROLLBACK TO SAVEPOINT {sp}')
+                    db.execute(f'RELEASE SAVEPOINT {sp}')
+                    with store.edit(row[0],_db=db) as run:
+                        store.log(run,'method_update_skipped','Skipped automatic Loop update: '+str(exc),
+                                  detail={'key':key,'error':str(exc)})
         db.commit()
     return receipt

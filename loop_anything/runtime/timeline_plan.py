@@ -6,7 +6,7 @@ from loop_anything.runtime.model import Conflict, Invalid, contract, digest, rec
 from loop_anything.runtime.checks import validate_expression, evaluate
 
 
-def add_task(run, spec, origin):
+def add_task(run, spec, origin, *, contract_id=None):
     """Install an explicit Task in the caller's Timeline transaction."""
     from loop_anything.runtime.store import Store
     from loop_anything.runtime.flow_agent import NODE as FLOW_AGENT
@@ -14,16 +14,20 @@ def add_task(run, spec, origin):
         raise Invalid('Built-in flow decisions are created by explicit flow_agent routes')
     spec = copy.deepcopy(spec)
     parent_id = spec.pop('parent_id', None)
-    check_task(run['loop_definition'], spec)
+    node = None
+    if contract_id:
+        from loop_anything.runtime.timelines import contract_for
+        node = contract_for(run, contract_id)['node']
+    check_task(run['loop_definition'], spec, node=node)
     from loop_anything.runtime.implementations import check_selection
     old = run['tasks'].get(spec['id'])
     if old:
-        if old['spec'] != spec or old.get('parent_id') != parent_id:
+        if old['spec'] != spec or old.get('parent_id') != parent_id or (contract_id is not None and old.get('contract_id') != contract_id):
             raise Conflict('Task id already names a different plan: ' + spec['id'])
         return old
     from loop_anything.runtime.task_refs import reference_index
     reference_index([t['spec'] for t in run['tasks'].values()] + [spec])
-    check_selection(run, spec)
+    check_selection(run, spec, contract_id=contract_id)
     if len(run['tasks']) >= run['loop_definition'].get('limits', {}).get('max_tasks', float('inf')):
         raise Invalid('Timeline Task budget exhausted')
     for destination in spec['outputs'].values():
@@ -35,7 +39,8 @@ def add_task(run, spec, origin):
                 raise Conflict('Two tasks items would write the same record version: ' + destination['id'])
     item = dict(id=spec['id'], revision=1, spec=copy.deepcopy(spec), parent_id=parent_id, origin=origin, status='planned',
                 settings_revision=run['settings']['revision'],
-                created_at=time.time(), execution_id=None, wait_reasons=[])
+                created_at=time.time(), execution_id=None, wait_reasons=[],
+                **({'contract_id': contract_id} if contract_id else {}))
     run['tasks'][item['id']] = item
     Store.log(run, 'planned', 'Timeline Task created: ' + item['id'], detail={'tasks': spec['id'], 'template': spec['node'], 'origin': origin, 'after_revision': 1, 'after': copy.deepcopy(spec)})
     return item

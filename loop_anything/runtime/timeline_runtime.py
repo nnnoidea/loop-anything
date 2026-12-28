@@ -14,7 +14,8 @@ from loop_anything.runtime.lifecycle import (TERMINAL, definition as lifecycle_d
 from loop_anything.runtime.model import digest
 from loop_anything.runtime.timeline_model import (SEMANTIC_FIELDS, ENDING_FIELDS, check_task, settings_defaults,
                             validate_settings, validate_result, validate_fallback)
-from loop_anything.runtime.timelines import completed_counts, logical_node
+from loop_anything.runtime import timelines
+from loop_anything.runtime.timelines import completed_counts
 from loop_anything.runtime.model import Conflict, Invalid, contract, path
 from loop_anything.runtime.store import Store, uid
 from loop_anything.runtime.host_runtime import run_command, CommandNotStopped, CommandStartError
@@ -201,7 +202,7 @@ class TimelineRuntime:
             before = run['tasks'].get(task_id)
             if not before or before['status'] not in ('completed', 'skipped'):
                 missing.append({'action': task_id, 'reason': 'order_dependency', 'status': before['status'] if before else 'missing'})
-        node = node_for(run, tasks['spec']['node'])
+        node = timelines.node_for_task(run, tasks)
         for name, source in tasks['spec']['inputs'].items():
             try:
                 if 'record' in source or 'records' in source:
@@ -250,12 +251,11 @@ class TimelineRuntime:
             return None
         target_nodes = cfg.get('nodes')
         target_tasks = cfg.get('tasks')
-        logical = logical_node(run, tasks['spec']['node'])
         if isinstance(target_tasks, list) and target_tasks:
             if tasks['id'] not in target_tasks:
                 return None
         elif isinstance(target_nodes, list) and target_nodes:
-            if tasks['spec']['node'] not in target_nodes and logical not in target_nodes:
+            if tasks['spec']['node'] not in target_nodes:
                 return None
         else:
             if tasks['spec']['node'] == '$flow_agent' or tasks['origin'].get('flow_agent') or tasks['origin'].get('fallback'):
@@ -286,7 +286,7 @@ class TimelineRuntime:
         short_run = run['id'].removeprefix('run-')[:6]
         task_tag = str(tasks['spec'].get('round') or tasks['spec'].get('ref') or tasks['id'])
         ref = f'r-{short_run}/gate-{task_tag}'
-        node_doc = run['loop_definition']['nodes'].get(logical_node(run, tasks['spec']['node']), {})
+        node_doc = timelines.node_for_task(run, tasks)
         task_title = str(tasks['spec'].get('round') or tasks['spec'].get('ref') or node_doc.get('label') or tasks['id'])
         rationale = str(
             gate_cfg.get('why_pivoted')
@@ -360,8 +360,8 @@ class TimelineRuntime:
             return
         merged = dict(task['spec'].get('parameters') or {}, **copy.deepcopy(patch))
         candidate = dict(task['spec'], parameters=merged)
-        check_task(run['loop_definition'], candidate)
-        check_selection(run, candidate)
+        check_task(run['loop_definition'], candidate, node=timelines.node_for_task(run, task))
+        check_selection(run, candidate, contract_id=task.get('contract_id'))
         task['spec']['parameters'] = merged
         task['revision'] = task.get('revision', 1) + 1
 
@@ -432,7 +432,7 @@ class TimelineRuntime:
             if not hook.get('enabled', True) or hook['phase'] != phase:
                 continue
             target = hook['target']
-            if target.get('node') and target['node'] not in (tasks['spec']['node'],logical_node(run,tasks['spec']['node'])):
+            if target.get('node') and target['node'] != tasks['spec']['node']:
                 continue
             if target.get('tasks') and target['tasks'] != tasks['id']:
                 continue
@@ -727,7 +727,12 @@ class TimelineRuntime:
 
     def new_execution(self, run, tasks, implementation, values, sources):
         tasks.setdefault('revision', 1)
-        e = dict(id=uid('exec'), task_id=tasks['id'], node=tasks['spec']['node'], inputs=values, sources=sources,
+        contract_id = tasks.get('contract_id')
+        loop_key = timelines.contract_for(run, contract_id)['loop_key'] if contract_id else run.get('loop_key')
+        e = dict(id=uid('exec'), task_id=tasks['id'], node=tasks['spec']['node'],
+                 **({'loop_key': loop_key} if loop_key is not None else {}),
+                 **({'contract_id': contract_id} if contract_id else {}),
+                 inputs=values, sources=sources,
                  task_revision=tasks['revision'], task_spec=copy.deepcopy(tasks['spec']),
                  parameters=copy.deepcopy(tasks['spec'].get('parameters', {})), status='executing', token=uid('attempt'),
                  settings_revision=run['settings']['revision'],
@@ -757,14 +762,14 @@ class TimelineRuntime:
     def commit_in_run(self, run, e, envelope):
         if not isinstance(envelope, dict) or not isinstance(envelope.get('outputs', {}), dict) or not isinstance(envelope.get('tasks', []), list):
             raise Invalid('Completion envelope requires object outputs and array tasks')
-        node = node_for(run, e['node'])
+        node = timelines.node_for_attempt(run, e)
+        schemas = timelines.schemas_for_attempt(run, e)
         tasks = run['tasks'][e['task_id']]
         outputs = envelope.get('outputs', {})
-        retained=run.get('retained_nodes',{}).get(e['node'])
-        output_types=retained['output_types'] if retained else {p:v['record_type'] for p,v in node['outputs'].items()}
+        output_types = {p: v['record_type'] for p, v in node['outputs'].items()}
         if run.get('superseded_by') and any(envelope.get(k) for k in ('tasks','operations','settings')):
             raise Conflict('An original execution may deliver results but cannot arrange new work')
-        validate_result(run['loop_definition'], e['node'], outputs)
+        validate_result(run['loop_definition'], e['node'], outputs, node=node, records=schemas)
         context = {'outputs': outputs, 'inputs': e['inputs'], 'parameters': e['parameters'],
                    'settings': dict(run['settings'], **envelope.get('settings', {})),
                    'completed': completed_counts(run,run['executions'],lambda e:e['node'])}
@@ -784,12 +789,16 @@ class TimelineRuntime:
             if node.get('agent_settings_schema'):
                 contract(envelope['settings'], node['agent_settings_schema'], 'settings')
         from loop_anything.runtime.routing import reported_tasks
-        plans = reported_tasks(self.store, run, e, envelope)
+        plans, plan_contracts = reported_tasks(self.store, run, e, envelope)
         for planned in plans:
-            allowed = list(run['loop_definition']['nodes']) if e['implementation']['kind'] == 'agent' else node.get('plan_nodes', [])
-            if planned.get('node') not in allowed and logical_node(run, planned.get('node')) not in allowed:
+            cid = plan_contracts.get(planned.get('id'))
+            if cid:
+                allowed = [timelines.contract_for(run, cid)['node_id']] if e['implementation']['kind'] == 'agent' else node.get('plan_nodes', [])
+            else:
+                allowed = list(run['loop_definition']['nodes']) if e['implementation']['kind'] == 'agent' else node.get('plan_nodes', [])
+            if planned.get('node') not in allowed:
                 raise Invalid('This node cannot propose tasks for ' + str(planned.get('node')))
-            check_task(run['loop_definition'], planned)
+            check_task(run['loop_definition'], planned, node=timelines.contract_for(run, cid)['node'] if cid else None)
         # Validate every destination before applying any shared-state write.
         for name, value in outputs.items():
             destination = tasks['spec']['outputs'][name]
@@ -809,7 +818,7 @@ class TimelineRuntime:
         apply_state(run,e,envelope.get('state',[]))
         actor = require_owner(run, e['token']) if e['implementation']['kind'] == 'agent' else None
         for planned in attach_tasks(run, plans, e['task_id'], actor):
-            add_task(run, planned, {'execution': e['id']})
+            add_task(run, planned, {'execution': e['id']}, contract_id=plan_contracts.get(planned['id']))
         operations=envelope.get('operations',[])
         if not isinstance(operations,list):raise Invalid('operations must be task edits')
         if operations:
@@ -905,8 +914,8 @@ class TimelineRuntime:
         if rule and rule['to'] == 'retry' and issue is None:
             try:
                 candidate = dict(task['spec'], parameters=decision['parameters'])
-                check_task(run['loop_definition'], candidate)
-                check_selection(run, candidate)
+                check_task(run['loop_definition'], candidate, node=timelines.node_for_task(run, task))
+                check_selection(run, candidate, contract_id=task.get('contract_id'))
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 issue = 'Invalid retry parameters: ' + str(exc)
         notices = decision['notices']
@@ -977,11 +986,9 @@ class TimelineRuntime:
                 revoke_execution_token(e)
         if matched:
             if routed_nodes is not None:
-                from loop_anything.runtime.timelines import materialize_retained
-                run['retained_nodes']=routed_nodes
-                materialize_retained(run)
-            for spec, origin in routed_tasks:
-                add_task(run, spec, origin)
+                run['historical_contracts'] = routed_nodes
+            for spec, origin, cid in routed_tasks:
+                add_task(run, spec, origin, contract_id=cid)
             for firing in route_firings:
                 if firing['status']=='skipped':
                     message='Route skipped: ' + firing['route_id']
@@ -1083,13 +1090,14 @@ class TimelineRuntime:
                 request_text = process_prompt(implementation, context, implementation.get('prompt', template))
             else:
                 from loop_anything.runtime.shared_resources import resolve as resolve_resources
-                node = node_for(snapshot, e['node'])
+                node = timelines.node_for_attempt(snapshot, e)
+                _, handbook = timelines.resources_for_attempt(snapshot, e)
                 platform_url = getattr(self.engine, 'platform_url', None)
                 tool_url = (platform_url.rstrip('/') + '/api/tools') if isinstance(platform_url, str) and platform_url.strip() else None
                 request = {'workspace_id':self.engine.workspace_id,'run_id': run_id, 'execution_id': e['id'], 'task_id': e['task_id'], 'token': e['token'],
                            'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
                            'inputs': e['inputs'], 'parameters': e['parameters'], 'external_id': e.get('external_id'),
-                           'timeline': snapshot, 'handbook': snapshot['loop_definition']['handbook'],
+                           'timeline': snapshot, 'handbook': handbook,
                            'node_instructions': node.get('instructions', ''), 'output_contract': node['outputs'],
                            'resources': resolve_resources(self.store, node),
                            'platform_url': platform_url,
@@ -1289,8 +1297,9 @@ class TimelineRuntime:
                 task = snapshot['tasks'].get(notification.get('tasks'), {})
                 payload = {k: v for k, v in notification.items() if k not in ('sender', 'token')}
                 timeline_id = snapshot.get('timeline_id', '')
+                task_node = timelines.node_for_task(snapshot, task) if task else {}
                 payload.update(run_id=run_id, timeline_id=timeline_id, title=snapshot['title'], run_status=snapshot['status'],
-                               task_label=snapshot['loop_definition']['nodes'].get(task.get('spec', {}).get('node'), {}).get('label', ''),
+                               task_label=task_node.get('label', ''),
                                task_status=task.get('status', ''))
                 from urllib.parse import quote
                 from loop_anything.runtime import work as work_runtime

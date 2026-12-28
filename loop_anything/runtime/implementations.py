@@ -139,6 +139,10 @@ def selected(run, task):
         execution = next((e for e in run['executions'] if e['id'] == task['execution_id']), None)
         if execution:
             return execution.get('implementation_id'), execution['implementation']
+    if task.get('contract_id'):
+        from loop_anything.runtime.timelines import contract_for
+        entry = contract_for(run, task['contract_id'])
+        return entry.get('implementation_id'), entry.get('implementation')
     spec = task['spec']
     return choose(run['implementations'], spec['node'], run['settings'].get('bindings'), spec.get('implementation'))
 
@@ -148,8 +152,16 @@ def check_parameters(implementation, parameters, label='Implementation parameter
         contract(parameters, implementation['parameter_schema'], label)
 
 
-def check_selection(run, spec):
+def check_selection(run, spec, *, contract_id=None):
     ident = spec.get('implementation')
+    if contract_id:
+        from loop_anything.runtime.timelines import contract_for
+        entry = contract_for(run, contract_id)
+        frozen_id = entry.get('implementation_id')
+        if ident is not None and (ident != frozen_id or entry.get('implementation') is None):
+            raise Invalid('Unknown implementation for ' + spec['node'] + ': ' + str(ident))
+        check_parameters(entry.get('implementation'), spec.get('parameters', {}), 'Task ' + spec['id'] + ' / ' + str(frozen_id) + ' parameters')
+        return
     if ident is not None:
         validate_bindings(run['loop_definition'], run['implementations'], {spec['node']: ident})
     ident, implementation = choose(run['implementations'], spec['node'], run['settings'].get('bindings'), ident)

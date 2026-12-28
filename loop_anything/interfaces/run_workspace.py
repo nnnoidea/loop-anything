@@ -4,7 +4,7 @@ import json
 
 from loop_anything.interfaces.agent_tasks import task_list
 from loop_anything.interfaces.run_results import display_results
-from loop_anything.runtime import node_details
+from loop_anything.runtime import node_details, timelines
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.timeline_plan import task_dependencies
 from loop_anything.runtime.timeline_runtime import declared_readings
@@ -111,7 +111,7 @@ def failure_summary(attempt):
 
 
 def task_summary(task):
-    result = pick(task, 'id', 'status', 'created_at', 'execution_id')
+    result = pick(task, 'id', 'status', 'created_at', 'execution_id', 'contract_id')
     result['spec'] = pick(task['spec'], 'node', 'round', 'ref')
     origin = task.get('origin') or {}
     result['origin'] = pick(origin, 'execution', 'agent', 'fallback')
@@ -137,7 +137,8 @@ def workspace_rounds(run):
 
 def attempt_summary(attempt, node, records, allow_approval=False, include_content=False):
     result = pick(attempt, 'id', 'node', 'task_id', 'attempt', 'status', 'created_at', 'started_at',
-                  'completed_at', 'worker_active', 'activity_progress', 'child_run_id', 'child_status')
+                  'completed_at', 'worker_active', 'activity_progress', 'child_run_id', 'child_status',
+                  'contract_id')
     implementation = attempt['implementation']
     result['implementation'] = pick(implementation, 'kind', 'terminal', 'event', 'agent_model')
     readings, content = display_results(node, records, attempt.get('outputs'))
@@ -260,9 +261,9 @@ def read_workspace(store, runtime, run_id, query):
                       AND json_type(document, '$.detail.route_id')='text'""", (run_id,))] if tab == 'task-history' else []
         configs = node_details.specifications(db, run) if tab == 'task-history' else {}
         task = run['tasks'].get(task_id)
-        config = configs.get(task['spec']['node']) if task else None
-        attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if config else None
-        details = node_details.project(db, run_id, attempt, config) if attempt else None
+        attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if task else None
+        config = configs.get((attempt or {}).get('contract_id') or task.get('contract_id') or task['spec']['node']) if task else None
+        details = node_details.project(db, run_id, attempt, config) if (attempt and config) else None
 
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
                 'archived_at', 'last_activity_at', 'superseded_by', 'follow_loop_updates')
@@ -299,8 +300,22 @@ def read_workspace(store, runtime, run_id, query):
             for pname, pdef in (loop.get('plans') or {}).items() if isinstance(pdef, dict)
         },
         flow_agent=bool(loop.get('flow_agent')),
-        records=output_schemas(loop, nodes[waiting['node']]) if waiting else {},
+        records=output_schemas(loop, nodes[waiting['node']]) if (waiting and not waiting.get('contract_id')) else {},
     )
+    if run.get('historical_contracts'):
+        hc_view = {}
+        for cid, entry in run['historical_contracts'].items():
+            c_node = entry['node']
+            meta = dict(pick(c_node, 'label', 'description', 'readout', 'outputs'),
+                        node_id=entry['node_id'], loop_key=entry['loop_key'])
+            if entry.get('loop_version'):
+                meta['loop_version'] = entry['loop_version']
+            if waiting and waiting.get('contract_id') == cid:
+                meta['records'] = {o['record_type']: entry['schemas'][o['record_type']]
+                                   for o in c_node.get('outputs', {}).values()
+                                   if o['record_type'] in entry.get('schemas', {})}
+            hc_view[cid] = meta
+        view['historical_contracts'] = hc_view
     view['implementations'] = {
         nid: {
             'default': (entry or {}).get('default'),
@@ -315,17 +330,20 @@ def read_workspace(store, runtime, run_id, query):
     }
     view['tasks'] = {ident: task_summary(task) for ident, task in run['tasks'].items()}
     task_rounds = workspace_rounds(run)
+    exec_by_id = {e['id']: e for e in run['executions']}
     for ident, task in run['tasks'].items():
         display_round = task_rounds.get(ident)
         if display_round and not task['spec'].get('round'):
             view['tasks'][ident]['spec']['round'] = display_round
-        if task.get('execution_id') and configs.get(task['spec']['node']):
-            view['tasks'][ident]['has_node_details'] = True
+        if task.get('execution_id'):
+            att = exec_by_id.get(task['execution_id'])
+            if configs.get((att or {}).get('contract_id') or task.get('contract_id') or task['spec']['node']):
+                view['tasks'][ident]['has_node_details'] = True
     if details:
         view['tasks'][task_id]['node_details'] = details
     for ident, reason in reasons.items():
         view['tasks'][ident]['cancellation_reason'] = reason
-    view['executions'] = [attempt_summary(e, nodes.get(e['node'], {}), loop['records'],
+    view['executions'] = [attempt_summary(e, timelines.node_for_attempt(run, e), timelines.schemas_for_attempt(run, e),
                                           allow_approval=e['id'] == selected_execution, include_content=e['task_id'] == task_id)
                           for e in run['executions']]
     if config or waiting or any(e.get('result_content') for e in view['executions']):

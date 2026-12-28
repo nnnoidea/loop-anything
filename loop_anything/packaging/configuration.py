@@ -171,6 +171,74 @@ def apply_agent_executor(document, agent_executor, run_config=None):
     return result
 
 
+def reconcile_run_overlay(document, base_config, overlay_config):
+    """Prune stale node/candidate references from a Run's overlay when hot-updating a Loop."""
+    if not overlay_config or not isinstance(overlay_config, dict):
+        return None
+    from loop_anything.runtime.flow_agent import NODE as FLOW_NODE
+    base = apply(document, base_config or {})
+    bp = base['loop_definition']
+    candidates = base.setdefault('implementations', {})
+    pruned = {}
+    if '$comment' in overlay_config:
+        pruned['$comment'] = copy.deepcopy(overlay_config['$comment'])
+    if isinstance(overlay_config.get('inputs'), dict) and overlay_config['inputs']:
+        pruned['inputs'] = copy.deepcopy(overlay_config['inputs'])
+    if isinstance(overlay_config.get('implementations'), dict):
+        impl_out = {}
+        for node, changes in overlay_config['implementations'].items():
+            if node not in bp['nodes'] or not isinstance(changes, dict):
+                continue
+            available = options(candidates.get(node))
+            kept = {}
+            for ident, fields in changes.items():
+                if not isinstance(ident, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', ident):
+                    continue
+                try:
+                    updated = patch(available.get(ident, {}), fields, node + '/' + ident)
+                except Invalid:
+                    continue
+                kept[ident] = copy.deepcopy(fields)
+                if node not in candidates:
+                    candidates[node] = {'options': {}}
+                candidates[node]['options'][ident] = updated
+            if kept:
+                impl_out[node] = kept
+        if impl_out:
+            pruned['implementations'] = impl_out
+    if isinstance(overlay_config.get('flow_agent'), dict) and overlay_config['flow_agent'] and bp.get('flow_agent'):
+        try:
+            bp['flow_agent'] = patch(bp['flow_agent'], overlay_config['flow_agent'], 'flow_agent')
+            pruned['flow_agent'] = copy.deepcopy(overlay_config['flow_agent'])
+        except Invalid:
+            pass
+    if isinstance(overlay_config.get('bindings'), dict):
+        bind_out = {
+            node: ident for node, ident in overlay_config['bindings'].items()
+            if node in bp['nodes'] and (ident is None or (isinstance(ident, str) and ident in options(candidates.get(node))))
+        }
+        if bind_out:
+            pruned['bindings'] = bind_out
+    if isinstance(overlay_config.get('skill_addendum'), dict):
+        allowed_nodes = set(bp['nodes']) | ({FLOW_NODE} if bp.get('flow_agent') else set())
+        add_out = {n: copy.deepcopy(v) for n, v in overlay_config['skill_addendum'].items() if n in allowed_nodes}
+        if add_out:
+            pruned['skill_addendum'] = add_out
+    if isinstance(overlay_config.get('agent_models'), dict):
+        am = overlay_config['agent_models']
+        am_out = {}
+        if 'default' in am:
+            am_out['default'] = am['default']
+        if isinstance(am.get('nodes'), dict):
+            allowed_targets = {ident for ident, _, _ in agent_models.targets(base)}
+            kept_nodes = {n: m for n, m in am['nodes'].items() if n in allowed_targets}
+            if kept_nodes:
+                am_out['nodes'] = kept_nodes
+        if am_out:
+            pruned['agent_models'] = am_out
+    return pruned if (set(pruned) - {'$comment'}) else None
+
+
 def effective(document, root, config, *, agent_model_default=None, run_config=None, agent_executor=None):
     from loop_anything.packaging.packages import effective_implementations, effective_definition
     if agent_executor is not None and not isinstance(agent_executor, str):

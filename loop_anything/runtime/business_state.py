@@ -164,7 +164,7 @@ def save_results(db,run,store):
         node=task.get('spec',{}).get('node')
         emit(db,'result',run['timeline_id'],run['id'],record['id'],{
             'type':record['type'],'revision':record['revision'],'task_id':record.get('tasks'),
-            'node':run.get('retained_nodes',{}).get(node,{}).get('node_id',node)})
+            'node':node})
         db.execute('INSERT INTO work_results VALUES (?,?,?,?)',(run['timeline_id'],record['id'],record['revision'],json.dumps(record,ensure_ascii=False,allow_nan=False)))
 
 

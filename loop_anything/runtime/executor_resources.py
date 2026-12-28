@@ -38,10 +38,10 @@ def platform_skill_bundle():
 def snapshot(store, metadata, *, command=(), cwd=None, asset_manifest=()):
     workdir = None
     if metadata.get('kind') in ('task', 'resume') and metadata.get('run_id'):
-        from loop_anything.runtime.timelines import task_resources
+        from loop_anything.runtime.timelines import resources_for_attempt
         run=store.get(metadata['run_id'])
         execution=next(e for e in run['executions'] if e['id']==metadata['execution_id'])
-        key,_=task_resources(run,execution['node'])
+        key,_=resources_for_attempt(run,execution)
         document, root = load_installed(store.filename, key)
         assets = installed_assets(document, root)
         with store.connection() as db:

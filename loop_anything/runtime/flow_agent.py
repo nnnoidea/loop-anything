@@ -76,8 +76,8 @@ def prepare(run, execution, report, route, context):
         spec['round'] = source['spec']['round']
     origin = {'flow_agent': trigger, 'execution': execution['id'], 'route_id': route['id'], 'report_id': report['report_id']}
     if 'skill_path' in route:
-        from loop_anything.runtime.timelines import task_resources
-        origin.update(routing_skill=route['skill_path'], routing_package=task_resources(run, execution['node'])[0])
+        from loop_anything.runtime.timelines import resources_for_attempt
+        origin.update(routing_skill=route['skill_path'], routing_package=resources_for_attempt(run, execution)[0])
     return spec, origin
 
 

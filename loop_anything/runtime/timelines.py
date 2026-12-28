@@ -468,7 +468,7 @@ def continue_from(store, db, run, source_id):
     source=store._load(db,source_id)
     if source.get('superseded_by'):raise Conflict('Run already continued by '+source['superseded_by'])
     for task in source['tasks'].values():
-        if not (task['spec']['node']=='$flow_agent' or task['origin'].get('entry')):continue
+        if not (task['spec']['node']=='$flow_agent' or task['origin'].get('flow_agent') or task['origin'].get('entry')):continue
         if any(e['implementation']['kind']=='agent' and process_active(e) and (e.get('worker_active') or owner_for(source,e.get('token')) or task['status'] not in ('completed','cancelled','skipped','stale')) for e in source['executions'] if e['task_id']==task['id']):
             raise Conflict('Original Agent is active or its stop is unconfirmed')
     run['continued_from']=source_id
@@ -480,21 +480,38 @@ def continue_from(store, db, run, source_id):
         run['task_dispositions']=copy.deepcopy(source.get('task_dispositions',{}))
     seed=copy.deepcopy(run['tasks'])
     run['tasks']=seed if refreshed else {}
-    run['retained_nodes']={}
+    run['historical_contracts']={}
     seed_id=run['loop_definition'].get('seed',{}).get('id')
     if refreshed and seed_id in source['tasks']:
         entry=run['tasks'].pop(seed_id)
         from loop_anything.runtime.store import uid
         ident=uid('task');entry['id']=entry['spec']['id']=ident
         run['tasks'][ident]=entry;run['loop_definition']['seed']['id']=ident
+    from loop_anything.runtime.implementations import choose
     for ident,task in source['tasks'].items():
         item=copy.deepcopy(task)
-        if refreshed:
-            item['spec']['node']=retain_node(run,source,task['spec'],task.get('execution_id'))
-            item['spec'].pop('implementation',None)
-
-        if not refreshed and item['spec']['node'] in source.get('retained_nodes',{}):
-            run['retained_nodes'][item['spec']['node']]=copy.deepcopy(source['retained_nodes'][item['spec']['node']])
+        if item.get('contract_id'):
+            freeze_contract(run,source,item['spec']['node'],contract_id=item['contract_id'])
+        else:
+            nid=item['spec']['node']
+            effective_changed=(
+                refreshed
+                or source['loop_definition']['nodes'].get(nid)!=run['loop_definition']['nodes'].get(nid)
+                or choose(source['implementations'],nid,source['settings'].get('bindings'),item['spec'].get('implementation'))
+                   !=choose(run['implementations'],nid,run['settings'].get('bindings'),item['spec'].get('implementation'))
+            )
+            if effective_changed:
+                item['contract_id']=freeze_task_contract(run,source,task)
+        if item.get('flow_agent_contract_id'):
+            freeze_contract(run,source,'$flow_agent',contract_id=item['flow_agent_contract_id'])
+        elif refreshed and item['status'] not in ('completed','skipped') and '$flow_agent' not in run['loop_definition']['nodes']:
+            node_def=node_for_task(run,item)
+            if any(r.get('flow_agent') for r in node_def.get('routes',[])):
+                from loop_anything.runtime.implementations import options
+                fa_impl=options(source['implementations'].get('$flow_agent')).get('default')
+                if '$flow_agent' in source['loop_definition']['nodes'] and fa_impl:
+                    item['flow_agent_contract_id']=freeze_contract(
+                        run,source,'$flow_agent',implementation_id='default',implementation=fa_impl)
 
         # Already arranged work retains the exact available input revisions.
         # New entry results must not silently replace an old experiment's inputs.
@@ -528,7 +545,6 @@ def continue_from(store, db, run, source_id):
             item['status']='waiting'
             item['continuation_source']=copy.deepcopy(task.get('continuation_source') or {'run_id':source_id,'task_id':ident})
         run['tasks'][ident]=item
-    materialize_retained(run)
     # Keep observers alive but prevent the old run from dispatching or routing new work.
     source['superseded_by']=run['id']
     if any(t.get('continuation_source') for t in run['tasks'].values()):source['status']='running'
@@ -568,7 +584,17 @@ def advance_continuations(store, run, runtime):
             outputs={port:record['value'] for port,record in committed.items()}
             e=runtime.new_execution(run,task,{'kind':'event','event':'continuation-result'},
                                     attempt.get('inputs',{}),{'continuation':dict(ref,execution_id=attempt.get('id'))})
-            e['continuation_record_refs']={port:{'record':r['id'],'revision':r['revision']} for port,r in committed.items()}
+            e['continuation_record_refs']={}
+            for port,r in committed.items():
+                prod=next((x for x in source['executions'] if x['id']==r.get('producer')),None) or attempt
+                prior=((prod.get('continuation_record_refs') or {}).get(port) or {}).get('artifact_origin') if prod else None
+                if prior:
+                    origin_meta=copy.deepcopy(prior)
+                else:
+                    prod_key,_=resources_for_attempt(source,prod) if prod else (source['loop_key'],{})
+                    prod_cwd=(prod.get('implementation') or {}).get('cwd') if prod else None
+                    origin_meta={'loop_key':prod_key,**({'cwd':prod_cwd} if prod_cwd else {})}
+                e['continuation_record_refs'][port]={'record':r['id'],'revision':r['revision'],'artifact_origin':origin_meta}
             e['status']='waiting';task['status']='waiting'
             runtime.report_in_run(run,e,{'event':'completed','report_id':'continued:'+str(attempt.get('id')),
                                         'envelope':{'outputs':outputs}},'continuation')
@@ -580,38 +606,109 @@ def advance_continuations(store, run, runtime):
                                   'error':attempt.get('observation_error') or attempt.get('error')}]
 
 
-def retain_node(run, source, spec, execution_id=None):
-    """Keep an arranged task's execution contract and method source together."""
+def contract_for(run, contract_id):
+    """Resolve an immutable historical contract entry; None means current Loop."""
+    if not contract_id:
+        return None
+    contracts = run.get('historical_contracts') or {}
+    if contract_id not in contracts:
+        raise Conflict('Missing historical contract: ' + str(contract_id))
+    return contracts[contract_id]
+
+
+def task_contract(run, task):
+    return contract_for(run, task.get('contract_id'))
+
+
+def attempt_contract(run, attempt):
+    return contract_for(run, attempt.get('contract_id'))
+
+
+def node_for_task(run, task):
+    entry = task_contract(run, task)
+    return entry['node'] if entry is not None else run['loop_definition']['nodes'][task['spec']['node']]
+
+
+def node_for_attempt(run, attempt):
+    entry = attempt_contract(run, attempt)
+    return entry['node'] if entry is not None else run['loop_definition']['nodes'][attempt['node']]
+
+
+def schemas_for_task(run, task):
+    entry = task_contract(run, task)
+    return entry['schemas'] if entry is not None else run['loop_definition']['records']
+
+
+def schemas_for_attempt(run, attempt):
+    entry = attempt_contract(run, attempt)
+    return entry['schemas'] if entry is not None else run['loop_definition']['records']
+
+
+def resources_for_task(run, task):
+    entry = task_contract(run, task)
+    return (entry['loop_key'], entry['handbook']) if entry is not None else (run['loop_key'], run['loop_definition'].get('handbook', {}))
+
+
+def resources_for_attempt(run, attempt):
+    entry = attempt_contract(run, attempt)
+    return (entry['loop_key'], entry['handbook']) if entry is not None else (run['loop_key'], run['loop_definition'].get('handbook', {}))
+
+
+def skill_addendum_for_attempt(run, attempt):
+    entry = attempt_contract(run, attempt)
+    if entry is None:
+        return None
+    if isinstance(entry.get('skill_addendum'), str) and entry['skill_addendum'].strip():
+        return entry['skill_addendum'].strip()
+    node = entry.get('node') or {}
+    if isinstance(node.get('skill_addendum'), str) and node['skill_addendum'].strip():
+        return node['skill_addendum'].strip()
+    return None
+
+
+def freeze_contract(run, source, node_id, *, implementation_id=None, implementation=None, contract_id=None):
+    """Store an immutable deduplicated historical contract without rewriting logical node identity."""
+    if contract_id:
+        prior = (source.get('historical_contracts') or {}).get(contract_id)
+        if prior is None:
+            raise Conflict('Missing historical contract: ' + str(contract_id))
+        run.setdefault('historical_contracts', {})[contract_id] = copy.deepcopy(prior)
+        return contract_id
+    node = copy.deepcopy(source['loop_definition']['nodes'][node_id])
+    schemas = {dest['record_type']: copy.deepcopy(source['loop_definition']['records'][dest['record_type']])
+               for dest in node.get('outputs', {}).values()}
+    handbook = copy.deepcopy(source['loop_definition'].get('handbook', {}))
+    addenda = source['loop_definition'].get('skill_addendum')
+    addendum = (addenda.get(node_id).strip()
+                if isinstance(addenda, dict) and isinstance(addenda.get(node_id), str) and addenda[node_id].strip()
+                else None)
+    impl_copy = copy.deepcopy(implementation)
+    if isinstance(impl_copy, dict) and 'lifecycle' not in impl_copy and impl_copy.get('kind'):
+        from loop_anything.runtime.lifecycle import definition as lifecycle_definition
+        impl_copy['lifecycle'] = lifecycle_definition(impl_copy)
+    entry = {
+        'loop_key': source['loop_key'],
+        'loop_version': source['loop_definition'].get('version', ''),
+        'source_run_id': source['id'],
+        'node_id': node_id,
+        'node': node,
+        'schemas': schemas,
+        'handbook': handbook,
+        'implementation_id': implementation_id,
+        'implementation': impl_copy,
+        **({'skill_addendum': addendum} if addendum else {}),
+    }
+    cid = 'hc_' + digest(entry)[:24]
+    run.setdefault('historical_contracts', {})[cid] = entry
+    return cid
+
+
+def freeze_task_contract(run, source, task):
+    if task.get('contract_id'):
+        return freeze_contract(run, source, task['spec']['node'], contract_id=task['contract_id'])
     from loop_anything.runtime.implementations import selected
-    original=spec['node']
-    prior=source.get('retained_nodes',{}).get(original)
-    if prior:
-        run.setdefault('retained_nodes',{})[original]=copy.deepcopy(prior)
-        materialize_retained(run)
-        return original
-    _,implementation=selected(source,{'spec':spec,'execution_id':execution_id})
-    name='$retained:'+digest([source.get('method_ref',source['id']),original,implementation])[:24]
-    node=copy.deepcopy(source['loop_definition']['nodes'][original])
-    output_types={p:v['record_type'] for p,v in node['outputs'].items()}
-    schemas={}
-    for port,destination in node['outputs'].items():
-        old_type=destination['record_type'];new_type=name+':'+port
-        schemas[new_type]=source['loop_definition']['records'][old_type]
-        destination['record_type']=new_type
-    run.setdefault('retained_nodes',{})[name]={'node':node,'schemas':schemas,'implementation':implementation,
-        'loop_key':source['loop_key'],'source_run_id':source['id'],
-        **({'method_ref':source['method_ref']} if 'method_ref' in source else {}),'node_id':original,'output_types':output_types,
-        'handbook':copy.deepcopy(source['loop_definition'].get('handbook',{}))}
-    materialize_retained(run)
-    return name
-
-
-def materialize_retained(run):
-    """Existing work keeps its original contract, rules and resources."""
-    for name,entry in run.get('retained_nodes',{}).items():
-        run['loop_definition']['nodes'][name]=copy.deepcopy(entry['node'])
-        run['loop_definition']['records'].update(copy.deepcopy(entry['schemas']))
-        run['implementations'][name]={'options':{'retained':copy.deepcopy(entry['implementation'])},'default':'retained'} if entry['implementation'] else {'options':{}}
+    impl_id, impl = selected(source, task)
+    return freeze_contract(run, source, task['spec']['node'], implementation_id=impl_id, implementation=impl)
 
 
 def output_records(run,task):
@@ -632,23 +729,15 @@ def output_records(run,task):
     return results
 
 
-def task_resources(run,node_id):
-    """Existing tasks use their original installed package; new tasks use this Loop."""
-    retained=run.get('retained_nodes',{}).get(node_id)
-    return (retained['loop_key'],retained['handbook']) if retained else (run['loop_key'],run['loop_definition'].get('handbook',{}))
-
-
-def logical_node(run,node):
-    return run.get('retained_nodes',{}).get(node,{}).get('node_id',node)
-
-
 def completed_counts(run,items,node_of):
     counts=dict.fromkeys(run['loop_definition']['nodes'],0)
+    for entry in (run.get('historical_contracts') or {}).values():
+        if entry.get('node_id'):
+            counts.setdefault(entry['node_id'],0)
     for item in items:
         if item['status']=='completed':
             node=node_of(item)
-            for ident in {node,logical_node(run,node)}:
-                counts[ident]=counts.get(ident,0)+1
+            counts[node]=counts.get(node,0)+1
     return counts
 
 

@@ -57,18 +57,22 @@ def specifications(db, run):
     loop = run['loop_definition']
     configs = {name: node['details'] for name, node in loop['nodes'].items() if node.get('details')}
     # A new display declaration can read old results of this same Loop. The
-    # retained task's method and exact result versions still govern execution.
+    # historical task's contract and exact result versions still govern execution.
     loop_ids = {run['loop_key']: loop['id']}
-    for name, retained in run.get('retained_nodes', {}).items():
-        candidate = configs.get(retained['node_id'])
-        if name in configs or not candidate:
+    for cid, entry in (run.get('historical_contracts') or {}).items():
+        own = (entry.get('node') or {}).get('details')
+        if own:
+            configs[cid] = own
             continue
-        key = retained['loop_key']
+        candidate = configs.get(entry['node_id'])
+        if not candidate:
+            continue
+        key = entry['loop_key']
         if key not in loop_ids:
             row = db.execute("SELECT json_extract(document, '$.id') FROM loop_definitions WHERE key=?", (key,)).fetchone()
             loop_ids[key] = row[0] if row else None
         if loop_ids[key] == loop['id']:
-            configs[name] = candidate
+            configs[cid] = candidate
     return configs
 
 

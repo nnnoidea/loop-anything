@@ -22,9 +22,8 @@ def owner_for(run, token):
 def scope_for(run, task):
     node = task['spec']['node']
     from loop_anything.runtime.flow_agent import NODE as FLOW_AGENT
-    from loop_anything.runtime.timelines import logical_node
-    if (logical_node(run, node) == FLOW_AGENT or task['origin'].get('entry') or task['origin'].get('fallback') or
-            logical_node(run, node) == (run['settings'].get('global_agent_node') or run['settings'].get('fallback_node'))):
+    if (node == FLOW_AGENT or task['origin'].get('flow_agent') or task['origin'].get('entry') or task['origin'].get('fallback') or
+            node == (run['settings'].get('global_agent_node') or run['settings'].get('fallback_node'))):
         return None
     return task['id']
 

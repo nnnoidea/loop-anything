@@ -139,7 +139,7 @@ def _node_skill_addendum(definition, node_id, logical_id=None):
     return None
 
 
-def author_context(store, key, definition, node_id=None, resources=None):
+def author_context(store, key, definition, node_id=None, resources=None, *, node_override=None, skill_addendum=None):
     from loop_anything.runtime.shared_resources import resolve as resolve_resources
     from loop_anything.capabilities import service_info
     from loop_anything.authoring_guidance import authoring_context
@@ -151,11 +151,11 @@ def author_context(store, key, definition, node_id=None, resources=None):
                        platform_client=str(root / 'scripts/call.py'), platform_guide=str(root / 'references/run.md'),
                        platform=service_info(), platform_responsibilities=authoring_context())
     else:
-        node = definition['nodes'][node_id]
+        node = node_override if node_override is not None else definition['nodes'][node_id]
         context.update(node_id=node_id, instructions=node.get('instructions', ''),
                        skills=[resolve_skill(store.filename, package, s) if package else s for s in node.get('skills', [])],
                        resources=resolve_resources(store, node))
-        addendum = _node_skill_addendum(definition, node_id)
+        addendum = skill_addendum if skill_addendum is not None else _node_skill_addendum(definition, node_id)
         if addendum:
             context['skill_addendum'] = addendum
     return context
@@ -163,19 +163,23 @@ def author_context(store, key, definition, node_id=None, resources=None):
 
 def task_material(store, run, execution):
     """Business material for the same task, whether launched locally or by a named agent."""
+    from loop_anything.runtime import timelines
     from loop_anything.runtime.lifecycle import definition
     from loop_anything.runtime.flow_agent import route_receipts
     from loop_anything.runtime.timeline_runtime import record_version
-    from loop_anything.runtime.timelines import logical_node, task_resources
     task = run['tasks'][execution['task_id']]
     origin = task.get('origin', {})
-    node = run['loop_definition']['nodes'][execution['node']]
+    node = timelines.node_for_attempt(run, execution)
+    schemas = timelines.schemas_for_attempt(run, execution)
+    contract = timelines.attempt_contract(run, execution)
+    addendum = (timelines.skill_addendum_for_attempt(run, execution)
+                if contract is not None
+                else _node_skill_addendum(run['loop_definition'], execution['node']))
     context = author_context(store, run['loop_key'], run['loop_definition'], execution['node'],
-                             task_resources(run, execution['node']))
-    if 'skill_addendum' not in context:
-        addendum = _node_skill_addendum(run['loop_definition'], execution['node'], logical_node(run, execution['node']))
-        if addendum:
-            context['skill_addendum'] = addendum
+                             timelines.resources_for_attempt(run, execution),
+                             node_override=node, skill_addendum=addendum or '')
+    if not context.get('skill_addendum'):
+        context.pop('skill_addendum', None)
     if origin.get('routing_skill'):
         context['skills'].append(resolve_skill(store.filename, origin['routing_package'],
                                               {'name': origin['flow_agent']['route_id'], 'path': origin['routing_skill']}))
@@ -189,18 +193,18 @@ def task_material(store, run, execution):
     context.update(report_transitions=[r for r in lifecycle['transitions'] if r['from'] == state],
                    timeline=timeline, inputs=execution['inputs'],
                    sources=execution['sources'], parameters=execution['parameters'],
-                   output_contract={port: run['loop_definition']['records'][spec['record_type']]
+                   output_contract={port: schemas[spec['record_type']]
                                     for port, spec in node['outputs'].items()})
     trigger = origin.get('flow_agent')
     if trigger:
         context.pop('inputs')  # The decision task's only input is flow_trigger.
         candidates = {name: n.get('description') or n.get('label') or n.get('instructions') or name
                       for name, n in run['loop_definition']['nodes'].items()
-                      if not n.get('builtin') and name not in run.get('retained_nodes', {})}
+                      if not n.get('builtin')}
         context.update(flow_trigger=trigger, available_nodes=candidates, available_plans=list(run['loop_definition'].get('plans', {})),
                        settings={k: run['settings'][k] for k in ('revision', 'hooks', 'completion_rule', 'termination_signal')},
                        hook_firings=run['hook_firings'], route_receipts=route_receipts(run, trigger['task_id']),
-                       arrangements=[{'id': t['id'], 'node': logical_node(run, t['spec']['node']), 'status': t['status']}
+                       arrangements=[{'id': t['id'], 'node': t['spec']['node'], 'status': t['status']}
                                      for t in run['tasks'].values()])
         records = {}
         for port, ref in trigger['records'].items():

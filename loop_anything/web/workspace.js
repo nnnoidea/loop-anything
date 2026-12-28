@@ -20,7 +20,7 @@ function syncRunTaskRoute(){
   history.replaceState(null,'',routeHash(route));
 }
 const taskTime=t=>t?new Date(t*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'尚未开始';
-const taskLabel=t=>run.loop_definition.nodes[t.spec.node]?.label || t.spec.node;
+const taskLabel=t=>taskNode(t)?.label || t.spec.node;
 function flowDecisions(t){return Object.values(run.tasks).filter(d=>d.origin?.flow_agent?.task_id===t.id);}
 function flowDecisionButtons(t,compact=false){const decisions=flowDecisions(t);return (compact?decisions.slice(-1):decisions).map(d=>`<button class="flow-decision-link" data-task-focus="${esc(d.id)}">✦ 决策 · ${esc(labels[d.status]||d.status)}</button>`).join('');}
 const readingNumber=new Intl.NumberFormat('zh-CN',{maximumSignificantDigits:7});
@@ -36,7 +36,7 @@ function taskStatusLabel(item){
 }
 function taskBadge(item){return `<span class="badge ${esc(item.tasks.status)}">${esc(taskStatusLabel(item))}</span>`;}
 function taskReadout(item,attempt=item.attempts.at(-1)){
-  const fields=run.loop_definition.nodes[item.tasks.spec.node]?.readout;
+  const fields=(attempt?attemptNode(attempt):taskNode(item.tasks))?.readout;
   return attempt?.output_readout?.length?attempt.output_readout:TaskHistory.readings(fields,attempt?.activity_progress);
 }
 function taskSummary(item){
@@ -216,7 +216,7 @@ function runningNodesHTML(value){
     return task.status==='waiting'&&attempt?.implementation?.kind==='loop'&&attempt.child_status==='running';
   });
   if(!active.length)return '';
-  const name=task=>value.loop_definition.nodes[task.spec.node]?.label||task.spec.node;
+  const name=task=>(task.contract_id&&value.historical_contracts?.[task.contract_id]?.label)||value.loop_definition.nodes[task.spec.node]?.label||task.spec.node;
   return `<h2>运行中的节点</h2><ul>${active.map(task=>{
     const label=name(task);
     const context=[...new Set([task.spec.round,task.spec.ref])].filter(part=>part&&part!==label).join(' · ');
@@ -713,7 +713,8 @@ function taskDetails(item,pending,detailError){
   const pendingReply=pending&&needsReplyData(attempt);
   const cancellable=!cancelled&&(editable||attempt?.status==='waiting'&&['timer','event','loop'].includes(attempt.implementation.kind));
   const canRetry=['fault','stale','cancelled','waiting_user','retrying'].includes(t.status)||attempt?.observation_error;
-  const result=resultAttempt(item.attempts,attempt),progress=TaskHistory.readings(run.loop_definition.nodes[t.spec.node]?.readout,attempt?.activity_progress);
+  const node=taskNode(t);
+  const result=resultAttempt(item.attempts,attempt),progress=TaskHistory.readings((attempt?attemptNode(attempt):node)?.readout,attempt?.activity_progress);
   const agent=attempt?.implementation.kind==='agent';
   const actions=[
     !ended&&cancellable?`<button data-task-cancel="${esc(t.id)}">${editable?'取消任务':'取消等待'}</button>`:'',
@@ -724,7 +725,7 @@ function taskDetails(item,pending,detailError){
   ].filter(Boolean);
   return `<div class="task-detail-heading"><h2>${esc(taskLabel(t))}</h2>${taskBadge(item)}</div>
     ${item.round||t.spec.ref?`<p class="task-detail-reference small muted">${esc([item.round,t.spec.ref].filter(Boolean).join(' · '))}</p>`:''}
-    ${nodePurposeHTML(run.loop_definition.nodes[t.spec.node])}
+    ${nodePurposeHTML(node)}
     ${attempt?.implementation.agent_model?`<p class="task-agent-model small muted">模型 <strong>${esc(attempt.implementation.agent_model)}</strong></p>`:''}
     ${request?`<div class="wait-description"><strong>等待用户处理</strong><p>${esc(request)}</p></div>`:''}
     ${detailError?runViewErrorHTML(detailError):''}

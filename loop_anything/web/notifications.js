@@ -135,7 +135,7 @@ document.addEventListener('click',e=>safely(async()=>{
 const noticeDialog=document.createElement('dialog');noticeDialog.id='notice-dialog';document.body.append(noticeDialog);
 
 function notificationCards(){
-  return run.notifications.map(n=>`<article class="notification-card"><div class="task-detail-heading"><strong>${esc(n.message)}</strong>${badge(n.status)}</div><p class="small muted">${esc(n.sender?.label||(n.route==='workspace'?'仅平台站内记录':n.route))} · ${esc(taskTime(n.at))}${n.tasks?' · '+esc(run.loop_definition.nodes[run.tasks[n.tasks]?.spec.node]?.label||n.tasks):''}</p>${n.reply?`<p class="small">需要回复 · ${run.events.some(e=>e.name===n.reply.event&&e.key===n.reply.key)?'已收到回复':'等待回复'}</p><button data-answer-notification="${esc(n.id)}" ${['completed','terminated'].includes(run.status)?'disabled':''}>回复此询问</button>`:''}${['fault','waiting_configuration'].includes(n.status)?`<button data-retry-notification="${esc(n.id)}">${n.status==='waiting_configuration'?'配置后重试':'重试发送'}</button>`:''}</article>`).join('')||'<p class="muted">还没有通知。</p>';
+  return run.notifications.map(n=>{const nt=n.tasks&&run.tasks[n.tasks];return `<article class="notification-card"><div class="task-detail-heading"><strong>${esc(n.message)}</strong>${badge(n.status)}</div><p class="small muted">${esc(n.sender?.label||(n.route==='workspace'?'仅平台站内记录':n.route))} · ${esc(taskTime(n.at))}${n.tasks?' · '+esc(nt?taskLabel(nt):n.tasks):''}</p>${n.reply?`<p class="small">需要回复 · ${run.events.some(e=>e.name===n.reply.event&&e.key===n.reply.key)?'已收到回复':'等待回复'}</p><button data-answer-notification="${esc(n.id)}" ${['completed','terminated'].includes(run.status)?'disabled':''}>回复此询问</button>`:''}${['fault','waiting_configuration'].includes(n.status)?`<button data-retry-notification="${esc(n.id)}">${n.status==='waiting_configuration'?'配置后重试':'重试发送'}</button>`:''}</article>`;}).join('')||'<p class="muted">还没有通知。</p>';
 }
 
 function waitDetails(attempt){
@@ -148,7 +148,7 @@ function waitDetails(attempt){
 document.addEventListener('click',e=>safely(async()=>{
   const el=e.target.closest('button');if(!el||!run)return;
   if(el.dataset.answerNotification||el.dataset.completeWait){
-    const n=run.notifications.find(n=>n.id===el.dataset.answerNotification),task=run.tasks[el.dataset.completeWait],attempt=task&&run.executions.find(x=>x.id===task.execution_id),spec=n?.reply,output=task&&run.loop_definition.nodes[task.spec.node].outputs,schema=spec?.schema||{type:'object',properties:Object.fromEntries(Object.entries(output||{}).map(([k,v])=>[k,run.loop_definition.records[v.record_type]])),required:Object.keys(output||{})};
+    const n=run.notifications.find(n=>n.id===el.dataset.answerNotification),task=run.tasks[el.dataset.completeWait],attempt=task&&run.executions.find(x=>x.id===task.execution_id),spec=n?.reply,tNode=task&&(attempt?attemptNode(attempt):taskNode(task)),output=tNode?.outputs||{},recs=attempt?attemptRecords(attempt):(task?.contract_id&&run.historical_contracts?.[task.contract_id]?.records)||run.loop_definition.records||{},schema=spec?.schema||{type:'object',properties:Object.fromEntries(Object.entries(output).map(([k,v])=>[k,recs[v.record_type]||{}])),required:Object.keys(output)};
     noticeDialog.innerHTML=`<form id="reply-notice-form"><div class="dialog-heading"><h2>${n?'回复询问':'提交等待的事件'}</h2><button type="button" class="close-dialog">×</button></div><p>${esc(n?.message||taskLabel(task))}</p><div id="event-reply-value">${valueField({},schema,'回复内容')}</div><button class="primary">提交回复</button></form>`;
     noticeDialog.reply={run_id:run.id,event_id:randomKey(),name:spec?.event||attempt.implementation.event,key:spec?.key||attempt.wait.key,...(n?{notification_id:n.id}:{task_id:task.id})};
     if(noticeDialog.reply.key==null)delete noticeDialog.reply.key;
@@ -170,7 +170,7 @@ function outletLabel(id){
 document.addEventListener('click',event=>{
   const id=event.target.closest('[data-answer-approval]')?.dataset.answerApproval,attempt=run?.executions.find(e=>e.id===id);
   if(!attempt)return;
-  const outputs=run.loop_definition.nodes[attempt.node].outputs,schema={type:'object',properties:Object.fromEntries(Object.entries(outputs).map(([k,v])=>[k,run.loop_definition.records[v.record_type]])),required:Object.keys(outputs)};
+  const outputs=attemptNode(attempt)?.outputs||{},recs=attemptRecords(attempt),schema={type:'object',properties:Object.fromEntries(Object.entries(outputs).map(([k,v])=>[k,recs[v.record_type]||{}])),required:Object.keys(outputs)};
   noticeDialog.approval={run_id:run.id,execution_id:attempt.id,token:attempt.token};
   noticeDialog.innerHTML=`<form id="approval-reply-form"><div class="dialog-heading"><h2>答复审批</h2><button type="button" class="close-dialog">×</button></div><div id="approval-value">${valueField({},schema,'审批答复')}</div><button type="submit" class="primary">提交审批答复</button></form>`;noticeDialog.showModal();
 });
