@@ -1026,6 +1026,201 @@ vm.runInContext(`
         self.assertEqual(follow['inputs']['cfg'], 'from-source-v1')
         self.assertEqual(done['tasks']['w_orig']['status'], 'completed')
 
+    def test_verifier_regressions_hooks_pbg_pruning_plan_dry_run_cross_run_guards_and_flow_agent_after_delete(self):
+        """Regression tests for verifier findings #1-#5:
+        1) settings.hooks & pre_burn_gate pruning on deleted nodes (never bricks change_settings or widens gate);
+        2) _validate_active_routes rejects renamed values keys, broken step params/schemas (both static & dynamic);
+        3) Cross-Run reported_tasks & prepare_routes reject malformed specs cleanly (Invalid) and unknown implementation IDs;
+        4) continue_from freezes $flow_agent when target disables flow_agent so firing works even after delete_run(source);
+        5) file_snapshots never swallows Conflict on missing historical contract.
+        """
+        from loop_anything.packaging import file_snapshots
+        from loop_anything.runtime.run_library import delete_run
+
+        # --- Case 1: hooks & pre_burn_gate referencing deleted node pruned safely ---
+        bp4, impl4, assets4 = _base_loop('4')
+        v4_key = self._install_pkg(bp4, impl4, assets4)
+        run1 = self.store.create(v4_key, 'hooks-pbg-prune')
+        r1 = run1['id']
+        self.engine.tick(r1)
+        ow = self.platform.call('acquire_run', {'run_id': r1})
+        rt = RunTools(self.store, r1, ow['token'])
+        rt.call('control_run', {
+            'action': 'change_settings',
+            'revision': self.store.get(r1)['settings']['revision'],
+            'change': {
+                'hooks': [
+                    {'id': 'h-del', 'action': 'pause', 'phase': 'before', 'frequency': 'once', 'target': {'node': 'legacy'}},
+                    {'id': 'h-keep', 'action': 'pause', 'phase': 'before', 'frequency': 'once', 'target': {'node': 'train'}},
+                    {'id': 'h-task', 'action': 'pause', 'phase': 'before', 'frequency': 'once', 'target': {'tasks': 'init'}},
+                ],
+                'pre_burn_gate': {'enabled': True, 'seconds': 60, 'nodes': ['legacy']},
+            },
+        })
+        bp5, impl5, assets5 = _base_loop('5')
+        bp5['nodes'].pop('legacy')
+        bp5['nodes']['init']['plan_nodes'] = ['train', 'wait_node', 'approve_node']
+        bp5['records'].pop('legacy.out')
+        impl5.pop('legacy')
+        v5_key = self._install_pkg(bp5, impl5, assets5)
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r1, 'key': v5_key, 'token': ow['token']})
+        after1 = self.store.get(r1)
+        self.assertEqual([h['id'] for h in after1['settings']['hooks']], ['h-keep', 'h-task'])
+        # Emptied pre_burn_gate.nodes must disable the gate instead of widening to all nodes!
+        self.assertIs(after1['settings']['pre_burn_gate'].get('enabled'), False)
+        self.assertNotIn('nodes', after1['settings']['pre_burn_gate'])
+        # Subsequent change_settings succeeds cleanly (not bricked by stale deleted-node hook!)
+        rt.call('control_run', {
+            'action': 'change_settings',
+            'revision': after1['settings']['revision'],
+            'change': {'termination_signal': 'done-after-prune'},
+        })
+        rt.call('finish', {})
+
+        # Partial pre_burn_gate.nodes pruning keeps surviving node and stays enabled
+        run1b = self.store.create(v4_key, 'pbg-partial-prune')
+        r1b = run1b['id']
+        self.engine.tick(r1b)
+        ow1b = self.platform.call('acquire_run', {'run_id': r1b})
+        RunTools(self.store, r1b, ow1b['token']).call('control_run', {
+            'action': 'change_settings',
+            'revision': self.store.get(r1b)['settings']['revision'],
+            'change': {'pre_burn_gate': {'enabled': True, 'seconds': 60, 'nodes': ['legacy', 'train']}},
+        })
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r1b, 'key': v5_key, 'token': ow1b['token']})
+        RunTools(self.store, r1b, ow1b['token']).call('finish', {})
+        pbg_b = self.store.get(r1b)['settings']['pre_burn_gate']
+        self.assertIs(pbg_b['enabled'], True)
+        self.assertEqual(pbg_b['nodes'], ['train'])
+
+        # --- Case 2: _validate_active_routes catches renamed values refs & broken step schemas (static & dynamic) ---
+        bp_r4, impl_r4, assets_r4 = _base_loop('4')
+        bp_r4['plans']['follow_plan']['parameters'] = {'type': 'object'}  # No 'required' in schema!
+        bp_r4['nodes']['wait_node']['routes'] = [
+            {'id': 'static-r', 'event': 'completed', 'plan': 'follow_plan', 'values': {'tag': 'static-val'}},
+        ]
+        kr4 = self._install_pkg(bp_r4, impl_r4, assets_r4)
+        run2 = self.store.create(kr4, 'route-dryrun-static')
+        r2 = run2['id']
+        self.engine.tick(r2)
+        self._complete_agent_attempt(r2, 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_static', 'wait_node', inputs={}, outputs={'res': 'w_static.res'}),
+        ])
+        self.engine.tick(r2)
+        # v5 renames values.tag -> values.renamed_key inside plan step (still no 'required' in plan parameters!)
+        bp_r5, impl_r5, assets_r5 = copy.deepcopy(bp_r4), copy.deepcopy(impl_r4), copy.deepcopy(assets_r4)
+        bp_r5['version'] = '5-renamed-ref'
+        bp_r5['plans']['follow_plan']['steps']['step1']['inputs']['cfg'] = {'literal': {'$': 'values.renamed_key'}}
+        bp_r5['nodes']['wait_node']['routes'][0]['values'] = {'renamed_key': 'ok'}
+        kr5 = self._install_pkg(bp_r5, impl_r5, assets_r5)
+        ow2 = self.platform.call('acquire_run', {'run_id': r2})
+        with self.assertRaises(Conflict) as exc2:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': r2, 'key': kr5, 'token': ow2['token']})
+        self.assertIn('static-r', str(exc2.exception))
+        self.assertIn('follow_plan', str(exc2.exception))
+        self.assertEqual(self.store.get(r2)['loop_key'], kr4)
+
+        # Also test dynamic values (string interpolation '{values.renamed_key}' & dynamic route values)
+        bp_d4, impl_d4, assets_d4 = copy.deepcopy(bp_r4), copy.deepcopy(impl_r4), copy.deepcopy(assets_r4)
+        bp_d4['version'] = '4-dyn'
+        bp_d4['nodes']['wait_node']['routes'] = [
+            {'id': 'dyn-r', 'event': 'completed', 'plan': 'follow_plan', 'values': {'tag': {'$': 'outputs.res.note'}}},
+        ]
+        kd4 = self._install_pkg(bp_d4, impl_d4, assets_d4)
+        run2d = self.store.create(kd4, 'route-dryrun-dyn')
+        r2d = run2d['id']
+        self.engine.tick(r2d)
+        self._complete_agent_attempt(r2d, 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_dyn', 'wait_node', inputs={}, outputs={'res': 'w_dyn.res'}),
+        ])
+        self.engine.tick(r2d)
+        bp_d5 = copy.deepcopy(bp_d4)
+        bp_d5['version'] = '5-dyn-broken'
+        bp_d5['plans']['follow_plan']['steps']['step1']['inputs']['cfg'] = {'literal': 'prefix-{values.renamed_key}'}
+        bp_d5['nodes']['wait_node']['routes'][0]['values'] = {'renamed_key': {'$': 'outputs.res.note'}}
+        kd5 = self._install_pkg(bp_d5, impl_d4, assets_d4)
+        ow2d = self.platform.call('acquire_run', {'run_id': r2d})
+        with self.assertRaises(Conflict) as exc2d:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': r2d, 'key': kd5, 'token': ow2d['token']})
+        self.assertIn('dyn-r', str(exc2d.exception))
+        self.assertIn('follow_plan', str(exc2d.exception))
+        self.assertEqual(self.store.get(r2d)['loop_key'], kd4)
+        RunTools(self.store, r2, ow2['token']).call('finish', {})
+        RunTools(self.store, r2d, ow2d['token']).call('finish', {})
+
+        # --- Case 3: Cross-Run reported_tasks rejects malformed spec cleanly & nonexistent implementation ---
+        bp_c1, impl_c1, assets_c1 = _base_loop('1')
+        kc1 = self._install_pkg(bp_c1, impl_c1, assets_c1)
+        old_c = self.store.create(kc1, 'src-reported')
+        self.engine.tick(old_c['id'])
+        self._complete_agent_attempt(old_c['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('tr_planned', 'train', inputs={'cfg': {'literal': 'x'}}, outputs={'metrics': 'tr_planned.metrics'}),
+        ])
+        bp_c2 = copy.deepcopy(bp_c1)
+        bp_c2['id'] = 'other-reported-loop'
+        bp_c2['version'] = '2'
+        kc2 = self._install_pkg(bp_c2, impl_c1, assets_c1)
+        new_c = self.store.create(kc2, 'cont-reported', timeline_id=old_c['timeline_id'], continue_run_id=old_c['id'])
+        self.engine.tick(new_c['id'])
+        cur_c = self.store.get(new_c['id'])
+        tr_exec = next(e for e in cur_c['executions'] if e['task_id'] == 'tr_planned')
+        tr_rt = RunTools(self.store, new_c['id'], tr_exec['token'])
+        # 3a: Malformed reported task missing 'id' raises clean Invalid (not raw KeyError/AttributeError)
+        with self.assertRaises(Invalid):
+            tr_rt.call('report_task', {
+                'task_id': 'tr_planned', 'report_id': 'bad-missing-id', 'event': 'completed',
+                'envelope': {'outputs': {'metrics': {'values': {'accuracy': 0.9}, 'report': 'train_report_v4.txt'}},
+                             'tasks': [{'node': 'train', 'inputs': {'cfg': {'literal': 'a'}}, 'outputs': {'metrics': {'id': 'm1'}}}]},
+            })
+        # 3b: Nonexistent implementation in cross-Run reported task raises Invalid (never silently accepted!)
+        with self.assertRaises(Invalid):
+            tr_rt.call('report_task', {
+                'task_id': 'tr_planned', 'report_id': 'bad-impl', 'event': 'completed',
+                'envelope': {'outputs': {'metrics': {'values': {'accuracy': 0.9}, 'report': 'train_report_v4.txt'}},
+                             'tasks': [task_spec('bad_child', 'train', inputs={'cfg': {'literal': 'a'}},
+                                                 outputs={'metrics': 'bad_child.metrics'}, implementation='nonexistent_impl')]},
+            })
+
+        # --- Case 4: continue_from preserves $flow_agent when target disables it and source Run is deleted ---
+        bp_f4, impl_f4, assets_f4 = _base_loop('4')
+        bp_f4['flow_agent'] = {'kind': 'agent', 'prompt': 'FLOW CONT V4 {{context}}'}
+        bp_f4['nodes']['wait_node']['routes'] = [{'id': 'fa-r', 'event': 'completed', 'flow_agent': True}]
+        kf4 = self._install_pkg(bp_f4, impl_f4, assets_f4)
+        src_fa = self.store.create(kf4, 'src-flow-cont')
+        self.engine.tick(src_fa['id'])
+        # Schedule w_planned (status='planned', NOT dispatched yet)
+        self._complete_agent_attempt(src_fa['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_planned', 'wait_node', inputs={}, outputs={'res': 'w_planned.res'}),
+        ])
+        bp_f5, impl_f5, assets_f5 = copy.deepcopy(bp_f4), copy.deepcopy(impl_f4), copy.deepcopy(assets_f4)
+        bp_f5['version'] = '5-no-fa'
+        bp_f5['flow_agent'] = None
+        bp_f5['nodes']['wait_node']['routes'] = []
+        kf5 = self._install_pkg(bp_f5, impl_f5, assets_f5)
+        cont_fa = self.store.create(kf5, 'cont-no-fa', timeline_id=src_fa['timeline_id'], continue_run_id=src_fa['id'])
+        # Mark superseded source Run ended and delete it (succeeds because w_planned had no active continuation_source!)
+        with self.store.edit(src_fa['id']) as ended_src:
+            ended_src['status'] = 'terminated'
+        delete_run(self.store, src_fa['id'])
+        # Now tick cont_fa to dispatch w_planned, complete it -> $flow_agent route must fire cleanly!
+        self.engine.tick(cont_fa['id'])
+        self.engine.event(cont_fa['id'], 'evt-fa-cont', 'v4_evt', {'res': {'note': 'ok'}}, key='k1')
+        self.engine.tick(cont_fa['id'])
+        self.engine.tick(cont_fa['id'])
+        after_fa = self.store.get(cont_fa['id'])
+        dec_fa = next(t for t in after_fa['tasks'].values() if t['origin'].get('flow_agent'))
+        self.assertEqual(dec_fa['spec']['node'], '$flow_agent')
+        self.assertEqual(dec_fa['status'], 'decision')
+        dec_fa_exec = next(e for e in after_fa['executions'] if e['id'] == dec_fa['execution_id'])
+        self.assertEqual(dec_fa_exec['implementation']['prompt'], 'FLOW CONT V4 {{context}}')
+
+        # --- Case 5: file_snapshots never swallows Conflict('Missing historical contract') ---
+        broken_run = copy.deepcopy(after_fa)
+        broken_exec = copy.deepcopy(dec_fa_exec)
+        broken_exec['contract_id'] = 'hc_nonexistent_contract_id'
+        with self.assertRaises(Conflict):
+            file_snapshots.discover_targets_for_execution(self.store, broken_run, broken_exec)
+
 
 if __name__ == '__main__':
     unittest.main()

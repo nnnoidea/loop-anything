@@ -76,7 +76,7 @@ def original_method(store, run, entry):
 def reported_tasks(store, run, execution, envelope):
     """A late report may declare a child using its original port contract (cross-Run continuation)."""
     from loop_anything.runtime import timelines
-    from loop_anything.runtime.implementations import selected
+    from loop_anything.runtime.implementations import check_selection, selected
     specs = envelope.get('tasks', [])
     entry = timelines.attempt_contract(run, execution)
     if not specs or not entry:
@@ -87,7 +87,10 @@ def reported_tasks(store, run, execution, envelope):
     specs = copy.deepcopy(specs)
     bound = {}
     for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get('id'), str) or not spec['id']:
+            continue
         if spec.get('node') in source['loop_definition']['nodes']:
+            check_selection(source, spec)
             impl_id, impl = selected(source, {'spec': spec})
             bound[spec['id']] = timelines.freeze_contract(
                 run, source, spec['node'], implementation_id=impl_id, implementation=impl,
@@ -164,7 +167,9 @@ def prepare_routes(store, run, execution, report, context):
                                    expand(route['round'], current) if 'round' in route else None, summary, defer_references=True, resolved_overrides=True)
                 spec_contracts = {}
                 if source is not run:
+                    from loop_anything.runtime.implementations import check_selection
                     for spec in specs:
+                        check_selection(source, spec)
                         impl_id, impl = selected(source, {'spec': spec})
                         spec_contracts[spec['id']] = timelines.freeze_contract(
                             shadow, source, spec['node'], implementation_id=impl_id, implementation=impl,

@@ -525,6 +525,14 @@ def continue_from(store, db, run, source_id):
             freeze_contract(run,source,item['spec']['node'],contract_id=item['contract_id'])
         if item.get('flow_agent_contract_id'):
             freeze_contract(run,source,'$flow_agent',contract_id=item['flow_agent_contract_id'])
+        elif refreshed and item['status'] not in ('completed','skipped') and '$flow_agent' not in run['loop_definition']['nodes']:
+            node_def=node_for_task(run,item)
+            if any(r.get('flow_agent') for r in node_def.get('routes',[])):
+                from loop_anything.runtime.implementations import options
+                fa_impl=options(source['implementations'].get('$flow_agent')).get('default')
+                if '$flow_agent' in source['loop_definition']['nodes'] and fa_impl:
+                    item['flow_agent_contract_id']=freeze_contract(
+                        run,source,'$flow_agent',implementation_id='default',implementation=fa_impl)
 
         # Already arranged work retains the exact available input revisions.
         # New entry results must not silently replace an old experiment's inputs.

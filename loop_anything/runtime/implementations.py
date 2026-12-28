@@ -158,7 +158,7 @@ def check_selection(run, spec, *, contract_id=None):
         from loop_anything.runtime.timelines import contract_for
         entry = contract_for(run, contract_id)
         frozen_id = entry.get('implementation_id')
-        if ident is not None and ident != frozen_id:
+        if ident is not None and (ident != frozen_id or entry.get('implementation') is None):
             raise Invalid('Unknown implementation for ' + spec['node'] + ': ' + str(ident))
         check_parameters(entry.get('implementation'), spec.get('parameters', {}), 'Task ' + spec['id'] + ' / ' + str(frozen_id) + ' parameters')
         return

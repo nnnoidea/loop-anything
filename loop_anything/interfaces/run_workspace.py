@@ -265,9 +265,9 @@ def read_workspace(store, runtime, run_id, query):
                       AND json_type(document, '$.detail.route_id')='text'""", (run_id,))] if tab == 'task-history' else []
         configs = node_details.specifications(db, run) if tab == 'task-history' else {}
         task = run['tasks'].get(task_id)
-        config = configs.get(task.get('contract_id') or task['spec']['node']) if task else None
-        attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if config else None
-        details = node_details.project(db, run_id, attempt, config) if attempt else None
+        attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if task else None
+        config = configs.get((attempt or {}).get('contract_id') or task.get('contract_id') or task['spec']['node']) if task else None
+        details = node_details.project(db, run_id, attempt, config) if (attempt and config) else None
 
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
                 'archived_at', 'last_activity_at', 'superseded_by', 'identity_read_only', 'follow_loop_updates')
@@ -334,12 +334,15 @@ def read_workspace(store, runtime, run_id, query):
     }
     view['tasks'] = {ident: task_summary(task) for ident, task in run['tasks'].items()}
     task_rounds = workspace_rounds(run, dependencies)
+    exec_by_id = {e['id']: e for e in run['executions']}
     for ident, task in run['tasks'].items():
         display_round = task_rounds.get(ident)
         if display_round and not task['spec'].get('round'):
             view['tasks'][ident]['spec']['round'] = display_round
-        if task.get('execution_id') and configs.get(task.get('contract_id') or task['spec']['node']):
-            view['tasks'][ident]['has_node_details'] = True
+        if task.get('execution_id'):
+            att = exec_by_id.get(task['execution_id'])
+            if configs.get((att or {}).get('contract_id') or task.get('contract_id') or task['spec']['node']):
+                view['tasks'][ident]['has_node_details'] = True
     if details:
         view['tasks'][task_id]['node_details'] = details
     for ident, reason in reasons.items():
