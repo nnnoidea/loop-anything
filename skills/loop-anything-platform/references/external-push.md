@@ -20,7 +20,13 @@ Every external report uses the **exact same JSON schema** over either transport:
   "tags": ["project:multimodal-rl", "compare-set"],
   "external_ref": {"url": "https://github.com/org/mm-rl/issues/142", "label": "MM-RL #142"},
   "status": "running",
-  "stage": "eval",
+  "stage": "evaluate",
+  "steps": [
+    {"id": "prepare", "label": "Prepare", "status": "completed", "summary": "inputs ready"},
+    {"id": "run", "label": "Run", "status": "completed"},
+    {"id": "evaluate", "label": "Evaluate", "status": "running", "summary": "batch 3/5"},
+    "archive"
+  ],
   "heartbeat_ttl_seconds": 1800,
   "config": {"lr": 2e-5, "batch_size": 64, "sampling": "curriculum"},
   "primary_metric": {"name": "eval_score", "value": 0.842, "higher_is_better": true},
@@ -42,7 +48,8 @@ Every external report uses the **exact same JSON schema** over either transport:
 ```
 
 ### Key Guarantees
-- **1:1 `external_key` Upsert:** Reuses the exact same `timeline_id` even after Agent context compaction or script restarts; echoes `{timeline_id, external_key, web_url, compare_url, known_metrics, round_count}` on every response so metric names stay consistent.
+- **1:1 `external_key` Upsert:** Reuses the exact same `timeline_id` even after Agent context compaction or script restarts; echoes `{timeline_id, external_key, web_url, compare_url, known_metrics, round_count, steps, step_progress}` on every response so metric names and step progress stay consistent.
+- **Agent-Declared Step Skeleton (`steps`):** Optional ordered array of up to 30 step names (`["prepare", "run", "evaluate"]`) or objects (`{id, label?, status?, summary?}` with optional `status` in `pending|running|completed|failed|skipped`). Persisted on the Timeline and rendered as a visual Step Progress Rail on `#work/timelines/<id>`, compact progress pills on Overview cards, and directly inside Migration Handoff. Subsequent reports may omit `steps` and send only `stage` + `status`: the declared skeleton is preserved and step states auto-derive cleanly (matching `stage` takes the current run status, prior steps without explicit `status` infer `completed`, later steps stay `pending`; explicit per-step `status` always takes precedence). Partial `steps` object updates merge into the existing skeleton in place.
 - **Retry Idempotency (`report_id`):** Identical replays return `duplicate: true` without duplicating chart points or Timeline entries.
 - **Dead-Man's Switch Watchdog (`heartbeat_ttl_seconds`):** When `status="running"` goes silent past `heartbeat_ttl_seconds` (default 30 min; set `null` to disable), the platform transitions it to `stalled` and fires a `stall` alert via the unified notification pipeline. Send `{"external_key": "...", "heartbeat": true}` to refresh liveness without Timeline clutter.
 - **Immediate Crash Alerts + Async Backoff Outbox:** Pushing `error` / `status="failed"` triggers an immediate `fault` alert (`debounce=0`) delivered asynchronously with `1m -> 5m -> 30m` retries.
@@ -58,6 +65,7 @@ python3 scripts/wrap_external.py \
   --key "eval/nightly-suite" \
   --title "Nightly Eval Suite" \
   --tag "project:eval-regression" \
+  --steps "prepare,run,evaluate" \
   --metrics-file ./metrics.json \
   -- pytest -q
 ```

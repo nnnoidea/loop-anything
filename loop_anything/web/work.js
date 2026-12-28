@@ -40,6 +40,133 @@ function inlineSparklineSVG(spark){
   return `<svg class="inline-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-label="${esc(spark.label||'指标趋势')}"><polyline fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}"/><circle cx="${last[0]}" cy="${last[1]}" r="2.2" fill="currentColor"/></svg>`;
 }
 
+const STEP_STATUS_META={
+  completed:{icon:'✓',label:'已完成',cls:'is-completed'},
+  running:{icon:'●',label:'进行中',cls:'is-running'},
+  failed:{icon:'✕',label:'失败',cls:'is-failed'},
+  skipped:{icon:'–',label:'已跳过',cls:'is-skipped'},
+  pending:{icon:'○',label:'待执行',cls:'is-pending'},
+};
+
+function normalizeStepStatus(raw){
+  const key=String(raw||'pending').trim().toLowerCase();
+  return Object.hasOwn(STEP_STATUS_META,key)?key:'pending';
+}
+
+function computeStepProgress(stepProgress,steps){
+  const list=Array.isArray(steps)?steps:[];
+  if(stepProgress&&Number(stepProgress.total_count)>0){
+    return {
+      completed_count:Number(stepProgress.completed_count||0),
+      total_count:Number(stepProgress.total_count||0),
+      running_count:Number(stepProgress.running_count||0),
+      failed_count:Number(stepProgress.failed_count||0),
+      skipped_count:Number(stepProgress.skipped_count||0),
+      pending_count:Number(stepProgress.pending_count||0),
+      active_step:stepProgress.active_step||null,
+      active_step_label:stepProgress.active_step_label||stepProgress.active_step||'',
+      active_step_status:stepProgress.active_step_status?normalizeStepStatus(stepProgress.active_step_status):null,
+    };
+  }
+  if(!list.length)return null;
+  let completed=0,running=0,failed=0,skipped=0,pending=0,firstRunning=null,firstFailed=null;
+  for(const s of list){
+    if(!s||typeof s!=='object')continue;
+    const st=normalizeStepStatus(s.status);
+    if(st==='completed')completed++;
+    else if(st==='running'){running++;if(!firstRunning)firstRunning=s;}
+    else if(st==='failed'){failed++;if(!firstFailed)firstFailed=s;}
+    else if(st==='skipped')skipped++;
+    else pending++;
+  }
+  const total=completed+running+failed+skipped+pending;
+  if(!total)return null;
+  const active=firstRunning||firstFailed;
+  return {
+    completed_count:completed,
+    total_count:total,
+    running_count:running,
+    failed_count:failed,
+    skipped_count:skipped,
+    pending_count:pending,
+    active_step:active?String(active.id||''):null,
+    active_step_label:active?String(active.label||active.id||''):'',
+    active_step_status:active?normalizeStepStatus(active.status):null,
+  };
+}
+
+function stepProgressPillHTML(stepProgress,steps){
+  const prog=computeStepProgress(stepProgress,steps);
+  if(!prog||!prog.total_count)return '';
+  const countText=`${prog.completed_count}/${prog.total_count}`;
+  const activeLabel=prog.active_step_label||prog.active_step||'';
+  const text=activeLabel?`${countText} · ${activeLabel}`:countText;
+  let cls='is-pending';
+  if(prog.failed_count>0)cls='is-failed';
+  else if(prog.running_count>0)cls='is-running';
+  else if(prog.completed_count+prog.skipped_count>=prog.total_count)cls='is-completed';
+  const list=Array.isArray(steps)?steps:[];
+  const tipParts=list.slice(0,12).map(s=>{
+    const st=normalizeStepStatus(s.status);
+    const meta=STEP_STATUS_META[st];
+    return `${s.label||s.id}: ${meta.label}${s.summary?' — '+s.summary:''}`;
+  });
+  const tooltip=tipParts.length
+    ?tipParts.join(' → ')+(list.length>12?` (+${list.length-12})`:'')
+    :`步骤进度 ${text}`;
+  return `<span class="step-progress-pill ${cls}" title="${esc(tooltip)}"><span class="step-pill-dot" aria-hidden="true"></span><span class="step-pill-text">${esc(text)}</span></span>`;
+}
+
+function renderExternalStepRailHTML(steps,stepProgress){
+  const list=Array.isArray(steps)?steps.filter(s=>s&&typeof s==='object'&&(s.id||s.label)):[];
+  if(!list.length)return '';
+  const prog=computeStepProgress(stepProgress,list);
+  if(!prog||!prog.total_count)return '';
+  const total=prog.total_count;
+  const done=prog.completed_count;
+  const activeLabel=prog.active_step_label||prog.active_step||'';
+  const activeCls=prog.failed_count>0?'is-failed':(prog.running_count>0?'is-running':(done+prog.skipped_count>=total?'is-completed':'is-pending'));
+  const segPct=n=>total>0?((n/total)*100).toFixed(2):'0';
+
+  const itemsHTML=list.map((step,idx)=>{
+    const st=normalizeStepStatus(step.status);
+    const meta=STEP_STATUS_META[st];
+    const label=String(step.label||step.id||'');
+    const stepId=String(step.id||'');
+    const summary=String(step.summary||'');
+    const tooltip=`${label} · ${meta.label}`+(summary?` — ${summary}`:'');
+    const showId=Boolean(stepId&&label&&stepId!==label);
+    return `<li class="ext-step-node ${meta.cls}" title="${esc(tooltip)}">
+      <div class="ext-step-node-top">
+        <span class="ext-step-icon" aria-hidden="true">${meta.icon}</span>
+        <span class="ext-step-index">${idx+1}</span>
+        <span class="ext-step-state">${esc(meta.label)}</span>
+      </div>
+      <div class="ext-step-label">${esc(label)}</div>
+      ${showId?`<code class="ext-step-id">${esc(stepId)}</code>`:''}
+      ${summary?`<p class="ext-step-summary">${esc(summary)}</p>`:''}
+    </li>`;
+  }).join('');
+
+  return `<section class="ext-push-card ext-step-rail-card" aria-label="步骤进度轨道">
+    <div class="ext-step-rail-head">
+      <div class="ext-step-rail-title">
+        <h3>步骤进度</h3>
+        <span class="step-progress-pill ${activeCls}"><span class="step-pill-dot" aria-hidden="true"></span><span class="step-pill-text">${done}/${total}${activeLabel?' · '+esc(activeLabel):''}</span></span>
+        ${prog.skipped_count?`<small class="muted">跳过 ${prog.skipped_count}</small>`:''}
+        ${prog.failed_count?`<small class="ext-step-fail-note">失败 ${prog.failed_count}</small>`:''}
+      </div>
+      <div class="ext-step-rail-track" aria-hidden="true">
+        ${prog.completed_count?`<span class="ext-step-seg is-completed" style="width:${segPct(prog.completed_count)}%"></span>`:''}
+        ${prog.running_count?`<span class="ext-step-seg is-running" style="width:${segPct(prog.running_count)}%"></span>`:''}
+        ${prog.failed_count?`<span class="ext-step-seg is-failed" style="width:${segPct(prog.failed_count)}%"></span>`:''}
+        ${prog.skipped_count?`<span class="ext-step-seg is-skipped" style="width:${segPct(prog.skipped_count)}%"></span>`:''}
+      </div>
+    </div>
+    <ol class="ext-step-rail">${itemsHTML}</ol>
+  </section>`;
+}
+
 async function copyTextReliable(text){
   const str=String(text||'');
   if(!str)return false;
@@ -121,7 +248,8 @@ async function openMigrationHandoffDialog(timelineId){
     const pills=[
       `<span class="handoff-pill">Timeline: <code>${esc(ctx.timeline_id||timelineId)}</code></span>`,
       ctx.round_count?`<span class="handoff-pill">已沉淀 ${esc(ctx.round_count)} 轮</span>`:'',
-      ctx.observed_stages?.length?`<span class="handoff-pill">已观测阶段: ${esc(ctx.observed_stages.join(' → '))}</span>`:'',
+      ctx.steps?.length?`<span class="handoff-pill">步骤骨架: ${esc(ctx.steps.map(s=>s.label||s.id).join(' → '))}</span>`:'',
+      !ctx.steps?.length&&ctx.observed_stages?.length?`<span class="handoff-pill">已观测阶段: ${esc(ctx.observed_stages.join(' → '))}</span>`:'',
       ctx.observed_metrics?.length?`<span class="handoff-pill">指标: ${esc(ctx.observed_metrics.slice(0,4).join(', '))}</span>`:'',
       ctx.observed_failure_modes?.length?`<span class="handoff-pill is-warn">历史故障 ${ctx.observed_failure_modes.length} 类</span>`:'',
     ].filter(Boolean).join('');
@@ -251,6 +379,8 @@ function normalizeOverviewTriageData(runs){
       subLabel,
       sparkline:raw.sparkline||null,
       primary_metric:raw.primary_metric||null,
+      steps:Array.isArray(raw.steps)?raw.steps:[],
+      step_progress:raw.step_progress||null,
       failure_count:Number(raw.failure_count||0),
       run_count:Number(raw.run_count||1),
       external_ref:raw.external_ref||null,
@@ -335,6 +465,7 @@ function renderTriageItemHTML(item,isAttention=false){
       ?`<button type="button" class="triage-sub-pill" data-topic-subscribe="${esc(subTarget)}">🔕 订阅告警</button>`
       :'')):'';
   const sparkHtml=item.sparkline?inlineSparklineSVG(item.sparkline):'';
+  const stepPill=stepProgressPillHTML(item.step_progress,item.steps);
   const metricPill=item.primary_metric?`<span class="sparkline-metric-pill">${esc(item.primary_metric.name)} <strong>${esc(item.primary_metric.value)}</strong></span>`:'';
   const extLink=item.external_ref?.url?`<a class="tag-chip tag-chip-sm" href="${esc(item.external_ref.url)}" target="_blank" rel="noopener noreferrer">↗ ${esc(item.external_ref.label||item.external_ref.system||'外部链接')}</a>`:'';
   const handoffBtn=item.can_migrate_to_loop&&item.timeline_id
@@ -351,7 +482,7 @@ function renderTriageItemHTML(item,isAttention=false){
         ${extLink}
       </div>
       <div class="triage-card-right">
-        ${metricPill}${sparkHtml}
+        ${stepPill}${metricPill}${sparkHtml}
         ${handoffBtn}
         ${subBadge}
         ${item.lastActivityAt?`<small class="muted mono">${esc(runDate(item.lastActivityAt))}</small>`:''}
@@ -547,11 +678,12 @@ function timelineCards(items){
       ?`<a class="work-run-link" href="${esc(routeHash({type:'run',id:run.id}))}" data-route-link>${typeof timelineRunLabel==='function'?timelineRunLabel(run.status):'当前 Run'} · ${esc(run.title||run.id)} ${badge(run.status)}</a>`
       :(isExternal?`<span class="muted small">${esc([t.external?.stage,t.external?.status].filter(Boolean).join(' · ')||'外部上报')}</span>`:'');
     const tags=(t.tags||[]).map(tag=>`<a class="tag-chip tag-chip-sm" href="${esc(routeHash({type:'compare',tag}))}" data-route-link>#${esc(tag)}</a>`).join('');
+    const stepPill=isExternal?stepProgressPillHTML(t.step_progress,t.steps||t.external?.steps):'';
 
     return `<article class="progress-list-row progress-list-selectable">
       <input type="checkbox" class="compare-check" data-select-timeline="${esc(t.id)}" aria-label="选择对比 ${esc(t.title||t.objective||t.id)}" ${selectedCompareTimelines.has(t.id)?'checked':''}>
       <a class="work-title-link" href="${timelineUrl}" data-route-link>
-        <div class="task-row-badges">${sourceBadge}${t.loop_name&&!isExternal?`<small>${esc(t.loop_name)}</small>`:''}${t.owner?`<small>👤 ${esc(t.owner)}</small>`:''}${unsubWarn}</div>
+        <div class="task-row-badges">${sourceBadge}${stepPill}${t.loop_name&&!isExternal?`<small>${esc(t.loop_name)}</small>`:''}${t.owner?`<small>👤 ${esc(t.owner)}</small>`:''}${unsubWarn}</div>
         <h3>${esc(t.title||t.objective||t.id)}</h3>
         <p>${esc(summaryText)}</p>
         ${t.user_action?`<strong class="work-action-note">等待你处理 · ${esc(t.user_action.label)}</strong>`:''}
@@ -853,6 +985,8 @@ function renderExternalTopicPanelHTML(data,id){
     ${metricHero}
   </section>`;
 
+  const stepRailHTML=renderExternalStepRailHTML(data.steps,data.step_progress);
+
   const incidents=Array.isArray(data.incidents)?data.incidents:[];
   const hasIncident=incidents.length>0||st==='failed'||st==='stalled';
   const incidentHTML=hasIncident?`<section class="ext-push-incident ${st==='stalled'?'is-stalled':''}" id="topic-diagnosis">
@@ -908,7 +1042,7 @@ function renderExternalTopicPanelHTML(data,id){
     ${hint.length?`<div class="ext-push-meta-row" style="margin-top:${artifacts.length?'10px':'0'}">${hint.map(([k,v])=>`<span class="ext-config-kv"><small>${esc(k)}</small><span>${esc(v)}</span></span>`).join('')}</div>`:''}
   </section>`:'';
 
-  return `<div class="ext-push-stack">${heroHTML}${incidentHTML}${configHTML}${chartsHTML}${roundsHTML}${refsHTML}</div>`;
+  return `<div class="ext-push-stack">${heroHTML}${stepRailHTML}${incidentHTML}${configHTML}${chartsHTML}${roundsHTML}${refsHTML}</div>`;
 }
 
 function workEntryHTML(e,id,data){

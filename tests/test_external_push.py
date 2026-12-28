@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.runtime import external_reports, monitoring, notifications, timeline_compare, timelines, topic_alerts, topic_view, work
-from loop_anything.runtime.model import Conflict
+from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.store import Store
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -655,6 +655,342 @@ class AuditHardeningTests(unittest.TestCase):
         fresh_run = self.store.create(pub2['key'], 'Cycle 26 Direct', created_by='alice', timeline_id=busy_tl)
         tl_after = timelines.read(self.store, busy_tl)
         self.assertEqual(tl_after['timeline']['active_run_id'], fresh_run['id'])
+
+
+class ExternalStepSkeletonTests(unittest.TestCase):
+    def setUp(self):
+        td_kwargs = {'ignore_cleanup_errors': True} if (os.name == 'nt' and sys.version_info >= (3, 10)) else {}
+        self.tmp = tempfile.TemporaryDirectory(**td_kwargs)
+        self.db_path = Path(self.tmp.name) / 'steps.sqlite3'
+        self.store = Store(self.db_path)
+        self.tools = PlatformTools(self.store)
+        external_reports._RATE_BUCKETS.clear()
+
+    def tearDown(self):
+        self.store = None
+        self.tools = None
+        if os.name == 'nt':
+            gc.collect()
+        self.tmp.cleanup()
+
+    def test_step_skeleton_strings_stage_derivation_and_surfaces(self):
+        t0 = 1_700_000_000.0
+        r1 = external_reports.report(self.store, {
+            'external_key': 'pipe:v1',
+            'title': 'Multi-Stage Pipeline',
+            'owner': 'alice',
+            'tags': ['project:pipeline'],
+            'status': 'running',
+            'stage': 'prepare',
+            'steps': ['prepare', 'build', 'evaluate', 'archive'],
+            'summary': 'Preparing inputs',
+        }, now=t0)
+        tl_id = r1['timeline_id']
+        self.assertEqual([s['status'] for s in r1['steps']], ['running', 'pending', 'pending', 'pending'])
+        self.assertEqual(r1['step_progress']['completed_count'], 0)
+        self.assertEqual(r1['step_progress']['total_count'], 4)
+        self.assertEqual(r1['step_progress']['active_step'], 'prepare')
+
+        # Subsequent report sends ONLY stage + status (without repeating steps)
+        r2 = external_reports.report(self.store, {
+            'external_key': 'pipe:v1',
+            'status': 'running',
+            'stage': 'evaluate',
+            'summary': 'Evaluating candidates',
+        }, now=t0 + 10)
+        self.assertEqual([s['status'] for s in r2['steps']], ['completed', 'completed', 'running', 'pending'])
+        self.assertEqual(r2['step_progress']['completed_count'], 2)
+        self.assertEqual(r2['step_progress']['total_count'], 4)
+        self.assertEqual(r2['step_progress']['active_step'], 'evaluate')
+
+        # topic_view exposes normalized steps + step_progress
+        topic = topic_view.read_unified_topic(self.store, tl_id)
+        self.assertEqual([s['id'] for s in topic['steps']], ['prepare', 'build', 'evaluate', 'archive'])
+        self.assertEqual([s['status'] for s in topic['steps']], ['completed', 'completed', 'running', 'pending'])
+        self.assertEqual(topic['step_progress']['completed_count'], 2)
+        self.assertEqual(topic['step_progress']['active_step'], 'evaluate')
+
+        # monitoring.workbench_runs exposes steps + step_progress for Overview cards
+        wb = monitoring.workbench_runs(self.store)
+        card = next(t for t in wb['topics_triage'] if t['timeline_id'] == tl_id)
+        self.assertEqual(len(card['steps']), 4)
+        self.assertEqual(card['step_progress']['completed_count'], 2)
+        self.assertEqual(card['step_progress']['total_count'], 4)
+        self.assertEqual(card['step_progress']['active_step'], 'evaluate')
+
+        # build_migration_handoff includes Agent-declared step skeleton in context and prompt
+        handoff = external_reports.build_migration_handoff(self.store, tl_id)
+        self.assertEqual([s['id'] for s in handoff['context']['steps']], ['prepare', 'build', 'evaluate', 'archive'])
+        self.assertEqual(handoff['context']['step_progress']['completed_count'], 2)
+        self.assertIn('prepare(completed) -> build(completed) -> evaluate(running) -> archive(pending)', handoff['prompt'])
+
+        # Stage failure maps matching step to failed, prior stay completed, later stay pending
+        r3 = external_reports.report(self.store, {
+            'external_key': 'pipe:v1',
+            'status': 'failed',
+            'stage': 'evaluate',
+            'error': 'Threshold check failed',
+        }, now=t0 + 20)
+        self.assertEqual([s['status'] for s in r3['steps']], ['completed', 'completed', 'failed', 'pending'])
+        self.assertEqual(r3['step_progress']['failed_count'], 1)
+        self.assertEqual(r3['step_progress']['active_step'], 'evaluate')
+        self.assertEqual(r3['step_progress']['active_step_status'], 'failed')
+
+        # Recovery and final stage completion marks all steps completed
+        r4 = external_reports.report(self.store, {
+            'external_key': 'pipe:v1',
+            'status': 'completed',
+            'stage': 'archive',
+            'summary': 'All stages finished',
+        }, now=t0 + 30)
+        self.assertEqual([s['status'] for s in r4['steps']], ['completed', 'completed', 'completed', 'completed'])
+        self.assertEqual(r4['step_progress']['completed_count'], 4)
+        self.assertIsNone(r4['step_progress']['active_step'])
+
+    def test_step_skeleton_explicit_precedence_partial_merge_watchdog_and_close(self):
+        t0 = 1_700_001_000.0
+        r1 = external_reports.report(self.store, {
+            'external_key': 'pipe:explicit',
+            'report_id': 'step-rep-1',
+            'title': 'Explicit Step Statuses',
+            'status': 'running',
+            'stage': 'run',
+            'heartbeat_ttl_seconds': 60,
+            'steps': [
+                {'id': 'prepare', 'label': 'Prepare Data', 'status': 'completed', 'summary': '120 items'},
+                {'id': 'lint', 'label': 'Lint Check', 'status': 'skipped', 'summary': 'cached'},
+                {'id': 'run', 'label': 'Execute Task'},
+                'evaluate',
+            ],
+        }, now=t0)
+        tl_id = r1['timeline_id']
+        self.assertEqual([s['status'] for s in r1['steps']], ['completed', 'skipped', 'running', 'pending'])
+        self.assertEqual(r1['steps'][0]['label'], 'Prepare Data')
+        self.assertEqual(r1['steps'][1]['summary'], 'cached')
+        self.assertEqual(r1['step_progress']['skipped_count'], 1)
+        self.assertEqual(r1['step_progress']['active_step_label'], 'Execute Task')
+
+        # Duplicate report_id preserves steps & step_progress cleanly
+        r1_dup = external_reports.report(self.store, {
+            'external_key': 'pipe:explicit',
+            'report_id': 'step-rep-1',
+            'title': 'Explicit Step Statuses',
+            'status': 'running',
+            'stage': 'run',
+            'heartbeat_ttl_seconds': 60,
+            'steps': [
+                {'id': 'prepare', 'label': 'Prepare Data', 'status': 'completed', 'summary': '120 items'},
+                {'id': 'lint', 'label': 'Lint Check', 'status': 'skipped', 'summary': 'cached'},
+                {'id': 'run', 'label': 'Execute Task'},
+                'evaluate',
+            ],
+        }, now=t0 + 1)
+        self.assertTrue(r1_dup['duplicate'])
+        self.assertEqual([s['status'] for s in r1_dup['steps']], ['completed', 'skipped', 'running', 'pending'])
+
+        # Partial step object update keeps the full 4-step skeleton and preserves label; explicit status wins over run status
+        r2 = external_reports.report(self.store, {
+            'external_key': 'pipe:explicit',
+            'status': 'running',
+            'steps': [{'id': 'run', 'status': 'failed', 'summary': 'worker exited 1'}],
+        }, now=t0 + 5)
+        self.assertEqual([s['id'] for s in r2['steps']], ['prepare', 'lint', 'run', 'evaluate'])
+        self.assertEqual([s['status'] for s in r2['steps']], ['completed', 'skipped', 'failed', 'pending'])
+        self.assertEqual(r2['steps'][2]['label'], 'Execute Task')
+        self.assertEqual(r2['steps'][2]['summary'], 'worker exited 1')
+
+        # Advancing stage later never overwrites explicit skipped/failed steps
+        r3 = external_reports.report(self.store, {
+            'external_key': 'pipe:explicit',
+            'status': 'running',
+            'stage': 'evaluate',
+        }, now=t0 + 10)
+        self.assertEqual([s['status'] for s in r3['steps']], ['completed', 'skipped', 'failed', 'running'])
+
+        # Clearing explicit status on 'run' lets auto-derivation infer completed (prior to evaluate)
+        r4 = external_reports.report(self.store, {
+            'external_key': 'pipe:explicit',
+            'status': 'running',
+            'steps': [{'id': 'run', 'status': None, 'summary': ''}],
+        }, now=t0 + 15)
+        self.assertEqual([s['status'] for s in r4['steps']], ['completed', 'skipped', 'completed', 'running'])
+        self.assertEqual(r4['steps'][2]['summary'], '')
+
+        # Watchdog stall marks active derived step failed; heartbeat recovers it back to running
+        tick = external_reports.tick_watchdog(self.store, now=t0 + 120, force=True)
+        self.assertEqual(tick['stalled'], 1)
+        stalled_topic = topic_view.read_unified_topic(self.store, tl_id)
+        self.assertEqual([s['status'] for s in stalled_topic['steps']], ['completed', 'skipped', 'completed', 'failed'])
+
+        hb = external_reports.report(self.store, {'external_key': 'pipe:explicit', 'heartbeat': True}, now=t0 + 130)
+        self.assertEqual([s['status'] for s in hb['steps']], ['completed', 'skipped', 'completed', 'running'])
+
+        # Manual close updates derived active step to completed while keeping explicit skipped intact
+        external_reports.external_control(self.store, tl_id, {'operation': 'close', 'reason': 'done'}, now=t0 + 140)
+        closed_topic = topic_view.read_unified_topic(self.store, tl_id)
+        self.assertEqual([s['status'] for s in closed_topic['steps']], ['completed', 'skipped', 'completed', 'completed'])
+
+    def test_step_skeleton_validation_limits_and_tool_surface(self):
+        # Reject invalid shapes, > 30 steps, duplicates, empty IDs, and bad status
+        for bad in (
+            'prepare,run',
+            [f'step-{i}' for i in range(31)],
+            ['prepare', '   '],
+            [{'label': 'Missing ID'}],
+            [{'id': 'a', 'status': 'unknown_state'}],
+            ['prepare', 'run', 'prepare'],
+            [123],
+        ):
+            with self.assertRaises(Invalid, msg=f'Expected Invalid for steps={bad!r}'):
+                external_reports.report(self.store, {'external_key': 'pipe:bad', 'steps': bad})
+
+        # Exactly 30 steps is accepted cleanly
+        thirty = [f's{i}' for i in range(30)]
+        ok30 = external_reports.report(self.store, {'external_key': 'pipe:max30', 'steps': thirty, 'stage': 's0'})
+        self.assertEqual(len(ok30['steps']), 30)
+        self.assertEqual(ok30['steps'][0]['status'], 'running')
+        self.assertEqual(ok30['steps'][29]['status'], 'pending')
+
+        # Empty steps list clears declared skeleton
+        cleared = external_reports.report(self.store, {'external_key': 'pipe:max30', 'steps': []})
+        self.assertEqual(cleared['steps'], [])
+        self.assertIsNone(cleared['step_progress'])
+
+        # When PlatformTools schema exposes 'steps' (integrated work_tools.py), verify tool dispatch end-to-end
+        tool_def = next(d for d in self.tools.definitions() if d['name'] == 'report_external')
+        if 'steps' in tool_def['inputSchema']['properties']:
+            tool_res = self.tools.call('report_external', {
+                'external_key': 'pipe:via-tool',
+                'stage': 'run',
+                'status': 'running',
+                'steps': ['prepare', {'id': 'run', 'label': 'Run Step', 'summary': 'active'}, 'verify'],
+            })
+            self.assertEqual([s['status'] for s in tool_res['steps']], ['completed', 'running', 'pending'])
+
+    def test_wrap_external_steps_cli_flag(self):
+        import importlib.util
+        wrapper_path = REPO_ROOT / 'skills/loop-anything-platform/scripts/wrap_external.py'
+        spec = importlib.util.spec_from_file_location('_test_wrap_external', wrapper_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod._parse_steps(' prepare , run , evaluate , run , '), ['prepare', 'run', 'evaluate'])
+        self.assertEqual(len(mod._parse_steps(','.join(f's{i}' for i in range(40)))), 30)
+
+        sent_payloads = []
+        orig_send = mod._send_report
+        mod._send_report = lambda url, payload, token='': sent_payloads.append(payload)
+        try:
+            rc = mod.main([
+                '--url', 'http://127.0.0.1:9',
+                '--key', 'wrap:steps-smoke',
+                '--title', 'Wrapped Pipeline',
+                '--steps', 'prepare,run,evaluate',
+                '--', sys.executable, '-c', 'print("ok")',
+            ])
+        finally:
+            mod._send_report = orig_send
+
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[0]['steps'], ['prepare', 'run', 'evaluate'])
+        self.assertEqual(sent_payloads[0]['status'], 'running')
+        self.assertEqual(sent_payloads[-1]['status'], 'completed')
+
+        # Replay captured payloads into runtime: initial running -> final completed marks all 3 steps completed
+        r_start = external_reports.report(self.store, sent_payloads[0])
+        self.assertEqual([s['status'] for s in r_start['steps']], ['pending', 'pending', 'pending'])
+        r_end = external_reports.report(self.store, sent_payloads[-1])
+        self.assertEqual([s['status'] for s in r_end['steps']], ['completed', 'completed', 'completed'])
+        self.assertEqual(r_end['step_progress']['completed_count'], 3)
+        self.assertEqual(r_end['step_progress']['total_count'], 3)
+
+    def test_web_step_progress_rail_and_overview_pill_xss_safe(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+const ctx = vm.createContext({
+  Date, Intl, URL, URLSearchParams,
+  document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => []},
+  window: {addEventListener() {}},
+  $: () => null,
+  page: 'overview',
+  activeRoute: {type: 'overview'},
+  esc,
+  runDate: v => String(v),
+  routeHash: r => '#' + r.type + (r.id ? '/' + r.id : ''),
+  navLink: (r, l) => `<a href="#${r.type}">${esc(l)}</a>`,
+  badge: s => `<span class="badge">${esc(s)}</span>`,
+  readerJSON: () => '',
+  toast() {},
+  safely: fn => fn(),
+});
+vm.runInContext(fs.readFileSync('loop_anything/web/work.js', 'utf8'), ctx);
+
+const steps = [
+  {id: 'prep', label: 'Prepare', status: 'completed', summary: 'loaded'},
+  {id: 'skip', label: 'Lint', status: 'skipped', summary: 'cached'},
+  {id: 'eval', label: '<img src=x onerror=alert(1)>', status: 'running', summary: 'batch "2/4" <script>x</script>'},
+  {id: 'fail', label: 'Verify', status: 'failed', summary: 'exit 2'},
+  {id: 'ship', label: 'Archive', status: 'pending" onclick="evil()', summary: ''},
+];
+const stepProgress = {
+  completed_count: 1, total_count: 5, running_count: 1, failed_count: 1, skipped_count: 1, pending_count: 1,
+  active_step: 'eval', active_step_label: '<img src=x onerror=alert(1)>', active_step_status: 'running',
+};
+
+const panelHtml = ctx.renderExternalTopicPanelHTML({
+  source_kind: 'external_push',
+  status: 'running',
+  status_label: '运行中',
+  stage: 'eval',
+  headline: 'Working',
+  steps,
+  step_progress: stepProgress,
+  incidents: [],
+  config: {},
+  charts: [],
+  rounds: [],
+  artifacts: [],
+}, 'tl-1');
+
+assert.match(panelHtml, /ext-step-rail-card/);
+assert.match(panelHtml, /ext-step-node is-completed/);
+assert.match(panelHtml, /ext-step-node is-skipped/);
+assert.match(panelHtml, /ext-step-node is-running/);
+assert.match(panelHtml, /ext-step-node is-failed/);
+assert.match(panelHtml, /ext-step-node is-pending/);
+assert.match(panelHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+assert.match(panelHtml, /&lt;script&gt;x&lt;\/script&gt;/);
+assert.doesNotMatch(panelHtml, /<script>|<img src=x|onclick="evil/);
+
+const emptyPanel = ctx.renderExternalTopicPanelHTML({
+  source_kind: 'external_push', status: 'running', steps: [], step_progress: null,
+}, 'tl-empty');
+assert.doesNotMatch(emptyPanel, /ext-step-rail-card/);
+
+const overviewHtml = ctx.workOverviewHTML({
+  topics_triage: [{
+    id: 'tl-1', timeline_id: 'tl-1', source_kind: 'external_push', title: 'Pipeline Job',
+    status: 'running', urgency_bucket: 'active', steps, step_progress: stepProgress,
+  }, {
+    id: 'tl-2', timeline_id: 'tl-2', source_kind: 'external_push', title: 'Plain Job',
+    status: 'running', urgency_bucket: 'active', steps: [], step_progress: null,
+  }],
+});
+assert.match(overviewHtml, /step-progress-pill is-failed/);
+assert.match(overviewHtml, /1\/5 · &lt;img src=x onerror=alert\(1\)&gt;/);
+assert.doesNotMatch(overviewHtml, /<img src=x/);
+console.log('WEB_STEP_RAIL_OK');
+"""
+        proc = subprocess.run(['node', '-e', script], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn('WEB_STEP_RAIL_OK', proc.stdout)
 
 
 if __name__ == '__main__':

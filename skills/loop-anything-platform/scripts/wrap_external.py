@@ -67,6 +67,21 @@ def _parse_config_items(items):
     return out
 
 
+def _parse_steps(raw):
+    if not raw:
+        return []
+    out = []
+    seen = set()
+    for part in str(raw).split(','):
+        step = part.strip()
+        if step and step not in seen:
+            seen.add(step)
+            out.append(step[:80])
+            if len(out) >= 30:
+                break
+    return out
+
+
 def _read_metrics_file(path_str):
     if not path_str:
         return {}
@@ -120,6 +135,7 @@ def main(argv=None):
     parser.add_argument('--title', default='', help='Display title')
     parser.add_argument('--owner', default=_default_owner(), help='Owner attribution')
     parser.add_argument('--tag', action='append', default=[], help='Tag (repeatable, e.g. --tag project:my-proj)')
+    parser.add_argument('--steps', default='', help='Optional comma-separated ordered pipeline step names (e.g. prepare,run,evaluate; max 30)')
     parser.add_argument('--external-ref', default='', help='Optional Jira/GitHub issue URL')
     parser.add_argument('--config', action='append', default=[], help='Config k=v pair for compare diff (repeatable)')
     parser.add_argument('--metrics-file', default='', help='Optional local JSON metrics file to read periodically')
@@ -138,6 +154,7 @@ def main(argv=None):
         sys.stderr.flush()
 
     cfg = _parse_config_items(args.config)
+    steps = _parse_steps(args.steps)
     base_payload = {
         'external_key': args.key,
         'title': args.title or args.key,
@@ -146,6 +163,8 @@ def main(argv=None):
         'heartbeat_ttl_seconds': args.heartbeat_ttl,
         'source_hint': {'cwd': os.getcwd(), 'command': cmd},
     }
+    if steps:
+        base_payload['steps'] = steps
     if args.external_ref:
         base_payload['external_ref'] = args.external_ref
     if cfg:
@@ -192,6 +211,11 @@ def main(argv=None):
     finally:
         stop_evt.set()
         hb_thread.join(timeout=1.0)
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
 
     final_metrics = _read_metrics_file(args.metrics_file)
     if rc == 0:

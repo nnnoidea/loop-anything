@@ -32,8 +32,21 @@ MAX_METRICS = 30
 MAX_SERIES_POINTS = 500
 MAX_CONFIG_KEYS = 50
 MAX_ARTIFACTS = 50
+MAX_STEPS = 30
 MAX_RECEIPTS = 64
 WATCHDOG_INTERVAL_SECONDS = 15.0
+
+VALID_STEP_STATUSES = ('pending', 'running', 'completed', 'failed', 'skipped')
+_VALID_STEP_STATUS_SET = frozenset(VALID_STEP_STATUSES)
+_STEP_FROM_RUN_STATUS = {
+    'pending': 'pending',
+    'running': 'running',
+    'waiting_user': 'running',
+    'paused': 'running',
+    'completed': 'completed',
+    'failed': 'failed',
+    'stalled': 'failed',
+}
 
 _STATUS_ALIASES = {
     'running': 'running', 'active': 'running', 'in_progress': 'running', 'started': 'running',
@@ -191,6 +204,229 @@ def _normalize_source_hint(raw):
             if text:
                 out[k] = text
     return out or None
+
+
+def _normalize_step_status(raw):
+    if raw is None or raw == '':
+        return None
+    if not isinstance(raw, str):
+        raise Invalid('step status must be text')
+    norm = raw.strip().lower()
+    if norm not in _VALID_STEP_STATUS_SET:
+        raise Invalid(f'Unsupported step status: {raw} (expected one of: {", ".join(VALID_STEP_STATUSES)})')
+    return norm
+
+
+def _normalize_steps_input(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise Invalid(f'steps must be an array of up to {MAX_STEPS} step strings or objects')
+    if len(raw) > MAX_STEPS:
+        raise Invalid(f'steps must contain at most {MAX_STEPS} items')
+    out = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, str):
+            sid = _clean_text(item, 'steps[].id', 80)
+            if not sid:
+                raise Invalid('Each step string must be non-empty text')
+            if sid in seen:
+                raise Invalid(f'Duplicate step id: {sid!r}')
+            seen.add(sid)
+            out.append({
+                'id': sid,
+                'label': sid,
+                'label_provided': False,
+                'status': None,
+                'status_provided': False,
+                'summary': '',
+                'summary_provided': False,
+            })
+        elif isinstance(item, dict):
+            sid = _clean_text(item.get('id'), 'steps[].id', 80)
+            if not sid:
+                raise Invalid('Each step object requires a non-empty id')
+            if sid in seen:
+                raise Invalid(f'Duplicate step id: {sid!r}')
+            seen.add(sid)
+            label_provided = 'label' in item and item['label'] is not None
+            label = _clean_text(item.get('label'), 'steps[].label', 120) if label_provided else ''
+            status_provided = 'status' in item
+            status = _normalize_step_status(item.get('status')) if status_provided else None
+            summary_provided = 'summary' in item
+            summary = _clean_text(item.get('summary'), 'steps[].summary', 400) if (summary_provided and item['summary'] is not None) else ''
+            out.append({
+                'id': sid,
+                'label': label or sid,
+                'label_provided': bool(label_provided and label),
+                'status': status,
+                'status_provided': status_provided,
+                'summary': summary,
+                'summary_provided': summary_provided,
+            })
+        else:
+            raise Invalid('Each step item must be a non-empty string or object {id, label?, status?, summary?}')
+    return out
+
+
+def _stored_step_record(raw):
+    if not isinstance(raw, dict):
+        return None
+    sid = str(raw.get('id') or '').strip()[:80]
+    if not sid:
+        return None
+    label = str(raw.get('label') or '').strip()[:120] or sid
+    if 'explicit_status' in raw:
+        exp = raw.get('explicit_status')
+        exp = exp if exp in _VALID_STEP_STATUS_SET else None
+    else:
+        st = raw.get('status')
+        exp = st if st in _VALID_STEP_STATUS_SET else None
+    summary = str(raw.get('summary') or '').strip()[:400]
+    return {'id': sid, 'label': label, 'explicit_status': exp, 'summary': summary}
+
+
+def _merge_step_skeleton(existing_steps, incoming_steps):
+    prev_list = [r for r in (_stored_step_record(s) for s in (existing_steps or [])) if r]
+    if incoming_steps is None:
+        return prev_list
+    if len(incoming_steps) == 0:
+        return []
+    prev_by_id = {r['id']: r for r in prev_list}
+    inc_by_id = {it['id']: it for it in incoming_steps}
+
+    def _apply(prev, item):
+        sid = item['id']
+        label = item['label'] if item['label_provided'] else (prev['label'] if prev else sid)
+        explicit = item['status'] if item['status_provided'] else (prev['explicit_status'] if prev else None)
+        summary = item['summary'] if item['summary_provided'] else (prev['summary'] if prev else '')
+        return {'id': sid, 'label': label, 'explicit_status': explicit, 'summary': summary}
+
+    is_partial_update = (
+        bool(prev_list)
+        and len(incoming_steps) < len(prev_list)
+        and all(it['id'] in prev_by_id for it in incoming_steps)
+        and any(it['status_provided'] or it['summary_provided'] or it['label_provided'] for it in incoming_steps)
+    )
+    if is_partial_update:
+        return [_apply(prev, inc_by_id[prev['id']]) if prev['id'] in inc_by_id else prev for prev in prev_list]
+    return [_apply(prev_by_id.get(item['id']), item) for item in incoming_steps]
+
+
+def _match_step_index(steps, stage):
+    target = str(stage or '').strip()
+    if not target or not steps:
+        return None
+    for i, s in enumerate(steps):
+        if s['id'] == target:
+            return i
+    lower = target.lower()
+    for i, s in enumerate(steps):
+        if s['id'].lower() == lower:
+            return i
+    for i, s in enumerate(steps):
+        if s['label'] == target:
+            return i
+    for i, s in enumerate(steps):
+        if s['label'].lower() == lower:
+            return i
+    return None
+
+
+def resolve_steps(ext):
+    """Return normalized ordered steps with explicit status precedence and stage-based auto-derivation."""
+    if not isinstance(ext, dict):
+        return []
+    raw_steps = ext.get('steps')
+    if not isinstance(raw_steps, list) or not raw_steps:
+        return []
+    records = [r for r in (_stored_step_record(s) for s in raw_steps[:MAX_STEPS]) if r]
+    if not records:
+        return []
+    stage = str(ext.get('stage') or '').strip()
+    run_status = str(ext.get('status') or 'running').strip().lower()
+    match_idx = _match_step_index(records, stage)
+    mapped_status = _STEP_FROM_RUN_STATUS.get(run_status, 'running')
+
+    resolved = []
+    for idx, rec in enumerate(records):
+        if rec['explicit_status'] is not None:
+            status = rec['explicit_status']
+        elif match_idx is not None:
+            if idx < match_idx:
+                status = 'completed'
+            elif idx == match_idx:
+                status = mapped_status
+            else:
+                status = 'pending'
+        elif run_status == 'completed' and not stage:
+            status = 'completed'
+        else:
+            status = 'pending'
+        resolved.append({
+            'id': rec['id'],
+            'label': rec['label'],
+            'status': status,
+            'summary': rec['summary'],
+        })
+    return resolved
+
+
+def summarize_steps(steps):
+    """Build a compact progress summary for Overview cards, Timeline detail, and Migration Handoff."""
+    if not isinstance(steps, list) or not steps:
+        return None
+    counts = {s: 0 for s in VALID_STEP_STATUSES}
+    first_running = None
+    first_failed = None
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        st = step.get('status') if step.get('status') in _VALID_STEP_STATUS_SET else 'pending'
+        counts[st] += 1
+        if st == 'running' and first_running is None:
+            first_running = step
+        elif st == 'failed' and first_failed is None:
+            first_failed = step
+    total = sum(counts.values())
+    if total == 0:
+        return None
+    active = first_running or first_failed
+    return {
+        'completed_count': counts['completed'],
+        'total_count': total,
+        'running_count': counts['running'],
+        'failed_count': counts['failed'],
+        'skipped_count': counts['skipped'],
+        'pending_count': counts['pending'],
+        'active_step': active['id'] if active else None,
+        'active_step_label': (active.get('label') or active['id']) if active else '',
+        'active_step_status': active['status'] if active else None,
+    }
+
+
+def _sync_persisted_steps(ext, incoming_steps=None):
+    if incoming_steps is not None:
+        merged = _merge_step_skeleton(ext.get('steps'), incoming_steps)
+        if merged:
+            ext['steps'] = merged
+        else:
+            ext.pop('steps', None)
+    resolved = resolve_steps(ext)
+    if resolved and isinstance(ext.get('steps'), list):
+        records = [r for r in (_stored_step_record(s) for s in ext['steps'][:MAX_STEPS]) if r]
+        ext['steps'] = [
+            {
+                'id': rec['id'],
+                'label': rec['label'],
+                'status': eff['status'],
+                'explicit_status': rec['explicit_status'],
+                'summary': rec['summary'],
+            }
+            for rec, eff in zip(records, resolved)
+        ]
+    return resolved, summarize_steps(resolved)
 
 
 def _cap_points(points, labels):
@@ -370,6 +606,7 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
 
     artifacts_in = _normalize_artifacts(body.get('artifacts'))
     source_hint_in = _normalize_source_hint(body.get('source_hint'))
+    steps_in = _normalize_steps_input(body.get('steps')) if 'steps' in body else None
 
     events_in = []
     if body.get('events') is not None:
@@ -452,12 +689,15 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
                 raise Conflict(f'report_id {report_id!r} already used with different payload')
             tl_id = tl['id']
             base_web = work.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), base_url)
+            dup_steps = resolve_steps(ext)
             return {
                 'ok': True, 'duplicate': True, 'timeline_id': tl_id,
                 'external_key': tl.get('external_key') or '',
                 'status': ext.get('status', 'running'),
                 'round_count': int(ext.get('round_count') or 0),
                 'known_metrics': list(ext.get('observed_metrics') or []),
+                'steps': dup_steps,
+                'step_progress': summarize_steps(dup_steps),
                 'web_url': f'{base_web}/#work/timelines/{tl_id}' if base_web else f'#work/timelines/{tl_id}',
                 'compare_url': f'{base_web}/#work/compare?timelines={tl_id}' if base_web else f'#work/compare?timelines={tl_id}',
                 'notices_queued': 0,
@@ -522,9 +762,12 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
                     "SELECT count(DISTINCT id) FROM work_state WHERE timeline_id=? AND type='external_round'",
                     (tl['id'],),
                 ).fetchone()[0]
-                if saved_round.get('stage') and saved_round['stage'] not in (ext.get('observed_stages') or []):
-                    ext.setdefault('observed_stages', []).append(saved_round['stage'])
-                    ext['observed_stages'] = ext['observed_stages'][-30:]
+                if saved_round.get('stage'):
+                    if not stage:
+                        ext['stage'] = saved_round['stage']
+                    if saved_round['stage'] not in (ext.get('observed_stages') or []):
+                        ext.setdefault('observed_stages', []).append(saved_round['stage'])
+                        ext['observed_stages'] = ext['observed_stages'][-30:]
 
             if metrics_in:
                 pt_label = (saved_round or {}).get('label') or (saved_round or {}).get('id') or stage or ''
@@ -568,6 +811,8 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
                 entry_text = summary or f"状态变更：{STATUS_LABELS.get(prev_status, prev_status)} → {STATUS_LABELS.get(curr_status, curr_status)}"
             if entry_text:
                 timelines.append(db, tl['id'], f'ext:{seq}', entry_text[:1000], entry_kind, actor=tl.get('owner') or 'external_agent')
+
+        resolved_steps, step_progress = _sync_persisted_steps(ext, steps_in)
 
         # Evaluate event-level alerts with debounce=0 for explicit push faults
         incidents_in = []
@@ -643,6 +888,8 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
         'status': curr_status,
         'round_count': int(ext.get('round_count') or 0),
         'known_metrics': list(ext.get('observed_metrics') or []),
+        'steps': resolved_steps,
+        'step_progress': step_progress,
         'web_url': f'{base_web}/#work/timelines/{tl_id}' if base_web else f'#work/timelines/{tl_id}',
         'compare_url': f'{base_web}/#work/compare?timelines={tl_id}' if base_web else f'#work/compare?timelines={tl_id}',
         'notices_queued': len(queued_notices),
@@ -678,6 +925,7 @@ def tick_watchdog(store, *, engine=None, base_url='', runner=None, now=None, for
             ext['status'] = 'stalled'
             ext['headline'] = summary
             ext['stall_deadline_at'] = None
+            _sync_persisted_steps(ext)
             modes = list(ext.get('observed_failure_modes') or [])
             if 'heartbeat_timeout' not in modes:
                 modes.append(f'心跳超时停滞 (>{int(round(ttl / 60.0))}m)')
@@ -740,6 +988,7 @@ def external_control(store, timeline_id, body, *, now=None):
             ext['active_incidents'] = {}
             reason = _clean_text(body.get('reason'), 'reason', 200) or '已手动标记结束'
             ext['headline'] = reason
+            _sync_persisted_steps(ext)
             timelines.append(db, tl['id'], f'ext:close:{int(now * 1000)}', reason, 'progress', actor='user')
         elif op == 'snooze':
             hours = float(body.get('hours') or body.get('snooze_hours') or 6.0)
@@ -798,6 +1047,8 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
     ext = tl.get('external') if isinstance(tl.get('external'), dict) else {}
     platform_url = work.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), base_url) or 'http://127.0.0.1:8877'
     ws_id = getattr(engine, 'workspace_id', None) or workspace_info(store)['instance_id']
+    resolved_steps = resolve_steps(ext)
+    step_progress = summarize_steps(resolved_steps)
 
     context = {
         'platform_url': platform_url,
@@ -810,6 +1061,8 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
         'external_ref': tl.get('external_ref'),
         'status': ext.get('status') or 'running',
         'round_count': len(rounds) or int(ext.get('round_count') or 0),
+        'steps': resolved_steps,
+        'step_progress': step_progress,
         'observed_stages': list(ext.get('observed_stages') or []),
         'observed_metrics': list(ext.get('observed_metrics') or []),
         'primary_metric': ext.get('primary_metric'),
@@ -821,12 +1074,17 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
         'installed_loops': installed_loops[:10],
     }
 
+    steps_line = ' -> '.join(
+        f"{s['id']}({s['status']})" if s['label'] == s['id'] else f"{s['id']}/{s['label']}({s['status']})"
+        for s in resolved_steps
+    )
     stages_line = ', '.join(context['observed_stages']) or '（请结合本地源码划分 2-4 个独立阶段节点）'
     metrics_line = ', '.join(context['observed_metrics']) or (context['primary_metric']['name'] if context['primary_metric'] else '（保持当前核心评测指标名）')
     cfg_line = ', '.join(context['observed_config_keys']) or '（将路径、关键参数提取为 Loop inputs）'
     fail_line = '；'.join(context['observed_failure_modes'][:3]) or '无历史报错记录'
     hint = context['source_hint'] or {}
     hint_line = ' · '.join(f'{k}={v}' for k, v in hint.items() if v) or '当前本地工作区代码'
+    declared_steps_bullet = f"- **Agent 声明步骤骨架**（优先作为模块化节点拆分参考）：`{steps_line}`\n" if steps_line else ''
 
     prompt = (
         f"请帮我把外部工作流「{context['title']}」正式迁移拆解为一个可编辑、可确定性推进的 Loop Anything 原生 Loop。\n\n"
@@ -835,6 +1093,7 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
         f"- **必须复用的 Timeline ID**：`{context['timeline_id']}`（迁移后保留全部已有历史曲线与结论，绝不新建割裂 Timeline）\n"
         f"- 外部标识：`{context['external_key'] or '无'}` · 已记录轮次：{context['round_count']} 轮 · 当前状态：{context['status']}\n"
         f"- 源码/入口线索：{hint_line}\n"
+        f"{declared_steps_bullet}"
         f"- 已观测阶段：{stages_line}\n"
         f"- **需保持一致的指标名**（确保横向对比曲线连续拼接）：`{metrics_line}`\n"
         f"- 已观测配置参数（建议抽象为 `inputs` / `config.example.json`）：`{cfg_line}`\n"
@@ -857,7 +1116,7 @@ def quick_connect_snippets(store, *, engine=None, base_url=''):
     agent_prompt = (
         f"你在运行当前外部实验/工作流时，请把关键进展同步到 Loop Anything 团队看板（地址：`{platform_url}`）：\n"
         f"1. 优先把上报逻辑写进你的跑实验/评测脚本回调里（避免靠对话记忆遗漏），每轮完成、出新指标或报错时调用平台工具 `report_external`（或 POST `{endpoint}`）。\n"
-        f"2. 固定使用同一个 `external_key`（如 `repo:exp-name`）确保幂等复用同一条 Timeline，并带上 `tags: [\"project:<你的专题>\"]`、`config`（超参/配置字典，用于横向对比自动 Diff）与 `metrics`（数值指标，保持键名稳定）。\n"
+        f"2. 固定使用同一个 `external_key`（如 `repo:exp-name`）确保幂等复用同一条 Timeline，首次上报可附带 `steps` 声明有序步骤骨架（如 `[\"prepare\", \"run\", \"evaluate\"]`），并带上 `tags: [\"project:<你的专题>\"]`、`config`（超参/配置字典，用于横向对比自动 Diff）与 `metrics`（数值指标，保持键名稳定）。\n"
         f"3. 关键语义转折、人工结论或最终完成时，调用 `report_external` 写入 `summary` 或 `status: \"completed\" / \"failed\"`。"
     )
 
@@ -865,12 +1124,14 @@ def quick_connect_snippets(store, *, engine=None, base_url=''):
         "import json, os, urllib.request\n\n"
         f"LOOP_REPORT_URL = os.environ.get('LOOP_ANYTHING_REPORT_URL', '{endpoint}')\n"
         "LOOP_REPORT_TOKEN = os.environ.get('LOOP_EXTERNAL_REPORT_TOKEN', '')\n\n"
-        "def report_to_loop(external_key, *, status='running', round_id=None, step=None,\n"
+        "def report_to_loop(external_key, *, status='running', stage=None, steps=None, round_id=None, step=None,\n"
         "                   metrics=None, config=None, summary='', error=None, tags=None, title=None):\n"
         "    if os.environ.get('RANK', '0') != '0':  # 分布式任务仅主进程上报，绝不阻塞主流程\n"
         "        return\n"
         "    payload = {'external_key': external_key, 'status': status, 'summary': summary}\n"
         "    if title: payload['title'] = title\n"
+        "    if stage: payload['stage'] = stage\n"
+        "    if steps is not None: payload['steps'] = steps\n"
         "    if tags: payload['tags'] = tags\n"
         "    if config: payload['config'] = config\n"
         "    if metrics: payload['metrics'] = metrics\n"
@@ -892,6 +1153,7 @@ def quick_connect_snippets(store, *, engine=None, base_url=''):
         f"  --key \"my-team/job-v1\" \\\n"
         f"  --title \"我的外部脚本工作流\" \\\n"
         f"  --tag \"project:my-project\" \\\n"
+        f"  --steps \"prepare,run,evaluate\" \\\n"
         f"  --metrics-file ./metrics.json \\\n"
         f"  -- python3 worker.py --step-limit 100\n"
         f"# 内网无 HTTP 的集群容器可把 --url 换成 --url nas:///挂载路径/team（经 ToolMailbox 异步投递）"

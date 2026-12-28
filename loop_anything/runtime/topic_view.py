@@ -8,6 +8,7 @@ from loop_anything.runtime.topic_alerts import STATUS_LABELS, available_outlets,
 CANONICAL_TOPIC_FIELDS = (
     'topic_id', 'timeline_id', 'run_id', 'source_kind', 'external_key', 'title',
     'owner', 'tags', 'external_ref', 'status', 'status_label', 'headline',
+    'steps', 'step_progress',
     'primary_metric', 'sparkline', 'rounds', 'config', 'incidents', 'artifacts',
     'source_hint', 'heartbeat_ttl_seconds', 'subscription', 'last_activity_at',
     'can_migrate_to_loop', 'handoff_url',
@@ -72,6 +73,8 @@ def read_unified_topic(store, target_id, *, engine=None):
             incidents = list((ext.get('active_incidents') or {}).values())
             if not incidents and ext.get('last_error') and st == 'failed':
                 incidents = [ext['last_error']]
+            resolved_steps = external_reports.resolve_steps(ext)
+            step_progress = external_reports.summarize_steps(resolved_steps)
             return {
                 'topic_id': tl_id,
                 'timeline_id': tl_id,
@@ -85,6 +88,8 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'status': st,
                 'status_label': STATUS_LABELS.get(st, st),
                 'stage': ext.get('stage') or '',
+                'steps': resolved_steps,
+                'step_progress': step_progress,
                 'headline': ext.get('headline') or tl.get('objective') or '',
                 'primary_metric': primary_metric,
                 'sparkline': sparkline,
@@ -119,6 +124,8 @@ def read_unified_topic(store, target_id, *, engine=None):
             charts = charts + [c for c in ext_charts if c.get('name') not in seen_names]
         sparkline = _extract_sparkline(charts) or (ext.get('sparkline') if ext else None)
         primary_metric = {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None
+        ext_steps = external_reports.resolve_steps(ext) if ext else []
+        ext_step_progress = external_reports.summarize_steps(ext_steps) if ext_steps else None
         return {
             'topic_id': tl_id,
             'timeline_id': tl_id,
@@ -132,6 +139,8 @@ def read_unified_topic(store, target_id, *, engine=None):
             'status': st,
             'status_label': STATUS_LABELS.get(st, st),
             'stage': '',
+            'steps': ext_steps,
+            'step_progress': ext_step_progress,
             'headline': (run_doc or {}).get('attention_error') or tl.get('objective') or '',
             'primary_metric': primary_metric,
             'sparkline': sparkline,

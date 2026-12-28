@@ -77,6 +77,7 @@ def _extract_sparkline_from_charts(charts):
 
 
 def _external_timeline_triage_item(store, db, tl_doc):
+    from loop_anything.runtime import external_reports
     from loop_anything.runtime.notifications import outlet_info
     ext = tl_doc.get('external') or {}
     st = str(ext.get('status') or 'running')
@@ -108,6 +109,8 @@ def _external_timeline_triage_item(store, db, tl_doc):
     pm = ext.get('primary_metric') or ({'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None)
     stage = str(ext.get('stage') or '').strip()
     loop_label = f"外部上报 · {stage}" if stage else '外部上报'
+    steps = external_reports.resolve_steps(ext)
+    step_progress = external_reports.summarize_steps(steps)
 
     return {
         'id': tl_doc['id'],
@@ -131,6 +134,8 @@ def _external_timeline_triage_item(store, db, tl_doc):
         'state_label': STATUS_LABELS.get(st, st),
         'top_anomaly': top_anom,
         'failure_count': fail_count,
+        'steps': steps,
+        'step_progress': step_progress,
         'sparkline': sparkline,
         'primary_metric': pm,
         'progress_text': str(ext.get('headline') or tl_doc.get('objective') or ''),
@@ -207,6 +212,8 @@ def _native_run_item(store, db, row, tl_doc, charts=None, run_count=1):
         'state_label': st_lbl,
         'top_anomaly': top_anom,
         'failure_count': att_cnt,
+        'steps': [],
+        'step_progress': None,
         'sparkline': sparkline,
         'primary_metric': {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None,
         'progress_text': prog,
