@@ -1221,6 +1221,84 @@ vm.runInContext(`
         with self.assertRaises(Conflict):
             file_snapshots.discover_targets_for_execution(self.store, broken_run, broken_exec)
 
+        # --- Case 6: Conditional 'when' plan steps with omitted untaken-branch keys pass update_method; taken/unconditional missing keys reject ---
+        bp_w4, impl_w4, assets_w4 = _base_loop('4')
+        bp_w4['plans']['cond_plan'] = {
+            'parameters': {'type': 'object'},
+            'steps': {
+                'base': {'node': 'train', 'inputs': {'cfg': {'literal': {'$': 'values.base_cfg'}}}},
+                'opt_step': {
+                    'node': 'train',
+                    'when': {'path': 'values.fresh'},
+                    'inputs': {'cfg': {'literal': {'$': 'values.opt_cfg'}}},
+                },
+            },
+        }
+        bp_w4['nodes']['wait_node']['routes'] = [
+            {'id': 'cond-static', 'event': 'completed', 'plan': 'cond_plan', 'values': {'fresh': False, 'base_cfg': 'ok'}},
+        ]
+        kw4 = self._install_pkg(bp_w4, impl_w4, assets_w4)
+        rw = self.store.create(kw4, 'cond-when-static')
+        self.engine.tick(rw['id'])
+        self._complete_agent_attempt(rw['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_cond', 'wait_node', inputs={}, outputs={'res': 'w_cond.res'}),
+        ])
+        self.engine.tick(rw['id'])
+        # Identical v5 bump with fresh=False & omitted opt_cfg MUST succeed cleanly!
+        bp_w5 = copy.deepcopy(bp_w4)
+        bp_w5['version'] = '5-when-ok'
+        kw5 = self._install_pkg(bp_w5, impl_w4, assets_w4)
+        ow_w = self.platform.call('acquire_run', {'run_id': rw['id']})
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': rw['id'], 'key': kw5, 'token': ow_w['token']})
+        self.assertEqual(self.store.get(rw['id'])['loop_key'], kw5)
+        # v6 flips opt_step condition so fresh==False IS taken (still missing opt_cfg) -> MUST reject atomically!
+        bp_w6 = copy.deepcopy(bp_w5)
+        bp_w6['version'] = '6-when-taken-missing'
+        bp_w6['plans']['cond_plan']['steps']['opt_step']['when'] = {'op': 'eq', 'args': [{'path': 'values.fresh'}, False]}
+        kw6 = self._install_pkg(bp_w6, impl_w4, assets_w4)
+        with self.assertRaises(Conflict) as exc_w6:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': rw['id'], 'key': kw6, 'token': ow_w['token']})
+        self.assertIn('cond-static', str(exc_w6.exception))
+        self.assertIn('cond_plan', str(exc_w6.exception))
+        self.assertEqual(self.store.get(rw['id'])['loop_key'], kw5)
+        RunTools(self.store, rw['id'], ow_w['token']).call('finish', {})
+
+        # Dynamic values on conditional 'when' step: omitting opt_cfg passes, omitting 'when' key rejects
+        bp_wd4 = copy.deepcopy(bp_w4)
+        bp_wd4['version'] = '4-when-dyn'
+        bp_wd4['nodes']['wait_node']['routes'] = [
+            {'id': 'cond-dyn', 'event': 'completed', 'plan': 'cond_plan',
+             'values': {'fresh': {'$': 'outputs.res.note'}, 'base_cfg': 'ok'}},
+        ]
+        kwd4 = self._install_pkg(bp_wd4, impl_w4, assets_w4)
+        rwd = self.store.create(kwd4, 'cond-when-dyn')
+        self.engine.tick(rwd['id'])
+        self._complete_agent_attempt(rwd['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_cdyn', 'wait_node', inputs={}, outputs={'res': 'w_cdyn.res'}),
+        ])
+        self.engine.tick(rwd['id'])
+        bp_wd5 = copy.deepcopy(bp_wd4)
+        bp_wd5['version'] = '5-when-dyn-ok'
+        bp_wd5['plans']['cond_plan']['steps']['opt_step']['when'] = {
+            'op': 'and',
+            'args': [{'path': 'values.fresh'}, {'op': 'ge', 'args': [{'path': 'values.threshold'}, 1]}],
+        }
+        kwd5 = self._install_pkg(bp_wd5, impl_w4, assets_w4)
+        ow_wd = self.platform.call('acquire_run', {'run_id': rwd['id']})
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': rwd['id'], 'key': kwd5, 'token': ow_wd['token']})
+        self.assertEqual(self.store.get(rwd['id'])['loop_key'], kwd5)
+        # Renaming 'values.fresh' in 'when' itself to 'values.flag' must reject atomically!
+        bp_wd6 = copy.deepcopy(bp_wd5)
+        bp_wd6['version'] = '6-when-dyn-bad'
+        bp_wd6['plans']['cond_plan']['steps']['opt_step']['when'] = {'path': 'values.flag'}
+        bp_wd6['nodes']['wait_node']['routes'][0]['values'] = {'flag': {'$': 'outputs.res.note'}, 'base_cfg': 'ok'}
+        kwd6 = self._install_pkg(bp_wd6, impl_w4, assets_w4)
+        with self.assertRaises(Conflict) as exc_wd6:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': rwd['id'], 'key': kwd6, 'token': ow_wd['token']})
+        self.assertIn('cond-dyn', str(exc_wd6.exception))
+        self.assertIn('cond_plan', str(exc_wd6.exception))
+        RunTools(self.store, rwd['id'], ow_wd['token']).call('finish', {})
+
 
 if __name__ == '__main__':
     unittest.main()

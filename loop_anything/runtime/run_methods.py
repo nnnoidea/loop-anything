@@ -47,27 +47,52 @@ def _collect_value_keys(obj, out):
                 out.add(parts[1])
 
 
+def _collect_when_value_keys(expr, out):
+    if not isinstance(expr, dict):
+        return
+    if set(expr) == {'path'}:
+        _collect_value_keys(expr, out)
+        return
+    op = expr.get('op')
+    args = expr.get('args', [])
+    if op in ('and', 'or'):
+        if args:
+            _collect_when_value_keys(args[0], out)
+        return
+    for arg in args:
+        _collect_when_value_keys(arg, out)
+
+
 def _plan_value_keys(plan, route_steps):
     keys = set()
-    literal_steps = route_steps if (isinstance(route_steps, dict) and set(route_steps) != {'$'}) else {}
+    if route_steps is not None and (not isinstance(route_steps, dict) or set(route_steps) == {'$'}):
+        return keys
+    literal_steps = route_steps or {}
     for step_key, step in plan.get('steps', {}).items():
         ov = literal_steps.get(step_key)
-        ov_dict = ov if (isinstance(ov, dict) and set(ov) != {'$'}) else {}
-        if ov_dict.get('skip') is True:
+        if ov is not None and (not isinstance(ov, dict) or set(ov) == {'$'}):
+            continue
+        ov_dict = ov or {}
+        if ov_dict.get('skip') is True or ('skip' in ov_dict and ov_dict['skip'] is not False):
+            continue
+        if 'when' in step:
+            _collect_when_value_keys(step['when'], keys)
             continue
         if isinstance(step.get('each'), str) and step['each']:
             keys.add(step['each'].split('.')[0])
-        if 'when' in step:
-            _collect_value_keys(step['when'], keys)
-        ov_inputs = ov_dict.get('inputs') if (isinstance(ov_dict.get('inputs'), dict) and set(ov_dict['inputs']) != {'$'}) else {}
-        for port, raw in step.get('inputs', {}).items():
-            if port not in ov_inputs:
-                _collect_value_keys(raw, keys)
-        pt = step.get('parameters', {})
-        ov_params = ov_dict.get('parameters') if (isinstance(ov_dict.get('parameters'), dict) and set(ov_dict['parameters']) != {'$'}) else {}
-        if isinstance(pt, dict) and set(pt) != {'$'}:
-            pt = {k: v for k, v in pt.items() if k not in ov_params}
-        _collect_value_keys(pt, keys)
+        raw_ov_inputs = ov_dict.get('inputs')
+        if raw_ov_inputs is None or (isinstance(raw_ov_inputs, dict) and set(raw_ov_inputs) != {'$'}):
+            ov_inputs = raw_ov_inputs or {}
+            for port, raw in step.get('inputs', {}).items():
+                if port not in ov_inputs:
+                    _collect_value_keys(raw, keys)
+        raw_ov_params = ov_dict.get('parameters')
+        if raw_ov_params is None or (isinstance(raw_ov_params, dict) and set(raw_ov_params) != {'$'}):
+            ov_params = raw_ov_params or {}
+            pt = step.get('parameters', {})
+            if isinstance(pt, dict) and set(pt) != {'$'}:
+                pt = {k: v for k, v in pt.items() if k not in ov_params}
+            _collect_value_keys(pt, keys)
         for field in ('ref', 'after_refs'):
             if field in step:
                 _collect_value_keys(step[field], keys)
@@ -202,12 +227,6 @@ def _validate_active_routes(old, new_bp, new_impls, next_bindings):
                                 f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
                                 f"plan {plan_name!r}: {exc}"
                             ) from None
-                missing_val_refs = sorted(_plan_value_keys(new_plan, route_steps) - set(route_values))
-                if missing_val_refs:
-                    raise Conflict(
-                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                        f"plan {plan_name!r}: missing values key(s) {', '.join(missing_val_refs)}"
-                    )
             route_steps_val = route.get('steps', {})
             if isinstance(route_values, dict) and _is_static_value(route_values) and _is_static_value(route_steps_val):
                 static_round = route['round'] if ('round' in route and _is_static_value(route['round'])) else None
@@ -229,6 +248,13 @@ def _validate_active_routes(old, new_bp, new_impls, next_bindings):
                         f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
                         f"plan {plan_name!r}: {exc}"
                     ) from None
+            elif isinstance(route_values, dict) and set(route_values) != {'$'}:
+                missing_val_refs = sorted(_plan_value_keys(new_plan, route_steps) - set(route_values))
+                if missing_val_refs:
+                    raise Conflict(
+                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
+                        f"plan {plan_name!r}: missing values key(s) {', '.join(missing_val_refs)}"
+                    )
 
 
 def apply(store,run,key):
