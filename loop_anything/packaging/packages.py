@@ -16,7 +16,9 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 import zipfile
+from contextlib import closing, nullcontext
 
 from loop_anything.runtime.timeline_model import validate_v2
 from loop_anything.runtime.model import Invalid, Conflict
@@ -27,6 +29,199 @@ MANIFEST = 'loop.json'
 MAX_BYTES = 20 * 1024 * 1024
 MAX_FILES = 256
 PRIVATE_PARTS = {'.git', '.loop-anything', '.state-loop', '.codex', '.ssh', '__pycache__', '.venv'}
+ALIAS_PATTERN = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
+MAX_ALIAS_HISTORY = 20
+
+
+def initialize_aliases(db):
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS loop_aliases (
+            alias TEXT PRIMARY KEY,
+            key TEXT NOT NULL,
+            loop_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            previous_key TEXT,
+            updated_at REAL NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            history TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS loop_aliases_key ON loop_aliases(key);
+        CREATE INDEX IF NOT EXISTS loop_aliases_loop ON loop_aliases(loop_id);
+        CREATE TRIGGER IF NOT EXISTS loop_aliases_protect_delete
+        BEFORE DELETE ON loop_definitions
+        WHEN EXISTS (SELECT 1 FROM loop_aliases WHERE key = OLD.key)
+        BEGIN
+            SELECT RAISE(ABORT, 'Loop version is referenced by an active release alias; unalias it first');
+        END;
+    ''')
+
+
+def validate_alias(alias):
+    if not isinstance(alias, str) or not ALIAS_PATTERN.fullmatch(alias) or alias.startswith('pkg-'):
+        raise Invalid('Release alias must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63} and must not start with pkg-')
+    return alias
+
+
+def _alias_record(row):
+    try:
+        history = json.loads((row['history'] if 'history' in row.keys() else '[]') or '[]')
+    except (TypeError, ValueError):
+        history = []
+    return {
+        'alias': row['alias'],
+        'key': row['key'],
+        'loop_id': row['loop_id'],
+        'version': row['version'],
+        'previous_key': row['previous_key'],
+        'updated_at': row['updated_at'],
+        'note': row['note'] or '',
+        'history': history,
+    }
+
+
+def set_alias(store, alias, key, note=''):
+    alias = validate_alias(alias)
+    if not isinstance(key, str) or not key.strip():
+        raise Invalid('key must be nonempty text')
+    key = key.strip()
+    if key.startswith('alias:'):
+        raise Invalid('Alias target must be an immutable Loop package key, not another alias')
+    if note is None:
+        note = ''
+    if not isinstance(note, str):
+        raise Invalid('note must be text')
+    note = note.strip()
+    now = time.time()
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT 1 FROM loop_definitions WHERE key=?', (alias,)).fetchone():
+            raise Conflict('Release alias collides with an existing Loop key: ' + alias)
+        target = db.execute(
+            'SELECT d.key, d.document, l.archived_at FROM loop_definitions d LEFT JOIN loop_library l ON l.key=d.key WHERE d.key=?',
+            (key,),
+        ).fetchone()
+        if target is None:
+            raise Invalid('Unknown installed Loop key: ' + key)
+        if target['archived_at'] is not None:
+            raise Conflict('Cannot point release alias to an archived Loop version: ' + key)
+        bp = json.loads(target['document'])
+        loop_id = bp['id']
+        version = str(bp.get('version', ''))
+        prev = db.execute('SELECT * FROM loop_aliases WHERE alias=?', (alias,)).fetchone()
+        if prev is not None:
+            try:
+                history = json.loads(prev['history'] or '[]')
+            except (TypeError, ValueError):
+                history = []
+            if prev['key'] != key:
+                previous_key = prev['key']
+                history.append({
+                    'from_key': prev['key'],
+                    'to_key': key,
+                    'from_loop_id': prev['loop_id'],
+                    'from_version': prev['version'],
+                    'to_loop_id': loop_id,
+                    'to_version': version,
+                    'at': now,
+                    'note': note,
+                })
+            else:
+                previous_key = prev['previous_key']
+        else:
+            previous_key = None
+            history = [{
+                'from_key': None,
+                'to_key': key,
+                'to_loop_id': loop_id,
+                'to_version': version,
+                'at': now,
+                'note': note,
+            }]
+        history = history[-MAX_ALIAS_HISTORY:]
+        db.execute(
+            '''INSERT INTO loop_aliases(alias, key, loop_id, version, previous_key, updated_at, note, history)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(alias) DO UPDATE SET
+                 key=excluded.key, loop_id=excluded.loop_id, version=excluded.version,
+                 previous_key=excluded.previous_key, updated_at=excluded.updated_at,
+                 note=excluded.note, history=excluded.history''',
+            (alias, key, loop_id, version, previous_key, now, note, json.dumps(history, ensure_ascii=False)),
+        )
+        db.commit()
+    return {
+        'alias': alias,
+        'key': key,
+        'loop_id': loop_id,
+        'version': version,
+        'previous_key': previous_key,
+        'updated_at': now,
+        'note': note,
+        'history': history,
+    }
+
+
+def delete_alias(store, alias):
+    alias = validate_alias(alias)
+    with store.connection() as db:
+        db.execute('BEGIN IMMEDIATE')
+        prev = db.execute('SELECT key, loop_id, version FROM loop_aliases WHERE alias=?', (alias,)).fetchone()
+        if prev is None:
+            raise Invalid('Unknown release alias: ' + alias)
+        db.execute('DELETE FROM loop_aliases WHERE alias=?', (alias,))
+        db.commit()
+    return {
+        'deleted': True,
+        'alias': alias,
+        'previous_key': prev['key'],
+        'loop_id': prev['loop_id'],
+        'version': prev['version'],
+    }
+
+
+def list_aliases(store, *, loop_id=None, key=None, _db=None):
+    ctx = nullcontext(_db) if _db is not None else store.connection()
+    with ctx as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_aliases'").fetchone():
+            return []
+        filters, args = [], []
+        if loop_id is not None:
+            filters.append('loop_id=?')
+            args.append(loop_id)
+        if key is not None:
+            filters.append('key=?')
+            args.append(key)
+        where = ' WHERE ' + ' AND '.join(filters) if filters else ''
+        rows = db.execute('SELECT * FROM loop_aliases' + where + ' ORDER BY alias ASC', args).fetchall()
+        return [_alias_record(r) for r in rows]
+
+
+def resolve_key(db, key_or_alias):
+    """Resolve either an immutable Loop key or a release alias (`alias:<name>` or `<name>`)."""
+    if not isinstance(key_or_alias, str) or not key_or_alias.strip():
+        raise Invalid('Loop key or alias must be nonempty text')
+    raw = key_or_alias.strip()
+    ctx = db.connection() if hasattr(db, 'connection') else nullcontext(db)
+    with ctx as conn:
+        has_aliases = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_aliases'").fetchone())
+        if raw.startswith('alias:'):
+            alias_name = validate_alias(raw[6:])
+            if not has_aliases:
+                raise Invalid('Unknown release alias: ' + alias_name)
+            row = conn.execute('SELECT alias, key, loop_id, version FROM loop_aliases WHERE alias=?', (alias_name,)).fetchone()
+            if row is None:
+                raise Invalid('Unknown release alias: ' + alias_name)
+            if not conn.execute('SELECT 1 FROM loop_definitions WHERE key=?', (row[1],)).fetchone():
+                raise Invalid('Release alias target is missing: ' + row[1])
+            return {'key': row[1], 'alias': row[0], 'loop_id': row[2], 'version': row[3]}
+        if conn.execute('SELECT 1 FROM loop_definitions WHERE key=?', (raw,)).fetchone():
+            return {'key': raw, 'alias': None}
+        if has_aliases and not raw.startswith('pkg-') and ALIAS_PATTERN.fullmatch(raw):
+            row = conn.execute('SELECT alias, key, loop_id, version FROM loop_aliases WHERE alias=?', (raw,)).fetchone()
+            if row is not None:
+                if not conn.execute('SELECT 1 FROM loop_definitions WHERE key=?', (row[1],)).fetchone():
+                    raise Invalid('Release alias target is missing: ' + row[1])
+                return {'key': row[1], 'alias': row[0], 'loop_id': row[2], 'version': row[3]}
+        raise Invalid('Unknown loop_definition')
 
 
 def json_bytes(value):
@@ -256,11 +451,31 @@ def _child_loop_installed(database, child_key):
         return False
     uri = db_path.as_uri() + '?mode=ro'
     try:
-        with sqlite3.connect(uri, uri=True) as db:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             tables = {r[0] for r in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('loop_packages','loop_definitions')")}
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('loop_packages','loop_definitions','loop_aliases')")}
+            target_key = child_key.strip()
+            if target_key.startswith('alias:'):
+                alias_name = target_key[6:]
+                if 'loop_aliases' not in tables or not alias_name:
+                    return False
+                row = db.execute('SELECT key FROM loop_aliases WHERE alias=? LIMIT 1', (alias_name,)).fetchone()
+                if not row:
+                    return False
+                target_key = row[0]
+            else:
+                for table in ('loop_packages', 'loop_definitions'):
+                    if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE key=? LIMIT 1', (target_key,)).fetchone():
+                        return True
+                if 'loop_aliases' in tables and not target_key.startswith('pkg-'):
+                    row = db.execute('SELECT key FROM loop_aliases WHERE alias=? LIMIT 1', (target_key,)).fetchone()
+                    if not row:
+                        return False
+                    target_key = row[0]
+                else:
+                    return False
             for table in ('loop_packages', 'loop_definitions'):
-                if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE key=? LIMIT 1', (child_key,)).fetchone():
+                if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE key=? LIMIT 1', (target_key,)).fetchone():
                     return True
     except sqlite3.Error:
         return False
@@ -365,7 +580,7 @@ def load_installed(database, key):
     """Read-only even when smoke is the first CLI command in an empty directory."""
     uri = Path(database).resolve().as_uri() + '?mode=ro'
     try:
-        with sqlite3.connect(uri, uri=True) as db:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             row = db.execute('SELECT document, root, digest FROM loop_packages WHERE key=?', (key,)).fetchone()
     except sqlite3.Error as exc:
         raise Invalid('No installed package database: ' + str(exc)) from exc

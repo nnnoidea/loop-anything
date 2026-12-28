@@ -1,5 +1,6 @@
 """Call an installed Loop using ordinary Runs and the existing report/wait lifecycle."""
 import json
+from loop_anything.packaging.packages import resolve_key
 from loop_anything.runtime.model import Invalid,digest
 from loop_anything.runtime.store import Store,uid
 from loop_anything.runtime.timeline_model import expand
@@ -46,7 +47,7 @@ def advance(runtime, run_id):
                             'parameters':attempt['parameters'],'settings':run['settings']})
                         if not isinstance(values,dict):raise Invalid('Called Loop inputs must resolve to an object')
                     binding=task.get('child_call')
-                    reuse=bool(binding and (attempt.get('child_run_id') or (binding['key']==config['key'] and binding['inputs']==digest(values))))
+                    reuse=bool(binding and (attempt.get('child_run_id') or (binding.get('configured_key',binding['key'])==config['key'] and binding['inputs']==digest(values))))
                     if reuse:
                         from loop_anything.runtime.timelines import current_run_id
                         child_id=current_run_id(db,header(db,binding['run_id']))
@@ -58,9 +59,12 @@ def advance(runtime, run_id):
                             child=header(db,child_id)
                     else:
                         if run.get('superseded_by'):continue
+                        resolved=resolve_key(db,config['key'])
+                        resolved_key=resolved['key']
+                        resolved_alias=resolved.get('alias')
                         ancestor=run
                         while True:
-                            if ancestor['loop_key']==config['key']:
+                            if ancestor['loop_key']==resolved_key:
                                 raise Invalid('Recursive Loop calls are not supported; use Tasks/plans for iteration')
                             parent=ancestor.get('parent_call')
                             if not parent:break
@@ -71,7 +75,8 @@ def advance(runtime, run_id):
                                 authorization=run['settings'].get('constraints',''),acquire=False,_db=db,created_by=run.get('created_by',''),
                                 notification_command=run['settings'].get('notification_command'),
                                 notification_route=run['settings'].get('notification_route'),
-                                agent_executor=(run.get('run_overlay') or {}).get('agent_executor'))
+                                agent_executor=(run.get('run_overlay') or {}).get('agent_executor'),
+                                draft_only=True if run.get('draft_only') else None)
                             seed_child(child,config)
                             child['parent_call']={'run_id':run_id,'task_id':task['id'],'execution_id':attempt['id']}
                             if run.get('notification_conversation_id'):child['notification_conversation_id']=run['notification_conversation_id']
@@ -82,8 +87,10 @@ def advance(runtime, run_id):
                             db.execute('ROLLBACK TO create_child')
                             db.execute('RELEASE create_child')
                             raise
-                        task['child_call']={'run_id':child['id'],'key':config['key'],'inputs':digest(values)}
-                        Store.log(run,'loop_called','Created called Run',attempt['id'],{'run_id':child['id'],'key':config['key']})
+                        task['child_call']={'run_id':child['id'],'key':child['loop_key'],'configured_key':config['key'],
+                            **({'resolved_from_alias':resolved_alias} if resolved_alias else {}),'inputs':digest(values)}
+                        Store.log(run,'loop_called','Created called Run',attempt['id'],
+                            {'run_id':child['id'],'key':child['loop_key'],**({'resolved_from_alias':resolved_alias} if resolved_alias else {})})
                     attempt['child_run_id']=child['id'];attempt['child_status']=child['status']
                     if not attempt.get('external_id'):
                         runtime.report_in_run(run,attempt,{'event':'submitted','report_id':'loop:'+child['id']+':submitted',

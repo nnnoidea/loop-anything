@@ -114,7 +114,14 @@ Recommended Agent closed-loop workflow:
 {"mode":"eval_cases","operation":"capture","run_id":"RUN_ID","task_id":"TASK_ID","name":"Round 3 convergence choice","notes":"Should switch method instead of repeating","tags":["regression"],"assertions":[{"message":"Must choose new method","test":{"op":"eq","args":[{"path":"candidate.outputs.decision.action"},"switch"]}}]}
 ```
 
-Other `eval_cases` operations: `list` (`loop_id?`, `node_id?`, `tag?`), `read` (`case_id`), `update` (`case_id`, `name?`, `notes?`, `tags?`, `assertions?`), `delete` (`case_id`), `list_runs` (`loop_id?`), and `read_run` (`eval_run_id`).
+Other `eval_cases` operations: `list` (`loop_id?`, `node_id?`, `tag?`), `read` (`case_id`), `update` (`case_id`, `name?`, `notes?`, `tags?`, `assertions?`, `extra_paths?`, `locked?`, `unlock?`), `delete` (`case_id`, `unlock?`), `list_runs` (`loop_id?`), and `read_run` (`eval_run_id`).
+
+### Frozen (`locked`) eval cases and `draft_only` safety guardrails
+
+- **Locking benchmark cases**: Pass `"locked": true` on `capture` (or later on `update`) to freeze a regression case's `assertions`, `name`, `notes`, `tags`, and `extra_paths`. Once `locked=true`, any `update` mutating those fields (or unsetting `locked`) and any `delete` fail with `Conflict` unless an authorized non-`draft_only` caller explicitly passes `"unlock": true`. Capturing new cases is always permitted.
+- **Server-enforced `draft_only` execution scope**: Start a meta-optimization Run with `start_run(draft_only=true)` or declare `limits.draft_only: true` on the Loop (inherited automatically by child Runs and continuations). Dispatched Run Agents receive a Run-scoped tool endpoint (`/runs/<run_id>/executions/<token>/api/tools`) and bound caller credentials so both HTTP and NAS tool calls enforce the guardrail server-side:
+  - **Allowed**: read tools, `edit_loop` draft edits, `check_loop(mode="validate"|"test"|"replay")`, and `check_loop(mode="eval_cases", operation="capture"|"list"|"read"|"list_runs"|"read_run")` (plus updating/deleting unlocked cases without `unlock=true`).
+  - **Rejected with `Conflict`**: `manage_loop(action="publish"|"set_alias"|"delete_alias"|"archive"|"delete")`, and `check_loop(mode="eval_cases", operation="update"|"delete")` targeting a `locked` case or passing `unlock=true`.
 
 2. **Run a current-version A/B baseline** (`evalrun-A`) against the saved cases before editing (reuse `evalrun-A` across draft iterations so you isolate your edit's net effect from model or environment drift):
 

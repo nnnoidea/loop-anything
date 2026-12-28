@@ -36,6 +36,15 @@ def process_prompt(config, context, template=None, indent=None):
     return encoded if template is None else template.replace('{{context}}',encoded)
 
 
+def scoped_execution_base(platform_url, run_id, token):
+    if not isinstance(platform_url, str) or not platform_url.strip():
+        return None
+    clean = platform_url.strip().rstrip('/')
+    if clean.startswith(('http://', 'https://')):
+        return f'{clean}/runs/{run_id}/executions/{token}'
+    return clean
+
+
 def _rewrite_http_callback_url(raw_url, base):
     if not isinstance(raw_url, str) or not raw_url.strip():
         return raw_url
@@ -54,6 +63,11 @@ def _rewrite_http_callback_url(raw_url, base):
         if len(fparts) == 3 and fparts[0] == 'communication':
             return f'{base}/communication/{fparts[1]}/{fparts[2]}'
     parts = [p for p in parsed.path.split('/') if p]
+    if len(parts) >= 4 and parts[0] == 'runs' and parts[2] == 'executions':
+        if len(parts) == 4:
+            return f'{base}/runs/{parts[1]}/executions/{parts[3]}'
+        if len(parts) == 6 and parts[4:] == ['api', 'tools']:
+            return f'{base}/runs/{parts[1]}/executions/{parts[3]}/api/tools'
     if clean.startswith(('http://', 'https://', '/')):
         return base
     return raw_url
@@ -86,7 +100,7 @@ def receiver_context(value, team_root=None, mounted_root=None, resource_root=Non
         for scope in (value, nested_ctx, nested_task):
             if not isinstance(scope, dict):
                 continue
-            for key in ('platform_url', 'execution_url'):
+            for key in ('platform_url', 'execution_url', 'tool_url'):
                 if key in scope:
                     if isinstance(scope[key], str) and scope[key].strip():
                         scope[key] = _rewrite_http_callback_url(scope[key], base)
@@ -95,7 +109,7 @@ def receiver_context(value, team_root=None, mounted_root=None, resource_root=Non
     if team_root and mounted_root:
         mount=lambda path:module('platform_transport').mount_path(path,[team_root],mounted_root)
         if 'resource_root' in value:value['resource_root']=mount(value['resource_root'])
-        for key in ('platform_url','execution_url'):
+        for key in ('platform_url','execution_url','tool_url'):
             if isinstance(value.get(key),str) and value[key].startswith('nas://'):
                 url,sep,scope=value[key][6:].partition('#');value[key]='nas://'+mount(url)+sep+scope
         for skill in [value.get('handbook'),*(value.get('skills') or [])]:
@@ -252,6 +266,10 @@ def tool_context(definitions, context, detailed=TASK_TOOLS):
             bound.append('task_id')
         if name == 'control_run' and 'execution_id' in arguments and 'execution_id' in context:
             bound.append('execution_id')
+        if context.get('draft_only'):
+            for k in ('caller_run_id', 'caller_token'):
+                if k in arguments and k in context and k not in bound:
+                    bound.append(k)
         if name not in detailed:
             summary = tool['description'].partition('. ')[0].rstrip('.') + '.'
             tools[name] = {'description': summary}
@@ -282,11 +300,27 @@ def task_context(store, run, execution, platform_url, scope_task):
                    platform_client=str(root / 'scripts/call.py'))
     if execution['implementation'].get('prompt'):
         context.update(platform_guide=str(root / 'references/run.md'), capability_tool='read_capabilities')
+    draft_only = bool(run.get('draft_only'))
+    effective_platform_url = platform_url
+    tool_url = None
+    if draft_only and isinstance(platform_url, str) and platform_url.strip():
+        scoped_base = scoped_execution_base(platform_url, run['id'], execution['token'])
+        if scoped_base and scoped_base.startswith(('http://', 'https://')):
+            effective_platform_url = scoped_base
+            tool_url = scoped_base + '/api/tools'
+        else:
+            tool_url = platform_url.strip().rstrip('/') + '/api/tools'
     context.update(run_id=run['id'], created_by=run.get('created_by', ''), execution_id=execution['id'],
-                   token=execution['token'], scope_task=scope_task, platform_url=platform_url,
+                   token=execution['token'], scope_task=scope_task, platform_url=effective_platform_url,
                    execution_executor=execution['implementation'].get('executor'),
                    execution_session={'provider': provider_for(execution['implementation']),
                                       'native_session': execution.get('native_session'),
                                       'registration_tool': 'control_run'})
+    if draft_only:
+        context['draft_only'] = True
+        context['caller_run_id'] = run['id']
+        context['caller_token'] = execution['token']
+        if tool_url:
+            context['tool_url'] = tool_url
     context.update(tool_context(PlatformTools(store).definitions(), context))
     return context

@@ -76,9 +76,13 @@ def validate_v2(bp, implementations):
             raise Invalid('Implementation references an unknown node')
         location = ['limits']
         limits = bp.get('limits', {})
-        if not isinstance(limits, dict) or set(limits) - {'max_tasks', 'max_attempts', 'max_agent_calls', 'attempts_by_node'}:
+        if not isinstance(limits, dict) or set(limits) - {'max_tasks', 'max_attempts', 'max_agent_calls', 'attempts_by_node', 'draft_only'}:
             raise Invalid('Unknown runtime limit')
         for key, limit in limits.items():
+            if key == 'draft_only':
+                if type(limit) is not bool:
+                    raise Invalid('limits.draft_only must be a boolean')
+                continue
             values = limit.values() if key == 'attempts_by_node' and isinstance(limit, dict) else [limit]
             if any(type(v) is not int or v < 1 for v in values):
                 raise Invalid('Runtime limits must be positive integers')

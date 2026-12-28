@@ -66,7 +66,7 @@ _EDIT_LOOP_SCHEMAS = {
         kind={'type': 'string', 'enum': ['agent', 'command', 'external', 'event', 'approval', 'timer', 'loop']},
         command={**STRINGS, 'description': 'Command argv. Interactive agents receive {{prompt}} or {{prompt_file}}. Other agents receive stdin.'},
         observe={**STRINGS, 'description': 'External job observation argv.'},
-        cwd=TEXT, timeout={'type': 'number'}, event=TEXT,
+        cwd=TEXT, timeout={'type': 'number'}, wait_timeout={'type': 'number', 'description': 'Optional waiting deadline in seconds for kind=external executions (triggers lifecycle timeout event if exceeded while waiting).'}, event=TEXT,
         wait={**OBJ, 'description': 'Timers accept seconds or timezone-aware until. Events accept key and optional timeout.'},
         loop={**OBJ, 'description': 'Child Loop key, optional inputs and seed, and result envelope mapping. Retries reuse the child Run.'},
         prompt={**TEXT, 'description': 'Replaces the default Agent prompt. {{context}} expands the dispatch JSON.'},
@@ -112,6 +112,7 @@ _CHECK_LOOP_SCHEMAS = {
         'case_id': TEXT, 'eval_run_id': TEXT,
         'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT, 'limit': INT, 'offset': INT,
         'name': TEXT, 'notes': TEXT, 'tags': STRINGS, 'extra_paths': STRINGS,
+        'locked': BOOL, 'unlock': BOOL,
         'assertions': {'type': 'array', 'items': object_schema({'message': TEXT, 'test': OBJ}, ['message', 'test'])},
     }, ['operation']),
     'replay': object_schema({
@@ -130,6 +131,9 @@ _MANAGE_LOOP_SCHEMAS = {
     'export': object_schema({'draft_id': TEXT}, ['draft_id']),
     'archive': object_schema({'key': TEXT, 'draft_id': TEXT, 'revision': INT, 'archived': BOOL}, ['archived']),
     'delete': object_schema({'key': TEXT, 'draft_id': TEXT, 'revision': INT}, []),
+    'set_alias': object_schema({'alias': TEXT, 'key': TEXT, 'note': TEXT}, ['alias', 'key']),
+    'delete_alias': object_schema({'alias': TEXT}, ['alias']),
+    'list_aliases': object_schema({'loop_id': TEXT}, []),
 }
 
 _LOOP_CONFIG_SCHEMAS = {
@@ -190,14 +194,16 @@ class PlatformTools:
         check_loop_props = _merged(
             'mode',
             {'type': 'string', 'enum': list(_CHECK_LOOP_SCHEMAS),
-             'description': 'validate: static validation of a draft; preview_plan: expand a plan template without creating a Run; validate_parameters: validate prospective Task parameters against node + candidate contracts; test: run simulated scenarios in a throwaway database; smoke: explicitly test real Agent startup and simulated external transitions for an installed Loop; eval_cases: capture/list/read/update/delete offline regression eval cases (and eval run history) from historical decision Tasks; replay: run isolated offline single-node replay against a draft or installed Loop (one historical task or saved regression suite) with baseline vs candidate diff.'},
+             'description': 'validate: static validation of a draft; preview_plan: expand a plan template without creating a Run; validate_parameters: validate prospective Task parameters against node + candidate contracts; test: run simulated scenarios in a throwaway database; smoke: explicitly test real Agent startup and simulated external transitions for an installed Loop; eval_cases: capture/list/read/update/delete offline regression eval cases (supports locked/unlock protection and eval run history) from historical decision Tasks; replay: run isolated offline single-node replay against a draft or installed Loop (one historical task or saved regression suite) with baseline vs candidate diff.'},
             _CHECK_LOOP_SCHEMAS,
+            {'caller_run_id': TEXT, 'caller_token': TEXT},
         )
         manage_loop_props = _merged(
             'action',
             {'type': 'string', 'enum': list(_MANAGE_LOOP_SCHEMAS),
-             'description': 'publish: install validated draft (auto_version=true picks next version); export: export draft as Loop ZIP base64; archive: archive/restore installed version or draft; delete: delete draft or unused installed version.'},
+             'description': 'publish: install validated draft (auto_version=true picks next version); export: export draft as Loop ZIP base64; archive: archive/restore installed version or draft; delete: delete draft or unused installed version; set_alias: atomically point a mutable release alias to an immutable installed Loop key (recording previous_key & swap history); delete_alias: remove a release alias; list_aliases: list active release aliases.'},
             _MANAGE_LOOP_SCHEMAS,
+            {'caller_run_id': TEXT, 'caller_token': TEXT},
         )
         loop_config_props = _merged(
             'action',
@@ -222,12 +228,12 @@ class PlatformTools:
             ('read_loop', 'Read a Loop draft or installed definition, in full or by selector. Optional node_id (+ implementation_id), plan (+ step), or asset_path selects one part and its explicit references. Without selectors returns the complete Loop. Targeted reads include draft revision; asset text is decoded UTF-8.', {'draft_id': TEXT, 'key': TEXT, 'node_id': TEXT, 'implementation_id': TEXT, 'plan': TEXT, 'step': TEXT, 'asset_path': TEXT}, [], True),
             ('edit_loop', 'Create, copy, or author a Loop draft: metadata/handbook/state/observations (set_loop), nodes (put_node, remove_node), implementations (set_implementation), package files (put_asset), and plan steps (put_step, remove_step, connect_steps).', edit_loop_props, ['action'], False),
             ('check_loop', 'Validate a draft, preview a plan expansion, validate prospective Task parameters, run simulated author scenarios (test), run explicit real-Agent startup probes (smoke), manage saved offline regression eval cases (eval_cases), or run isolated offline decision-node replay against a draft or installed Loop (replay).', check_loop_props, ['mode'], False),
-            ('manage_loop', 'Publish a validated draft, export a draft as a Loop ZIP, archive/restore a Loop or draft, or delete an unused Loop version or draft.', manage_loop_props, ['action'], False),
+            ('manage_loop', 'Publish a validated draft, export a draft as a Loop ZIP, archive/restore a Loop or draft, delete an unused Loop version or draft, or manage mutable release aliases (set_alias/delete_alias/list_aliases).', manage_loop_props, ['action'], False),
             ('loop_config', 'Read or update recipient Loop execution configuration (inputs, bindings, implementation overrides, skill_addendum) and Agent model preferences.', loop_config_props, ['action'], False),
             ('acquire_run', 'Acquire a temporary operation scope for a Run or one Task. Call finish after your changes.', {'run_id': TEXT, 'task_id': TEXT}, ['run_id'], False),
-            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Supply timeline_id to reuse a Timeline (including migrating an external-push Timeline to a native Loop without losing history); continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; external_ref attaches an optional external tracker URL (Jira/GitHub Issue); subscription configures topic notification outlet and highlight alerts. recovery_policy is opt-in for this Run only. Keep request_id stable on retries.', {'request_id': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'external_ref': {'oneOf': [{'type': 'null'}, TEXT, OBJ]}, 'key': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ,
+            ('start_run', 'Start the Loop and return its Run and Timeline IDs. Supply key (an immutable pkg-... key, alias:<name>, or release alias name) or explicit alias; the resolved immutable key is pinned on the Run. Supply timeline_id to reuse a Timeline (including migrating an external-push Timeline to a native Loop without losing history); continue_run_id explicitly recovers an interrupted Run without resubmitting in-flight work; config applies a single-Run execution overlay without modifying loop-configs/<key>.json; agent_executor routes unbound Agent nodes (and flow_agent) to a registered receiver and inherits to child Loop Runs; draft_only restricts dispatched Run Agents to draft/eval work (blocking publish, alias mutations, archive/delete, and locked eval_case edits/unlocks); external_ref attaches an optional external tracker URL (Jira/GitHub Issue); subscription configures topic notification outlet and highlight alerts. recovery_policy is opt-in for this Run only. Keep request_id stable on retries.', {'request_id': TEXT, 'timeline_id': TEXT, 'continue_run_id': TEXT, 'objective': TEXT, 'constraints': TEXT, 'tags': STRINGS, 'external_ref': {'oneOf': [{'type': 'null'}, TEXT, OBJ]}, 'key': TEXT, 'alias': TEXT, 'title': TEXT, 'created_by': TEXT, 'inputs': OBJ, 'bindings': OBJ, 'config': OBJ, 'agent_executor': {'type': ['string', 'null']}, 'draft_only': BOOL, 'caller_run_id': TEXT, 'caller_token': TEXT, 'notification_command': STRINGS, 'notification_route': TEXT, 'pre_burn_gate': {'type': ['boolean', 'object', 'null']}, 'subscription': OBJ,
              'recovery_policy': object_schema({'mode': {'type': 'string', 'enum': ['off', 'agent_view', 'agent_tasks', 'agent_view_and_tasks']},
-                                              'notify': {'type': 'string', 'enum': ['existing', 'immediate', 'unverified']}}, ['mode'])}, ['request_id', 'key', 'title'], False),
+                                              'notify': {'type': 'string', 'enum': ['existing', 'immediate', 'unverified']}}, ['mode'])}, ['request_id', 'title'], False),
             ('list_runs', 'Paginated compact Run summaries and per-person counts, without execution/record bodies. created_by is an exact display name, query searches titles/IDs/people/Loop names/objectives. root_only groups child Runs under their parent; parent_run_id retrieves children; timeline_id filters Runs belonging to one Timeline; latest_per_timeline folds multiple Runs of the same Timeline into one latest entry with timeline_run_count. view=revisions returns Run IDs and change stamps.', {'view': {'enum': ['summary', 'revisions']}, 'known_revisions': {'type': 'array', 'items': object_schema({'id': TEXT, 'revision': INT, 'observation_stamp': {'type': ['string', 'null']}})}, 'run_ids': {'type': 'array', 'items': TEXT}, 'query': TEXT, 'status': TEXT, 'created_by': TEXT, 'loop_key': TEXT, 'loop_id': TEXT, 'timeline_id': TEXT, 'created_from': {'type': 'number'}, 'created_to': {'type': 'number'}, 'active_from': {'type': 'number'}, 'active_to': {'type': 'number'}, 'sort': {'enum': ['created_at', 'last_activity_at']}, 'order': {'enum': ['asc', 'desc']}, 'archived': {'enum': ['exclude', 'include', 'only']}, 'root_only': BOOL, 'latest_per_timeline': BOOL, 'parent_run_id': TEXT, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}, 'offset': {'type': 'integer', 'minimum': 0}}, [], True),
         ]
         result = [{'name': n, 'description': d, 'inputSchema': object_schema(p, required), 'annotations': {'readOnlyHint': ro}}
@@ -248,12 +254,49 @@ class PlatformTools:
             result.append(d)
         return result
 
-    def respond(self, name, arguments, *, base_url=''):
+    def respond(self, name, arguments, *, base_url='', caller_run_id=None, caller_token=None):
         try:
-            result = self.call(name, arguments, base_url=base_url)
+            result = self.call(name, arguments, base_url=base_url, caller_run_id=caller_run_id, caller_token=caller_token)
             return {'ok': True, **(result if isinstance(result, dict) else {'result': result})}
         except (ValueError, KeyError, TypeError, StopIteration) as exc:
             return {'ok': False, 'error': {'code': 'conflict' if isinstance(exc, Conflict) else 'invalid_request', 'message': str(exc), **({'path': exc.path} if isinstance(exc, Invalid) and exc.path else {})}}
+
+    def _resolve_caller_scope(self, caller_run_id, caller_token):
+        if caller_run_id is None and caller_token is None:
+            return None
+        if not isinstance(caller_run_id, str) or not caller_run_id.strip() or not isinstance(caller_token, str) or not caller_token.strip():
+            raise Invalid('caller_run_id and caller_token must both be nonempty strings')
+        run = self.store.get(caller_run_id.strip())
+        from loop_anything.interfaces.agent_tasks import require_owner
+        owner = require_owner(run, caller_token.strip())
+        return {'run': run, 'owner': owner, 'draft_only': bool(run.get('draft_only'))}
+
+    def _enforce_draft_only(self, scope, name, a):
+        if not scope or not scope.get('draft_only'):
+            return
+        run_id = scope['run']['id']
+        if name == 'manage_loop':
+            action = a.get('action')
+            if action in ('publish', 'set_alias', 'delete_alias', 'archive', 'delete'):
+                raise Conflict(f'Run {run_id} is in draft_only mode; manage_loop(action={action!r}) is not permitted')
+        elif name == 'check_loop' and a.get('mode') == 'eval_cases':
+            op = a.get('operation')
+            if op in ('update', 'delete'):
+                if a.get('unlock') is True:
+                    raise Conflict(f'Run {run_id} is in draft_only mode; unlocking eval_cases is not permitted')
+                case_id = a.get('case_id')
+                if isinstance(case_id, str) and case_id:
+                    from loop_anything.packaging import replay as replay_mod
+                    try:
+                        case_doc = replay_mod.read_case(self.store, case_id)['case']
+                    except Invalid:
+                        case_doc = None
+                    if case_doc and case_doc.get('locked'):
+                        raise Conflict(f'Run {run_id} is in draft_only mode; locked eval_case {case_id} cannot be modified or deleted')
+        elif name == 'start_run':
+            if a.get('draft_only') is False:
+                raise Conflict(f'Run {run_id} is in draft_only mode; spawned Runs must remain draft_only')
+            a['draft_only'] = True
 
     def _draft(self, id, revision=None):
         draft = next((d for d in self.store.drafts() if d['id'] == id), None)
@@ -264,7 +307,9 @@ class PlatformTools:
         return draft
 
     def _installed(self, key):
-        loop = next(iter(self.store.catalog(key=key)), None)
+        from loop_anything.packaging.packages import resolve_key
+        resolved = resolve_key(self.store, key)
+        loop = next(iter(self.store.catalog(key=resolved['key'])), None)
         if loop is None:
             raise Invalid('Unknown installed Loop key')
         return loop
@@ -425,12 +470,24 @@ class PlatformTools:
         response.update(value=value, references=self._references(loop, selection))
         return response
 
-    def call(self, name, arguments, *, base_url=''):
+    def call(self, name, arguments, *, base_url='', caller_run_id=None, caller_token=None):
         definitions = {d['name']: d for d in self.definitions()}
         if name not in definitions:
             raise Invalid('Unknown platform tool')
-        contract(arguments, definitions[name]['inputSchema'], 'arguments')
+        if not isinstance(arguments, dict):
+            raise Invalid('arguments must be an object')
         a = copy.deepcopy(arguments)
+        arg_caller_run_id = a.pop('caller_run_id', None)
+        arg_caller_token = a.pop('caller_token', None)
+        if caller_run_id is not None and arg_caller_run_id is not None and arg_caller_run_id != caller_run_id:
+            raise Conflict('Scoped caller identity mismatch')
+        if caller_token is not None and arg_caller_token is not None and arg_caller_token != caller_token:
+            raise Conflict('Scoped caller identity mismatch')
+        eff_caller_run_id = caller_run_id if caller_run_id is not None else arg_caller_run_id
+        eff_caller_token = caller_token if caller_token is not None else arg_caller_token
+        caller_scope = self._resolve_caller_scope(eff_caller_run_id, eff_caller_token)
+        contract(a, definitions[name]['inputSchema'], 'arguments')
+        self._enforce_draft_only(caller_scope, name, a)
         if name == 'resources':
             action = a.pop('action', 'read')
             contract(a, _RESOURCES_SCHEMAS[action], 'arguments')
@@ -499,7 +556,7 @@ class PlatformTools:
                         raise Invalid('capture requires run_id and task_id')
                     return replay_mod.capture_case(
                         self.store, a['run_id'], a['task_id'],
-                        **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions', 'extra_paths') if k in a},
+                        **{k: a[k] for k in ('execution_id', 'name', 'notes', 'tags', 'assertions', 'extra_paths', 'locked') if k in a},
                     )
                 if op == 'list':
                     return replay_mod.list_cases(self.store, **{k: a[k] for k in ('loop_id', 'node_id', 'tag', 'limit', 'offset') if k in a})
@@ -512,12 +569,12 @@ class PlatformTools:
                         raise Invalid('update requires case_id')
                     return replay_mod.update_case(
                         self.store, a['case_id'],
-                        **{k: a[k] for k in ('name', 'notes', 'tags', 'assertions') if k in a},
+                        **{k: a[k] for k in ('name', 'notes', 'tags', 'assertions', 'extra_paths', 'locked', 'unlock') if k in a},
                     )
                 if op == 'delete':
                     if 'case_id' not in a:
                         raise Invalid('delete requires case_id')
-                    return replay_mod.delete_case(self.store, a['case_id'])
+                    return replay_mod.delete_case(self.store, a['case_id'], **{k: a[k] for k in ('unlock',) if k in a})
                 if op == 'list_runs':
                     return replay_mod.list_eval_runs(self.store, **{k: a[k] for k in ('loop_id', 'limit') if k in a})
                 if op == 'read_run':
@@ -530,7 +587,9 @@ class PlatformTools:
             if mode == 'smoke':
                 from loop_anything.packaging.runtime_smoke import runtime_smoke
                 from loop_anything.packaging.configuration import installed
-                document, root, configuration = installed(self.store.filename, a.pop('key'))
+                from loop_anything.packaging.packages import resolve_key
+                resolved_key = resolve_key(self.store, a.pop('key'))['key']
+                document, root, configuration = installed(self.store.filename, resolved_key)
                 return runtime_smoke(document, root, configuration=configuration['config'], database=self.store.filename, **a)
             if bool(a.get('draft_id')) == bool(a.get('key')):
                 raise Invalid('Supply exactly one draft_id or key')
@@ -559,7 +618,22 @@ class PlatformTools:
         if name == 'manage_loop':
             action = a.pop('action')
             contract(a, _MANAGE_LOOP_SCHEMAS[action], 'arguments')
+            if action == 'set_alias':
+                from loop_anything.packaging.packages import set_alias
+                return set_alias(self.store, a['alias'], a['key'], a.get('note', ''))
+            if action == 'delete_alias':
+                from loop_anything.packaging.packages import delete_alias
+                return delete_alias(self.store, a['alias'])
+            if action == 'list_aliases':
+                from loop_anything.packaging.packages import list_aliases
+                return {'aliases': list_aliases(self.store, loop_id=a.get('loop_id'))}
             if action in ('archive', 'delete'):
+                if action == 'delete' and a.get('key'):
+                    from loop_anything.packaging.packages import list_aliases
+                    active = list_aliases(self.store, key=a['key'])
+                    if active:
+                        names = ', '.join(item['alias'] for item in active)
+                        raise Conflict(f'Installed Loop version is referenced by active release alias(es): {names}; delete or repoint the alias first')
                 from loop_anything.runtime.run_library import manage_loop
                 return manage_loop(self.store, delete=action == 'delete', **a)
             draft = self._draft(a['draft_id'], a.get('revision'))
@@ -580,8 +654,14 @@ class PlatformTools:
                 return dict(published(self.store, install(self.store, raw)), draft_id=draft['id'], revision=draft['revision'])
             return {'filename': bp['id'] + '.loop.zip', 'base64': base64.b64encode(raw).decode()}
         if name == 'list_loops':
-            return {'loops': [{'key': d['key'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'name': d['loop_definition'].get('name', d['loop_definition']['id']), 'archived_at': d.get('archived_at')} for d in self.store.catalog(a.get('include_archived', False))],
-                    'drafts': [{'draft_id': d['id'], 'revision': d['revision'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'updated_at': d['updated_at'], 'name': d['loop_definition'].get('name'), 'archived_at': d.get('archived_at')} for d in self.store.drafts(a.get('include_archived', False))]}
+            from loop_anything.packaging.packages import list_aliases
+            all_aliases = list_aliases(self.store)
+            by_key = {}
+            for item in all_aliases:
+                by_key.setdefault(item['key'], []).append(item['alias'])
+            return {'loops': [{'key': d['key'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'name': d['loop_definition'].get('name', d['loop_definition']['id']), 'archived_at': d.get('archived_at'), 'aliases': by_key.get(d['key'], [])} for d in self.store.catalog(a.get('include_archived', False))],
+                    'drafts': [{'draft_id': d['id'], 'revision': d['revision'], 'loop_id': d['loop_definition']['id'], 'version': d['loop_definition']['version'], 'updated_at': d['updated_at'], 'name': d['loop_definition'].get('name'), 'archived_at': d.get('archived_at')} for d in self.store.drafts(a.get('include_archived', False))],
+                    'aliases': all_aliases}
         if name == 'read_loop':
             if bool(a.get('draft_id')) == bool(a.get('key')):
                 raise Invalid('Supply exactly one draft_id or key')
@@ -589,10 +669,10 @@ class PlatformTools:
             if a.get('key') and 'asset_path' not in a:
                 from loop_anything.packaging.packages import resolve_skill
                 bp = loop['loop_definition']
-                bp['handbook'] = resolve_skill(self.store.filename, a['key'], bp.get('handbook', {}))
+                bp['handbook'] = resolve_skill(self.store.filename, loop['key'], bp.get('handbook', {}))
                 for node in bp['nodes'].values():
                     if 'skills' in node:
-                        node['skills'] = [resolve_skill(self.store.filename, a['key'], skill) for skill in node['skills']]
+                        node['skills'] = [resolve_skill(self.store.filename, loop['key'], skill) for skill in node['skills']]
             from loop_anything.authoring_guidance import authoring_context
             if any(k in a for k in ('node_id', 'implementation_id', 'plan', 'step', 'asset_path')):
                 return dict(self._read_selection(loop, a), platform_guide={'tool': 'read_capabilities', 'reference': 'references/platform-capabilities.md'})
@@ -620,7 +700,7 @@ class PlatformTools:
                 assets, checks = [], {}
                 if source.get('package_key'):
                     from loop_anything.packaging.packages import load_installed, installed_assets
-                    doc, root = load_installed(self.store.filename, a['key'])
+                    doc, root = load_installed(self.store.filename, source['key'])
                     source = dict(doc, loop_definition=source['loop_definition'])
                     assets = [{'path': n, 'base64': base64.b64encode(data).decode(), 'executable': executable}
                               for n, (data, executable) in installed_assets(doc, root).items()]
@@ -706,7 +786,7 @@ class PlatformTools:
                 if node not in bp['nodes']:
                     raise Invalid('Unknown node_id')
                 from loop_anything.runtime.implementations import catalog_copy, validate_candidates
-                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'model_flag', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
+                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'model_flag', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
                 clear = set(a.get('clear', []))
                 if clear - (fields - {'kind'}):
                     raise Invalid('clear names optional implementation fields')

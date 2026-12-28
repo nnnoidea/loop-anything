@@ -53,6 +53,8 @@ class Store:
             initialize_replay(db)
             from loop_anything.packaging.file_snapshots import initialize as initialize_file_snapshots
             initialize_file_snapshots(db)
+            from loop_anything.packaging.packages import initialize_aliases
+            initialize_aliases(db)
             db.execute("INSERT OR REPLACE INTO platform_settings VALUES ('journal_mode',?)",(json.dumps(mode),));db.commit()
 
     @contextmanager
@@ -107,8 +109,18 @@ class Store:
         if filters:
             query += ' WHERE '+' AND '.join(filters)
         with self.connection() as db:
+            aliases_by_key = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_aliases'").fetchone():
+                for ar in db.execute('SELECT alias, key, previous_key, updated_at, note FROM loop_aliases ORDER BY alias ASC'):
+                    aliases_by_key.setdefault(ar['key'], []).append({
+                        'alias': ar['alias'],
+                        'previous_key': ar['previous_key'],
+                        'updated_at': ar['updated_at'],
+                        'note': ar['note'] or '',
+                    })
             return [dict(key=r['key'],archived_at=r['archived_at'],loop_definition=json.loads(r['document']),
                          implementations=json.loads(r['implementations']),
+                         aliases=aliases_by_key.get(r['key'], []),
                          **({'package_key':r['package_key']} if r['package_key'] else {}))
                     for r in db.execute(query+' ORDER BY d.key',args)]
 
@@ -152,9 +164,12 @@ class Store:
             db.commit()
         return {'id': draft_id, 'revision': revision, 'updated_at': now, 'loop_definition': loop_definition, 'implementations': implementations, **extra}
 
-    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None):
+    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None, draft_only=None):
         import re
         from loop_anything.runtime.run_library import user_name
+        from loop_anything.packaging.packages import resolve_key
+        if draft_only is not None and type(draft_only) is not bool:
+            raise Invalid('draft_only must be boolean')
         if agent_executor is not None and not isinstance(agent_executor, str):
             raise Invalid('executor must be an ID returned by executors(action=list)')
         if agent_executor:
@@ -167,7 +182,11 @@ class Store:
         created_by = user_name(created_by or '')
         if type(acquire) is not bool:
             raise Invalid('acquire must be boolean')
-        item = next((c for c in self.catalog() if c['key'] == key), None)
+        with (self.connection() if _db is None else nullcontext(_db)) as resolve_db:
+            resolved = resolve_key(resolve_db, key)
+        key = resolved['key']
+        resolved_from_alias = resolved.get('alias')
+        item = next((c for c in self.catalog(key=key) if c['key'] == key), None)
         if item is None:
             raise Invalid('Unknown loop_definition')
         requested_bindings=bindings
@@ -203,6 +222,10 @@ class Store:
         report = validate(loop_definition, item['implementations'])
         if not report['valid']:
             raise Invalid('Run requires complete valid implementations: ' + '; '.join(report['errors']))
+        loop_draft_only = bool((loop_definition.get('limits') or {}).get('draft_only', False))
+        if draft_only is False and loop_draft_only:
+            raise Conflict('Loop limits.draft_only=true cannot be disabled')
+        effective_draft_only = bool(draft_only) or loop_draft_only
         defaults = dict(loop_definition.get('defaults', {}))
         defaults.update(inputs or {})
         if settings:
@@ -212,6 +235,10 @@ class Store:
                'status': 'running', 'revision': 1, 'created_at': time.time(),
                'created_by': created_by, 'metadata_revision': 0, 'archived_at': None,
                'executions': [], 'events': [], 'history': []}
+        if resolved_from_alias:
+            run['resolved_from_alias'] = resolved_from_alias
+        if effective_draft_only:
+            run['draft_only'] = True
         if configuration is not None:
             run['configuration'] = dict({k: copy.deepcopy(configuration[k]) for k in ('path', 'revision', 'config')},
                                         package_root=str(root), agent_model_default=DEFAULT_MODEL)
@@ -253,6 +280,11 @@ class Store:
             from loop_anything.runtime import timelines
             timelines.attach(db, run, timeline_id)
             if continue_run_id:
+                prior_row = db.execute('SELECT document FROM runs WHERE id=?', (continue_run_id,)).fetchone()
+                if prior_row and json.loads(prior_row[0]).get('draft_only'):
+                    if draft_only is False:
+                        raise Conflict('Cannot disable draft_only when continuing a draft_only Run')
+                    run['draft_only'] = True
                 explicit_bindings = requested_bindings if requested_bindings is not None else (
                     (run_config or {}).get('bindings') if isinstance(run_config, dict) and 'bindings' in run_config else None
                 )

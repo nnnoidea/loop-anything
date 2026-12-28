@@ -644,6 +644,9 @@ function evalCasesHTML(cases, tagHref) {
     const last = c.last_eval
       ? `<span class="badge ${c.last_eval.passed ? 'completed' : 'fault'}">${c.last_eval.passed ? '上次通过' : '上次未通过'}</span>${c.last_eval.changed ? '<span class="badge waiting">有变化</span>' : ''}`
       : '<span class="badge">待评测</span>';
+    const lockPill = c.locked
+      ? '<span class="badge" title="已锁定：防止自动优化修改或删除，需显式 unlock 才能变更">🔒 已锁定</span>'
+      : '';
     return `<article class="progress-list-row eval-case-row">
       <div class="eval-case-main">
         <small>${esc([c.loop_name, c.node_label, b.loop_version ? '基线 v' + b.loop_version : ''].filter(Boolean).join(' · '))}</small>
@@ -655,7 +658,7 @@ function evalCasesHTML(cases, tagHref) {
         </div>
       </div>
       <div class="eval-case-actions">
-        <div class="eval-pills">${last}</div>
+        <div class="eval-pills">${lockPill}${last}</div>
         <div class="toolbar">
           <button type="button" class="btn-ghost" data-eval-inspect-case="${esc(c.id)}">查看快照</button>
           <button type="button" class="btn-ghost" data-eval-copy-id="${esc(c.id)}" data-eval-copy-name="${esc(c.name)}">复制 ID</button>
@@ -1037,6 +1040,7 @@ function openCaptureEvalDialog(runId, taskId, label) {
   $('eval-capture-name').value = label ? `${run?.title || ''} · ${label}`.replace(/^ · /, '') : '';
   $('eval-capture-notes').value = '';
   $('eval-capture-tags').value = '';
+  if ($('eval-capture-locked')) $('eval-capture-locked').checked = false;
   const errEl = $('eval-capture-error');
   if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
   dlg.showModal();
@@ -1068,6 +1072,7 @@ document.addEventListener('submit', event => {
   (async () => {
     try {
       const rawTags = $('eval-capture-tags').value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+      const locked = Boolean($('eval-capture-locked')?.checked);
       const args = {
         mode: 'eval_cases', operation: 'capture',
         run_id: $('eval-capture-run').value,
@@ -1075,6 +1080,7 @@ document.addEventListener('submit', event => {
         name: $('eval-capture-name').value.trim(),
         notes: $('eval-capture-notes').value.trim(),
         ...(rawTags.length ? {tags: rawTags} : {}),
+        ...(locked ? {locked: true} : {}),
       };
       const res = await platformCall('check_loop', args);
       $('eval-capture-dialog').close();
@@ -1153,7 +1159,7 @@ document.addEventListener('click', event => {
       const {case: c} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read', case_id: d.evalInspectCase});
       $('detail-title').textContent = `回归用例快照 · ${c.name}`;
       $('detail-content').innerHTML = `
-        <p class="small muted">用例 ID <code>${esc(c.id)}</code> · 来源 Run <code>${esc(c.source?.run_id || '—')}</code> · Task <code>${esc(c.source?.task_id || '—')}</code> · 节点 <code>${esc(c.node_label || c.node_id)}</code></p>
+        <p class="small muted">用例 ID <code>${esc(c.id)}</code>${c.locked ? ' · <span class="badge">🔒 已锁定</span>' : ''} · 来源 Run <code>${esc(c.source?.run_id || '—')}</code> · Task <code>${esc(c.source?.task_id || '—')}</code> · 节点 <code>${esc(c.node_label || c.node_id)}</code></p>
         ${c.notes ? `<p>${esc(c.notes)}</p>` : ''}
         ${(c.assertions || []).length ? evalJSONBlock(`已配置断言 (${c.assertions.length})`, c.assertions) : ''}
         ${evalJSONBlock('历史参考 (baseline)', c.baseline)}

@@ -71,9 +71,10 @@ Discover library management capabilities via `read_capabilities(capability="run_
   - Active executions, unresolved user assistance, and unapplied remote receipts must be settled first (a caller's chat session may remain open after finishing its work).
   - A child Run cannot be deleted while its parent Run still needs its result; handle retained children explicitly before deleting a parent.
   - Deletion never cascades to other Runs, stops external compute jobs, deletes native CLI sessions, or removes external/NAS artifacts.
-- **Archive or delete Loops**: Use draft tools to edit Loop definitions.
+- **Archive, delete, or alias Loops**: Use draft tools to edit Loop definitions.
   - `manage_loop(action="archive", archived, key|draft_id, revision?)` archives or restores an installed version or draft (discoverable via `list_loops(include_archived=true)`).
-  - `manage_loop(action="delete", key|draft_id, revision?)` deletes an entire draft (requires its current `revision`) or an unreferenced installed version. Versions still referenced by existing Runs or other Loops cannot be deleted—archive them instead to hide them from selection lists while historical Runs continue displaying their actual version.
+  - `manage_loop(action="delete", key|draft_id, revision?)` deletes an entire draft (requires its current `revision`) or an unreferenced installed version. Versions still referenced by existing Runs, other Loops, or active release aliases cannot be deleted—repoint or delete aliases first, or archive the version to hide it from selection lists while historical Runs continue displaying their actual version.
+  - **Published Loop Release Aliases**: Manage mutable release pointers (`alias -> immutable pkg-... key`) with `manage_loop(action="set_alias", alias, key, note?)`, `manage_loop(action="delete_alias", alias)`, and `manage_loop(action="list_aliases", loop_id?)`. Alias names match `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}` (never starting with `pkg-`), cannot target archived or nonexistent keys, and record `previous_key` plus a compact swap history for instant rollback. Active aliases appear in `list_loops` and `/api/catalog`.
   - Deleting a Loop never removes source packages, recipient runtime configurations, or external artifacts. If an installed package directory contains runtime-generated files or user modifications, the platform preserves the entire directory as non-disposable data and returns `package_files_retained=true` with `retained_package_path` in the receipt.
 
 ## Continuing an existing Run from any entry
@@ -145,8 +146,10 @@ Execution notes and safeguards:
 
 ## Starting from the user's Agent
 
-Inspect the chosen Loop and (when continuing prior work) the target Timeline, then call `start_run` with a stable `request_id`, Loop `key`, and `title`:
+Inspect the chosen Loop and (when continuing prior work) the target Timeline, then call `start_run` with a stable `request_id`, Loop `key` (or `alias`), and `title`:
 
+- **Release aliases & version pinning**: `start_run.key` accepts an immutable `pkg-...` key, `alias:<name>`, or a matching release alias name (or pass `alias="<name>"`). The platform resolves the alias at Run creation time, pins the concrete immutable `key` on the Run, and records `resolved_from_alias` so in-flight Runs never drift when an alias is later promoted or rolled back. `kind="loop"` child calls resolve aliases at child-Run launch time with the same pinning semantics.
+- **Draft-only execution scope (`draft_only`)**: Pass `start_run(draft_only=true)` (or set `limits.draft_only=true` in the Loop definition) when launching meta-optimization or evaluation Runs whose dispatched Agents should iterate on drafts and offline replays without publishing releases, mutating aliases, archiving/deleting Loops, or mutating/unlocking locked `eval_cases`. `draft_only=true` is enforced server-side via a Run-scoped tool route (`/runs/<run_id>/executions/<token>/api/tools`) and inherited automatically by child Runs and continuations.
 - **Continuing a Timeline**: Passing an existing `timeline_id` continues saved work without re-initializing existing Timeline goals. When starting a new Run after an interruption, the Run retains the Timeline and observes prior in-flight external jobs rather than resubmitting them.
 - **Entry execution**: The engine schedules configured entry nodes automatically and follows declared routes. If `start_run` returns an entry Task and temporary token for a manual (commandless) Agent entry, complete that Task, report its output, and `finish` its scope. If the Loop defines no initial seed tasks, read the Timeline and Loop handbook, then arrange the opening tasks via `edit_tasks`.
 

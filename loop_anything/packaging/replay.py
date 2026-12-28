@@ -14,13 +14,13 @@ from pathlib import Path
 
 from loop_anything.interfaces.agent_tasks import acquire_in_run
 from loop_anything.packaging import file_snapshots
-from loop_anything.packaging.packages import decode_assets, effective_implementations, load_installed
+from loop_anything.packaging.packages import decode_assets, effective_implementations, load_installed, resolve_key
 from loop_anything.runtime import agent_models
 from loop_anything.runtime.agent_prompt import DEFAULTS, mask_prompt, process_prompt, task_context
 from loop_anything.runtime.checks import evaluate, validate_expression
 from loop_anything.runtime.host_runtime import run_command
 from loop_anything.runtime.implementations import options, selected as selected_impl
-from loop_anything.runtime.model import Invalid, digest
+from loop_anything.runtime.model import Conflict, Invalid, digest
 from loop_anything.runtime.store import Store, uid
 from loop_anything.runtime.timeline_plan import add_task
 from loop_anything.runtime.timeline_runtime import initialize_run
@@ -117,7 +117,10 @@ def _is_command_runnable_locally(argv, cwd=None):
 
 @contextmanager
 def _temp_dir(prefix):
-    tmp = tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=(os.name == 'nt'))
+    kwargs = {'prefix': prefix}
+    if os.name == 'nt':
+        kwargs['ignore_cleanup_errors'] = True
+    tmp = tempfile.TemporaryDirectory(**kwargs)
     try:
         yield tmp.name
     finally:
@@ -139,6 +142,7 @@ def _case_summary(doc, last_eval=None):
         'name': doc['name'],
         'notes': doc.get('notes', ''),
         'tags': doc.get('tags', []),
+        'locked': bool(doc.get('locked', False)),
         'source': doc.get('source', {}),
         'assertion_count': len(doc.get('assertions') or []),
         'baseline_summary': {
@@ -160,7 +164,9 @@ def _case_summary(doc, last_eval=None):
     }
 
 
-def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None):
+def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None, locked=False):
+    if type(locked) is not bool:
+        raise Invalid('locked must be a boolean')
     run = store.get(run_id)
     task = run['tasks'].get(task_id)
     if not task:
@@ -333,7 +339,9 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
         'name': case_name,
         'notes': (notes or '').strip(),
         'tags': clean_tags,
+        'locked': locked,
         'assertions': clean_assertions,
+        **({'extra_paths': clean_extra_paths} if clean_extra_paths else {}),
         'source': {
             'run_id': run_id,
             'run_title': run.get('title', ''),
@@ -385,9 +393,9 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
     }
 
 
-def capture_case(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None):
+def capture_case(store, run_id, task_id, *, execution_id=None, name=None, notes='', tags=None, assertions=None, extra_paths=None, locked=False):
     doc = _extract_case_document(store, run_id, task_id, execution_id=execution_id,
-                                 name=name, notes=notes, tags=tags, assertions=assertions, extra_paths=extra_paths)
+                                 name=name, notes=notes, tags=tags, assertions=assertions, extra_paths=extra_paths, locked=locked)
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         db.execute(
@@ -460,16 +468,26 @@ def read_case(store, case_id):
         row = db.execute('SELECT document FROM loop_eval_cases WHERE id=?', (case_id,)).fetchone()
     if row is None:
         raise Invalid('Unknown eval case_id')
-    return {'case': json.loads(row['document'])}
+    doc = json.loads(row['document'])
+    doc['locked'] = bool(doc.get('locked', False))
+    return {'case': doc}
 
 
-def update_case(store, case_id, *, name=None, notes=None, tags=None, assertions=None):
+def update_case(store, case_id, *, name=None, notes=None, tags=None, assertions=None, extra_paths=None, locked=None, unlock=False):
+    if locked is not None and type(locked) is not bool:
+        raise Invalid('locked must be a boolean')
+    if type(unlock) is not bool:
+        raise Invalid('unlock must be a boolean')
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT document FROM loop_eval_cases WHERE id=?', (case_id,)).fetchone()
         if row is None:
             raise Invalid('Unknown eval case_id')
         doc = json.loads(row['document'])
+        is_locked = bool(doc.get('locked', False))
+        mutating = any(v is not None for v in (name, notes, tags, assertions, extra_paths)) or (locked is False)
+        if is_locked and mutating and not unlock:
+            raise Conflict('Eval case is locked; explicit unlock is required')
         if name is not None:
             if not isinstance(name, str) or not name.strip():
                 raise Invalid('Case name must be non-empty')
@@ -480,6 +498,20 @@ def update_case(store, case_id, *, name=None, notes=None, tags=None, assertions=
             doc['tags'] = timelines.normalize_tags(tags)
         if assertions is not None:
             doc['assertions'] = _validate_assertions(assertions)
+        if extra_paths is not None:
+            clean_extra_paths = _validate_extra_paths(extra_paths)
+            if clean_extra_paths:
+                extra_snap = file_snapshots.capture_live_snapshot(store.filename, extra_paths=clean_extra_paths, source='capture_time')
+                existing_files = (doc.get('snapshot') or {}).get('files')
+                merged = file_snapshots.merge_snapshots(existing_files, extra_snap) if existing_files else extra_snap
+                doc.setdefault('snapshot', {})['files'] = merged
+            doc['extra_paths'] = clean_extra_paths
+        if locked is not None:
+            doc['locked'] = locked
+        elif unlock:
+            doc['locked'] = False
+        else:
+            doc['locked'] = is_locked
         doc['updated_at'] = time.time()
         db.execute(
             'UPDATE loop_eval_cases SET updated_at=?, document=? WHERE id=?',
@@ -489,13 +521,19 @@ def update_case(store, case_id, *, name=None, notes=None, tags=None, assertions=
     return {'case': _case_summary(doc)}
 
 
-def delete_case(store, case_id):
+def delete_case(store, case_id, *, unlock=False):
+    if type(unlock) is not bool:
+        raise Invalid('unlock must be a boolean')
     with store.connection() as db:
         db.execute('BEGIN IMMEDIATE')
-        cur = db.execute('DELETE FROM loop_eval_cases WHERE id=?', (case_id,))
+        row = db.execute('SELECT document FROM loop_eval_cases WHERE id=?', (case_id,)).fetchone()
+        if row is None:
+            raise Invalid('Unknown eval case_id')
+        doc = json.loads(row['document'])
+        if doc.get('locked') and not unlock:
+            raise Conflict('Eval case is locked; explicit unlock is required')
+        db.execute('DELETE FROM loop_eval_cases WHERE id=?', (case_id,))
         db.commit()
-    if not cur.rowcount:
-        raise Invalid('Unknown eval case_id')
     return {'deleted': True, 'case_id': case_id}
 
 
@@ -608,14 +646,17 @@ def _load_target(store, draft_id=None, key=None, tmp_pkg_dir=None):
             if saved.get('config') is not None:
                 config = _prune_config_for_draft(saved['config'], document)
     else:
-        document, pkg_root = load_installed(store.filename, key)
+        resolved = resolve_key(store, key)
+        resolved_key = resolved['key']
+        document, pkg_root = load_installed(store.filename, resolved_key)
         document = copy.deepcopy(document)
-        saved = read_config(store, key)
+        saved = read_config(store, resolved_key)
         if saved.get('error'):
             raise Invalid(saved['error'])
         config = saved.get('config')
         target_meta = {
-            'kind': 'installed', 'key': key,
+            'kind': 'installed', 'key': resolved_key,
+            **({'resolved_from_alias': resolved['alias']} if resolved.get('alias') else {}),
             'loop_id': document['loop_definition']['id'], 'version': document['loop_definition'].get('version', ''),
             'name': document['loop_definition'].get('name') or document['loop_definition']['id'],
         }

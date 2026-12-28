@@ -92,6 +92,22 @@ _REPORT_EXTERNAL_PROPS = {
     'external_ref': _EXTERNAL_REF_SCHEMA,
     'status': {'type': 'string', 'enum': ['pending', 'running', 'waiting_user', 'paused', 'completed', 'failed', 'stalled']},
     'stage': TEXT,
+    'steps': {
+        'type': 'array',
+        'maxItems': 30,
+        'items': {
+            'oneOf': [
+                LABEL,
+                object_schema({
+                    'id': T,
+                    'label': TEXT,
+                    'status': {'type': 'string', 'enum': ['pending', 'running', 'completed', 'failed', 'skipped']},
+                    'summary': TEXT,
+                }, ['id']),
+            ],
+        },
+        'description': 'Optional ordered pipeline step skeleton (up to 30 step names or {id, label?, status?, summary?} objects).',
+    },
     'heartbeat': B,
     'heartbeat_ttl_seconds': {'type': ['number', 'null'], 'minimum': 30, 'maximum': 86400},
     'step': {'type': 'number'},
@@ -323,6 +339,9 @@ def call(store, name, a, *, engine=None, base_url=''):
         if action == 'update_method':
             from loop_anything.runtime import run_methods
             with work.transaction(store) as db, store.edit(sub['run_id'], _db=db) as run:
+                if sub.get('key'):
+                    from loop_anything.packaging.packages import resolve_key
+                    sub = dict(sub, key=resolve_key(db, sub['key'])['key'])
                 return run_methods.configure(store, db, run, sub)
         if action == 'resolve_continuation':
             from loop_anything.interfaces.agent_tasks import change_task_in_run

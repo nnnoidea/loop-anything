@@ -128,6 +128,7 @@
   <label for="eval-capture-name">用例名称</label><input id="eval-capture-name" required placeholder="例如：第 3 轮收敛放缓时的方向决策">
   <label for="eval-capture-notes">备注 / 期望改进（可选）</label><textarea id="eval-capture-notes" rows="3" placeholder="记录希望新版 Skill 避开什么问题或做出什么更好判断…"></textarea>
   <label for="eval-capture-tags">标签（可选，逗号或空格分隔）</label><input id="eval-capture-tags" placeholder="例如：核心决策, 回归基线">
+  <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="eval-capture-locked" type="checkbox"><span>锁定用例（防止在自动优化期间被修改或删除）</span></label>
   <p id="eval-capture-error" class="timeline-transfer-error" role="alert" hidden></p>
   <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">保存用例</button></div>
 </form></dialog>

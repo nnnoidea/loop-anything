@@ -90,3 +90,82 @@ document.addEventListener('click',event=>safely(async()=>{
     const a=document.createElement('a');a.href=url;a.download=viewedLoopConfig.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
 }));
+
+// Mutable release aliases pointing to immutable installed Loop package keys.
+const loopAliasDialog=document.createElement('dialog');
+loopAliasDialog.id='loop-alias-dialog';
+loopAliasDialog.className='editor-json-modal';
+document.body.append(loopAliasDialog);
+let activeAliasTargetKey='';
+
+async function renderLoopAliasDialog(targetKey){
+  activeAliasTargetKey=targetKey;
+  const item=(typeof catalog!=='undefined'?catalog:[]).find(c=>c.key===targetKey);
+  const bp=item?.loop_definition||{};
+  const loopId=bp.id||'';
+  const res=await platformCall('manage_loop',{action:'list_aliases',...(loopId?{loop_id:loopId}:{})});
+  const aliases=res.aliases||[];
+  const rowsHTML=aliases.length?aliases.map(a=>{
+    const isCurrent=a.key===targetKey;
+    const hist=Array.isArray(a.history)?a.history:[];
+    const histHTML=hist.length?`<details style="margin-top:6px"><summary class="small muted">切换历史（${hist.length}）</summary><pre class="small" style="max-height:140px;overflow:auto">${esc(hist.slice().reverse().map(h=>`${h.from_key||'∅'} → ${h.to_key} (v${h.to_version||'?'})${h.note?' · '+h.note:''}`).join('\n'))}</pre></details>`:'';
+    return `<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div><span class="badge completed">@${esc(a.alias)}</span> <strong>v${esc(a.version)}</strong> <code class="small muted">${esc(a.key.slice(0,20))}…</code>${isCurrent?' <span class="badge">当前版本</span>':''}</div>
+        <div class="toolbar">
+          ${!isCurrent&&!item?.archived_at?`<button type="button" data-alias-point="${esc(a.alias)}" data-alias-target="${esc(targetKey)}">指向此版本</button>`:''}
+          ${a.previous_key?`<button type="button" data-alias-rollback="${esc(a.alias)}" data-alias-prev="${esc(a.previous_key)}">回滚上一版</button>`:''}
+          <button type="button" data-alias-delete="${esc(a.alias)}">删除</button>
+        </div>
+      </div>
+      ${a.note?`<p class="small muted" style="margin:6px 0 0">备注：${esc(a.note)}</p>`:''}
+      ${a.previous_key?`<p class="small muted" style="margin:4px 0 0">上一版本：<code>${esc(a.previous_key)}</code></p>`:''}
+      ${histHTML}
+    </div>`;
+  }).join(''):'<p class="small muted">当前 Loop 尚未配置发布别名。</p>';
+  const addForm=item?.archived_at?'<p class="small muted">已归档版本不能作为别名目标。</p>':`
+    <form id="loop-alias-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
+      <input id="loop-alias-name" required pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="别名名称（如 stable / canary）" style="flex:1;min-width:160px">
+      <input id="loop-alias-note" placeholder="切换备注（可选）" style="flex:1;min-width:160px">
+      <button type="submit" class="primary">绑定到 v${esc(bp.version||'?')}</button>
+    </form>`;
+  loopAliasDialog.innerHTML=`<div class="dialog-heading"><h2>发布别名 · ${esc(bp.name||loopId||targetKey)}</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div>
+    <p class="small muted">别名指向不可变版本快照（当前选中 <strong>v${esc(bp.version||'?')}</strong> · <code>${esc(targetKey)}</code>）。启动 Run 时按别名解析并锁定当时版本，后续切换或回滚不影响运行中的 Run。</p>
+    <div>${rowsHTML}</div>
+    ${addForm}
+    <div class="dialog-tasks" style="margin-top:12px"><button type="button" class="close-dialog">关闭</button></div>`;
+  if(!loopAliasDialog.open)loopAliasDialog.showModal();
+}
+
+document.addEventListener('click',event=>safely(async()=>{
+  const button=event.target.closest('button');if(!button)return;
+  const d=button.dataset;
+  if(d.loopAliases){await renderLoopAliasDialog(d.loopAliases);return;}
+  if(d.aliasPoint&&d.aliasTarget){
+    await platformCall('manage_loop',{action:'set_alias',alias:d.aliasPoint,key:d.aliasTarget});
+    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+    toast(`已将 @${d.aliasPoint} 切换到当前版本`);return;
+  }
+  if(d.aliasRollback&&d.aliasPrev){
+    await platformCall('manage_loop',{action:'set_alias',alias:d.aliasRollback,key:d.aliasPrev,note:'Rollback to previous release'});
+    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+    toast(`已将 @${d.aliasRollback} 回滚到上一版本`);return;
+  }
+  if(d.aliasDelete){
+    await platformCall('manage_loop',{action:'delete_alias',alias:d.aliasDelete});
+    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+    toast(`已删除别名 @${d.aliasDelete}`);return;
+  }
+}));
+
+document.addEventListener('submit',event=>{
+  if(event.target.id!=='loop-alias-form')return;
+  event.preventDefault();
+  safely(async()=>{
+    const alias=$('loop-alias-name').value.trim();
+    const note=$('loop-alias-note').value.trim();
+    await platformCall('manage_loop',{action:'set_alias',alias,key:activeAliasTargetKey,...(note?{note}:{})});
+    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+    toast(`已绑定别名 @${alias}`);
+  });
+});

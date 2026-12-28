@@ -100,12 +100,26 @@ def start_run(store, a):
             if not has_exec_table or not db.execute('SELECT 1 FROM executors WHERE id=? LIMIT 1', (agent_exec,)).fetchone():
                 raise Invalid(f'Unknown executor: {agent_exec}; register a receiver on this platform first (see executors(action=list))')
         owner = str(a.get('created_by') or '').strip()
-        fields = {k: a[k] for k in ('inputs', 'bindings', 'created_by', 'notification_route', 'notification_command') if k in a}
+        raw_key = a.get('key')
+        raw_alias = a.get('alias')
+        if raw_alias is not None:
+            if not isinstance(raw_alias, str) or not raw_alias.strip():
+                raise Invalid('alias must be nonempty text')
+            if raw_key is not None and str(raw_key).strip():
+                raise Invalid('Supply either key or alias, not both')
+            target_key = raw_alias.strip()
+            if not target_key.startswith('alias:'):
+                target_key = 'alias:' + target_key
+        elif isinstance(raw_key, str) and raw_key.strip():
+            target_key = raw_key.strip()
+        else:
+            raise Invalid('Supply key or alias')
+        fields = {k: a[k] for k in ('inputs', 'bindings', 'created_by', 'notification_route', 'notification_command', 'draft_only') if k in a}
         if 'config' in a:
             fields['run_config'] = a['config']
         if 'agent_executor' in a:
             fields['agent_executor'] = a['agent_executor']
-        run = store.create(a['key'], a['title'], authorization=a.get('constraints', ''), timeline_id=timeline_id,
+        run = store.create(target_key, a['title'], authorization=a.get('constraints', ''), timeline_id=timeline_id,
                            continue_run_id=source, _db=db, **fields)
         if 'recovery_policy' in a:
             recovery.configure_run(db, run, a['recovery_policy'])
@@ -142,7 +156,11 @@ def start_run(store, a):
                 run['settings']['notification_route'] = sub['route']
         timelines.save(db, current_timeline)
         timelines.project(run, current_timeline)
-        result = dict(run_id=run['id'], timeline_id=run['timeline_id'], request_id=a['request_id'], status='started')
+        result = dict(run_id=run['id'], timeline_id=run['timeline_id'], request_id=a['request_id'], status='started', key=run['loop_key'])
+        if run.get('resolved_from_alias'):
+            result['resolved_from_alias'] = run['resolved_from_alias']
+        if run.get('draft_only'):
+            result['draft_only'] = True
         if not run['tasks']:
             result['next'] = 'Read the Timeline and Loop handbook. Arrange the first business tasks if work should begin.'
         seed = run['tasks'].get(run['loop_definition'].get('seed', {}).get('id'))

@@ -196,6 +196,34 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 from loop_anything.runtime.agent_prompt import DEFAULTS
                 self.send(DEFAULTS)
                 return
+            if len(parts) == 6 and parts[0] == 'runs' and parts[2] == 'executions' and parts[4:] == ['api', 'tools']:
+                scope = platform_tools._resolve_caller_scope(parts[1], parts[3])
+                from loop_anything.capabilities import service_info
+                self.send({
+                    'ok': True,
+                    'workspace_id': engine.workspace_id,
+                    'service': service_info(),
+                    'instructions': PlatformTools.instructions,
+                    'tools': platform_tools.definitions(),
+                    'scoped_run_id': parts[1],
+                    'draft_only': bool(scope['draft_only']),
+                })
+                return
+            if len(parts) == 6 and parts[0] == 'runs' and parts[2] == 'executions' and parts[4:] == ['api', 'platform']:
+                scope = platform_tools._resolve_caller_scope(parts[1], parts[3])
+                import platform
+                from loop_anything.capabilities import service_info
+                self.send({
+                    'workspace_id': engine.workspace_id,
+                    'service': service_info(),
+                    'space': space,
+                    'system': platform.system(),
+                    'database': str(Path(store.filename).resolve()),
+                    'keep_awake': power_status(),
+                    'scoped_run_id': parts[1],
+                    'draft_only': bool(scope['draft_only']),
+                })
+                return
             if parts == ['api', 'tools']:
                 from loop_anything.capabilities import service_info
                 self.send({'workspace_id': engine.workspace_id, 'service': service_info(), 'instructions': PlatformTools.instructions, 'tools': platform_tools.definitions()})
@@ -442,7 +470,11 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 body = json.loads(raw_bytes)
                 if not isinstance(body, dict):
                     raise Invalid('JSON object required')
-                if parts == ['api', 'tools'] and body.get('tool') == 'report_external':
+                is_tools_route = (
+                    parts == ['api', 'tools']
+                    or (len(parts) == 6 and parts[0] == 'runs' and parts[2] == 'executions' and parts[4:] == ['api', 'tools'])
+                )
+                if is_tools_route and body.get('tool') == 'report_external':
                     from loop_anything.runtime.external_reports import MAX_HTTP_REPORT_BYTES
                     if not self._external_report_authorized():
                         self.send({'ok': False, 'error': 'Unauthorized: invalid or missing Bearer token'}, 401)
@@ -517,6 +549,26 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 if not isinstance(body.get('id'), str) or not isinstance(body.get('token'), str) or not isinstance(body.get('update'), dict):
                     raise Invalid('id, token and update object required')
                 self.send(dict(ok=True, **engine.executors.report(body['id'], body['token'], body['update'])))
+                return
+            if len(parts) == 6 and parts[0] == 'runs' and parts[2] == 'executions' and parts[4:] == ['api', 'tools']:
+                from loop_anything.capabilities import LOADED_BUILD
+                run_id, token = parts[1], parts[3]
+                if not isinstance(body.get('tool'), str) or not body['tool']:
+                    raise Invalid('tool name required')
+                result = platform_tools.respond(
+                    body['tool'],
+                    body.get('arguments', {}),
+                    base_url=req_base,
+                    caller_run_id=run_id,
+                    caller_token=token,
+                )
+                result['workspace_id'] = engine.workspace_id
+                result['service_build'] = LOADED_BUILD
+                if result.get('ok') and body.get('tool') == 'start_run' and result.get('timeline_id'):
+                    from loop_anything.runtime import work as work_runtime
+                    share_base = self._observe_and_resolve_base(shareable_only=True) or req_base
+                    work_runtime.attach_run_urls(store, result, share_base)
+                self.send(result, 200 if result['ok'] else 409 if result['error']['code'] == 'conflict' else 400)
                 return
             if parts == ['api', 'tools']:
                 from loop_anything.capabilities import LOADED_BUILD, service_info

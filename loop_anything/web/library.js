@@ -38,6 +38,13 @@ function executionLabel(implementation){
 }
 function libraryCard(item,stats){
   const bp=item.loop_definition,guide=guideOf(bp),summary=implementationSummary(item);
+  const aliases=Array.isArray(item.aliases)?item.aliases:[];
+  const aliasBadges=aliases.map(a=>{
+    const name=typeof a==='string'?a:a?.alias;
+    if(!name)return '';
+    const tip=typeof a==='object'&&a?[a.note,a.previous_key?'上一版本：'+a.previous_key:''].filter(Boolean).join(' · '):'';
+    return `<span class="badge completed" title="${esc(tip||'发布别名')}">@${esc(name)}</span>`;
+  }).join('');
   const metaParts=[];
   if(stats?.caseCount)metaParts.push(`${stats.caseCount} 条回归用例`);
   if(stats?.lastRun){
@@ -46,7 +53,7 @@ function libraryCard(item,stats){
   }
   const reviewHref=`#edit/${encodeURIComponent(item.key)}/review`;
   const evalMeta=metaParts.length?`<div class="loop-card-eval-meta"><a href="${esc(reviewHref)}" data-route-link>${esc(metaParts.join(' · '))}</a></div>`:'';
-  return `<article class="panel catalog-card"><div class="library-card-top"><span class="loop-mark">↻</span><span class="badge">v${esc(bp.version)}${item.archived_at?' · 已归档':''}</span></div><h2><button class="card-title" data-loop="${esc(item.key)}">${esc(bp.name || bp.id)}</button></h2><p class="muted card-description">${esc(guide.purpose || bp.description || '')}</p><p class="implementation-level">${esc(summary.text)}</p>${evalMeta}<div class="card-actions"><button data-loop="${esc(item.key)}">查看详情 →</button><a class="button btn-ghost" href="${esc(reviewHref)}" data-route-link>复盘与评测</a><button data-loop-archive="${esc(item.key)}" data-archived="${!!item.archived_at}">${item.archived_at?'取消归档':'归档'}</button><button data-loop-delete="${esc(item.key)}">删除版本</button></div></article>`;
+  return `<article class="panel catalog-card"><div class="library-card-top"><span class="loop-mark">↻</span><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end">${aliasBadges}<span class="badge">v${esc(bp.version)}${item.archived_at?' · 已归档':''}</span></div></div><h2><button class="card-title" data-loop="${esc(item.key)}">${esc(bp.name || bp.id)}</button></h2><p class="muted card-description">${esc(guide.purpose || bp.description || '')}</p><p class="implementation-level">${esc(summary.text)}</p>${evalMeta}<div class="card-actions"><button data-loop="${esc(item.key)}">查看详情 →</button><a class="button btn-ghost" href="${esc(reviewHref)}" data-route-link>复盘与评测</a><button type="button" data-loop-aliases="${esc(item.key)}">别名${aliases.length?` (${aliases.length})`:''}</button><button data-loop-archive="${esc(item.key)}" data-archived="${!!item.archived_at}">${item.archived_at?'取消归档':'归档'}</button><button data-loop-delete="${esc(item.key)}">删除版本</button></div></article>`;
 }
 function prose(title,text){return `<section class="guide-block"><h3>${esc(title)}</h3><p class="${text?'':'muted'}">${esc(text || '作者尚未提供，请向作者确认。')}</p></section>`;}
 function docView(title,doc){
