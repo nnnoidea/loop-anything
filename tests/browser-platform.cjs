@@ -26,7 +26,6 @@ async function withPlatform(check) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-ui-'));
   const env = {
     ...process.env,
-    LOOP_ANYTHING_IDENTITY_DIR: path.join(root, 'identity'),
     LOOP_ANYTHING_SPACES: path.join(root, 'spaces.json'),
   };
   let browser, server;

@@ -270,7 +270,7 @@ def read_workspace(store, runtime, run_id, query):
         details = node_details.project(db, run_id, attempt, config) if attempt else None
 
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
-                'archived_at', 'last_activity_at', 'superseded_by', 'identity_read_only', 'follow_loop_updates')
+                'archived_at', 'last_activity_at', 'superseded_by', 'follow_loop_updates')
     view['timeline'] = pick(run.get('timeline') or {}, 'active_run_id', 'title', 'objective')
     view['recovery'] = dict(repair_policy, guardian=recovery_guardian.status(store.filename),
                             latest=dict(repair_event) if repair_event else None,

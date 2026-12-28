@@ -373,7 +373,7 @@ def bind_context(context, ledger_path=None):
     ledger = Ledger(ledger_path)
     try:
         with ledger.db:
-            identity = context.get('workspace_id') or (context.get('self') or {}).get('workspace_id')
+            identity = context.get('workspace_id')
             work = ledger.create(url.rstrip('/'), identity)
             refs = resources('', context)
             if isinstance(context.get('continued_from'), dict):

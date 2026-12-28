@@ -468,8 +468,8 @@ def refresh(db, run, name, confirmed_stopped=False):
 def put_view(db, run, name, view):
     """Push a derived observation view (summary, series, and/or image_png) directly onto a Run/Timeline."""
     from loop_anything.runtime.model import Conflict
-    if run.get('identity_read_only') or run.get('status') in ('completed', 'terminated'):
-        raise Conflict('Cannot push observation view onto a read-only or ended Run')
+    if run.get('status') in ('completed', 'terminated'):
+        raise Conflict('Cannot push observation view onto an ended Run')
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
         raise Invalid('Observation name must be 1..120 characters')
     clean_name = name.strip()

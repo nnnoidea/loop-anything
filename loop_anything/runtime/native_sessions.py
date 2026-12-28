@@ -298,11 +298,10 @@ def resume(engine, run_id, execution_id, arguments):
             active_owner = owner_for(current,token)
             if not active_owner:raise Conflict('Resume ownership expired before startup')
             from loop_anything.paths import platform_skill_directory
-            from loop_anything.runtime.machine_identity import workspace_info
             context = dict(user_message=message, task_status=current['tasks'][execution['task_id']]['status'],
                            run_id=run_id, task_id=execution['task_id'], execution_id=execution_id,
                            source_execution_id=execution_id, scope_task=active_owner['scope_task'], token=token,
-                           self=workspace_info(engine.store), loop_key=current['loop_key'],
+                           workspace_id=engine.workspace_id, loop_key=current['loop_key'],
                            timeline_id=current['timeline_id'], platform_url=getattr(engine, 'platform_url', None),
                            platform_client=str(platform_skill_directory() / 'scripts/call.py'))
             detailed = TASK_TOOLS | ROUTING_TOOLS if execution['node'] == FLOW_AGENT else TASK_TOOLS

@@ -556,7 +556,6 @@ class PlatformLoopAcceptanceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(root / 'spaces.json'),
         })
         env.start()
@@ -723,7 +722,6 @@ class PlatformToolsWorkflowTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(root / 'spaces.json'),
         })
         env.start()

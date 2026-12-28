@@ -96,7 +96,6 @@ class DefaultModelAndMultiCliTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json'),
             DEFAULT_MODEL_ENV: '',
         })
@@ -325,7 +324,6 @@ class SkillAddendumTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json'),
             DEFAULT_MODEL_ENV: '',
         })
@@ -441,7 +439,6 @@ class AgentNativePerspectiveFixesTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json'),
             DEFAULT_MODEL_ENV: '',
         })

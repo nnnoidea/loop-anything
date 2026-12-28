@@ -51,11 +51,7 @@ class _BaseTempTestCase(unittest.TestCase):
         if os.name == 'nt':
             self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name).resolve() if os.name == 'nt' else Path(self.tmp.name)
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(self.root / 'central.sqlite3')
-        self.store.identity_dir = self.root / 'identity'
         self.tools = PlatformTools(self.store)
 
 

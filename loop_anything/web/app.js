@@ -185,11 +185,11 @@ function renderRun({preserveSelection=false}={}) {
     if(field.textContent!==text&&(!preserveSelection||!hasTextSelection(field)))field.textContent=text;
   }
   $('run-key').title=loopName;
-  updateMarkup($('run-status'),badge(run.status)+(run.identity_read_only?' · 只读历史副本，不接管原执行':''),preserveSelection);
+  updateMarkup($('run-status'),badge(run.status),preserveSelection);
   if($('archive-run'))$('archive-run').textContent=run.archived_at?'取消归档':'归档';
   const simulation = run.simulation ?? Object.values(run.implementations).some(entry => Object.values(implementationOptions(entry)).some(b => b.kind === 'mock' || b.simulation));
   $('simulation-label').hidden = !simulation;
-  const ended = run.identity_read_only || ['completed','terminated','continued'].includes(run.status);
+  const ended = ['completed','terminated','continued'].includes(run.status);
   $('pause-run').textContent = run.status === 'paused' ? '▷ 恢复' : 'Ⅱ 暂停';
   $('pause-run').hidden = $('stop-run').hidden = Boolean(run.superseded_by);
   $('pause-run').disabled = $('stop-run').disabled = ended;
@@ -216,11 +216,11 @@ function loadSettings(preserveSelection){
   const markup=`${['running','paused'].includes(run.status)&&!run.superseded_by?'<label><input type="checkbox" id="follow-loop-updates" '+(run.follow_loop_updates?'checked':'')+'> 自动应用此 Loop 的新版本</label>':''}<p>目标和约束保存在所属 Timeline 中，可在对话中让 Agent 调整。</p>${run.timeline_id?'<button data-work-timeline="'+esc(run.timeline_id)+'">查看所属 Timeline</button>':''}${run.settings.objective?`<h3>目标</h3><p>${esc(run.settings.objective)}</p>`:''}${run.settings.constraints?`<h3>约束</h3><p>${esc(run.settings.constraints)}</p>`:''}`;
   const policy=run.recovery;
   const repair=policy&&!run.superseded_by?`<fieldset><legend>故障处理 · 本 Run</legend>
-    <label><input id="run-view-repair" type="checkbox" ${['agent_view','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned||run.identity_read_only?'disabled':''}> 观测视图写入失败时，让 Agent 尝试恢复</label>
-    <label><input id="run-task-review" type="checkbox" ${['agent_tasks','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned||run.identity_read_only?'disabled':''}> 业务节点失败时，让 Agent 只读诊断，不重新提交</label>
+    <label><input id="run-view-repair" type="checkbox" ${['agent_view','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned?'disabled':''}> 观测视图写入失败时，让 Agent 尝试恢复</label>
+    <label><input id="run-task-review" type="checkbox" ${['agent_tasks','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned?'disabled':''}> 业务节点失败时，让 Agent 只读诊断，不重新提交</label>
     <p class="small muted">${policy.loop_owned?'此 Run 已由 Loop 自行恢复。':'只重新发布已验证的计算结果，不重跑节点或脚本。'}</p>
     ${!policy.guardian?.active||!policy.guardian?.agent?'<p class="small recovery-warning">独立监护未在线或未配置 Agent，不能保证自动处理。</p>':''}
-    <label>故障通知 <select id="run-view-notify" ${run.identity_read_only?'disabled':''}><option value="existing">沿用现有订阅</option><option value="immediate" ${policy.notify==='immediate'?'selected':''}>立即通知</option><option value="unverified" ${policy.mode==='off'?'disabled':''} ${policy.notify==='unverified'?'selected':''}>未恢复或需人工时通知</option></select></label>
+    <label>故障通知 <select id="run-view-notify"><option value="existing">沿用现有订阅</option><option value="immediate" ${policy.notify==='immediate'?'selected':''}>立即通知</option><option value="unverified" ${policy.mode==='off'?'disabled':''} ${policy.notify==='unverified'?'selected':''}>未恢复或需人工时通知</option></select></label>
     ${policy.latest?`<p>最近事件：${esc(policy.latest.name)} · ${esc(policy.latest.detail)}</p>`:''}</fieldset>`:'';
   updateMarkup($('run-settings-readonly'),markup+repair,preserveSelection);
 }

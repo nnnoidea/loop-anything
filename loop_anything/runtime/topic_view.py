@@ -202,7 +202,7 @@ def subscribe_unified_topic(store, target_id, body, *, engine=None, base_url='')
             row = db.execute('SELECT document FROM runs WHERE id=?', (tl['active_run_id'],)).fetchone()
             if row:
                 run_preview = json.loads(row[0])
-                if run_preview.get('status') not in ('completed', 'terminated') and not run_preview.get('identity_read_only'):
+                if run_preview.get('status') not in ('completed', 'terminated'):
                     with store.edit(tl['active_run_id'], _db=db) as run_doc:
                         run_doc.setdefault('settings', {})['notification_route'] = persisted_sub['route']
                         store.log(run_doc, 'subscription_updated', 'Synced Timeline notification route to active Run',

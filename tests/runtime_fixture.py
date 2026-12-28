@@ -146,9 +146,6 @@ class WorkContextFixture(unittest.TestCase):
         if os.name == 'nt':
             self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name)
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(self.root / 'test.db')
         self.engine = Engine(self.store)
         self.addCleanup(self.engine.close)

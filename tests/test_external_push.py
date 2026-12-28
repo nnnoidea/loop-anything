@@ -253,7 +253,6 @@ class ExternalPushTests(unittest.TestCase):
         srv_env = dict(
             os.environ,
             LOOP_EXTERNAL_REPORT_TOKEN='secret-test-token',
-            LOOP_ANYTHING_IDENTITY_DIR=str(Path(self.tmp.name) / 'identity'),
         )
         proc = subprocess.Popen(
             [sys.executable, '-m', 'loop_anything', '--db', str(self.db_path), 'serve', '--space', 'team', '--port', str(port)],

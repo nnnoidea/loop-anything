@@ -496,7 +496,6 @@ def continue_from(store, db, run, source_id):
     from loop_anything.runtime.task_scope import process_active, owner_for
     source=store._load(db,source_id)
     if source.get('superseded_by'):raise Conflict('Run already continued by '+source['superseded_by'])
-    if source.get('identity_read_only'):raise Conflict('Copied workspace cannot take over a Run')
     for task in source['tasks'].values():
         if not (task['spec']['node']=='$flow_agent' or task['origin'].get('entry')):continue
         if any(e['implementation']['kind']=='agent' and process_active(e) and (e.get('worker_active') or owner_for(source,e.get('token')) or task['status'] not in ('completed','cancelled','skipped','stale')) for e in source['executions'] if e['task_id']==task['id']):

@@ -421,9 +421,6 @@ class TimelineLibraryAndCompareTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        env = patch.dict(os.environ, LOOP_ANYTHING_IDENTITY_DIR=self.tmp.name + '/identity')
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(Path(self.tmp.name) / 'workspace.db')
         self.tools = PlatformTools(self.store)
         bp = {
@@ -638,15 +635,14 @@ class TimelineTransferTests(unittest.TestCase):
         client = Path(__file__).resolve().parents[1] / 'skills/loop-anything-platform/scripts/call.py'
         mailbox = ToolMailbox(self.source, root / 'nas', self.case.engine)
         url = mailbox.root.as_uri().replace('file:', 'nas:')
-        env = dict(os.environ, LOOP_ANYTHING_SPACES=str(root / 'nas_spaces.json'),
-                   LOOP_ANYTHING_IDENTITY_DIR=str(root / 'identity'), LOOP_ANYTHING_WORK='')
+        env = dict(os.environ, LOOP_ANYTHING_SPACES=str(root / 'nas_spaces.json'), LOOP_ANYTHING_WORK='')
         with patch.dict(os.environ, env):
             ledger = module('routing').Ledger()
             try:
                 with ledger.db:
                     w = ledger.create(url)
                     ledger.remember(w, [('timeline', self.timeline)])
-                ledger.verify(w, self.case.engine.communication.settings()['instance_id'])
+                ledger.verify(w, self.case.engine.workspace_id)
             finally:
                 ledger.close()
 
@@ -665,8 +661,7 @@ class TimelineTransferTests(unittest.TestCase):
     def test_http_client_imports_large_document_and_exports_file(self):
         root = Path(self.temp.name)
         project = Path(__file__).resolve().parents[1]
-        env = dict(os.environ, LOOP_ANYTHING_SPACES=str(root / 'spaces.json'),
-                   LOOP_ANYTHING_IDENTITY_DIR=str(root / 'identity'), LOOP_ANYTHING_WORK='')
+        env = dict(os.environ, LOOP_ANYTHING_SPACES=str(root / 'spaces.json'), LOOP_ANYTHING_WORK='')
         log = root / 'server.log'
         with log.open('w') as stream:
             process = subprocess.Popen(

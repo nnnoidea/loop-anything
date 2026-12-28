@@ -24,7 +24,7 @@ pyproject.toml       包元数据与 CLI 入口
 
 `SEMANTICS.md` 是当前产品语义入口，`semantics/` 按主题保存权威正文；二者作为本地研发记录不提交。`.local-history/` 保存研发历史与一次性迁移备份，旧 `.semantic-alignment/` JSON 记录已退出日常读取。`.loop-anything/`、旧 `.state-loop/` 和用户数据目录中的运行数据不属于源码发布内容。
 
-本机平台身份按需保存在用户数据目录的 `identity.sqlite3`，独立于工作区数据库。它保存完整机器 UUID、显示名称及本机工作区路径登记；SQLite 事务保证并发首次读取取得同一身份，并区分正常移动与仍存在的副本。默认目录复用 paths.data_directory；测试或独立平台用户环境可显式设置绝对本地目录 `LOOP_ANYTHING_IDENTITY_DIR`。它应保留在本机，不放在共享 NAS 或随业务数据库复制；不同系统账户/身份目录视为独立平台环境，整份身份目录被克隆后的重复身份不靠硬件检测自动修正。
+平台工作区身份（`workspace_id`）直接保存在各工作区数据库（`work_objects` 中的 `platform_meta/workspace_identity`），用于客户端路由防误投、URL 与 NAS 自动重绑及 NAS `team.json` 邮箱锁；不在用户数据目录额外创建独立身份库。
 
 macOS 安装器默认安装并注册 launchd 用户服务；隔离测试或临时预览环境可直接运行 `python3 -m loop_anything --db <临时数据库> serve`，无需修改本机登录项。`service` 命令只调用系统服务管理器；配置使用原生 plist。收到 SIGTERM 与 Ctrl+C 一样走平台退出清理。Windows/Linux 当前仍为前台启动。
 
@@ -41,7 +41,7 @@ Agent 读取不修改 Run，也不记录读取版本。写入复用 `Store.edit`
 从源码根目录运行：
 
 ```sh
-LOOP_ANYTHING_IDENTITY_DIR="$(mktemp -d)" python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests
 node --test tests/*.test.js
 ```
 
@@ -54,8 +54,6 @@ node tests/web-agent-browser.cjs
 ```
 
 三个脚本各自启动临时平台和 Chrome，分别验证 Loop 阅读与下载、Timeline 和 Run 的结果展示，以及网页运行操作直接生效。普通测试使用模拟结果或本地命令，不调用真实模型。真实 Agent 场景需另外明确模型、环境和业务边界。
-
-浏览器及手动多实例验收也应设置临时 `LOOP_ANYTHING_IDENTITY_DIR`，避免测试工作区登记到日常身份目录。模拟不同机器时分别使用不同身份目录；同一目录中的不同数据库模拟同机不同工作区。
 
 ## 构建
 

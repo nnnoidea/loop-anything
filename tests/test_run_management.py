@@ -28,9 +28,6 @@ class RunLibraryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         if os.name == 'nt':
             self.addCleanup(gc.collect)
-        self.env = patch.dict(os.environ, LOOP_ANYTHING_IDENTITY_DIR=self.tmp.name + '/identity')
-        self.env.start()
-        self.addCleanup(self.env.stop)
         self.store = Store(Path(self.tmp.name) / 'runs.db')
         self.tools = PlatformTools(self.store)
         self.draft = seeded_draft(self.tools, {'name': 'Research'})
@@ -277,9 +274,6 @@ class RunFactsTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict('os.environ', {'LOOP_ANYTHING_IDENTITY_DIR': tmp.name + '/identity'})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(Path(tmp.name) / 'runs.db')
         self.tools = PlatformTools(self.store)
         self.timeline = self.tools.call('manage_timeline', {'action': 'create', 'objective': 'Reduce evaluation failures'})['timeline']['id']

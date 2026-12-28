@@ -115,9 +115,6 @@ class ReleaseAliasesTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(self.root / 'data' / 'platform.sqlite3')
         self.tools = PlatformTools(self.store)
 

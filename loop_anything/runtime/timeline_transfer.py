@@ -26,12 +26,11 @@ def encode(document):
 
 
 def export_timeline(store, timeline_id):
+    ws_id = store.workspace_id()
     with store.connection() as db:
         db.execute('BEGIN')
         timeline=timelines.get(db,timeline_id)
         source={'timeline_id':timeline_id,'exported_at':time.time()}
-        from loop_anything.runtime.machine_identity import workspace_info
-        ws_id = (workspace_info(store) or {}).get('workspace_id')
         if ws_id:
             source['workspace_id'] = ws_id
         entries=[pick(json.loads(r[0]),ENTRY_FIELDS) for r in db.execute('SELECT document FROM work_entries WHERE timeline_id=? ORDER BY sequence',(timeline_id,))]

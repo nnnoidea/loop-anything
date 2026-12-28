@@ -841,7 +841,6 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
         with _temp_dir('loop-replay-') as tmpdir:
             tmp = Path(tmpdir)
             iso_store = Store(tmp / 'replay.sqlite3')
-            iso_store.identity_dir = tmp / 'identity'
             pkg_digest = digest(bp)
             loop_key = 'replay-' + pkg_digest[:12]
 
@@ -1133,9 +1132,8 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 current['status'] = 'running'
 
             from loop_anything.interfaces.platform_tools import PlatformTools
-            from loop_anything.runtime.machine_identity import workspace_info
             iso_tools = PlatformTools(iso_store)
-            workspace_id = workspace_info(iso_store)['workspace_id']
+            workspace_id = iso_store.workspace_id()
 
             class _ReplayHandler(BaseHTTPRequestHandler):
                 def log_message(self, *args):

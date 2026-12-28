@@ -157,7 +157,6 @@ def _node_skill_addendum(definition, node_id, logical_id=None):
 
 
 def author_context(store, key, definition, node_id=None, resources=None):
-    from loop_anything.runtime.machine_identity import workspace_info
     from loop_anything.runtime.shared_resources import resolve as resolve_resources
     from loop_anything.capabilities import service_info
     from loop_anything.authoring_guidance import authoring_context
@@ -165,7 +164,7 @@ def author_context(store, key, definition, node_id=None, resources=None):
     context = dict(loop_key=key, handbook=resolve_skill(store.filename, package, handbook) if package else handbook)
     if node_id is None:
         root = platform_skill_directory()
-        context.update(self=workspace_info(store), capability_tool='read_capabilities',
+        context.update(workspace_id=store.workspace_id(), capability_tool='read_capabilities',
                        platform_client=str(root / 'scripts/call.py'), platform_guide=str(root / 'references/run.md'),
                        platform=service_info(), platform_responsibilities=authoring_context())
     else:
@@ -291,12 +290,11 @@ def tool_context(definitions, context, detailed=TASK_TOOLS):
 
 def task_context(store, run, execution, platform_url, scope_task):
     from loop_anything.runtime.native_sessions import provider_for
-    from loop_anything.runtime.machine_identity import workspace_info
     from loop_anything.interfaces.platform_tools import PlatformTools
     task = run['tasks'][execution['task_id']]
     context = task_material(store, run, execution)
     root = platform_skill_directory()
-    context.update(task_id=task['id'], timeline_id=run['timeline_id'], self=workspace_info(store),
+    context.update(task_id=task['id'], timeline_id=run['timeline_id'], workspace_id=store.workspace_id(),
                    platform_client=str(root / 'scripts/call.py'))
     if execution['implementation'].get('prompt'):
         context.update(platform_guide=str(root / 'references/run.md'), capability_tool='read_capabilities')

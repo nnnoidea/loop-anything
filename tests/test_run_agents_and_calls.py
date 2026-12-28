@@ -325,9 +325,6 @@ class FlowAndBranchAgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(Path(self.tmp.name) / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(Path(self.tmp.name) / 'run.db')
         self.platform = PlatformTools(self.store)
         self.engine = Engine(self.store)
@@ -484,7 +481,6 @@ class LoopCallTests(unittest.TestCase):
         self.base.setUp()
         self.addCleanup(self.base.tearDown)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(Path(self.base.tmp.name) / 'identity'),
             'LOOP_ANYTHING_SPACES': str(Path(self.base.tmp.name) / 'spaces.json'),
         })
         env.start()

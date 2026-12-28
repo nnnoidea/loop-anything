@@ -4,7 +4,6 @@ from threading import Event, Lock
 from concurrent.futures import ThreadPoolExecutor
 from weakref import WeakSet
 from loop_anything.runtime.model import Invalid
-from loop_anything.runtime.machine_identity import workspace_info
 from loop_anything.runtime.timeline_runtime import TimelineRuntime
 
 _ENGINES_LOCK = Lock()
@@ -42,8 +41,7 @@ class Engine:
         if self._store_key is not None:
             with _ENGINES_LOCK:
                 _ENGINES.setdefault(self._store_key, WeakSet()).add(self)
-        self.identity = workspace_info(store)
-        self.workspace_id = self.identity['workspace_id']
+        self.workspace_id = store.workspace_id()
         self.timeline_runtime = TimelineRuntime(self)
         from loop_anything.runtime.terminal import TerminalSessions
         self.terminals = TerminalSessions(store)
@@ -139,8 +137,6 @@ class Engine:
 
     def tick(self, run_id):
         self.executors.advance()
-        if self.store.get(run_id).get('identity_read_only'):
-            return
         self.current(run_id)
         return self.timeline_runtime.tick(run_id)
 
@@ -173,8 +169,6 @@ class Engine:
         self.remote_recovery = {j['id']: j for j in pending}
         self.terminals.recover(self.remote_recovery)
         for summary in self.store.list():
-            if summary.get('identity_read_only'):
-                continue
             with self.store.edit(summary['id']) as run:
                 self.timeline_runtime.recover(run)
         for job in pending:

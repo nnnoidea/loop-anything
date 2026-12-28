@@ -19,7 +19,6 @@ from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.packaging import file_snapshots
 from loop_anything.packaging.replay import _compute_diff
 from loop_anything.runtime.engine import Engine
-from loop_anything.runtime.machine_identity import MachineIdentity
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.timeline_plan import add_task
 
@@ -53,9 +52,6 @@ class FileSnapshotTests(unittest.TestCase):
         if os.name == 'nt':
             self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name).resolve() if os.name == 'nt' else Path(self.tmp.name)
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.db_path = self.root / 'data' / 'platform.sqlite3'
         self.store = Store(self.db_path)
 
@@ -221,11 +217,7 @@ class OfflineReplayTests(unittest.TestCase):
         if os.name == 'nt':
             self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name).resolve() if os.name == 'nt' else Path(self.tmp.name)
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(self.root / 'replay_host.sqlite3')
-        self.store.identity_dir = self.root / 'identity'
         self.tools = PlatformTools(self.store)
 
         self.agent_script = self.root / 'fake_agent.py'
@@ -451,20 +443,16 @@ class OfflineReplayTests(unittest.TestCase):
             'node_id': 'decide', 'kind': 'agent', 'command': [sys.executable, str(cli_probe)],
         })
 
-        host_id_dir = self.root / 'host_identity'
+        host_ws = self.store.workspace_id()
         sentinel_spaces = str(self.root / 'sentinel-spaces.json')
-        with patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(host_id_dir), 'LOOP_ANYTHING_SPACES': sentinel_spaces}):
-            MachineIdentity()
-            with closing(sqlite3.connect(host_id_dir / 'identity.sqlite3')) as id_db:
-                before_ws = id_db.execute('SELECT count(*) FROM workspaces').fetchone()[0]
+        with patch.dict(os.environ, {'LOOP_ANYTHING_SPACES': sentinel_spaces}):
             res = self.tools.call('check_loop', {
                 'mode': 'replay', 'draft_id': copied['draft_id'], 'timeout': 30,
                 'notes': 'Prefer distill when f1 <= 0.82',
             })
             self.assertTrue(res['passed'] and res['isolated'], res)
             self.assertEqual(os.environ.get('LOOP_ANYTHING_SPACES'), sentinel_spaces)
-            with closing(sqlite3.connect(host_id_dir / 'identity.sqlite3')) as id_db:
-                self.assertEqual(id_db.execute('SELECT count(*) FROM workspaces').fetchone()[0], before_ws)
+            self.assertEqual(self.store.workspace_id(), host_ws)
 
         item = res['results'][0]
         self.assertTrue(item['diff']['changed'] and item['diff']['outputs_changed'])

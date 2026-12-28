@@ -36,7 +36,6 @@ from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.host_runtime import KeepAwake, lock_database, run_command, stop_command
 from loop_anything.runtime.lifecycle import template
 from loop_anything.runtime.local_tasks import LocalRuntime, TaskRegistry, main as local_main
-from loop_anything.runtime.machine_identity import MachineIdentity
 from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.service import available as service_available, definition as service_definition, option as service_option
 from loop_anything.runtime.service_host import ServiceHost
@@ -187,7 +186,7 @@ class InstallationAndLauncherTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.personal = self.root / 'spaces.json'
-        env = patch.dict(os.environ, LOOP_ANYTHING_SPACES=str(self.personal), LOOP_ANYTHING_IDENTITY_DIR=str(self.root / 'identity'))
+        env = patch.dict(os.environ, LOOP_ANYTHING_SPACES=str(self.personal))
         env.start()
         self.addCleanup(env.stop)
 
@@ -447,7 +446,7 @@ class HostServiceAndScheduleTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        env = patch.dict(os.environ, LOOP_ANYTHING_IDENTITY_DIR=str(self.root / 'identity'), LOOP_ANYTHING_SPACES=str(self.root / 'spaces.json'))
+        env = patch.dict(os.environ, LOOP_ANYTHING_SPACES=str(self.root / 'spaces.json'))
         env.start()
         self.addCleanup(env.stop)
 
@@ -682,7 +681,6 @@ class SpacesClientRoutingAndPriorityTests(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.env = {
             'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json'),
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity'),
             'LOOP_ANYTHING_PLATFORM_URL': '',
             'LOOP_ANYTHING_WORK': '',
         }
@@ -869,66 +867,6 @@ class SpacesClientRoutingAndPriorityTests(unittest.TestCase):
         self.assertEqual(set(ctx['tools']['control_run']['bound']), {'run_id', 'token'})
         self.assertNotIn('token', ctx['tools']['read_capabilities'].get('bound', []))
 
-    def test_base_vs_nas_media_priority_and_existing_request_affinity(self):
-        base = _MiniBase().ensure()
-        base.config.update(id='team-base', name='Base', enabled=True, link='https://example/base/test')
-        nas = core.join(str(self.root / 'nas'), create=True)
-        client = DispatchClient(self.root / 'client')
-
-        def fake_join(link, *args, **kw):
-            return dict(base.config) if link.startswith('https:') else core.join(link, *args, **kw)
-
-        def fake_connect(team):
-            return base if team.get('transport') == 'feishu_base' else core.connect(team)
-
-        with patch('dispatch.join', side_effect=fake_join), \
-             patch('dispatch.connect', side_effect=fake_connect), \
-             patch('loop_anything.runtime.team_transport.connect', side_effect=fake_connect), \
-             patch('loop_anything.runtime.team_transport.join', side_effect=fake_join):
-            for media in (base, core.connect(nas)):
-                media.put('members/worker.json', {'instance_id': 'worker', 'revision': '1', 'updated_at': 0, 'agents': [
-                    {'id': 'papers', 'instance_id': 'worker', 'name': '论文 Agent', 'description': 'Find papers', 'enabled': True},
-                ]})
-
-            client.configure(nas['link'])
-            old = client.submit({'agent_id': 'papers', 'message': 'old'})['request']['id']
-            client.configure(base.config['link'])
-            self.assertEqual(client.team()['id'], 'team-base')
-
-            # Base error never silently fails over to NAS
-            with patch.object(base, 'list', side_effect=ValueError('permission denied')):
-                with self.assertRaisesRegex(ValueError, 'permission denied'):
-                    client.submit({'agent_id': 'papers', 'message': 'blocked'})
-            self.assertEqual(len(list(core.connect(nas).list('messages/worker'))), 1)
-
-            new = client.submit({'agent_id': 'papers', 'message': 'new'})['request']['id']
-            for ident, media, ans in ((old, core.connect(nas), nas['id']), (new, base, 'team-base')):
-                pkt = client.request_record(ident)
-                media.put(f'results/{ident}.json', dict(pkt['payload'], state='completed', result={'answer': ans},
-                                                        native_session={'provider': 'custom', 'id': f'sess-{ident}'}))
-            waited = client.wait({'request_ids': [new, old], 'timeout': 0})
-            self.assertEqual([r['result']['answer'] for r in waited['requests']], ['team-base', nas['id']])
-            followup = client.control({'request_id': old, 'action': 'followup', 'message': 'continue'})['request']['id']
-            self.assertEqual(client.request_team(followup)['id'], nas['id'])
-
-            # Platform default_team prefers Base while old Run & collaboration keep NAS scope
-            engine = Engine(Store(self.root / 'platform.db'))
-            self.addCleanup(engine.close)
-            comm = engine.communication
-            comm.config('team', link=nas['link'])
-            key = ensure_loop(comm.store)
-            old_run = comm.store.create(key, 'Old NAS run', {'message': 'before'}, acquire=True)
-            comm.config('team', link=base.config['link'])
-            comm.config('team', link=nas['link'])
-            self.assertEqual(comm.settings()['default_team'], 'team-base')
-            self.assertEqual(comm.run_group(comm.store.get(old_run['id'])), nas['id'])
-            scoped = comm.request({
-                'location': 'group', 'agent_id': 'papers', 'message': 'scoped',
-                'source': {'run_id': old_run['id'], 'task_id': old_run['loop_definition']['seed']['id']},
-                'token': old_run['agent_sessions'][0]['token'],
-            })['request']
-            self.assertEqual(scoped['group_id'], nas['id'])
-
 
 class NodePlanRoutingTests(unittest.TestCase):
     def setUp(self):
@@ -1091,125 +1029,6 @@ class NodePlanRoutingTests(unittest.TestCase):
             self.engine.timeline_runtime.report_in_run(current, self.engine.execution(current, failed['id']),
                                                         {'event': 'process_error', 'report_id': 'stale', 'detail': {'missing': [{'batch': 9}]}},
                                                         'engine', stale=True)
-
-
-class MachineIdentityTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
-
-    def comm(self, name):
-        return comm_service(Store(self.root / f'{name}.db'))
-
-    @staticmethod
-    def copy_database(src, dst):
-        a, b = sqlite3.connect(src), sqlite3.connect(dst)
-        try:
-            a.backup(b)
-        finally:
-            a.close()
-            b.close()
-
-    def test_lazy_creation_registration_discovery_rename_move_and_public_directory(self):
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            identities = list(pool.map(lambda _: MachineIdentity().read(), range(4)))
-        self.assertTrue(all(v == identities[0] for v in identities))
-        self.assertRegex(identities[0]['machine_id'], r'^machine-[0-9a-f]{32}$')
-
-        first, second, missing = self.comm('first'), self.comm('second'), self.comm('missing')
-        profile = {'name': 'Research', 'description': 'Read papers', 'enabled': False,
-                   'implementation': {'kind': 'agent', 'command': ['codex', '--secret', 'DO-NOT-EXPOSE'], 'cwd': str(self.root)}}
-        first.config('agent', agent_id='research', agent=profile)
-        second.config('agent', agent_id='research', agent=profile)
-        Path(missing.store.filename).unlink()
-
-        res = PlatformTools(second.store).call('communication', {'action': 'workspace', 'registered_agents': True})
-        self.assertEqual(len(res['registered_agents']), 2)
-        self.assertEqual(len(res['unavailable_workspaces']), 1)
-        self.assertNotIn('DO-NOT-EXPOSE', json.dumps(res))
-        self.assertEqual(author_context(first.store, None, {})['self']['machine_id'], identities[0]['machine_id'])
-
-        # Rename, restart, DB move, and public member fields without identity path leak
-        orig = first.self_info()
-        first.config('identity', name='Research host')
-        moved = self.root / 'moved.db'
-        Path(first.store.filename).rename(moved)
-        with patch('socket.gethostname', return_value='renamed-os-host'):
-            moved_comm = Communication(Store(moved))
-        self.assertFalse(moved_comm.identity_conflict)
-        self.assertEqual((moved_comm.self_info()['machine_name'], moved_comm.self_info()['workspace_id']), ('Research host', orig['workspace_id']))
-
-        gid = next(iter(moved_comm.config('team', link=str(self.root / 'nas'), create=True)['configuration']['groups']))
-        second.config('team', link=str(self.root / 'nas'))
-        second.config('agent', agent_id='helper', task_confirmed=True, agent={
-            'name': 'Helper', 'description': 'Test help', 'groups': [gid],
-            'implementation': {'kind': 'agent', 'command': [sys.executable, '-c', 'pass']},
-        })
-        second.scan()
-        moved_comm.scan()
-        member = next(m for m in moved_comm.directory(gid)['agents'] if m['id'] == 'helper')
-        self.assertEqual((member['machine_id'], member['instance_id']), (second.self_info()['machine_id'], second.self_info()['workspace_id']))
-        self.assertNotIn(str(self.root / 'identity'), json.dumps(moved_comm.directory()))
-
-    def test_copied_database_conflict_and_explicit_fork_read_only_protection(self):
-        a = self.comm('a')
-        tools = PlatformTools(a.store)
-        draft = seeded_draft(tools, {'name': 'Original'})
-        draft = tools.call('edit_loop', {'action': 'set_loop', 'draft_id': draft['draft_id'], 'revision': draft['revision'], 'handbook': 'Init.'})
-        key = tools.call('manage_loop', {'action': 'publish', 'draft_id': draft['draft_id'], 'revision': draft['revision']})['key']
-        started = runtime_run(a.store, {'key': key, 'title': 'Original work', 'authorization': 'Init'})
-        original = a.store.get(started['run_id'])
-
-        # Enqueue an archive entry on A to ensure same-machine copy never drains A's archive journal
-        gid = next(iter(a.config('team', link=str(self.root / 'nas'), create=True)['configuration']['groups']))
-        team_connect(a.settings()['groups'][gid]).put('members/receiver.json', {
-            'instance_id': 'receiver', 'revision': 1, 'updated_at': 0,
-            'agents': [{'id': 'missing', 'instance_id': 'receiver', 'name': 'Receiver', 'enabled': True, 'description': 'Test'}],
-        })
-        a.last_scan = 0
-        a.scan()
-        req = a.request({'location': 'group', 'group_id': gid, 'agent_id': 'missing', 'instance_id': 'receiver', 'message': 'Pending'})
-        a.last_scan = 0
-        a.scan()
-        pub_file = next((self.root / 'nas/agents/messages/receiver').glob('*.json'))
-        a.control(req['request']['id'], 'cancel')
-        with a.transaction() as db:
-            archive_enqueue(db, json.loads(pub_file.read_text()))
-
-        # 1) Same-machine copy conflicts without changing machine_id and never drains source archive queue
-        same_copy = self.root / 'same-copy.db'
-        self.copy_database(a.store.filename, same_copy)
-        b_same = Communication(Store(same_copy))
-        self.assertTrue(b_same.identity_conflict)
-        with self.assertRaises(Conflict):
-            b_same.request({'location': 'local', 'message': 'blocked'})
-        with self.assertRaises(Invalid):
-            b_same.config('identity', name='', regenerate=True)
-        self.assertTrue(b_same.identity_conflict)
-        b_same.config('identity', name=a.self_info()['machine_name'], regenerate=True)
-        self.assertNotEqual(b_same.self_info()['workspace_id'], a.self_info()['workspace_id'])
-        b_same.scan()
-        self.assertTrue(pub_file.exists())
-
-        # 2) Other-machine copy locks copied runs as identity_read_only after regenerate=True while allowing new runs
-        other_copy = self.root / 'other-copy.db'
-        self.copy_database(a.store.filename, other_copy)
-        with patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'other-machine')}):
-            engine = Engine(Store(other_copy))
-        self.addCleanup(engine.close)
-        self.assertTrue(engine.communication.identity_conflict)
-        engine.recover()
-        engine.communication.config('identity', name='Second host', regenerate=True)
-        copied_run = engine.store.get(original['id'])
-        self.assertTrue(copied_run['identity_read_only'])
-        with self.assertRaises(Conflict), engine.store.edit(original['id']):
-            pass
-        new_run = runtime_run(engine.store, {'key': key, 'title': 'New work', 'authorization': 'Init'})
-        self.assertNotIn('identity_read_only', engine.store.get(new_run['run_id']))
 
 
 if __name__ == '__main__':

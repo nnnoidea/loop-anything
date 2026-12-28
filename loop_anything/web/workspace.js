@@ -200,7 +200,7 @@ function renderRunLiveGraph(value){
 }
 
 function runningNodesHTML(value){
-  if(value.identity_read_only||value.superseded_by||!['running','paused'].includes(value.status))return '';
+  if(value.superseded_by||!['running','paused'].includes(value.status))return '';
   const attempts=new Map(value.executions.map(attempt=>[attempt.id,attempt]));
   const active=Object.values(value.tasks).filter(task=>{
     const attempt=attempts.get(task.execution_id);
@@ -706,7 +706,7 @@ function childRunLink(attempt){
 }
 function taskDetails(item,pending,detailError){
   const t=item.tasks,attempt=item.attempts.find(e=>e.id===t.execution_id)||item.attempts.at(-1);
-  const ended=run.identity_read_only||['completed','terminated','continued'].includes(run.status);
+  const ended=['completed','terminated','continued'].includes(run.status);
   const editable=!t.execution_id&&['planned','blocked','ready','held'].includes(t.status);
   const cancelled=t.status==='cancelled';
   const request=run.task_dispositions?.[t.id]?.reason;

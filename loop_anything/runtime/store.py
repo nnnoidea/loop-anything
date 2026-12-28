@@ -55,7 +55,42 @@ class Store:
             initialize_file_snapshots(db)
             from loop_anything.packaging.packages import initialize_aliases
             initialize_aliases(db)
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                "INSERT OR IGNORE INTO work_objects(kind, id, document) VALUES ('platform_meta', 'workspace_identity', ?)",
+                (json.dumps({'id': 'workspace_identity', 'workspace_id': 'workspace-' + uuid.uuid4().hex}, ensure_ascii=False),),
+            )
+            row = db.execute("SELECT document FROM work_objects WHERE kind='platform_meta' AND id='workspace_identity'").fetchone()
+            doc = json.loads(row[0]) if row else None
+            if not isinstance(doc, dict) or not isinstance(doc.get('workspace_id'), str) or not doc['workspace_id']:
+                doc = {'id': 'workspace_identity', 'workspace_id': 'workspace-' + uuid.uuid4().hex}
+                db.execute(
+                    'INSERT INTO work_objects VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET document=excluded.document',
+                    ('platform_meta', 'workspace_identity', json.dumps(doc, ensure_ascii=False)),
+                )
+            self._workspace_id = doc['workspace_id']
             db.execute("INSERT OR REPLACE INTO platform_settings VALUES ('journal_mode',?)",(json.dumps(mode),));db.commit()
+
+    def workspace_id(self):
+        """Return the stable workspace_id persisted in this platform SQLite database."""
+        wid = getattr(self, '_workspace_id', None)
+        if isinstance(wid, str) and wid:
+            return wid
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                "SELECT document FROM work_objects WHERE kind='platform_meta' AND id='workspace_identity'"
+            ).fetchone()
+            doc = json.loads(row[0]) if row else None
+            if not isinstance(doc, dict) or not isinstance(doc.get('workspace_id'), str) or not doc['workspace_id']:
+                doc = {'id': 'workspace_identity', 'workspace_id': 'workspace-' + uuid.uuid4().hex}
+                db.execute(
+                    'INSERT INTO work_objects VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET document=excluded.document',
+                    ('platform_meta', 'workspace_identity', json.dumps(doc, ensure_ascii=False)),
+                )
+            db.commit()
+        self._workspace_id = doc['workspace_id']
+        return self._workspace_id
 
     @contextmanager
     def connection(self):
@@ -457,7 +492,6 @@ class Store:
             result = []
             for row in db.execute('SELECT document FROM runs'):
                 run = json.loads(row[0])
-                if run.get('identity_read_only'):continue
                 pending = any(json.loads(r[0])['status'] == 'pending' for r in db.execute(
                     "SELECT document FROM timeline_parts WHERE run_id=? AND section='notifications'", (run['id'],)))
                 if run['status'] == 'running' or pending or (run['status'] == 'paused' and run.get('settings', {}).get('termination_signal')):
@@ -470,8 +504,6 @@ class Store:
             if _db is None:
                 db.execute('BEGIN IMMEDIATE')
             run = self._load(db, run_id)
-            if run.get('identity_read_only'):
-                raise Conflict('Copied Run is inspect-only; start a new Run in this workspace instead of taking over the original execution')
             before = copy.deepcopy(run)
             yield run
             if run == before:

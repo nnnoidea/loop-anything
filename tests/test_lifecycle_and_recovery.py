@@ -366,7 +366,6 @@ class LifecycleTests(unittest.TestCase):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         env = dict(os.environ)
-        env.setdefault('LOOP_ANYTHING_IDENTITY_DIR', str(Path(self.base.tmp.name) / 'identity'))
         env.setdefault('LOOP_ANYTHING_SPACES', str(Path(self.base.tmp.name) / 'spaces.json'))
         log_path = Path(self.base.tmp.name) / 'server.log'
         with open(log_path, 'w+') as log:

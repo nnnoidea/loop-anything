@@ -90,7 +90,6 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.env = patch.dict(
             os.environ,
-            LOOP_ANYTHING_IDENTITY_DIR=str(self.root / 'identity'),
             LOOP_ANYTHING_SPACES=str(self.root / 'spaces.json'),
             LOOP_ANYTHING_WORK='',
         )
@@ -204,21 +203,13 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         with store.connection() as db:
             self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
 
-        # 2. Mailbox cannot be claimed by an unrelated workspace; restart respects left or custom default_team
+        # 2. Mailbox cannot be claimed by an unrelated workspace
         other_store = Store(self.root / 'other-server/workspace.sqlite3')
         other_store.hosting_team = True
         other_engine = Engine(other_store)
         self.addCleanup(other_engine.close)
         with self.assertRaisesRegex(Invalid, 'another workspace'):
             ToolMailbox(other_store, box.root, other_engine)
-
-        gid = box.agent_team['id']
-        engine.communication.config('leave', group_id=gid)
-        ToolMailbox(store, box.root, engine)
-        self.assertIsNone(engine.communication.settings()['default_team'])
-        custom_team = engine.communication.config('team', link=str(self.root / 'custom-agents'), create=True)['team']
-        ToolMailbox(store, box.root, engine)
-        self.assertEqual(engine.communication.settings()['default_team'], custom_team['id'])
 
         # 3. Client mount symlink & service mount directory move preserve workspace identity and verbatim business text
         tools = PlatformTools(store)
@@ -235,22 +226,20 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         box.tick()
         self.assertTrue(any(d['loop_definition']['name'] == literal_name for d in store.drafts()))
 
-        ws_id = engine.communication.settings()['instance_id']
+        ws_id = engine.workspace_id
         old_root = str(box.root)
         engine.close()
         moved = self.root / 'new-service-mount'
         box.root.rename(moved)
-        with patch.dict(os.environ, LOOP_ANYTHING_IDENTITY_DIR=str(self.root / 'other-machine')):
-            rep_store = Store(moved / 'platform.sqlite3')
-            rep_store.hosting_team = True
-            rep_engine = Engine(rep_store)
-            self.addCleanup(rep_engine.close)
-            ToolMailbox(rep_store, moved, rep_engine)
-            self.assertFalse(rep_engine.communication.identity_conflict)
-            self.assertEqual(rep_engine.communication.settings()['instance_id'], ws_id)
-            _, pkg_dir = load_installed(rep_store.filename, key)
-            self.assertTrue(pkg_dir.is_dir() and str(moved) in str(pkg_dir))
-            self.assertEqual(rep_engine.mounted_path(old_root + '/file'), str(moved.resolve() / 'file'))
+        rep_store = Store(moved / 'platform.sqlite3')
+        rep_store.hosting_team = True
+        rep_engine = Engine(rep_store)
+        self.addCleanup(rep_engine.close)
+        ToolMailbox(rep_store, moved, rep_engine)
+        self.assertEqual(rep_engine.workspace_id, ws_id)
+        _, pkg_dir = load_installed(rep_store.filename, key)
+        self.assertTrue(pkg_dir.is_dir() and str(moved) in str(pkg_dir))
+        self.assertEqual(rep_engine.mounted_path(old_root + '/file'), str(moved.resolve() / 'file'))
 
     def test_receiver_command_external_cancel_offline_queue_and_package_transfer(self):
         base = RuntimeFixture()
@@ -500,11 +489,9 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.spaces_file = self.root / 'config/spaces.json'
         self.profile_file = self.root / 'config/profile.json'
-        self.identity_dir = self.root / 'identity'
         self.env_vars = {
             'LOOP_ANYTHING_SPACES': str(self.spaces_file),
             'LOOP_ANYTHING_PROFILE': str(self.profile_file),
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.identity_dir),
             'LOOP_ANYTHING_WORK': '',
         }
         env = patch.dict(os.environ, self.env_vars)
@@ -552,7 +539,7 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
         team_engine = Engine(team_store)
         self.addCleanup(team_engine.close)
         team_box = ToolMailbox(team_store, self.root / 'team-nas', team_engine)
-        team_ws = team_engine.communication.settings()['instance_id']
+        team_ws = team_engine.workspace_id
         nas_url = 'nas://' + str(team_box.root)
 
         other_store = Store(self.root / 'other/platform.sqlite3')
@@ -560,7 +547,7 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
         other_engine = Engine(other_store)
         self.addCleanup(other_engine.close)
         other_box = ToolMailbox(other_store, self.root / 'other-nas', other_engine)
-        other_ws = other_engine.communication.settings()['instance_id']
+        other_ws = other_engine.workspace_id
 
         old_url, new_url = 'https://old-devbox.example.org', 'https://new-devbox.example.org'
         self.spaces.configure({'team_url': old_url, 'default_space': 'team'})
@@ -764,12 +751,12 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == '/api/platform':
-                    self._send_json({'workspace_id': team_engine.communication.settings()['instance_id'],
+                    self._send_json({'workspace_id': team_engine.workspace_id,
                                      'service': service_info(), 'space': 'team'})
                 elif self.path == '/api/skills':
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/zip')
-                    self.send_header('X-Loop-Anything-Workspace', team_engine.communication.settings()['instance_id'])
+                    self.send_header('X-Loop-Anything-Workspace', team_engine.workspace_id)
                     self.send_header('X-Loop-Anything-Build', LOADED_BUILD)
                     self.send_header('Content-Length', str(len(cached_skill)))
                     self.end_headers()
@@ -779,7 +766,7 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/octet-stream')
                     self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
-                    self.send_header('X-Loop-Anything-Workspace', team_engine.communication.settings()['instance_id'])
+                    self.send_header('X-Loop-Anything-Workspace', team_engine.workspace_id)
                     self.send_header('X-Loop-Anything-Version', VERSION)
                     self.send_header('X-Loop-Anything-Build', LOADED_BUILD)
                     self.send_header('Content-Length', str(len(data)))
@@ -790,7 +777,7 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
-                if body.get('expected_workspace') is not None and body['expected_workspace'] != team_engine.communication.settings()['instance_id']:
+                if body.get('expected_workspace') is not None and body['expected_workspace'] != team_engine.workspace_id:
                     self._send_json({'ok': False, 'error': {'code': 'conflict', 'message': 'Request belongs to another platform workspace'}}, 409)
                     return
                 if self.path == '/api/executors/poll':
@@ -799,17 +786,17 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
                     self._send_json(dict(ok=True, **team_engine.executors.report(body['id'], body['token'], body['update'])))
                 elif self.path == '/api/tools':
                     if body.get('tool') == '_skills':
-                        self._send_json({'ok': True, 'workspace_id': team_engine.communication.settings()['instance_id'],
+                        self._send_json({'ok': True, 'workspace_id': team_engine.workspace_id,
                                          'service': service_info(), 'service_build': LOADED_BUILD,
                                          'base64': base64.b64encode(cached_skill).decode('ascii'), 'bytes': len(cached_skill)})
                     elif body.get('tool') == '_package':
                         fname, data = cached_wheel
-                        self._send_json({'ok': True, 'workspace_id': team_engine.communication.settings()['instance_id'],
+                        self._send_json({'ok': True, 'workspace_id': team_engine.workspace_id,
                                          'service': service_info(), 'service_build': LOADED_BUILD, 'filename': fname,
                                          'base64': base64.b64encode(data).decode('ascii'), 'bytes': len(data)})
                     else:
                         res = tools.respond(body['tool'], body.get('arguments', {}))
-                        res['workspace_id'] = team_engine.communication.settings()['instance_id']
+                        res['workspace_id'] = team_engine.workspace_id
                         res['service_build'] = LOADED_BUILD
                         self._send_json(res, 200 if res.get('ok') else 400)
                 else:

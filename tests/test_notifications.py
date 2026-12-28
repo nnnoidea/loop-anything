@@ -23,9 +23,6 @@ class UnifiedNotificationPipelineTests(unittest.TestCase):
         if os.name == 'nt':
             self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name).resolve()
-        env = patch.dict(os.environ, {'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity')})
-        env.start()
-        self.addCleanup(env.stop)
         self.store = Store(self.root / 'notify.db')
         self.tools = PlatformTools(self.store)
 

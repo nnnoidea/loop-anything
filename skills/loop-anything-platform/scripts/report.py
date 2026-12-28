@@ -13,7 +13,7 @@ def _call(context, tool, fields):
     url = context.get('platform_url')
     if not url:
         raise RuntimeError('Reporting requires the running platform NAS or HTTP address from command context')
-    workspace=context.get('workspace_id') or context.get('self',{}).get('workspace_id')
+    workspace=context.get('workspace_id')
     arguments = {key: context[key] for key in ('run_id', 'task_id', 'execution_id', 'token')}
     arguments.update(fields)
     if url.startswith('nas:'):

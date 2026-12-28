@@ -132,7 +132,6 @@ class PassiveExternalTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         env = patch.dict(os.environ, {
-            'LOOP_ANYTHING_IDENTITY_DIR': str(self.root / 'identity'),
             'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json'),
         })
         env.start()

@@ -570,8 +570,7 @@ def report(store, body, *, engine=None, base_url='', runner=None, now=None):
 
     expected_ws = body.get('expected_workspace')
     if expected_ws is not None:
-        from loop_anything.runtime.machine_identity import workspace_info
-        actual_ws = getattr(engine, 'workspace_id', None) or workspace_info(store)['instance_id']
+        actual_ws = getattr(engine, 'workspace_id', None) or store.workspace_id()
         if str(expected_ws).strip() != actual_ws:
             raise Conflict(f'Workspace mismatch: expected {expected_ws}, got {actual_ws}')
 
@@ -1029,7 +1028,6 @@ def external_control(store, timeline_id, body, *, now=None):
 
 def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
     """Generate a rich, self-bootstrapping Migration Handoff context & prompt for the user's external Agent."""
-    from loop_anything.runtime.machine_identity import workspace_info
     with store.connection() as db:
         db.execute('BEGIN')
         tl = timelines.get(db, timeline_id)
@@ -1046,7 +1044,7 @@ def build_migration_handoff(store, timeline_id, *, engine=None, base_url=''):
 
     ext = tl.get('external') if isinstance(tl.get('external'), dict) else {}
     platform_url = work.preferred_http_base(getattr(engine, 'platform_url', ''), getattr(engine, 'web_url', ''), base_url) or 'http://127.0.0.1:8877'
-    ws_id = getattr(engine, 'workspace_id', None) or workspace_info(store)['instance_id']
+    ws_id = getattr(engine, 'workspace_id', None) or store.workspace_id()
     resolved_steps = resolve_steps(ext)
     step_progress = summarize_steps(resolved_steps)
 

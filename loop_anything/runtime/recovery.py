@@ -79,7 +79,7 @@ def configure_run(db, run, options):
         raise Invalid('不支持的故障处理或通知策略')
     if mode == 'off' and notify == 'unverified':
         raise Invalid('延后至修复未验证时通知需要先开启修复')
-    if mode != 'off' and (run.get('superseded_by') or run.get('identity_read_only') or
+    if mode != 'off' and (run.get('superseded_by') or
                           run['settings'].get('fallback_node') or run['settings'].get('global_agent_node')):
         raise Invalid('此 Run 不可接手，或已有 Loop 恢复者')
     old = policy(db, run['id'])
@@ -104,7 +104,7 @@ def drain_notices(store):
             row = db.execute('SELECT * FROM recovery_notices WHERE id=?', (item['id'],)).fetchone()
             if row:
                 writable = db.execute(
-                    "SELECT 1 FROM runs WHERE id=? AND NOT coalesce(json_extract(document,'$.identity_read_only'),0)",
+                    'SELECT 1 FROM runs WHERE id=?',
                     (row['run_id'],),
                 ).fetchone()
                 if writable:
@@ -137,7 +137,7 @@ def checkpoint(db, event, *, output=False):
         JOIN observations s ON s.run_id=j.run_id AND s.name=j.name AND s.generation=j.generation
         JOIN runs r ON r.id=j.run_id JOIN work_timelines t ON t.id=s.timeline_id
         WHERE j.id=? AND j.run_id=? AND j.generation=? AND j.status='failed'
-        AND json_extract(r.document,'$.status')='running' AND NOT coalesce(json_extract(r.document,'$.identity_read_only'),0)
+        AND json_extract(r.document,'$.status')='running'
         AND NOT coalesce(length(json_extract(r.document,'$.superseded_by')),0)
         AND NOT coalesce(length(json_extract(r.document,'$.settings.fallback_node')),0)
         AND NOT coalesce(length(json_extract(r.document,'$.settings.global_agent_node')),0)
@@ -284,7 +284,6 @@ def task_evidence(db, event):
         WHERE r.id=? AND t.item=? AND json_extract(t.document,'$.execution_id') IS ?
         AND json_extract(t.document,'$.status')='fault' AND json_extract(r.document,'$.status')='running'
         AND json_extract(r.document,'$.superseded_by') IS NULL
-        AND NOT coalesce(json_extract(r.document,'$.identity_read_only'),0)
         AND NOT coalesce(length(json_extract(r.document,'$.settings.fallback_node')),0)
         AND NOT coalesce(length(json_extract(r.document,'$.settings.global_agent_node')),0)""",
         (event['execution_id'], event['run_id'], event['task_id'], event['execution_id'])).fetchone()

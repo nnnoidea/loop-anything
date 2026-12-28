@@ -4,7 +4,7 @@ Object.assign(labels,{waiting_user:'等你处理',planned:'已安排',held:'等�
 function renderTimelineSettings(preserveSelection){updateMarkup($('attention'),runIdleHint(run),preserveSelection);}
 function runIdleHint(value){
   const tasks=Object.values(value.tasks||{});
-  if(value.status!=='running'||value.identity_read_only||!tasks.length||value.settings.completion_rule!=null||value.settings.termination_signal||(value.agent_sessions||[]).length||(value.has_diagnostics||(value.diagnostics||[]).length)||(value.agent_tasks?.items||[]).length||!tasks.every(t=>['completed','skipped','cancelled'].includes(t.status)))return '';
+  if(value.status!=='running'||!tasks.length||value.settings.completion_rule!=null||value.settings.termination_signal||(value.agent_sessions||[]).length||(value.has_diagnostics||(value.diagnostics||[]).length)||(value.agent_tasks?.items||[]).length||!tasks.every(t=>['completed','skipped','cancelled'].includes(t.status)))return '';
   return '<div class="notice">当前所有任务都已结束，但这个 Run 没有自动结束规则，仍保持运行。需要继续时请在对话中让 Agent 安排下一步，或直接结束本次 Run。</div>';
 }
 const runIssueText={
@@ -57,7 +57,7 @@ function runTaskIssues(issues){
 function renderRunPanel(tab,issues,detailError){
   if(tab==='task-history')return renderTaskHistory(detailError);
   if(tab==='tasks')return runTaskIssues(issues);
-  const ended=run.identity_read_only||['completed','terminated','continued'].includes(run.status);
+  const ended=['completed','terminated','continued'].includes(run.status);
   const held=run.hook_firings.filter(f=>f.status==='held').map(f=>{
     const task=run.tasks[f.tasks];
     return `<div class="task-card">等待人工放行${task?' · '+runTaskLink(task.id,taskDisplayName(task)):''} <button class="primary" data-release-gate="${esc(f.id)}" ${ended?'disabled':''}>放行并继续</button></div>`;
