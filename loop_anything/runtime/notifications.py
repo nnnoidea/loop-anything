@@ -4,7 +4,6 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -166,10 +165,6 @@ def validate_channels(channels):
             validate_implementation(dict(kind='command', **{k: v for k, v in value.items() if k in ('command', 'cwd', 'timeout')}))
 
 
-def resolve_outlet(config):
-    return copy.deepcopy(config)
-
-
 def _read_channels_doc(store, _db=None):
     if _db is not None:
         row = _db.execute("SELECT value FROM platform_settings WHERE key='notification_channels'").fetchone()
@@ -301,11 +296,11 @@ def normalize_topic_subscription(store, raw=None, *, owner='', _db=None):
 def resolve_route_sender(store, route):
     clean = str(route or '').strip()
     if not clean or clean == 'workspace':
-        return 'workspace', {'channel': 'workspace'}, {}
+        return 'workspace', {'channel': 'workspace'}
     channels = store.notification_channels().get('channels') or {}
     if clean not in channels:
         raise NotificationConfigurationError(f'Unknown notification outlet: {clean}')
-    return clean, resolve_outlet(channels[clean]), {}
+    return clean, copy.deepcopy(channels[clean])
 
 
 def sender_for(store, run, requested_route='default'):
@@ -321,8 +316,7 @@ def sender_for(store, run, requested_route='default'):
             # New installations work out of the box inside the platform.
             return 'workspace', {'channel': 'workspace'}
         raise NotificationConfigurationError('Configure a notification outlet or notification_command for this Run')
-    resolved, sender, _ = resolve_route_sender(store, route)
-    return resolved, sender
+    return resolve_route_sender(store, route)
 
 
 def send_topic_notice(store, topic_meta, notice_spec, *, engine=None, base_url='', runner=None):
@@ -374,7 +368,7 @@ def send_topic_notice(store, topic_meta, notice_spec, *, engine=None, base_url='
     attempt = int(notice_spec.get('attempt') or 0)
     exec_runner = runner or run_command
     try:
-        resolved_route, sender, _ = resolve_route_sender(store, own_route)
+        resolved_route, sender = resolve_route_sender(store, own_route)
         payload = {
             'id': notice_id,
             'notification_id': notice_id,

@@ -5,11 +5,10 @@ import tempfile
 from pathlib import Path
 from concurrent.futures import Future
 
-from loop_anything.runtime.model import Invalid, contract, digest
+from loop_anything.runtime.model import Invalid, digest
 from loop_anything.runtime.checks import evaluate, validate_expression
 from loop_anything.runtime.timeline_model import validate_v2
 from loop_anything.runtime.timeline_plan import add_task, build_plan, validate_task_dependencies
-from loop_anything.runtime.task_refs import describe_references
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.engine import Engine
 from loop_anything.interfaces.agent_tasks import RunTools

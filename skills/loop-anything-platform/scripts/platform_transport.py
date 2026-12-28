@@ -26,17 +26,12 @@ def endpoint(url):
     if parsed.scheme!='nas' or parsed.netloc:raise ValueError('Use nas:///absolute/mounted/team/path')
     root=Path(unquote(parsed.path))
     if not root.is_absolute():raise ValueError('NAS team path must be absolute on this machine')
-    scope=parsed.fragment.split('/') if parsed.fragment else []
-    if scope and (len(scope)!=3 or scope[0]!='communication'):raise ValueError('Unknown scoped NAS endpoint')
-    return root,scope
-
-
-def scoped_url(base, ident, token):
-    return base+('#' if base.startswith('nas:') else '/')+'communication/'+ident+'/'+token
+    if parsed.fragment:raise ValueError('Unknown scoped NAS endpoint')
+    return root
 
 
 def result(url, ident):
-    root,_=endpoint(url);files.address(ident)
+    root=endpoint(url);files.address(ident)
     try:return files.read_message(root/'api/replies'/(ident+'.json'))
     except FileNotFoundError:
         rejected=root/'api/rejected'/(ident+'.error.json')
@@ -46,11 +41,11 @@ def result(url, ident):
 
 
 def invoke(url, tool, arguments=None, request_id=None, wait=30, expected_workspace=None):
-    root,scope=endpoint(url)
+    root=endpoint(url)
     manifest=json.loads((root/'team.json').read_text(encoding='utf-8'))
     if expected_workspace is not None and manifest.get('workspace_id')!=expected_workspace:raise ValueError('Request belongs to another platform workspace')
     ident=files.address(request_id or 'api-'+uuid.uuid4().hex)
-    packet={'version':1,'id':ident,'team_id':manifest['id'],'tool':tool,'arguments':arguments or {},'scope':scope,'client_root':str(root)}
+    packet={'version':1,'id':ident,'team_id':manifest['id'],'tool':tool,'arguments':arguments or {},'client_root':str(root)}
     path=root/'api/requests'/(ident+'.json')
     # An identical ID is an identical operation. Retrying never changes the payload.
     reply=root/'api/replies'/(ident+'.json')

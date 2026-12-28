@@ -64,10 +64,6 @@ CAPABILITY_TIERS = {
 }
 
 
-def capability_tier(name):
-    return CAPABILITY_TIERS[name]
-
-
 def _source_build():
     from loop_anything.paths import platform_skill_directory
     root = Path(__file__).parent

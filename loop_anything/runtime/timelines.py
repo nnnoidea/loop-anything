@@ -137,35 +137,6 @@ def set_subscription(db, ident, subscription=None, *, owner=None):
     return value
 
 
-def active_soft_gate(run, now=None):
-    if not isinstance(run, dict) or run.get('status') in ('completed', 'terminated'):
-        return None
-    current_now = time.time() if now is None else float(now)
-    is_run_paused = run.get('status') == 'paused'
-    for firing in reversed(run.get('hook_firings') or []):
-        if firing.get('status') != 'held' or firing.get('action') not in ('soft_gate', 'pause'):
-            continue
-        is_paused = bool(is_run_paused or firing.get('paused_at'))
-        expires_at = firing.get('expires_at')
-        rem = None if is_paused else (max(0, int(round(expires_at - current_now))) if isinstance(expires_at, (int, float)) else None)
-        return {
-            'run_id': run.get('id', ''),
-            'hook_firing': firing['id'],
-            'action': firing['action'],
-            'task_id': firing.get('tasks', ''),
-            'ref': firing.get('ref', ''),
-            'expires_at': expires_at,
-            'remaining_seconds': rem,
-            'paused': is_paused,
-            'title': firing.get('title') or firing.get('tasks', ''),
-            'why_pivoted': firing.get('why_pivoted', ''),
-            'recipe_diff': list(firing.get('recipe_diff') or []),
-            'can_release': True,
-            'can_pause': not is_paused,
-        }
-    return None
-
-
 def set_tags(db, ident, tags):
     value = get(db, ident)
     cleaned = normalize_tags(tags)
@@ -553,7 +524,6 @@ def continue_from(store, db, run, source_id):
         if task['status']=='completed':
             item['origin']['retained_result_refs']={p:{'record':r['id'],'revision':r['revision']} for p,r in output_records(source,task).items()}
         item['execution_id']=None
-        item.pop('assistance_wait',None);item.pop('assistance_resume',None)
         if task['status'] not in ('completed','cancelled','skipped','stale','planned','ready','blocked','held'):
             item['status']='waiting'
             item['continuation_source']=copy.deepcopy(task.get('continuation_source') or {'run_id':source_id,'task_id':ident})

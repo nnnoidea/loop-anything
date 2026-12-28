@@ -23,11 +23,6 @@ def read(path, default=None):
         return default
 
 
-def schedule_summary(definition):
-    summary = {key: definition[key] for key in ('name', 'description', 'every') if key in definition}
-    return dict(summary, receiver=True)
-
-
 class TaskRegistry:
     def __init__(self, root):
         self.root = Path(root).expanduser().resolve()
@@ -73,7 +68,7 @@ class TaskRegistry:
         state = read(folder / 'state.json', {'status': 'registered'})
         if state.get('status') in ('waiting', 'running') and time.time() - state.get('heartbeat', 0) > 30:
             state = dict(state, status='offline', notice='Last owner is offline; registration does not restart it.')
-        return dict(item, runtime=state, execution=read(folder / 'execution.json'))
+        return dict(item, runtime=state)
 
     def list(self):
         return [self.show(p.parent.name) for p in sorted(self.root.glob('*/definition.json'))]
@@ -106,7 +101,7 @@ class LocalRuntime:
                 state = {
                     'id': ident, 'owner': uuid.uuid4().hex, 'machine': socket.gethostname(),
                     'status': 'waiting', 'started_at': now, 'heartbeat': now,
-                    'definition_revision': item['revision'], 'schedule': schedule_summary(definition),
+                    'definition_revision': item['revision'],
                     'next_at': now,
                 }
                 self.items[ident] = {'definition': definition, 'state': state, 'future': None, 'stop': threading.Event()}

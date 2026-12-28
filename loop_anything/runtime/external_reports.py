@@ -18,7 +18,6 @@ from loop_anything.runtime.topic_alerts import (
     STATUS_LABELS,
     enqueue_topic_notice,
     drain_topic_notices,
-    format_alert_message,
     step_incidents_and_notices,
 )
 

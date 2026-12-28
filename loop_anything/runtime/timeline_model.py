@@ -1,6 +1,5 @@
 """Shared Programmable Timeline v2 contract. No domain names or simulation policies."""
 import copy
-import math
 import re
 from loop_anything.runtime.model import Invalid, contract, check_schema, path, validate_guide, record_refs
 from loop_anything.runtime.checks import validate_expression

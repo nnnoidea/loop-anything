@@ -164,7 +164,7 @@ function nodeSignalsHTML(item,id,config){
 function nodeExecutorText(config){
   const kind=config?.kind;
   const who=({agent:'Agent',command:'脚本',external:'脚本提交 → 外部执行 → 脚本检查',timer:'平台计时',event:'平台等待外部事件',approval:'用户确认',loop:'平台调用子 Loop',mock:'平台模拟'})[kind]||'未选用实现';
-  const executor=config?.dispatch?.agent_id||config?.dispatch?.capability||[config?.agent_cli,config?.executor].filter(Boolean).join(' · ');
+  const executor=[config?.agent_cli,config?.executor].filter(Boolean).join(' · ');
   return who+(executor?' · '+executor:'');
 }
 function nodeAxesHTML(item,id,config,status=undefined){

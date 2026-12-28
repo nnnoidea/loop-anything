@@ -234,10 +234,10 @@ def bundle(url=None, installation_url=None):
     entry += ('\n**Installation:** install Loop Anything with `python3 install.py` for a local workspace, task tools, and team connections. New profiles select automatically from recorded addresses, preferring team when both exist. '
               'Installation has one path; do not ask for a role or deployment mode. Configure a team with `loop-anything spaces --team-url URL`; '
               'override the preference with `--default local|team` or restore `--default auto`. Installing Skills never changes that personal choice or uploads local work. '
-              'Receiving and schedules require an explicit start.' + provenance_en)
+              'Receivers require an explicit start.' + provenance_en)
     entry_zh += ('\n**给安装 Agent：** 运行 `python3 install.py` 安装 Loop Anything，一次具备本地工作台、任务工具和团队连接能力，未指定偏好时按已记录地址自动选择，两个都有时优先团队；无需再询问安装角色。'
                  '团队地址由 `loop-anything spaces --team-url URL` 配置，`--default local|team` 指定默认，`--default auto` 恢复自动选择。'
-                 '更新 Skill 不修改个人空间选择，不上传本地工作；接单和定时任务须明确启动。' + provenance_zh)
+                 '更新 Skill 不修改个人空间选择，不上传本地工作；接单执行端须明确启动。' + provenance_zh)
     files['README.md'] = entry.encode('utf-8')
     files['README.zh-CN.md'] = entry_zh.encode('utf-8')
     raw = io.BytesIO()

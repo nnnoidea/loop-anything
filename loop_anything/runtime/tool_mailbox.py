@@ -35,13 +35,11 @@ class ToolMailbox:
 
     def dispatch(self, packet):
         from loop_anything.interfaces.platform_tools import PlatformTools
-        name,args,scope=packet['tool'],packet['arguments'],packet.get('scope',[])
+        name,args=packet['tool'],packet['arguments']
         if packet.get('client_root') and name=='edit_loop' and args.get('action')=='set_implementation' and 'cwd' in args:
             from loop_anything.runtime.tool_client import module
             args=dict(args,cwd=module('platform_transport').mount_path(args['cwd'],[packet['client_root']],str(self.root)))
         tools=PlatformTools(self.store, engine=self.engine)
-        if scope:
-            raise ValueError('Unknown scoped request')
         if name=='_platform':
             power=self.protection.status() if self.protection else {'requested':False,'active':False}
             return {'workspace_id':self.engine.workspace_id,'service':service_info(),'system':platform.system(),

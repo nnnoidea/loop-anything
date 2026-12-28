@@ -2,17 +2,8 @@
 import json
 
 from loop_anything.runtime.model import Invalid
-from loop_anything.runtime import external_reports, timelines, work
-from loop_anything.runtime.topic_alerts import STATUS_LABELS, available_outlets, normalize_subscription
-
-CANONICAL_TOPIC_FIELDS = (
-    'topic_id', 'timeline_id', 'run_id', 'source_kind', 'external_key', 'title',
-    'owner', 'tags', 'external_ref', 'status', 'status_label', 'headline',
-    'steps', 'step_progress',
-    'primary_metric', 'sparkline', 'rounds', 'config', 'incidents', 'artifacts',
-    'source_hint', 'heartbeat_ttl_seconds', 'subscription', 'last_activity_at',
-    'can_migrate_to_loop', 'handoff_url',
-)
+from loop_anything.runtime import external_reports, notifications, timelines, work
+from loop_anything.runtime.topic_alerts import STATUS_LABELS
 
 
 def _extract_sparkline(charts):
@@ -60,7 +51,7 @@ def read_unified_topic(store, target_id, *, engine=None):
                 run_doc = json.loads(row[0])
 
         ext = tl.get('external') if isinstance(tl.get('external'), dict) else None
-        sub = normalize_subscription(store, tl.get('subscription'), owner=tl.get('owner', ''), _db=db)
+        sub = notifications.normalize_topic_subscription(store, tl.get('subscription'), owner=tl.get('owner', ''), _db=db)
 
         if ext is not None and run_doc is None:
             st = ext.get('status') or 'running'
@@ -109,7 +100,7 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'last_activity_at': float(ext.get('last_report_at') or tl.get('created_at') or 0.0),
                 'can_migrate_to_loop': True,
                 'handoff_url': f'/api/topics/{tl_id}/handoff',
-                'outlets': available_outlets(store, _db=db),
+                'outlets': notifications.available_outlets(store, _db=db),
             }
 
         # Native Loop Timeline (or migrated Timeline now owned by active_run_id)
@@ -157,7 +148,7 @@ def read_unified_topic(store, target_id, *, engine=None):
             'last_activity_at': float((run_doc or {}).get('last_activity_at') or (run_doc or {}).get('created_at') or tl.get('created_at') or 0.0),
             'can_migrate_to_loop': False,
             'handoff_url': None,
-            'outlets': available_outlets(store, _db=db),
+            'outlets': notifications.available_outlets(store, _db=db),
         }
 
 
@@ -174,7 +165,7 @@ def subscribe_unified_topic(store, target_id, body, *, engine=None, base_url='')
         for k in ('route', 'preset', 'highlight'):
             if k in body and body[k] is not None:
                 raw_sub[k] = body[k]
-        sub = normalize_subscription(store, raw_sub, owner=owner, _db=db)
+        sub = notifications.normalize_topic_subscription(store, raw_sub, owner=owner, _db=db)
         persisted_sub = {'route': sub['route'], 'preset': sub['preset'], 'highlight': sub['highlight']}
         timelines.set_subscription(db, tl_id, persisted_sub, owner=owner or None)
 

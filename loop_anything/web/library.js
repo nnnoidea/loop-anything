@@ -10,18 +10,12 @@ function chosenImplementation(item,node,bindings={}){
   const entry=item.implementations[node],id=Object.hasOwn(bindings,node)?bindings[node]:defaultImplementation(entry);
   return implementationOptions(entry)[id] || null;
 }
-function taskImplementation(item,task,attempt){
-  if(attempt?.implementation)return attempt.implementation;
-  const explicit=task.spec.implementation;
-  return explicit!=null?implementationOptions(item.implementations[task.spec.node])[explicit]||null:
-    chosenImplementation(item,task.spec.node,item.settings?.bindings||{});
-}
 
 let preflightCache=new Map();
 function fallbackSummary(item,node,bindings={}){
   if(!node)return '<strong>未启用自动兜底</strong><p>未覆盖转移会保留为异常，不自动唤醒 Agent。</p>';
   const config=chosenImplementation(item,node,bindings),id=Object.hasOwn(bindings,node)?bindings[node]:defaultImplementation(item.implementations[node]),checks=preflightCache.get(item.key||item.loop_key)?.checks.filter(c=>c.node===node&&c.implementation===id)||[],cwd=checks.find(c=>c.kind==='cwd')?.target||config?.cwd||(item.package_key?'Loop 包目录（运行前检查可查看实际路径）':'平台进程工作目录');
-  return `<strong>异常交给：${esc(item.loop_definition.nodes[node]?.label||node)}${id?' · '+esc(config?.label||id):''}</strong><p>${!config?'尚未选择实现，无法自动唤醒。':config.kind!=='agent'?'所选实现不是 Agent，请修正。':config.dispatch?esc(executionLabel(config))+'；接单后执行，原请求可在节点协作记录中查看。':!config.command?.length?'未配置 Agent 命令；只能等待外部 Agent 接管，不能自动唤醒。':esc(executionLabel(config))+'，遵守已有执行身份与失败次数限制。'}</p>${config?.command?.length?`<p>工作目录：<code>${esc(cwd)}</code></p><details><summary>查看实际命令</summary><pre>${esc(pretty(config.command))}</pre></details><p class="small muted">Agent 的目录信任、登录和模型权限需自行确认；平台不会切换目录或修改信任配置。</p>`:''}${checks.filter(c=>c.status==='fail').map(c=>`<p class="task-error">启动配置需修正：${esc(checkNames[c.kind]||c.kind)} · ${esc(c.target)}</p>`).join('')}`;
+  return `<strong>异常交给：${esc(item.loop_definition.nodes[node]?.label||node)}${id?' · '+esc(config?.label||id):''}</strong><p>${!config?'尚未选择实现，无法自动唤醒。':config.kind!=='agent'?'所选实现不是 Agent，请修正。':!config.command?.length?'未配置 Agent 命令；只能等待外部 Agent 接管，不能自动唤醒。':esc(executionLabel(config))+'，遵守已有执行身份与失败次数限制。'}</p>${config?.command?.length?`<p>工作目录：<code>${esc(cwd)}</code></p><details><summary>查看实际命令</summary><pre>${esc(pretty(config.command))}</pre></details><p class="small muted">Agent 的目录信任、登录和模型权限需自行确认；平台不会切换目录或修改信任配置。</p>`:''}${checks.filter(c=>c.status==='fail').map(c=>`<p class="task-error">启动配置需修正：${esc(checkNames[c.kind]||c.kind)} · ${esc(c.target)}</p>`).join('')}`;
 }
 function implementationSummary(item){
   const names=Object.keys(item.loop_definition.nodes),bound=names.filter(n=>Object.keys(implementationOptions(item.implementations[n])).length);
@@ -31,7 +25,6 @@ function executionLabel(implementation){
   if(implementation && !implementation.kind){const id=defaultImplementation(implementation),count=Object.keys(implementationOptions(implementation)).length;return `${count} 个候选 · `+(id?`默认 ${id}：`+executionLabel(implementationOptions(implementation)[id]):'尚未选择默认实现');}
   if(!implementation)return '未选用实现 · 可在使用时选择';
   const label=kindNames[implementation.kind] || implementation.kind;
-  if(implementation.dispatch)return label+' · 委派'+(implementation.dispatch.location==='local'?'本服务':'团队')+'具名 Agent '+implementation.dispatch.agent_id;
   if(implementation.command?.length)return label+' · '+(implementation.executor?'执行端 '+implementation.executor+' 执行命令':'在平台所在机器执行命令')+(implementation.simulation?'（作者标注为模拟，仍执行命令）':'');
   if(implementation.kind==='agent')return label+' · 等待外部提交，未配置自动命令';
   return label;

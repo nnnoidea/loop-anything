@@ -57,9 +57,6 @@ function parseRoute(hash){
   const parts=pathPart.split('/');
   if(parts[0]==='settings')return {type:'settings',tab:Object.hasOwn(settingsLabels,parts[1])?parts[1]:'general'};
   if(parts[0]==='work'){
-    if(parts[1]==='companions'&&parts[2]){
-      return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
-    }
     if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
     if(parts[1]==='timelines')return query.tag?{type:'timelines',tag:query.tag}:{type:'timelines'};
     if(parts[1]==='compare'){

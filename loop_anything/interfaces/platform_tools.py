@@ -120,7 +120,7 @@ _CHECK_LOOP_SCHEMAS = {
         'case_id': TEXT, 'case_ids': STRINGS, 'loop_id': TEXT, 'node_id': TEXT, 'tag': TEXT,
         'source_run_id': TEXT, 'task_id': TEXT, 'execution_id': TEXT,
         'implementation_id': TEXT, 'baseline_eval_run_id': TEXT, 'extra_paths': STRINGS,
-        'local_command': {**STRINGS, 'description': 'Optional local Agent command argv on the central server to override a remote executor/dispatch or node command during offline replay.'},
+        'local_command': {**STRINGS, 'description': 'Optional local Agent command argv on the central server to override a remote executor or node command during offline replay.'},
         'agent_command': {**STRINGS, 'description': 'Alias for local_command: optional local Agent command argv on the central server for offline replay.'},
         'timeout': {'type': 'number'}, 'dry_run': BOOL, 'save_run': BOOL, 'notes': TEXT,
     }, []),
@@ -786,7 +786,7 @@ class PlatformTools:
                 if node not in bp['nodes']:
                     raise Invalid('Unknown node_id')
                 from loop_anything.runtime.implementations import catalog_copy, validate_candidates
-                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'model_flag', 'resume_command', 'executor', 'dispatch', 'lifecycle', 'parameter_schema', 'label', 'description'}
+                fields = {'kind', 'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'event', 'wait', 'loop', 'prompt', 'terminal', 'agent_cli', 'model_flag', 'resume_command', 'executor', 'lifecycle', 'parameter_schema', 'label', 'description'}
                 clear = set(a.get('clear', []))
                 if clear - (fields - {'kind'}):
                     raise Invalid('clear names optional implementation fields')

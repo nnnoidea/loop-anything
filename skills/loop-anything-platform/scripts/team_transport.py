@@ -36,13 +36,8 @@ def read_message(path):
 
 
 class Nas:
-    interval = 1
-    heartbeat_seconds = 5
-    offline_seconds = 30
-
     def __init__(self, config):
         self.root = Path(config['path']).expanduser().resolve()
-        self.team_id = config.get('id')
 
     def path(self, key):
         if not isinstance(key, str) or '\\' in key or Path(key).is_absolute() or '..' in key.split('/'):
@@ -52,14 +47,10 @@ class Nas:
             raise ValueError('Team object escaped its directory')
         return path
 
-    def check_identity(self):
-        if self.team_id and read_message(self.path('group.json')).get('id') != self.team_id:
-            raise ValueError('Team mount identity changed; reconnect the intended team')
-
     def get(self, key):
         return read_message(self.path(key))
 
-    def put(self, key, value, immutable=False, fresh=False):
+    def put(self, key, value, immutable=False):
         path = self.path(key)
         if immutable:
             publish_message(path, value)
@@ -77,10 +68,6 @@ class Nas:
 
     def delete(self, key):
         self.path(key).unlink(missing_ok=True)
-
-
-def connect(config):
-    return Nas(config)
 
 
 def address(value):

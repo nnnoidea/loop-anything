@@ -49,17 +49,6 @@ def default_resume(config, provider):
     return []
 
 
-def resume_config(config, native):
-    if not native:raise Invalid('Record the actual native CLI session before waiting for assistance')
-    validate_identity(native.get('provider'),native.get('id'))
-    if os.name!='posix':raise Invalid('Automatic session continuation currently requires macOS/Linux')
-    command=default_resume(config,native['provider'])
-    validate_resume(command)
-    result=dict(copy.deepcopy(config),command=command,terminal=True)
-    if native.get('cwd'):result['cwd']=native['cwd']
-    return result
-
-
 def bind(run, execution, provider, ident, source, cwd=None):
     validate_identity(provider, ident)
     if cwd is not None and (not isinstance(cwd,str) or not cwd or '\0' in cwd):raise Invalid('CLI cwd must be a nonempty path')
@@ -243,7 +232,6 @@ def resume(engine, run_id, execution_id, arguments):
         db.execute('BEGIN IMMEDIATE')
         with engine.store.edit(run_id,_db=db) as run:
             execution=engine.execution(run,execution_id)
-            if execution['implementation'].get('dispatch'):raise Invalid('Resume this session through its communication request on the executor machine')
             if execution['implementation']['kind']!='agent':raise Invalid('Only Agent executions can resume')
             for owner in run.get('agent_sessions',[]):
                 if owner.get('resume_execution')==execution_id:

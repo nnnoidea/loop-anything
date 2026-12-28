@@ -8,8 +8,8 @@
 
 1. 调用 `start_run`，提供 `request_id`、Loop 的 `key`、`title` 以及目标或已有 `timeline_id`（可无缝接续一条外部主动上报的 Timeline）。返回 Run 和 Timeline 的标识。
 2. 若当前工作运行在平台状态机之外（如外部脚本或黑盒流水线），外部 Agent 可直接调用 `report_external`（或通过 `POST /api/external/report` / `scripts/wrap_external.py`）上报轮次、指标、配置、产物与异常，写入统一 Timeline 并接入跨任务对比与停滞告警。
-2. 用 `read_run(view="snapshot")` 查询执行，用 `read_timeline` 了解业务进度。通过 `control_run(action="submit_request")` 执行明确的运行控制。需要编排时可调用 `acquire_run` 取得临时操作身份，完成后调用 `finish`。
-3. Loop 的规则、依赖和业务节点负责常规推进。需要语义判断时，在构建 Loop 时声明 `flow_agent: true` 路由。若只在固定规则未覆盖时调用 Agent，就把这些情况写成互补条件。平台执行所有命中的路由，记录触发依据和决定。
+3. 用 `read_run(view="snapshot")` 查询执行，用 `read_timeline` 了解业务进度。通过 `control_run(action="submit_request")` 执行明确的运行控制。需要编排时可调用 `acquire_run` 取得临时操作身份，完成后调用 `finish`。
+4. Loop 的规则、依赖和业务节点负责常规推进。需要语义判断时，在构建 Loop 时声明 `flow_agent: true` 路由。若只在固定规则未覆盖时调用 Agent，就把这些情况写成互补条件。平台执行所有命中的路由，记录触发依据和决定。
 
 例如，执行 `python3 scripts/call.py start_run --arguments @启动参数.json`，参数可写成 `{"key":"research@1","title":"复核第一轮实验","request_id":"research-round-1","timeline_id":"已有 Timeline 的 ID"}`。直接接入 HTTP 时，通过 `POST /api/runs` 启动，通过 `POST /api/tools` 查询和控制，POST 使用 JSON。Skill 客户端继续将已有工作的调用发往原平台。
 
@@ -19,7 +19,7 @@
 
 路由另外收到本次触发和证据、候选节点的职责、计划名、已有任务和路由回执，以及当前 Run 的派发和结束规则。选定节点后，需要完整输入契约时用 `read_loop` 指定 `node_id`，本机平台入口同时传 `key=loop_key`。计划定义通过 `read_run(view=plans)` 获取。
 
-节点派发的 `tools` 列出当前入口的全部工具。本机节点展开报告和结束工具的参数，路由额外展开 `edit_tasks`。具名接单端还展开请求完成和回执工具。宿主自动捕获可识别的原生会话；无法捕获且需要恢复时可手动登记。其余工具保留一句用途，使用 `python3 PLATFORM_CLIENT list --name 工具名` 可查看完整参数。`bound` 列出客户端自动填写的字段，`required` 列出调用方需要填写的必填字段。
+节点派发的 `tools` 列出当前入口的全部工具。本机节点展开报告和结束工具的参数，路由额外展开 `edit_tasks`。宿主自动捕获可识别的原生会话；无法捕获且需要恢复时可手动登记。其余工具保留一句用途，使用 `python3 PLATFORM_CLIENT list --name 工具名` 可查看完整参数。`bound` 列出客户端自动填写的字段，`required` 列出调用方需要填写的必填字段。
 
 ## 网页与 Agent 的分工
 

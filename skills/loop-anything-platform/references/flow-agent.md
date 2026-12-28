@@ -1,6 +1,6 @@
 # Built-in flow agent: start with a Skill, stabilize over time
 
-Configure a Loop's built-in decision Agent with `edit_loop(action="set_loop", flow_agent={...})`, using the standard Agent `command` or `dispatch` settings. Recipients can override its execution configuration locally in their Loop configuration file.
+Configure a Loop's built-in decision Agent with `edit_loop(action="set_loop", flow_agent={...})`, using the standard Agent `command` and optional `executor` settings. Recipients can override its execution configuration locally in their Loop configuration file.
 
 ## Explicit event decision points
 

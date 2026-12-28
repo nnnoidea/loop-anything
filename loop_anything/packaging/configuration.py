@@ -12,7 +12,7 @@ from loop_anything.runtime.implementations import options, validate_implementati
 from loop_anything.runtime import agent_models
 
 TEMPLATE = 'config.example.json'
-FIELDS = {'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'executor', 'dispatch', 'agent_cli', 'resume_command', 'terminal', 'model_flag'}
+FIELDS = {'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'executor', 'agent_cli', 'resume_command', 'terminal', 'model_flag'}
 
 
 def template(document):
@@ -160,13 +160,13 @@ def apply_agent_executor(document, agent_executor, run_config=None):
             cand_override = node_overrides.get(ident) if isinstance(node_overrides, dict) else None
             cleared = isinstance(cand_override, dict) and 'executor' in (cand_override.get('clear') or [])
             if (cand.get('kind') == 'agent' and cand.get('command')
-                    and not cand.get('executor') and not cand.get('dispatch') and not cleared):
+                    and not cand.get('executor') and not cleared):
                 cand['executor'] = agent_executor
     flow = result['loop_definition'].get('flow_agent')
     flow_override = (run_config or {}).get('flow_agent') if isinstance(run_config, dict) else None
     flow_cleared = isinstance(flow_override, dict) and 'executor' in (flow_override.get('clear') or [])
     if (isinstance(flow, dict) and flow.get('kind') == 'agent' and flow.get('command')
-            and not flow.get('executor') and not flow.get('dispatch') and not flow_cleared):
+            and not flow.get('executor') and not flow_cleared):
         flow['executor'] = agent_executor
     return result
 

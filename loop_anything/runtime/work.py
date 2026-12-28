@@ -6,7 +6,6 @@ import time
 from contextlib import contextmanager
 
 from loop_anything.runtime.model import Invalid, Conflict, digest
-from loop_anything.runtime.store import uid
 from loop_anything.runtime import observations, recovery, recovery_guardian, timelines
 
 
@@ -15,13 +14,6 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS work_objects(kind TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,
             PRIMARY KEY(kind,id));
     """)
-
-
-def get(db, kind, ident):
-    row = db.execute('SELECT document FROM work_objects WHERE kind=? AND id=?', (kind, ident)).fetchone()
-    if row is None:
-        raise Invalid('Unknown ' + kind)
-    return json.loads(row[0])
 
 
 def put(db, kind, value):
@@ -39,33 +31,6 @@ def transaction(store):
         db.execute('BEGIN IMMEDIATE')
         yield db
         db.commit()
-
-
-def alive(pid):
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def retry_session(session, confirmed_stopped=False, *, follow_up=False):
-    retryable = ('failed', 'unknown', 'needs_input')
-    if follow_up:
-        retryable += ('idle', 'stopped', 'completed')
-    if session.get('assignment') and session['state'] not in retryable:
-        raise Conflict('当前复盘没有等待重试或补充说明')
-    if session['state'] == 'unknown' and not confirmed_stopped:
-        raise Conflict('请先确认原 Agent 进程已停止')
-    if alive(session.get('process_id')):
-        raise Conflict('原 Agent 进程仍在运行')
-    session.update(state='queued' if session.get('assignment') else 'idle', wake=None, error=None, process_id=None)
 
 
 def start_run(store, a):
@@ -249,70 +214,8 @@ def validate_host_header(raw, scheme='http'):
     return candidate
 
 
-_OBSERVED_WEB_BASE_CACHE = {}
-_OBSERVED_WEB_BASE_TTL = 30.0
 _TEAM_WEB_BASES_CACHE = None
 _TEAM_WEB_BASES_TTL = 5.0
-
-
-def _observed_web_base_key(store):
-    raw = getattr(store, 'filename', None)
-    if not raw:
-        return None
-    s = str(raw)
-    if s == ':memory:' or s.startswith('file::memory:'):
-        return (s, id(store))
-    from pathlib import Path
-    resolved = str(Path(s).resolve())
-    try:
-        ino = os.stat(resolved).st_ino
-    except OSError:
-        ino = None
-    return (resolved, ino)
-
-
-def observed_web_base(store, *, _db=None):
-    if store is None:
-        return ''
-    cache_key = _observed_web_base_key(store) if _db is None else None
-    now_mono = time.monotonic()
-    if cache_key is not None:
-        cached = _OBSERVED_WEB_BASE_CACHE.get(cache_key)
-        if cached is not None and now_mono < cached[0]:
-            return cached[1]
-    from contextlib import nullcontext
-    with (nullcontext(_db) if _db is not None else store.connection()) as db:
-        has_work = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_objects'").fetchone()
-        row = db.execute("SELECT document FROM work_objects WHERE kind='platform_meta' AND id='web_origin'").fetchone() if has_work else None
-    if not row:
-        val = ''
-    else:
-        try:
-            doc = json.loads(row[0])
-        except (ValueError, TypeError):
-            val = ''
-        else:
-            val = preferred_http_base(doc.get('base_url', '') if isinstance(doc, dict) else '', shareable_only=True)
-    final_key = _observed_web_base_key(store)
-    if final_key is not None:
-        if len(_OBSERVED_WEB_BASE_CACHE) > 256:
-            _OBSERVED_WEB_BASE_CACHE.clear()
-        _OBSERVED_WEB_BASE_CACHE[final_key] = (time.monotonic() + _OBSERVED_WEB_BASE_TTL, val)
-    return val
-
-
-def record_observed_web_base(store, base_url):
-    base = preferred_http_base(base_url, shareable_only=True)
-    if not base or store is None:
-        return ''
-    if observed_web_base(store) == base:
-        return base
-    with transaction(store) as db:
-        put(db, 'platform_meta', {'id': 'web_origin', 'base_url': base, 'updated_at': time.time()})
-    cache_key = _observed_web_base_key(store)
-    if cache_key is not None:
-        _OBSERVED_WEB_BASE_CACHE[cache_key] = (time.monotonic() + _OBSERVED_WEB_BASE_TTL, base)
-    return base
 
 
 def _configured_team_web_bases():
@@ -345,9 +248,8 @@ def resolve_shareable_web_url(store, engine=None, request_base='', *, shareable_
     platform_url = getattr(engine, 'platform_url', '') if engine is not None else ''
     web_url = getattr(engine, 'web_url', '') if engine is not None else ''
     team_web_url, team_url = _configured_team_web_bases()
-    observed = observed_web_base(store) if store is not None else ''
     shareable = preferred_http_base(
-        platform_url, team_web_url, team_url, observed, request_base, shareable_only=True,
+        platform_url, team_web_url, team_url, request_base, shareable_only=True,
     )
     if shareable or shareable_only:
         return shareable

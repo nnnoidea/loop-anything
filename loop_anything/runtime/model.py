@@ -1,5 +1,4 @@
 """Small, deliberately non-executable loop_definition language."""
-import copy
 import hashlib
 import json
 import math

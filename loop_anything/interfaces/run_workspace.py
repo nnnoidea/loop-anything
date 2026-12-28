@@ -1,8 +1,6 @@
 """Read the Run page and only the detail panels requested by its browser."""
 
 import json
-import re
-from collections import defaultdict
 
 from loop_anything.interfaces.agent_tasks import task_list
 from loop_anything.interfaces.run_results import display_results
@@ -125,12 +123,10 @@ def task_summary(task):
                               for reason in (task.get('wait_reasons') or [])]
     if task.get('budget_error'):
         result['failure_summary'] = '任务运行预算不足。'
-    if task.get('assistance_wait'):
-        result['assistance_wait'] = True
     return result
 
 
-def workspace_rounds(run, dependencies):
+def workspace_rounds(run):
     """Read explicit business rounds and user-set task round labels."""
     annotations = run.get('task_rounds', {})
     return {
@@ -141,8 +137,7 @@ def workspace_rounds(run, dependencies):
 
 def attempt_summary(attempt, node, records, allow_approval=False, include_content=False):
     result = pick(attempt, 'id', 'node', 'task_id', 'attempt', 'status', 'created_at', 'started_at',
-                  'completed_at', 'worker_active', 'activity_progress', 'child_run_id', 'child_status',
-                  'communication_id')
+                  'completed_at', 'worker_active', 'activity_progress', 'child_run_id', 'child_status')
     implementation = attempt['implementation']
     result['implementation'] = pick(implementation, 'kind', 'terminal', 'event', 'agent_model')
     readings, content = display_results(node, records, attempt.get('outputs'))
@@ -319,7 +314,7 @@ def read_workspace(store, runtime, run_id, query):
         if isinstance(entry, dict)
     }
     view['tasks'] = {ident: task_summary(task) for ident, task in run['tasks'].items()}
-    task_rounds = workspace_rounds(run, dependencies)
+    task_rounds = workspace_rounds(run)
     for ident, task in run['tasks'].items():
         display_round = task_rounds.get(ident)
         if display_round and not task['spec'].get('round'):

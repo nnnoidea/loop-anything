@@ -38,7 +38,7 @@ def scope_available(run, scope, token=None):
                    for e in run['executions'] if e['task_id'] == scope)
 
 
-def process_active(execution, *, include_caller=True):
+def process_active(execution):
     return bool(execution.get('worker_active'))
 
 

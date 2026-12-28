@@ -70,7 +70,7 @@ def main():
         if not skip_local_service and (not personal['local_url'] or args.port is not None):
             changes['local_url'] = address(proposed)
         if not personal['local_registry']:
-            changes['local_registry'] = database + '.schedules'
+            changes['local_registry'] = database + '.receivers'
     spaces.validate(dict(personal, **changes))  # Fail before stopping or updating anything.
     serve_args = ['--db', database, 'serve', '--port', str(port), '--host', '127.0.0.1', '--space', 'local', '--open']
     if existing_launcher and not background:

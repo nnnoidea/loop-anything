@@ -299,7 +299,7 @@ class Session:
                     now = time.monotonic()
                     if (stop is not None and stop.is_set()) or (deadline is not None and now >= deadline):
                         raise Invalid('Platform stopped the Agent command' if stop is not None and stop.is_set() else 'Configured command timed out')
-                    if (interactive or self.doc.get('owner_type') == 'communication') and self.check and not finished and now >= checked:
+                    if (interactive or self.doc.get('owner_type') == 'process') and self.check and not finished and now >= checked:
                         reason = self.check(); checked = now + .3
                         if reason:
                             stop_command(self.process, drain=False)
@@ -340,7 +340,7 @@ class Session:
                     # Output is durable; only the diagnostic tail is held in memory.
                     collected[stream] = (collected[stream] + value)[-65536:]
                 self.process.wait()
-                if (interactive or self.doc.get('owner_type') == 'communication') and not finished:
+                if (interactive or self.doc.get('owner_type') == 'process') and not finished:
                     # A CLI can exit before the finish poll; detached stdio is not proof its children stopped.
                     stop_command(self.process, drain=False)
                 self.doc.update(state='exited', returncode=0 if finished else self.process.returncode, finished_by_tool=finished)

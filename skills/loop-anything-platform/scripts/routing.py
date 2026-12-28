@@ -19,8 +19,6 @@ def sibling(name):
 def _is_scoped_url(url):
     return (
         not isinstance(url, str)
-        or '/communication/' in url
-        or '#communication/' in url
         or ('/runs/' in url and '/executions/' in url)
     )
 
@@ -32,7 +30,7 @@ def probe_workspace(url, timeout=2.0):
     clean = url.strip().rstrip('/')
     try:
         if clean.startswith('nas:'):
-            root, _ = sibling('platform_transport').endpoint(clean)
+            root = sibling('platform_transport').endpoint(clean)
             manifest = json.loads((root / 'team.json').read_text(encoding='utf-8'))
             ws = manifest.get('workspace_id') if isinstance(manifest, dict) else None
             return ws if isinstance(ws, str) and ws else None
@@ -102,9 +100,8 @@ def resources(tool, result):
             row({'timeline_id': value['target'].get('timeline_id')})
         if isinstance(value.get('active_run'), dict):
             row(value['active_run'], 'run')
-        for nested in ('collaboration', 'source'):
-            if isinstance(value.get(nested), dict):
-                row(value[nested])
+        if isinstance(value.get('source'), dict):
+            row(value['source'])
         for field, typ in FIELDS.items():
             if isinstance(value.get(field), str):
                 found.append((typ, value[field]))
@@ -214,7 +211,7 @@ class Ledger:
             return 0
         with self.db:
             cur = self.db.execute(
-                "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%' AND url NOT LIKE '%/runs/%/executions/%'",
+                "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/runs/%/executions/%'",
                 (clean, workspace_id, clean),
             )
             return cur.rowcount
@@ -347,7 +344,7 @@ class Ledger:
                 clean = url.strip().rstrip('/')
                 if not _is_scoped_url(clean):
                     self.db.execute(
-                        "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%' AND url NOT LIKE '%/runs/%/executions/%'",
+                        "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/runs/%/executions/%'",
                         (clean, identity, clean),
                     )
                 elif row['url'] != clean:

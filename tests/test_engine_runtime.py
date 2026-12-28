@@ -536,27 +536,19 @@ class ExecutionGuardTests(unittest.TestCase):
 
     def test_unconfirmed_remote_historical_and_external_claims_protect_task(self):
         caller = self.global_agent()
-        # 1. Remote communication_state='unknown' blocks retry until completed
+        # 1. Active worker_active claim blocks retry until cleared
         with self.store.edit(self.ident) as run:
             attempt = next(e for e in run['executions'] if e['task_id'] == 'a')
-            attempt.update(communication_id='remote-worker', communication_state='unknown', status='fault')
+            attempt.update(worker_active='live-worker', status='fault')
             run['tasks']['a']['status'] = 'fault'
             release_in_run(run, self.a.token)
         with self.assertRaises(Conflict):
-            caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Too early'})
+            caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Worker still active'})
         with self.store.edit(self.ident) as run:
-            next(e for e in run['executions'] if e['task_id'] == 'a')['communication_state'] = 'completed'
+            next(e for e in run['executions'] if e['task_id'] == 'a').pop('worker_active', None)
+        caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Worker exited'})
 
-        # 2. Active collaboration_caller_pid blocks retry until caller exits
-        with self.store.edit(self.ident) as run:
-            next(e for e in run['executions'] if e['task_id'] == 'a')['collaboration_caller_pid'] = os.getpid()
-        with self.assertRaises(Conflict):
-            caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Caller still running'})
-        with self.store.edit(self.ident) as run:
-            next(e for e in run['executions'] if e['task_id'] == 'a').pop('collaboration_caller_pid')
-        caller.call('edit_tasks', {'action': 'change_task', 'task_id': 'a', 'operation': 'retry', 'reason': 'Caller exited'})
-
-        # 3. Interrupted historical process claim survives restart until confirm_stopped
+        # 2. Interrupted historical process claim survives restart until confirm_stopped
         with self.store.edit(self.ident) as run:
             attempt = next(e for e in run['executions'] if e['task_id'] == 'a')
             attempt_id = attempt['id']

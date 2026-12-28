@@ -3,7 +3,7 @@ import copy
 import json
 import time
 
-from loop_anything.runtime.model import Invalid, Conflict, digest
+from loop_anything.runtime.model import Invalid, digest
 
 
 def initialize(db):

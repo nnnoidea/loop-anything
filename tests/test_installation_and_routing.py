@@ -1,4 +1,4 @@
-"""Consolidated installation, launcher, host/service runtime, web schedules, spaces, client/node routing, team priority, and machine identity tests."""
+"""Consolidated installation, launcher, host/service runtime, spaces, client/node routing, and plan tests."""
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
@@ -22,35 +22,22 @@ from loop_anything.interfaces import server as server_mod
 from loop_anything.interfaces.agent_tasks import RunTools
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.interfaces.run_workspace import read_workspace
-from loop_anything.interfaces.schedules import ScheduleControls
 from loop_anything.packaging.launcher import BEGIN, _section, register as register_launcher
 from loop_anything.packaging.packages import install as install_pkg, make_archive
 from loop_anything.packaging.skill_bundle import bundle, bundle_loop_launchers, fetch_loops_for_launchers, install_skills
 from loop_anything.paths import default_database
 from loop_anything.runtime import service_host
-from loop_anything.runtime.agent_prompt import author_context, tool_context
-from loop_anything.runtime.collaboration import ensure_loop
-from loop_anything.runtime.communication import Communication, service as comm_service
-from loop_anything.runtime.communication_archive import enqueue as archive_enqueue
+from loop_anything.runtime.agent_prompt import tool_context
 from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.host_runtime import KeepAwake, lock_database, run_command, stop_command
 from loop_anything.runtime.lifecycle import template
-from loop_anything.runtime.local_tasks import LocalRuntime, TaskRegistry, main as local_main
+from loop_anything.runtime.local_tasks import TaskRegistry, main as local_main
 from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.service import available as service_available, definition as service_definition, option as service_option
 from loop_anything.runtime.service_host import ServiceHost
 from loop_anything.runtime.store import Store
-from loop_anything.runtime.team_transport import connect as team_connect, core
 from loop_anything.runtime.tool_client import module
-from loop_anything.runtime.tool_mailbox import ToolMailbox
 from tests.runtime_fixture import runtime_run, seeded_draft
-
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'skills/loop-anything-platform/scripts'
-CLIENT = SCRIPTS / 'call.py'
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
-from dispatch import Client as DispatchClient
 
 
 def _memory_server_caller(store, engine, host='127.0.0.1', port=8767):
@@ -75,15 +62,12 @@ def _memory_server_caller(store, engine, host='127.0.0.1', port=8767):
         def close(self):
             pass
 
-    real_sched_close = ScheduleControls.close
-    closed_scheds = []
     with (
         patch.object(server_mod.TCPServer, 'server_bind', _fake_bind),
         patch.object(server_mod.ThreadingHTTPServer, 'server_activate', lambda self: None),
         patch.object(server_mod.ThreadingHTTPServer, 'server_close', lambda self: None),
         patch.object(server_mod.ThreadingHTTPServer, 'serve_forever', side_effect=_StopServe),
         patch.object(service_host, 'ServiceHost', _DummyHost),
-        patch.object(ScheduleControls, 'close', lambda self: closed_scheds.append(self)),
         patch('builtins.print'),
     ):
         try:
@@ -95,8 +79,6 @@ def _memory_server_caller(store, engine, host='127.0.0.1', port=8767):
     srv_obj = captured['server']
 
     def cleanup():
-        for s in closed_scheds:
-            real_sched_close(s)
         srv_obj.socket.close()
 
     class _MemSock:
@@ -129,55 +111,6 @@ def _memory_server_caller(store, engine, host='127.0.0.1', port=8767):
         return int(status_line.split()[1]), resp_headers, json.loads(payload.decode('utf-8'))
 
     return request, cleanup
-
-
-class _MiniBase(core.Base):
-    def __init__(self):
-        super().__init__({'app_token': 'base-priority', 'transport': 'feishu_base'})
-        self.table_rows = []
-        self.records = {}
-        self.counter = 0
-        self.files = {}
-
-    def setup_views(self):
-        pass
-
-    def call(self, operation, *, table=True, body=None, **options):
-        if operation == '+table-list':
-            return {'tables': self.table_rows, 'total': len(self.table_rows)}
-        if operation == '+table-create':
-            self.table_rows.append({'id': 'tbl-test', 'name': options['name']})
-            return {'table': self.table_rows[-1]}
-        if operation == '+field-list':
-            return {'fields': [{'name': n, 'type': t} for n, t in self.fields.items()]}
-        if operation == '+record-delete':
-            self.records.pop(options['record_id'], None)
-            return {}
-        if operation == '+record-upsert':
-            rid = options.get('record_id')
-            if rid:
-                self.records[rid]['fields'].update(body)
-            else:
-                self.counter += 1
-                rid = f'rec{self.counter}'
-                self.records[rid] = {'record_id': rid, 'fields': dict(body)}
-            return {'record': {'update': body} if options.get('record_id') else {'record_id_list': [rid]}}
-        if operation == '+record-get':
-            rows = [self.records[options['record_id']]]
-        else:
-            rows = list(self.records.values())
-            if options.get('filter_json'):
-                field, _, value = json.loads(options['filter_json'])['conditions'][0]
-                rows = [r for r in rows if r['fields'].get(field) == value]
-        offset = int(options.get('offset', 0))
-        selected = rows[offset:offset + 50]
-        names = list(self.fields)
-        return {
-            'fields': names,
-            'record_id_list': [r['record_id'] for r in selected],
-            'data': [[r['fields'].get(n) for n in names] for r in selected],
-            'has_more': offset + 50 < len(rows),
-        }
 
 
 class InstallationAndLauncherTests(unittest.TestCase):
@@ -261,9 +194,9 @@ class InstallationAndLauncherTests(unittest.TestCase):
             self.assertEqual(spaces.read()['local_url'], 'http://127.0.0.1:8767')
             self.assertFalse(any('service' in c.args[0] for c in run.call_args_list))
 
-            # Reinstall preserves custom foreground DB & personal tasks; explicit team flags update port without losing DB
+            # Reinstall preserves custom foreground DB & personal receivers; explicit team flags update port without losing DB
             reg = prefix / 'personal-tasks'
-            TaskRegistry(reg).register({'name': 'Existing', 'every': 3600, 'command': ['unused']}, 'existing')
+            TaskRegistry(reg).register({'name': 'Existing', 'every': 3600, 'receiver': {'server': 'https://team.example'}}, 'existing')
             spaces.configure({'local_url': 'http://127.0.0.1:9876', 'local_registry': str(reg), 'team_url': 'https://team.example', 'default_space': 'local'})
             custom_cmd = 'custom-python --db "original workspace.db" serve --port 9876 --space local\n'
             launcher.write_text(custom_cmd)
@@ -355,7 +288,7 @@ class InstallationAndLauncherTests(unittest.TestCase):
         installed = install_skills(bundle('http://127.0.0.1:8767'), link_skills)
         self.assertEqual(installed['skills'], ['loop-anything-platform'])
         skill_dir = real_skills / 'loop-anything-platform'
-        for ref in ('local-scheduling.md', 'dispatch.md', 'artifacts.md'):
+        for ref in ('local-scheduling.md', 'team-runtime.md', 'external-push.md'):
             self.assertTrue((skill_dir / 'references' / ref).is_file())
         extra = skill_dir / 'personal.txt'
         extra.write_text('keep')
@@ -522,85 +455,27 @@ class HostServiceAndScheduleTests(unittest.TestCase):
         self.assertEqual(store.get(failed)['history'][-1]['kind'], 'engine_error')
         self.assertEqual(store.get(healthy)['status'], 'running')
 
-        release, scanning, waiting_for_lock, syncing, verify, sampled, advanced = [threading.Event() for _ in range(7)]
-        comm_lock = threading.Lock()
-
-        def scan():
-            with comm_lock:
-                scanning.set()
-                release.wait()
-
-        def communicate():
-            waiting_for_lock.set()
-            with comm_lock:
-                pass
+        release, syncing, verify, sampled, advanced = [threading.Event() for _ in range(5)]
 
         live_engine = SimpleNamespace(
             work=SimpleNamespace(tick=lambda: sampled.set() if verify.is_set() else None),
             executors=SimpleNamespace(advance=lambda: None, sync=lambda: (syncing.set(), release.wait())),
-            communication=SimpleNamespace(scan=scan, tick=communicate),
             store=SimpleNamespace(scheduling_list=lambda: [{'id': 'existing-run'}]),
             tick=lambda rid: advanced.set() if verify.is_set() and rid == 'existing-run' else None,
             close=lambda: None,
         )
         host = ServiceHost(live_engine, SimpleNamespace(root='team', tick=lambda: None)).start()
         try:
-            self.assertTrue(scanning.wait(3) and waiting_for_lock.wait(3) and syncing.wait(3))
+            self.assertTrue(syncing.wait(3))
             verify.set()
             self.assertTrue(sampled.wait(3) and advanced.wait(3))
         finally:
             release.set()
             host.close()
 
-    def test_http_health_web_schedules_and_team_schedule_auto_recovery(self):
-        # 1. LocalRuntime stop between polls & stop during condition check
-        reg_fast = TaskRegistry(self.root / 'fast-sched')
-        wait_id = reg_fast.register({'name': 'Waiting job', 'every': 60, 'command': [sys.executable, '-c', 'pass']})['id']
-        rt = LocalRuntime(reg_fast, [wait_id])
-        try:
-            rt.tick()
-            self.assertTrue(reg_fast.stop(wait_id)['stop_requested'])
-            rt.items[wait_id]['state']['next_at'] = time.time() - 1
-            rt.last_control = time.monotonic()
-            rt.tick()
-            self.assertEqual(reg_fast.show(wait_id)['runtime']['status'], 'stopped')
-        finally:
-            rt.close()
-
-        cond_marker = self.root / 'cond-ran'
-        reg_fast.register({
-            'name': 'Conditional', 'every': 60,
-            'check': [sys.executable, '-c', f'from loop_anything.runtime.local_tasks import TaskRegistry; TaskRegistry({str(reg_fast.root)!r}).stop("conditional")'],
-            'command': [sys.executable, '-c', f'from pathlib import Path; Path({str(cond_marker)!r}).touch()'],
-        }, 'conditional')
-        rt2 = LocalRuntime(reg_fast, ['conditional'])
-        try:
-            rt2.tick()
-            rt2.items['conditional']['future'].result(timeout=5)
-            self.assertFalse(cond_marker.exists())
-            self.assertEqual(reg_fast.show('conditional')['runtime']['status'], 'stopped')
-        finally:
-            rt2.close()
-
-        # 2. HTTP /api/health, /api/platform, and /api/schedules controls via real server.py Handler
+    def test_http_health_and_platform_endpoints(self):
         db_file = self.root / 'web.sqlite3'
         store = Store(db_file)
-        registry = TaskRegistry(str(db_file) + '.schedules')
-        module('spaces').configure({'local_registry': str(registry.root), 'local_url': 'http://127.0.0.1:8767'})
-        marker = self.root / 'once-ran'
-        cmd = [sys.executable, '-c', f'from pathlib import Path; Path({str(marker)!r}).touch(); print("done")']
-        job = registry.register({'name': 'One shot', 'every': 0.05, 'repeat': False, 'command': cmd}, 'once')
-        registry.register({'name': 'Waiting', 'every': 60, 'command': cmd}, 'waiting')
-        registry.register({'name': 'Receiver', 'every': 1, 'receiver': {'server': 'nas:///unused'}}, 'receiver')
-
-        external = TaskRegistry(self.root / 'host-jobs')
-        external.register({'name': 'Backup', 'every': 600, 'command': cmd}, 'backup')
-        now = time.time()
-        (external.path('backup') / 'state.json').write_text(json.dumps({
-            'status': 'waiting', 'heartbeat': now, 'next_at': now + 600, 'owner': 'host-only',
-            'last_result': {'at': now, 'returncode': 0, 'stdout': 'private'},
-        }))
-        store.observed_schedules = str(external.root)
         engine = Engine(store)
         self.addCleanup(engine.close)
         http_req, close_srv = _memory_server_caller(store, engine)
@@ -611,67 +486,6 @@ class HostServiceAndScheduleTests(unittest.TestCase):
         self.assertIn('keep_awake', http_req('GET', '/api/platform')[2])
         with sqlite3.connect(db_file) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0], 0)
-
-        _, _, listed = http_req('GET', '/api/schedules')
-        self.assertEqual([it['id'] for it in listed['tasks']], ['once', 'waiting'])
-        self.assertNotIn('command', listed['observed'][0]['definition'])
-        self.assertEqual(http_req('POST', '/api/schedules/backup/stop', {'directory': listed['directory'], 'owner': 'host-only'})[0], 400)
-
-        init_body = {'directory': listed['directory'], 'revision': job['revision'], 'owner': None}
-        self.assertTrue(http_req('POST', '/api/schedules/once/start', init_body)[2]['started'])
-        self.assertEqual(http_req('POST', '/api/schedules/once/start', init_body)[0], 409)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if next(t for t in http_req('GET', '/api/schedules')[2]['tasks'] if t['id'] == 'once')['runtime']['status'] == 'completed':
-                break
-            time.sleep(0.02)
-        self.assertTrue(marker.exists())
-
-        http_req('POST', '/api/schedules/waiting/start', {'directory': listed['directory'], 'revision': 1, 'owner': None})
-        owner = next(t for t in http_req('GET', '/api/schedules')[2]['tasks'] if t['id'] == 'waiting')['runtime']['owner']
-        self.assertEqual(http_req('POST', '/api/schedules/waiting/stop', {'directory': listed['directory'], 'owner': 'stale'})[0], 409)
-        self.assertTrue(http_req('POST', '/api/schedules/waiting/stop', {'directory': listed['directory'], 'owner': owner})[2]['stop_requested'])
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if next(t for t in http_req('GET', '/api/schedules')[2]['tasks'] if t['id'] == 'waiting')['runtime']['status'] == 'stopped':
-                break
-            time.sleep(0.02)
-
-        # 3. Team ScheduleControls persists team_enabled.json, skips interrupted tasks, and clears on stop/terminal states
-        team_db = self.root / 'team.sqlite3'
-        team_reg = TaskRegistry(str(team_db) + '.schedules')
-        p_log = self.root / 'periodic.log'
-        periodic = team_reg.register({
-            'name': 'Team periodic', 'every': 0.03, 'repeat': True,
-            'command': [sys.executable, '-c', f'from pathlib import Path; Path({str(p_log)!r}).write_text("tick")'],
-        }, 'periodic')
-        controls = ScheduleControls(team_db, local=False)
-        try:
-            controls.control('periodic', 'start', {'revision': periodic['revision'], 'owner': None})
-            self.assertTrue((team_reg.path('periodic') / 'team_enabled.json').is_file())
-            deadline = time.monotonic() + 5
-            while not p_log.is_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-        finally:
-            controls.close()
-
-        p_log.unlink(missing_ok=True)
-        team_reg.register({'name': 'Interrupted', 'every': 0.03, 'repeat': False, 'command': cmd}, 'interrupted')
-        core.atomic_json(team_reg.path('interrupted') / 'team_enabled.json', {'enabled': True, 'revision': 1})
-        core.atomic_json(team_reg.path('interrupted') / 'execution.json', {
-            'id': 'crashed', 'owner': 'crashed', 'machine': 'other', 'state': 'running', 'phase': 'action', 'pid': 999999, 'started_at': now - 100,
-        })
-        recovered = ScheduleControls(team_db, local=False)
-        try:
-            self.assertNotIn((team_reg.root, 'interrupted'), recovered.active)
-            deadline = time.monotonic() + 5
-            while not p_log.is_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            p_owner = team_reg.show('periodic')['runtime']['owner']
-            recovered.control('periodic', 'stop', {'owner': p_owner})
-            self.assertFalse((team_reg.path('periodic') / 'team_enabled.json').exists())
-        finally:
-            recovered.close()
 
 
 class SpacesClientRoutingAndPriorityTests(unittest.TestCase):
@@ -714,15 +528,14 @@ class SpacesClientRoutingAndPriorityTests(unittest.TestCase):
         cfg = self.spaces.configure({'team_web_url': 'https://team.example'})
         self.assertEqual(self.spaces.browser_url(cfg), 'https://team.example')
 
-        # Personal schedules always use local_registry even when team is default
-        my_reg = self.root / 'my-tasks'
+        # Personal receivers always use local_registry even when team is default
+        my_reg = self.root / 'my-receivers'
         self.spaces.configure({'local_registry': str(my_reg), 'team_url': 'https://team.example', 'default_space': 'team'})
-        task_def = self.root / 'task.json'
-        task_def.write_text(json.dumps({'name': 'Private task', 'every': 600, 'command': ['unused']}))
+        recv_def = self.root / 'receiver.json'
+        recv_def.write_text(json.dumps({'name': 'Private receiver', 'every': 5, 'receiver': {'server': 'https://team.example'}}))
         with patch('sys.stdout', new_callable=io.StringIO):
-            local_main(['register', str(task_def), '--id', 'private'])
-        self.assertEqual([it['id'] for it in ScheduleControls(self.root / 'local.db').list()['tasks']], ['private'])
-        self.assertEqual(ScheduleControls(self.root / 'team.db', local=False).list()['tasks'], [])
+            local_main(['register', str(recv_def), '--id', 'private'])
+        self.assertEqual([it['id'] for it in TaskRegistry(my_reg).list()], ['private'])
 
         # HTTP /api/spaces isolation between local and team stores (no slow serve subprocesses!)
         local_store = Store(self.root / 'local-http.db')
@@ -781,29 +594,23 @@ class SpacesClientRoutingAndPriorityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger.choose('edit_loop', {'action': 'set_implementation', 'draft_id': 'draft-a', 'loop': {'key': 'remote-loop'}}, work=local['id'])
 
-        # Wake context binds wait sources, assistance, and goal need target timeline; injected LOOP_ANYTHING_WORK locks work
+        # Wake context binds run_id and timeline_id; injected LOOP_ANYTHING_WORK locks work
         wake_work = self.routing.bind_context({
-            'platform_url': 'http://127.0.0.1:1111', 'workspace_id': 'local-ws', 'session_id': 'sess-w',
-            'waits': [{
-                'id': 'w1', 'timeline_id': 'tl-w',
-                'sources': {'a': {'kind': 'run', 'id': 'prior-run'}, 'b': {'kind': 'need', 'id': 'need-a'}},
-                'evidence': {'b': {'id': 'need-a', 'goal_id': 'goal-a', 'target': {'timeline_id': 'training-tl', 'id': 'm', 'revision': 2}}},
-            }],
-            'assistance_results': [{'id': 'assist-1'}],
+            'platform_url': 'http://127.0.0.1:1111', 'workspace_id': 'local-ws',
+            'run_id': 'prior-run', 'timeline_id': 'training-tl',
         })
         self.assertEqual(ledger.choose('read_run', {'run_id': 'prior-run'}, work=wake_work)['url'], 'http://127.0.0.1:1111')
-        self.assertEqual(ledger.choose('collaborate', {'action': 'read', 'request_id': 'assist-1'}, work=wake_work)['url'], 'http://127.0.0.1:1111')
         self.assertEqual(ledger.choose('read_timeline_data', {'collection': 'results', 'timeline_id': 'training-tl', 'id': 'm', 'revision': 2}, work=wake_work)['url'], 'http://127.0.0.1:1111')
         with patch.dict(os.environ, LOOP_ANYTHING_WORK=local['id']), self.assertRaises(ValueError):
             ledger.choose('manage_timeline', {'action': 'create'}, work=team['id'])
 
         # Concurrent transport reservation on business request_id
-        b_args = {'action': 'start', 'request_id': 'pending-business', 'script': {}, 'interval': 1}
+        b_args = {'action': 'import', 'request_id': 'pending-business', 'document': {}}
 
         def _choose(transport):
             lg = self.routing.Ledger()
             try:
-                return lg.choose('manage_monitor', b_args, request_id=transport, save_request=True)
+                return lg.choose('manage_timeline', b_args, request_id=transport, save_request=True)
             finally:
                 lg.close()
 

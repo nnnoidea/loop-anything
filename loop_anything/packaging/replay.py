@@ -23,7 +23,6 @@ from loop_anything.runtime.implementations import options, selected as selected_
 from loop_anything.runtime.model import Conflict, Invalid, digest
 from loop_anything.runtime.store import Store, uid
 from loop_anything.runtime.timeline_plan import add_task
-from loop_anything.runtime.timeline_runtime import initialize_run
 from loop_anything.runtime import timelines
 
 
@@ -352,7 +351,6 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
             'loop_key': run.get('loop_key', ''),
             'captured_at': now,
             **({'executor': impl['executor']} if impl.get('executor') else {}),
-            **({'dispatch': copy.deepcopy(impl['dispatch'])} if impl.get('dispatch') else {}),
         },
         'snapshot': {
             'cutoff': cutoff,
@@ -818,16 +816,13 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
         return _error_result(case_doc, node_id, f'Implementation {chosen_id!r} is kind={config.get("kind")!r}, not agent', started, compare_baseline=compare_baseline, compare_meta=compare_meta)
 
     original_executor = config.get('executor')
-    original_dispatch = copy.deepcopy(config.get('dispatch')) if config.get('dispatch') else None
-    was_remote = bool(original_executor or original_dispatch)
+    was_remote = bool(original_executor)
     replay_mode = 'central_override' if (command_override is not None or was_remote) else 'local'
     remote_meta = {
         **({'original_executor': original_executor} if original_executor else {}),
-        **({'original_dispatch': original_dispatch} if original_dispatch else {}),
     }
-    # Offline replay never dispatches to remote executors or cross-machine groups.
+    # Offline replay never dispatches to remote executors.
     config.pop('executor', None)
-    config.pop('dispatch', None)
     if command_override is not None:
         config['command'] = list(command_override)
         config.pop('resume_command', None)
@@ -1210,9 +1205,7 @@ def _run_single_replay(case_doc, target_doc, target_impls, pkg_root, *, node_ove
                 }
 
             if not config.get('command'):
-                if original_dispatch:
-                    msg = f'Node {node_id!r} ({chosen_id}) uses remote dispatch and has no local command; supply local_command or agent_command to replay centrally, or use dry_run=true'
-                elif original_executor:
+                if original_executor:
                     msg = f'Node {node_id!r} ({chosen_id}) uses remote executor {original_executor!r} and has no local command; supply local_command or agent_command to replay centrally, or use dry_run=true'
                 else:
                     msg = f'Node {node_id!r} ({chosen_id}) has no automatic Agent command configured; use dry_run=true to inspect prompt'

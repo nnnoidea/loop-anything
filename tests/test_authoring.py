@@ -694,21 +694,21 @@ class LoopConfigurationTests(unittest.TestCase):
         self.assertEqual(load_installed(self.store.filename, key)[0]['implementations'], {})
         self.assertEqual(self.store.create(key, 'explicit bindings', bindings={})['settings']['bindings'], {})
 
-        dispatched = _portable_doc()
-        dispatched['implementations']['initialize'] = {
-            'options': {'default': {'kind': 'agent', 'dispatch': {'location': 'group', 'agent_id': 'remote'}}},
+        pinned = _portable_doc()
+        pinned['implementations']['initialize'] = {
+            'options': {'default': {'kind': 'agent', 'executor': 'remote-box'}},
             'default': 'default',
         }
-        configured = apply(dispatched, {'implementations': {'initialize': {'default': {'clear': ['dispatch'], 'command': ['codex', 'exec', '-']}}}})
-        self.assertNotIn('dispatch', configured['implementations']['initialize'])
-        self.assertIn('dispatch', dispatched['implementations']['initialize']['options']['default'])
+        configured = apply(pinned, {'implementations': {'initialize': {'default': {'clear': ['executor'], 'command': ['codex', 'exec', '-']}}}})
+        self.assertNotIn('executor', configured['implementations']['initialize']['options']['default'])
+        self.assertIn('executor', pinned['implementations']['initialize']['options']['default'])
         for bad_cfg in (
             {'nodes': {}}, {'implementations': {'missing': {}}}, {'bindings': {'finish': 'unknown'}},
             {'implementations': {'initialize': {'default': {'lifecycle': {}}}}},
             {'implementations': {'initialize': {'default': {'kind': 'command'}}}},
         ):
             with self.assertRaises(Invalid):
-                apply(dispatched, bad_cfg)
+                apply(pinned, bad_cfg)
 
     def test_configured_script_receives_mapped_inputs_after_json_repair(self):
         doc = _portable_doc()
@@ -744,7 +744,7 @@ class LoopConfigurationTests(unittest.TestCase):
         doc['loop_definition']['nodes']['train'] = {'instructions': 'Train on cluster', 'inputs': {}, 'outputs': {'done': {'record_type': 'flag'}}}
         doc['implementations'] = {
             'initialize': {'options': {'default': {'kind': 'agent', 'command': ['codex', 'exec', '-']}, 'alt': {'kind': 'agent', 'command': ['codex', 'exec', '-']}}, 'default': 'default'},
-            'finish': {'options': {'default': {'kind': 'agent', 'command': ['codex', 'exec', '-'], 'executor': 'cluster-agent'}, 'delegated': {'kind': 'agent', 'dispatch': {'location': 'group', 'agent_id': 'specialist'}}}, 'default': 'default'},
+            'finish': {'options': {'default': {'kind': 'agent', 'command': ['codex', 'exec', '-'], 'executor': 'cluster-agent'}}, 'default': 'default'},
             'train': {'options': {'default': {'kind': 'command', 'command': [sys.executable, '-c', 'print(1)']}}, 'default': 'default'},
         }
         key = install(self.store, make_archive(doc))['key']
@@ -779,7 +779,6 @@ class LoopConfigurationTests(unittest.TestCase):
         self.assertEqual(reloaded['implementations']['initialize']['options']['alt']['agent_model'], 'gpt-5.4-mini')
         self.assertEqual(reloaded['implementations']['$flow_agent']['options']['default']['executor'], 'alice-mac')
         self.assertEqual(reloaded['implementations']['finish']['options']['default']['executor'], 'cluster-agent')
-        self.assertNotIn('executor', reloaded['implementations']['finish']['options']['delegated'])
         self.assertNotIn('executor', reloaded['implementations']['train']['options']['default'])
         self.assertEqual(reloaded['run_overlay'], {'agent_executor': 'alice-mac'})
         self.assertEqual(reloaded['configuration']['config'], disk_config)

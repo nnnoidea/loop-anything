@@ -34,6 +34,7 @@ function createReaderContext(extra = {}) {
     randomKey: () => 'fixtureNonce',
     kindNames: {agent: 'Agent', command: '脚本'},
     labels: {completed: '已完成'},
+    settingsLabels: {general: '常规与空间', executors: '执行端 (Executors)', notifications: '通知出口'},
     chosenImplementation: (item, id) => item.implementations[id]?.options?.[item.implementations[id].default],
     implementationOptions: entry => (entry?.kind ? {default: entry} : entry?.options || entry || {}),
     defaultImplementation: entry => (entry?.kind ? 'default' : entry?.default || 'manual'),
@@ -51,12 +52,13 @@ function createReaderContext(extra = {}) {
 test('routes round-trip versions, tabs, draft/Run identities, and navigate read-only without invoking authoring saves', async () => {
   const {ctx, run} = createReaderContext();
   for (const route of [
-    {type: 'needs'}, {type: 'needs', id: '项目/一'}, {type: 'goals', id: '项目/一', need: 'need-A'},
-    {type: 'timelines'}, {type: 'timelines', tag: '基线对比'}, {type: 'timeline', id: '工作/一'},
-    {type: 'companion', id: '伴随/一'}, {type: 'companion', id: '伴随/一', tab: 'tasks', q: '20261101', f: 'latest'},
-    {type: 'companion', id: '伴随/一', round: 'stage-2'}, {type: 'companion', id: '伴随/一', track: 'scale_1m', lane: 'stage-2-lane-1'},
+    {type: 'overview'}, {type: 'overview', filter: 'attention'},
+    {type: 'timelines'}, {type: 'timelines', tag: '基线对比'}, {type: 'timeline', id: '工作/一'}, {type: 'timeline', id: '工作/一', focus: 'diagnosis'},
     {type: 'compare'}, {type: 'compare', tag: '基线对比'}, {type: 'compare', loopId: 'iter-opt'}, {type: 'compare', timelines: ['t1', 't2']},
-    {type: 'run-list'}, {type: 'monitors'}, {type: 'schedules'}, {type: 'communication', tab: 'requests'},
+    {type: 'run-list'}, {type: 'rsi'}, {type: 'rsi', loopId: 'iter-opt'},
+    {type: 'evals'}, {type: 'evals', loopId: 'iter-opt', tag: '核心决策'},
+    {type: 'resources'}, {type: 'resources', id: 'res-1'},
+    {type: 'settings', tab: 'general'}, {type: 'settings', tab: 'executors'}, {type: 'settings', tab: 'notifications'},
     {type: 'catalog'}, {type: 'loop', key: '版本@1/a <b>', tab: 'prepare'},
     {type: 'editor', id: 'draft-1'}, {type: 'editor', id: 'draft-1', tab: 'review', tag: '核心决策'},
     {type: 'editor', id: 'draft-1', node: '训练/一', implementation: '远端/a'}, {type: 'run', id: 'run-1'},
@@ -64,7 +66,7 @@ test('routes round-trip versions, tabs, draft/Run identities, and navigate read-
     assert.deepEqual(JSON.parse(run(`JSON.stringify(parseRoute(routeHash(${JSON.stringify(route)})))`)), route);
   }
   assert.equal(run("parseRoute('#run-legacy').type"), 'home');
-  assert.equal(run("parseRoute('#settings/schedules').type"), 'schedules');
+  assert.equal(run("parseRoute('#settings/unknown').tab"), 'general');
   assert.equal(run("parseRoute('#loop/a').tab"), 'overview');
 
   // Read-only node selection keeps overview without saving or recreating iframe
@@ -85,20 +87,9 @@ test('routes round-trip versions, tabs, draft/Run identities, and navigate read-
   assert.equal(await run("navigateTo({type:'editor', id:'draft-side'})"), true);
   assert.equal(run('editSelection'), null);
   assert.equal(JSON.stringify(ctx.editor), before);
-
-  // Direct goals & needs route navigation
-  const visited = [];
-  ctx.showPage = () => {};
-  ctx.showGoals = async r => visited.push(['goals', r]);
-  ctx.showNeedsBoard = async r => visited.push(['needs', r]);
-  assert.equal(await run("navigateTo({type:'goals', id:'rel-12'})"), true);
-  assert.equal(run('page'), 'goals');
-  assert.equal(await run("navigateTo({type:'needs', id:'rel-12'})"), true);
-  assert.equal(run('page'), 'needs');
-  assert.deepEqual(visited.map(v => v[0]), ['goals', 'needs']);
 });
 
-test('library cards, execution placement badges, task snapshot precedence, and handbook/Skill views escape prose without mutation', () => {
+test('library cards, execution placement badges, and handbook/Skill views escape prose without mutation', () => {
   const {ctx, run} = createReaderContext();
   assert.match(run("libraryCard({key:'x',loop_definition:{id:'x',version:'1',nodes:{a:{},b:{}}},implementations:{a:{options:{default:{kind:'agent'}},default:'default'}}},{caseCount:2,lastRun:{summary:{passed:2,total:2}}})"), /2 条回归用例 · 最近评测 2\/2 通过/);
   assert.match(run("libraryCard({key:'x',loop_definition:{id:'x',version:'1',nodes:{a:{},b:{}}},implementations:{a:{options:{default:{kind:'agent'}},default:'default'}}})"), /部分实现/);
@@ -112,19 +103,7 @@ test('library cards, execution placement badges, task snapshot precedence, and h
   assert.match(run("executionLabel({kind:'agent',command:['run'],simulation:'example'})"), /仍执行命令/);
   assert.match(run("executionLabel({kind:'agent',simulation:'example'})"), /等待外部提交/);
   assert.match(run("executionLabel({kind:'agent',command:['codex'],executor:'worker-2'})"), /执行端 worker-2/);
-  assert.match(run("executionLabel({kind:'agent',dispatch:{location:'group',agent_id:'papers'}})"), /团队具名 Agent papers/);
-  assert.match(run("executionLabel({kind:'agent',dispatch:{location:'local',agent_id:'papers'}})"), /本服务具名 Agent/);
   assert.match(run("executionLabel({kind:'command',command:['script']})"), /平台所在机器/);
-  assert.match(run("fallbackSummary({loop_definition:{nodes:{repair:{}}},implementations:{repair:{options:{default:{kind:'agent',dispatch:{location:'group',agent_id:'papers'}}},default:'default'}}},'repair')"), /接单后执行/);
-
-  const item = {settings: {bindings: {work: 'script'}}, implementations: {work: {default: 'script', options: {script: {kind: 'command'}, reason: {kind: 'agent', agent_cli: 'codex'}}}}};
-  const task = {spec: {node: 'work', implementation: 'reason'}};
-  assert.equal(ctx.taskImplementation(item, task).kind, 'agent');
-  assert.equal(ctx.taskImplementation(item, task, {implementation: {kind: 'external'}}).kind, 'external');
-  task.spec.implementation = null;
-  assert.equal(ctx.taskImplementation(item, task).kind, 'command');
-  item.settings.bindings.work = null;
-  assert.equal(ctx.taskImplementation(item, task), null);
 
   const hand = {name: 'Loop 手册', instructions: '<b>启动与后续任务</b>'};
   const skill = {name: '专业方法', content: '<b>证据分析</b>'};
@@ -188,11 +167,11 @@ test('authored overview renders UTF-8 flow HTML in CSP-locked opaque sandbox, fa
   assert.match(rendered, /data-theme=&quot;paper&quot;[\s\S]*?研究流程/);
   assert.equal(JSON.stringify(item), before);
 
-  // Empty, missing-diagram (entry-first order), and corrupt-diagram fallbacks
+  // Empty, missing-diagram (entry-first auto-generated topology), and corrupt-diagram fallbacks
   assert.match(ctx.overviewFlowHTML({assets: []}), /这个 Loop 还没有节点/);
   const noFlow = ctx.overviewFlowHTML({loop_definition: {entry: 'first', nodes: {other: {label: 'Other'}, first: {label: '<Entry>', description: '准备数据'}}}});
   assert.ok(noFlow.indexOf('data-editor-node="first"') < noFlow.indexOf('data-editor-node="other"'));
-  assert.match(noFlow, /尚未绘制整体流程图[\s\S]*?&lt;Entry&gt;[\s\S]*?准备数据/);
+  assert.match(noFlow, /自动生成节点拓扑图[\s\S]*?&lt;Entry&gt;/);
   const corrupt = ctx.overviewFlowHTML({loop_definition: {nodes: {work: {label: '分析结果'}}}, assets: [{path: 'docs/flow.html', base64: '!!!'}]});
   assert.match(corrupt, /整体流程图无法读取[\s\S]*?data-editor-node="work"/);
 

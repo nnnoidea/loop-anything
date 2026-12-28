@@ -66,46 +66,48 @@ function createWebContext(scripts, extra = {}) {
   return {ctx, field};
 }
 
-test('work overview 30s urgency triage console surfaces silent degradation with round strips, unifies active topics, and folds completed series', () => {
+test('work overview 30s urgency triage console surfaces external anomalies, step pills, tag pulse, and folded completed series', () => {
   const {ctx} = createWebContext(['work.js']);
   const html = vm.runInContext(`workOverviewHTML({
-    active_total: 1,
-    active: [{id:'r1', timeline_id:'tl-r1', title:'Eval A', status:'running', loop_name:'自动研究', created_by:'alice', latest_progress:'第 3 轮 +1.2%', subscribed:true, subscription_label:'👤 alice 私聊', last_activity_at:10}],
-    companions: [
+    topics_triage: [
       {
-        id:'comp-deg', timeline_id:'tl-deg', title:'Teacher Triple 推理', owner:'alice', overall_status:'running', subscribed:false,
-        rounds_overview:{rounds:[{id:'s1', title:'Stage 1'}]},
-        anomalies:[{kind:'format_fallback', message:'32.4% 格式回退'}],
-        snapshot:{mode:'batch_shards', valid_rate:0.676}
+        id:'tl-deg', timeline_id:'tl-deg', title:'Teacher Triple 推理', owner:'alice', source_kind:'external_push',
+        overall_status:'failed', urgency_bucket:'attention', subscribed:false, failure_count:2,
+        top_anomaly:'valid 67.6% · 32.4% 格式回退',
+        steps:[{id:'s1', label:'Stage 1', status:'completed'}, {id:'s2', label:'Stage 2', status:'failed'}],
+        step_progress:{total_count:2, completed_count:1, failed_count:1, active_step:'s2', active_step_label:'Stage 2', active_step_status:'failed'},
+        can_migrate_to_loop:true, last_activity_at:12
       },
-      {id:'comp-done-1', timeline_id:'tl-s1', title:'Stage2 R1 random', owner:'bob', tags:['外部伴随','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', north_star:{summary_text:'F1 0.819 基线'}, last_activity_at:5},
-      {id:'comp-done-2', timeline_id:'tl-s2', title:'Stage2 R2 hard_neg', owner:'bob', tags:['外部伴随','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', north_star:{summary_text:'F1 0.831 (+1.2%)'}, last_activity_at:6},
-      {id:'comp-done-3', timeline_id:'tl-s3', title:'Stage2 R3 coverage_first', owner:'bob', tags:['外部伴随','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', north_star:{summary_text:'🏆 最优 F1 0.842 (+2.8%)'}, last_activity_at:7},
-      {id:'comp-solo-1', timeline_id:'tl-u1', title:'独立摸底实验 A', owner:'bob', tags:['外部伴随','bob'], primary_tag:'', topic_group_key:'', overall_status:'completed', north_star:{summary_text:'F1 0.790'}, last_activity_at:3}
+      {id:'tl-s1', timeline_id:'tl-s1', title:'Stage2 R1 random', owner:'bob', source_kind:'external_push', tags:['外部上报','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', urgency_bucket:'completed', progress_text:'F1 0.819 基线', last_activity_at:5},
+      {id:'tl-s2', timeline_id:'tl-s2', title:'Stage2 R2 hard_neg', owner:'bob', source_kind:'external_push', tags:['外部上报','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', urgency_bucket:'completed', progress_text:'F1 0.831 (+1.2%)', last_activity_at:6},
+      {id:'tl-s3', timeline_id:'tl-s3', title:'Stage2 R3 coverage_first', owner:'bob', source_kind:'external_push', tags:['外部上报','bob','rerank-ab'], primary_tag:'rerank-ab', topic_group_key:'bob::rerank-ab', overall_status:'completed', urgency_bucket:'completed', progress_text:'🏆 最优 F1 0.842 (+2.8%)', last_activity_at:7},
+      {id:'tl-u1', timeline_id:'tl-u1', title:'独立摸底实验 A', owner:'bob', source_kind:'external_push', tags:['外部上报','bob'], primary_tag:'', topic_group_key:'', overall_status:'completed', urgency_bucket:'completed', progress_text:'F1 0.790', last_activity_at:3}
     ],
+    active: [{id:'r1', timeline_id:'tl-r1', title:'Eval A', status:'running', loop_name:'自动研究', created_by:'alice', latest_progress:'第 3 轮 +1.2%', subscribed:true, subscription_label:'👤 alice 私聊', last_activity_at:10}],
     active_charts: [{run_id:'r1', run_title:'Eval A', name:'主指标', summary:'best 0.91', series:[{label:'acc', points:[[1,0.8],[2,0.91]]}]}],
+    tag_groups: [{tag:'rerank-ab', display_name:'#rerank-ab', attention_count:0, active_count:0, completed_count:3, native_count:0, external_count:3, latest_title:'Stage2 R3 coverage_first', latest_progress:'F1 0.842'}],
     attention: [],
-    recent: [],
-    goal_count: 1,
-    goal_needs: [{id:'n1', goal_id:'g1', goal_title:'G', text:'Hidden raw prose', requester:'bob', status:'posted'}]
-  }, [])`, ctx);
+    recent: []
+  })`, ctx);
 
-  assert.match(html, /需介入与止损/);
+  assert.match(html, /需介入排障/);
   assert.match(html, /valid 67\.6% · 32\.4% 格式回退/);
   assert.match(html, /href="#timeline\/tl-deg\?focus=diagnosis"/);
-  assert.match(html, /🔕 未绑飞书告警/);
-  assert.match(html, /进行中的任务/);
+  assert.match(html, /🔕 订阅告警/);
+  assert.match(html, /1\/2 · Stage 2/);
+  assert.match(html, /✦ 已异常 2 次 · 迁移为原生 Loop/);
+  assert.match(html, /运行中的课题/);
   assert.match(html, /自动研究 · alice/);
   assert.match(html, /第 3 轮 \+1\.2%/);
-  assert.match(html, /运行指标走势[\s\S]*?best 0\.91/);
-  assert.match(html, /近期完结课题/);
+  assert.match(html, /实时观测走势[\s\S]*?best 0\.91/);
+  assert.match(html, /专题 \/ 团队全局态势/);
+  assert.match(html, /近期完成/);
   assert.match(html, /#rerank-ab 专题演进/);
-  assert.doesNotMatch(html, /#外部伴随 专题演进|#bob 专题演进/);
+  assert.doesNotMatch(html, /#外部上报 专题演进|#bob 专题演进/);
   assert.match(html, /展开 3 轮课题 ▾/);
   assert.match(html, /href="#work\/compare\?tag=rerank-ab"/);
-  assert.match(html, /\+ 接入实验目录/);
-  assert.match(html, /协作目标 1 项卡点待协同/);
-  assert.doesNotMatch(html, /Hidden raw prose|尚无定时任务|Timeline →/);
+  assert.match(html, /\+ 接入外部工作流/);
+  assert.doesNotMatch(html, /尚无定时任务|Timeline →/);
 });
 
 test('Timeline library groups by Loop and temporary work, paginates expanded groups, sanitizes card KV summaries, and drops stale reads', async () => {
@@ -146,7 +148,7 @@ test('Timeline library groups by Loop and temporary work, paginates expanded gro
   let resolveLate;
   ctx.platformCall = () => new Promise(r => { resolveLate = r; });
   const pending = ctx.showWorkLibrary();
-  ctx.page = 'monitors';
+  ctx.page = 'overview';
   field('timelines-list').innerHTML = 'new page';
   resolveLate({groups: [], timelines: []});
   await pending;
@@ -155,8 +157,8 @@ test('Timeline library groups by Loop and temporary work, paginates expanded gro
   // Task list cards source badges, raw machine KV stripping, and subscription badges
   const cards = ctx.timelineCards([
     {
-      id: 'tl-comp-1', title: 'Teacher Triple Inference', companion_id: 'comp-triple', owner: 'alice',
-      overall_status: 'running', subscribed: false,
+      id: 'tl-ext-1', title: 'Teacher Triple Inference', source_kind: 'external_push', owner: 'alice',
+      external: {status: 'running', stage: 'inference'}, subscribed: false,
       progress: {at: 10, text: 'mode · batch_shards · overall_status · running · headline · 17/33 分片推进中 · path · /mnt/shared/triple'},
       tags: ['distill'],
     },
@@ -167,15 +169,15 @@ test('Timeline library groups by Loop and temporary work, paginates expanded gro
       progress: {at: 12, text: '🏆 当前最优 F1 0.842 (+2.8%)'}, tags: [],
     },
   ]);
-  assert.match(cards, /外部目录 · 只读/);
+  assert.match(cards, /外部上报/);
   assert.match(cards, /托管 Loop/);
   assert.doesNotMatch(cards, /mode · batch_shards/);
   assert.match(cards, /17\/33 分片推进中/);
-  assert.match(cards, /🔕 无飞书告警/);
+  assert.match(cards, /🔕 未订阅告警/);
   assert.match(cards, /🔔 👤 alice 飞书私聊/);
 });
 
-test('Bidirectional canonical topic detail renders identical 3-layer view on #work/timelines and #work/companions, keeps platform diagnostics, and hides empty Run shells', async () => {
+test('Unified topic detail renders native Run timelines and external_push step/diagnosis/chart panels without empty Run shells', async () => {
   // 1. Native Run-backed Timeline retains platform alert diagnostics & saved local results
   const nativeEnv = createWebContext(['work.js'], {
     page: 'timeline',
@@ -202,129 +204,67 @@ test('Bidirectional canonical topic detail renders identical 3-layer view on #wo
   assert.match(localResHtml, /已保存结果[\s\S]*?data-work-result="a&lt;1"[\s\S]*?data-result-timeline="local"/);
   assert.doesNotMatch(localResHtml, /#run\//);
 
-  // 2. Companion-backed Timeline without native Run hides disabled mode switch & strips raw companion_status KV echo
-  const compOnly = createWebContext(['work.js'], {
-    page: 'timeline',
-    activeRoute: {type: 'timeline', id: 't-comp'},
-    platformCall: async () => ({
-      timeline: {id: 't-comp', title: 'External SFT', companion_id: 'comp-1', objective: 'Distill 1M'},
-      runs: [],
-      progress: {at: 5, kind: 'state', text: 'mode · training_dir · overall_status · failed · headline · 缺权重已停摆 6h · path · /mnt/shared/exp'},
-      business_state: {total: 1, complete: true, records: [{type: 'companion_status', id: 'latest', revision: 1, summary: {mode: 'training_dir', headline: '缺权重已停摆 6h'}}]},
-      entries: [],
-      has_more: false,
-    }),
-  });
-  await compOnly.ctx.showWorkTimeline('t-comp');
-  assert.equal(compOnly.field('timeline-mode-switch').hidden, true);
-  assert.doesNotMatch(compOnly.field('timeline-content').innerHTML, /本平台暂无关联 Run|mode · training_dir/);
-
-  // 3. Bidirectional #work/timelines/<id> & #work/companions/<id> render identical 3-layer body
-  const topicFixture = {
-    topic_kind: 'companion',
-    timeline_id: 'tl-uni-1',
-    companion_id: 'comp-uni-1',
-    timeline: {id: 'tl-uni-1', title: 'Unified Distill Topic', companion_id: 'comp-uni-1', objective: 'Distill 1M student', constraints: 'valid >= 80%', tags: ['distill-v1']},
-    companion: {
-      id: 'comp-uni-1', timeline_id: 'tl-uni-1', title: 'Unified Distill Topic', owner: 'alice',
-      path: '/mnt/shared/distill/leaf_job', overall_status: 'running',
-      suggested_parent_workspace: {path: '/mnt/shared/distill', sibling_count: 4},
-    },
-    subscription: {route: '', subscribed: false, preset: 'core', morning_digest: true},
-    canonical_view: {
-      owner: 'alice',
-      north_star: {
-        mode: 'research',
-        champion: {name: 'sft_anchor', metric_name: 'F1', metric_value: '0.838', delta_vs_baseline: '+2.1%', guardrail_ok: true, guardrail_text: '✓ 达标', output_path: '/mnt/shared/distill/sft_anchor/ckpt'},
-      },
-      vitals: [{name: 'student_run', five_state: 'healthy', progress_pct: 60, progress_text: 'step 600/1000', eta_text: 'ETA 12m'}],
-      recent_wave: {total_count: 2, items: [
-        {name: 'student_run', five_state: 'healthy', metric_text: 'step 600/1000', recipe_diff: ['lr=2e-5']},
-        {name: 'sft_anchor', five_state: 'completed', metric_text: 'F1 0.838 (+2.1%)', output_path: '/mnt/shared/distill/sft_anchor/ckpt', is_champion: true},
-      ]},
-      spine: {kind: 'research_spine', mainline: [{name: 'sft_anchor', role: 'champion', metric_text: 'F1 0.838'}], falsified_hypotheses: [], engineering_faults: []},
-    },
-    entries: [{sequence: 1, at: 20, kind: 'progress', actor: 'platform', text: 'student_run 推进至 step 600/1000'}],
+  // 2. External-push Timeline without native Run hides disabled mode switch, renders step rail/incidents/charts/rounds, and folds context
+  const extTopic = {
+    source_kind: 'external_push',
+    timeline_id: 'tl-ext-1',
+    title: 'Unified Distill Topic',
+    owner: 'alice',
+    status: 'failed',
+    stage: 'train',
+    external_key: 'distill-1m',
+    headline: '缺权重已停摆 6h',
+    heartbeat_ttl_seconds: 1800,
+    can_migrate_to_loop: true,
+    timeline: {id: 'tl-ext-1', title: 'Unified Distill Topic', objective: 'Distill 1M student', constraints: 'valid >= 80%', tags: ['distill-v1']},
+    runs: [],
+    subscription: {route: '', subscribed: false, preset: 'core'},
+    primary_metric: {name: 'F1', value: '0.838'},
+    steps: [
+      {id: 'prep', label: '数据清洗', status: 'completed', summary: '1M rows'},
+      {id: 'train', label: '模型微调', status: 'failed', summary: 'Missing weights'},
+    ],
+    incidents: [{summary: 'Missing teacher weights', excerpt: 'FileNotFoundError: teacher.safetensors'}],
+    config: {lr: '2e-5', batch_size: 32},
+    charts: [{summary: 'eval F1', series: [{label: 'f1', points: [[1, 0.81], [2, 0.838]]}]}],
+    rounds: [{id: 'r1', label: 'Round 1', stage: 'train', status: 'completed', metrics: {f1: 0.838}, config: {lr: '2e-5'}, summary: 'anchor'}],
+    artifacts: [{label: 'checkpoint', path: '/mnt/shared/distill/ckpt'}],
+    entries: [{sequence: 1, at: 20, kind: 'progress', actor: 'platform', text: 'mode · training_dir · overall_status · failed · headline · 缺权重已停摆 6h · path · /mnt/shared/exp'}],
     has_more: false,
   };
-  const biEnv = createWebContext(['companion.js', 'work.js'], {
+  const extEnv = createWebContext(['work.js'], {
     page: 'timeline',
-    activeRoute: {type: 'timeline', id: 'tl-uni-1'},
-    routeHash: r => `#work/${r.type}s/${r.id}`,
+    activeRoute: {type: 'timeline', id: 'tl-ext-1'},
     api: async url => {
-      assert.ok(url === 'topics/tl-uni-1' || url === 'topics/comp-uni-1');
-      return topicFixture;
+      assert.equal(url, 'topics/tl-ext-1');
+      return extTopic;
     },
-    platformCall: async () => topicFixture,
+    platformCall: async () => extTopic,
   });
 
-  await biEnv.ctx.showWorkTimeline('tl-uni-1');
-  assert.match(biEnv.field('timeline-header-badges').innerHTML, /外部目录 · 只读/);
-  assert.match(biEnv.field('timeline-reroot-slot').innerHTML, /发现上级工作区含 <strong>4<\/strong> 项同组实验/);
-  assert.match(biEnv.field('timeline-toolbar').innerHTML, /🔕 裸跑无飞书告警 · 开启止损/);
-  assert.doesNotMatch(biEnv.field('timeline-toolbar').innerHTML, /Timeline →/);
-  for (const needle of [/id="topic-north-star"/, /🏆 当前最优: <code>sft_anchor<\/code>/, /id="topic-l1-vitals"/, /step 600\/1000/, /目标、限制与工作记录 ▾/]) {
-    assert.match(biEnv.field('timeline-content').innerHTML, needle);
+  await extEnv.ctx.showWorkTimeline('tl-ext-1');
+  assert.equal(extEnv.field('timeline-mode-switch').hidden, true);
+  assert.match(extEnv.field('timeline-header-badges').innerHTML, /外部上报/);
+  assert.match(extEnv.field('timeline-toolbar').innerHTML, /✦ 复制迁移指令给 Agent/);
+  assert.match(extEnv.field('timeline-toolbar').innerHTML, /标记结束/);
+  assert.match(extEnv.field('timeline-toolbar').innerHTML, /🔕 通知订阅/);
+  assert.doesNotMatch(extEnv.field('timeline-toolbar').innerHTML, /Timeline →/);
+  const extHtml = extEnv.field('timeline-content').innerHTML;
+  for (const needle of [
+    /id="timeline-topic-layers"/,
+    /ext-push-hero/,
+    /数据清洗/,
+    /id="topic-diagnosis"/,
+    /FileNotFoundError: teacher\.safetensors/,
+    /2e-5/,
+    /class="observation-chart/,
+    /Round 1/,
+    /\/mnt\/shared\/distill\/ckpt/,
+    /目标、限制与工作记录 ▾/,
+  ]) {
+    assert.match(extHtml, needle);
   }
-
-  biEnv.ctx.page = 'companion';
-  biEnv.ctx.activeRoute = {type: 'companion', id: 'comp-uni-1'};
-  await biEnv.ctx.showCompanionPage({type: 'companion', id: 'comp-uni-1'});
-  for (const needle of [/id="topic-north-star"/, /🏆 当前最优: <code>sft_anchor<\/code>/, /id="topic-l1-vitals"/, /step 600\/1000/]) {
-    assert.match(biEnv.field('companion-detail-content').innerHTML, needle);
-  }
-  assert.doesNotMatch(biEnv.field('companion-page-toolbar').innerHTML, /Timeline →/);
-
-  // 4. Native managed Loop Run with 3-layer canonical_view deduplicates work-focus and duplicate L3 spine.series observation chart while keeping intent, Run link, trail, state & results
-  const nativeRichTopic = {
-    topic_kind: 'native_run',
-    timeline_id: 'tl-native-rich',
-    timeline: {id: 'tl-native-rich', title: 'Managed Auto Research', objective: 'Improve F1 >= 0.90', constraints: '8xA100 <= 12h', active_run_id: 'run-ar-1'},
-    active_run: {id: 'run-ar-1', title: 'Auto Research R3', status: 'running', created_by: 'alice'},
-    runs: [{id: 'run-ar-1', title: 'Auto Research R3', status: 'running', created_by: 'alice'}],
-    progress: {at: 30, kind: 'progress', text: 'R3 准确率提升至 0.912 (+3.4pt)'},
-    observations: {
-      views: [{name: '评估趋势', at: 30, view: {summary: 'best 0.912', series: [{label: 'accuracy', points: [[1, 0.878], [2, 0.912]]}]}}],
-      arrangements: [],
-    },
-    business_state: {total: 1, complete: true, records: [{type: 'best_checkpoint', id: 'r3', revision: 1, at: 29, summary: {value: 'ckpt-r3'}}]},
-    results: {complete: true, records: [{id: 'res-r3', summary: 'R3 评估产出', revision: 1, at: 28, source_run_id: 'run-ar-1', task_id: 'score-3'}]},
-    entries: [{sequence: 2, at: 30, kind: 'progress', text: 'R3 准确率提升至 0.912 (+3.4pt)'}],
-    canonical_view: {
-      owner: 'alice',
-      north_star: {
-        mode: 'research',
-        champion: {name: 'round_3', metric_name: 'accuracy', metric_value: '0.912', delta_vs_baseline: '+3.4pt', guardrail_ok: true},
-      },
-      vitals: [{name: 'Auto Research R3', five_state: 'healthy', progress_text: 'R3 进行中'}],
-      recent_wave: {total_count: 1, items: [{name: 'round_3', five_state: 'completed', metric_text: 'accuracy 0.912', is_champion: true}]},
-      spine: {
-        kind: 'research_spine',
-        mainline: [{name: 'round_1', role: 'baseline', metric_text: '0.878'}, {name: 'round_3', role: 'champion', metric_text: '0.912'}],
-        falsified_hypotheses: [],
-        engineering_faults: [],
-        series: [{label: 'accuracy', points: [[1, 0.878], [2, 0.912]]}],
-      },
-    },
-    has_more: false,
-  };
-  const nativeRichEnv = createWebContext(['companion.js', 'work.js'], {
-    page: 'timeline',
-    activeRoute: {type: 'timeline', id: 'tl-native-rich'},
-    routeHash: r => `#work/${r.type}s/${r.id}`,
-    api: async () => nativeRichTopic,
-    platformCall: async () => nativeRichTopic,
-  });
-  await nativeRichEnv.ctx.showWorkTimeline('tl-native-rich');
-  const richContent = nativeRichEnv.field('timeline-content').innerHTML;
-  assert.match(richContent, /id="topic-north-star"/);
-  assert.doesNotMatch(richContent, /class="progress-focus"/); // work-focus deduplicated!
-  assert.equal((richContent.match(/class="observation-chart/g) || []).length, 1); // chart rendered once in L3 spine-trend-fold, not duplicated in timeline-observations!
-  assert.match(richContent, /Improve F1 &gt;= 0\.90/); // intent preserved
-  assert.match(richContent, /Auto Research R3/); // Run link preserved
-  assert.match(richContent, /近期工作脉络[\s\S]*?R3 准确率提升至 0\.912/); // trail preserved
-  assert.match(richContent, /业务状态[\s\S]*?best_checkpoint/); // business state preserved
-  assert.match(richContent, /已保存结果[\s\S]*?R3 评估产出/); // saved results preserved
+  assert.doesNotMatch(extHtml, /本平台暂无关联 Run|mode · training_dir/);
 });
 
 test('Timeline portable import/export escapes previews, preserves 64-bit bytes and idempotent request keys, rejects invalid/stale files, and omits snapshots', async () => {
@@ -424,8 +364,8 @@ test('compare view auto-detects metric polarity, sorts leaderboard with SOTA and
   assert.match(hero, /data-compare-focus="f1"[\s\S]*?0\.91[\s\S]*?\+0\.1[\s\S]*?-0\.02[\s\S]*?Plan B/);
 
   const table = ctx.compareLeaderboardHTML(data, ordered);
-  assert.match(table, /0\.91<span class="sota-pill">最优<\/span>/);
-  assert.match(table, /0\.02<span class="sota-pill">最优<\/span>/);
+  assert.match(table, /0\.91<span class="best-pill">最优<\/span>/);
+  assert.match(table, /0\.02<span class="best-pill">最优<\/span>/);
   assert.match(table, /最新 0\.79/);
   assert.match(table, /&lt;Plan A&gt;/);
   assert.doesNotMatch(table, /<Plan A>/);
@@ -437,78 +377,12 @@ test('compare view auto-detects metric polarity, sorts leaderboard with SOTA and
   assert.match(cards, /第 2 轮过拟合[\s\S]*?s3:\/\/m\/a/);
 });
 
-test('monitoring trends and observation charts preserve zero readings, break across sampling gaps, and reuse canonical #run routes', () => {
-  const monitorScript = fs.readFileSync('loop_anything/web/monitoring.js', 'utf8');
-  const {ctx} = createWebContext(['work.js', monitorScript]);
-
-  assert.doesNotMatch(monitorScript, /taskDependencyGraph|renderGraph|read_task|read_run|task_history/);
-  assert.match(ctx.monitoringRunLink('run-one', 'One'), /href="#run\/run-one" data-route-link/);
-
-  const m = {metrics: [], sample: {data: {available: 0, done: true, status: 'running'}}};
-  assert.equal(ctx.monitorMetrics(m).length, 1);
-  assert.equal(ctx.monitorMetrics(m)[0].unit, '');
-  assert.equal(ctx.monitorValue(m.sample.data, 'available'), 0);
-
-  const trend = ctx.monitorTrend([{at: 1, data: {n: 0}}, {at: 2, data: null, error: 'timeout'}, {at: 3, data: {n: 8}}], {key: 'n', label: 'count', unit: ''});
-  assert.match(trend, /M42\.0 92\.0 M512\.0 27\.0/);
-  assert.doesNotMatch(trend, / L/);
-  assert.match(trend, /data-chart-value="0"[\s\S]*?chart-tooltip/);
-
+test('observation charts preserve zero readings and multi-series points', () => {
+  const {ctx} = createWebContext(['work.js']);
   const fig = ctx.observationFigure([{label: 'precision', points: [[1, 0.876543], [2, 0]]}, {label: 'recall', points: [[1, 0.5]]}]);
   assert.match(fig, /data-chart-position="1" data-chart-value="0\.876543"/);
+  assert.match(fig, /data-chart-position="2" data-chart-value="0"/);
   assert.match(fig, /data-chart-label="recall" data-chart-position="1"/);
-});
-
-test('monitoring readings group resource rows and pool sections, handle stale/ambiguous metrics, and support display overrides', () => {
-  const {ctx} = createWebContext(['work.js', 'monitoring.js'], {
-    localStorage: {getItem: key => (key === 'monitor-section:group:gpu:私有池' ? 'false' : null)},
-  });
-
-  const capacity = {
-    name: '容量', data_state: 'fresh', sample: {data: {a: 0, b: 3, c: 5, d: 2}},
-    metrics: [
-      {key: 'a', label: 'west · 总量', unit: '张'}, {key: 'b', label: 'east · 空余', unit: '张'},
-      {key: 'c', label: 'east · 总量', unit: '张'}, {key: 'd', label: 'west · 空余', unit: '张'},
-    ],
-  };
-  const freshHtml = ctx.monitorReadings(capacity);
-  assert.match(freshHtml, /scope="row">west<\/th><td>0 <small>张<\/small><\/td><td>2 /);
-  assert.match(freshHtml, /scope="row">east<\/th><td>5 <small>张<\/small><\/td><td>3 /);
-
-  capacity.data_state = 'stale';
-  assert.equal(ctx.monitorReadings(capacity).match(/>—<\/span>/g).length, 4);
-  capacity.metrics[3].label = 'west · 总量';
-  assert.equal(ctx.monitorReadings(capacity).match(/<dt>/g).length, 4);
-
-  const barsMonitor = {
-    name: '样例', display: 'bars', data_state: 'fresh', sample: {data: {net: -8, memory: 0}},
-    metrics: [{key: 'net', unit: 'MB/s'}, {key: 'memory', unit: 'GB'}],
-  };
-  const barsHtml = ctx.monitorReadings(barsMonitor);
-  assert.equal(barsHtml.match(/class="comparison-bars"/g).length, 2);
-  assert.match(barsHtml, /left:0%;width:100%[\s\S]*?>0 <small>GB/);
-  assert.match(ctx.monitorReadings(barsMonitor, {view: 'table'}), /<td>-8 <small>MB\/s/);
-  assert.match(ctx.monitorReadings(barsMonitor, {view: 'trend', metric: 'memory'}), /data-trend-metric="memory"/);
-
-  const poolMetrics = (pool, row, name) => ['总量', '空余'].map((label, i) => ({key: [pool, row, i].join('.'), label: `${name} · ${label}`, unit: '张'}));
-  const gpuMonitor = {
-    id: 'gpu', name: 'GPU', display: 'table', metrics: [], data_state: 'fresh',
-    sample: {
-      data: {
-        private: {total: [8, 0], queue: [8, 0]}, public: {total: [50, 20], queue: [50, 20]},
-        metric_groups: [
-          {label: '私有池', metrics: [...poolMetrics('private', 'total', '合计'), ...poolMetrics('private', 'queue', 'private-a')]},
-          {label: '公有池', metrics: [...poolMetrics('public', 'total', '合计'), ...poolMetrics('public', 'queue', 'public-a')]},
-        ],
-      },
-    },
-  };
-  const gpuHtml = ctx.monitorReadings(gpuMonitor);
-  assert.match(gpuHtml, /data-monitor-section="group:gpu:私有池"><summary>/);
-  assert.match(gpuHtml, /data-monitor-section="group:gpu:公有池" open><summary>/);
-  assert.match(gpuHtml, /合计<\/th><td>8 <small>张<\/small><\/td><td>0 /);
-  assert.match(gpuHtml, /合计<\/th><td>50 <small>张<\/small><\/td><td>20 /);
-  assert.match(ctx.monitorReadings(gpuMonitor, {view: 'trend', metric: 'public.total.1'}), /公有池 · 合计 · 空余/);
 });
 
 test('run library groups by creator, computes filter bounds and child inclusion, resets shrinking pagination, and refreshes open child pages', async () => {

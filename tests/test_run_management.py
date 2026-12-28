@@ -211,16 +211,13 @@ class RunCleanupAndControlTests(unittest.TestCase):
         self.assertTrue(deleted['result']['deleted'])
         self.assertEqual(tools.call('control_run', {'action': 'read_request', 'request_id': 'delete'}), deleted)
 
-    def test_cross_run_waits_and_rearrangements_survive_ended_run_deletion(self):
+    def test_rearrangements_survive_ended_run_deletion(self):
         base = RuntimeFixture()
         base.setUp()
         self.addCleanup(base.tearDown)
         base.bp['state'] = {'id': 'research', 'types': {'question': {'mode': 'current', 'summary': ['status'], 'schema': {'type': 'object'}}}}
         base.bp['plans'] = {'experiment': {'parameters': {'type': 'object'}, 'steps': {'observe': {'node': 'wait', 'inputs': {}}}}}
         tools = PlatformTools(base.store)
-        session = tools.call('work_session', {
-            'action': 'register', 'process_id': os.getpid(), 'native_session': {'provider': 'custom', 'id': 'test', 'cwd': os.getcwd()},
-            'implementation': {'kind': 'agent', 'command': ['unused'], 'resume_command': ['unused', '{{session_id}}', '{{prompt}}']}})
 
         e = base.start()
         op = {'tool': 'build_plan', 'arguments': {'name': 'experiment', 'key': 'one', 'work_key': 'experiment:one', 'values': {}}}
@@ -234,37 +231,14 @@ class RunCleanupAndControlTests(unittest.TestCase):
         run = base.store.get(base.id)
         timeline = run['timeline_id']
 
-        monitor = tools.call('manage_monitor', {'action': 'start', 'request_id': 'gpu', 'interval': 60, 'script': {'command': ['unused']}})['monitor']
-        with work.transaction(base.store) as db:
-            monitor['sample'] = {'at': time.time(), 'data': {'gpu': 4}}
-            work.put(db, 'monitor', monitor)
-
-        sources = {'job': {'kind': 'run', 'id': run['id']},
-                   'task': {'kind': 'task', 'id': run['id'], 'task_id': 'experiment'},
-                   'capacity': {'kind': 'monitor', 'id': monitor['id']}}
-        exact = tools.call('wait_for', dict(session, timeline_id=timeline, key='exact', sources=sources, condition={
-            'op': 'and', 'args': [
-                {'op': 'eq', 'args': [{'path': 'task.outputs.text'}, 'original']},
-                {'op': 'eq', 'args': [{'path': 'capacity.data.gpu'}, 8]},
-                {'op': 'eq', 'args': [{'path': 'job.status'}, 'terminated']},
-            ]}))['wait']['id']
-
         base.engine.event(run['id'], 'returned', 'signal', {'text': 'original'})
         base.engine.tick(run['id'])
         base.engine.command(run['id'], 'terminate')
         tools.call('control_run', {'action': 'submit_request', 'operation': 'delete_run', 'run_id': run['id'],
                                    'request_id': 'del-' + run['id'], 'arguments': {'metadata_revision': 0}})
 
-        self.assertEqual(work.poll_wait(base.store, exact)['state'], 'waiting')
-        with work.transaction(base.store) as db:
-            monitor['sample'] = {'at': time.time(), 'data': {'gpu': 8}}
-            work.put(db, 'monitor', monitor)
-        state = work.poll_wait(base.store, exact)
-        self.assertEqual(state['state'], 'ready')
-        self.assertEqual(state['evidence']['task']['outputs'], {'text': 'original'})
-
         # Starting a new Run on the Timeline after predecessor deletion creates real tasks for work_key
-        turn = tools.call('start_run', dict(session, key=run['loop_key'], title='Continue', request_id='restart', timeline_id=timeline))
+        turn = tools.call('start_run', dict(key=run['loop_key'], title='Continue', request_id='restart', timeline_id=timeline))
         reply = RunTools(base.store, turn['run_id'], turn['token']).call('edit_tasks', dict(action='build_plan', **op['arguments']))
         actual = base.store.get(turn['run_id'])
         self.assertTrue(reply['tasks'] and all(t['id'] in actual['tasks'] for t in reply['tasks']))

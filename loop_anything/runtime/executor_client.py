@@ -28,7 +28,7 @@ class Receiver:
         identity=self.root/'receiver.json'
         if not identity.exists():core.atomic_json(identity,{'id':'executor-'+uuid.uuid4().hex})
         self.ident=json.loads(identity.read_text())['id'];self.owner=uuid.uuid4().hex
-        self.url=config['server'];self.nas=module('platform_transport').endpoint(self.url)[0] if self.url.startswith('nas:') else None
+        self.url=config['server'];self.nas=module('platform_transport').endpoint(self.url) if self.url.startswith('nas:') else None
         self.capacity=config.get('capacity',1)
         if type(self.capacity) is not int or not 1<=self.capacity<=8:raise ValueError('receiver capacity must be 1–8')
         self.accept_kinds=None

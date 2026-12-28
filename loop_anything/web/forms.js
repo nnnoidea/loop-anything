@@ -44,7 +44,6 @@ document.addEventListener('click',e=>{
   group.dispatchEvent(new Event('input',{bubbles:true}));
 });
 document.addEventListener('change',e=>{if(!e.target.matches('[data-value-kind]'))return;const row=e.target.closest('.value-row'),schema={type:e.target.value};row.querySelector(':scope > [data-value-content]').innerHTML=valueField(emptyValue(schema),schema);});
-function valueAt(id){return readValue($(id).querySelector('[data-value-type]'));}
 function resultView(value){
   if(value===null||value===undefined)return '<span class="muted">暂无结果</span>';
   if(Array.isArray(value)){

@@ -1,7 +1,4 @@
 """Current-session startup for the local, simulated HTTP acceptance scenarios."""
-import os
-import sys
-import time
 import uuid
 
 
@@ -10,12 +7,7 @@ def tool(api, name, **arguments):
 
 
 def register(api):
-    registered = tool(api, 'work_session', action='register',
-                native_session={'provider': 'custom', 'id': uuid.uuid4().hex, 'cwd': os.getcwd()},
-                implementation={'kind': 'agent', 'command': [sys.executable, '-c', 'pass'],
-                                'resume_command': [sys.executable,'-c','pass','{{session_id}}','{{prompt}}']},
-                process_id=os.getpid())
-    return {key:registered[key] for key in ('session_id','session_token')}
+    return {}
 
 
 def start(api, session, key, title, **options):

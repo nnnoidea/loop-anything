@@ -6,7 +6,6 @@ import hashlib
 import mimetypes
 import os
 import re
-import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer

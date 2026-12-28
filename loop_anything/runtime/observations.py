@@ -70,8 +70,6 @@ def validate(config):
             raise Invalid('Observation steps use command or agent')
         from loop_anything.runtime.implementations import validate_implementation
         validate_implementation(step)
-        if step.get('dispatch'):
-            raise Invalid('Use the configured Agent command or an executor for an observation')
         if 'asset_manifest' in step and not (isinstance(step['asset_manifest'], list) and all(isinstance(p, str) for p in step['asset_manifest'])):
             raise Invalid('asset_manifest must list required package paths')
         if not step.get('command'):

@@ -8,7 +8,6 @@ import copy
 import hashlib
 import io
 import json
-import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -22,7 +21,7 @@ from contextlib import closing, nullcontext
 
 from loop_anything.runtime.timeline_model import validate_v2
 from loop_anything.runtime.model import Invalid, Conflict
-from loop_anything.runtime.implementations import options, default_id
+from loop_anything.runtime.implementations import options
 
 FORMAT = 'loop-anything-package/2'
 MANIFEST = 'loop.json'
@@ -549,16 +548,16 @@ def smoke(document, root, configuration=None, *, database=None):
             else:
                 checks.append({'kind': 'child_loop', 'target': child_key, 'status': 'unknown', 'node': name, 'implementation': ident,
                                'detail': 'Child Loop presence requires checking against the target platform database.'})
-        if implementation.get('kind') == 'agent' and implementation.get('command') and not implementation.get('dispatch'):
+        if implementation.get('kind') == 'agent' and implementation.get('command'):
             host_note = (' Executes on the platform service machine unless an executor or start_run(agent_executor=...) is configured.'
                          if not implementation.get('executor') else '')
             checks.append({'kind': 'agent_access', 'target': str(directory), 'status': 'unknown', 'node': name, 'implementation': ident,
                            'detail': 'Agent trust, login and model access are controlled by the user. Check this exact cwd with the configured Agent; the platform never changes trust settings or cwd.' + host_note})
         if (implementation.get('kind') in ('agent', 'command', 'external')
                 and (implementation.get('kind') != 'agent' or implementation.get('command'))
-                and not implementation.get('executor') and not implementation.get('dispatch')):
+                and not implementation.get('executor')):
             checks.append({'kind': 'execution_host', 'target': 'service_machine', 'status': 'unknown', 'node': name, 'implementation': ident,
-                           'detail': 'No executor or dispatch configured; executes directly on the platform service machine unless overridden by loop_config or start_run.'})
+                           'detail': 'No executor configured; executes directly on the platform service machine unless overridden by loop_config or start_run.'})
         if implementation.get('kind') in ('event', 'approval') or implementation.get('kind') == 'agent' and not implementation.get('command'):
             checks.append({'kind': 'manual_or_event', 'target': name, 'status': 'unknown',
                            'detail': 'Explicit implementation waits for external input; no automatic executor is configured.'})

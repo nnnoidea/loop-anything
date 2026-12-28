@@ -23,14 +23,6 @@ STATUS_LABELS = {
 }
 
 
-def available_outlets(store, _db=None):
-    return notifications.available_outlets(store, _db=_db)
-
-
-def normalize_subscription(store, raw=None, *, owner='', _db=None):
-    return notifications.normalize_topic_subscription(store, raw, owner=owner, _db=_db)
-
-
 def extract_alert_candidates(snap):
     """Extract normalized event-level alert candidates from a snapshot."""
     candidates = {}

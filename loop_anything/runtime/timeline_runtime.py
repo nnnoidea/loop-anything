@@ -262,7 +262,7 @@ class TimelineRuntime:
                 return None
             if tasks['origin'].get('entry'):
                 impl = selected(run, tasks)[1] or {}
-                if impl.get('kind') == 'agent' and not any(impl.get(k) for k in ('command', 'dispatch', 'executor')):
+                if impl.get('kind') == 'agent' and not any(impl.get(k) for k in ('command', 'executor')):
                     return None
         return cfg
 
@@ -633,7 +633,7 @@ class TimelineRuntime:
                         e['status'] = 'approval'
                     elif implementation['kind'] == 'external' and not implementation.get('command'):
                         self._enter_passive_waiting(run, e, tasks)
-                    elif implementation['kind'] == 'agent' and not implementation.get('command') and not implementation.get('dispatch'):
+                    elif implementation['kind'] == 'agent' and not implementation.get('command'):
                         e['status'] = 'decision'
                     else:
                         jobs.append((copy.deepcopy(e), False))

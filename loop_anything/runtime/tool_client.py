@@ -14,6 +14,3 @@ def module(name):
 def request(url, tool, arguments=None, request_id=None, wait=30):
     if url.startswith('nas:'):return module('platform_transport').invoke(url,tool,arguments,request_id,wait)
     return module('call').fetch(url.rstrip('/')+'/api/tools',json.dumps({'tool':tool,'arguments':arguments or {}}).encode())
-
-
-def scoped_url(base,ident,token):return module('platform_transport').scoped_url(base,ident,token)

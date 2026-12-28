@@ -1,7 +1,7 @@
 'use strict';
 // End-to-end headless browser smoke verification across all core pages in one fast session:
-// ① #work/overview 3-bucket triage console & external experiment onboarding/navigation
-// ② #work/timelines/<id> & #work/companions/<id> unified 3-layer topic view & 🔔 subscription modal
+// ① #work/overview 3-bucket triage console & external push workflow reporting
+// ② #work/timelines/<id> external push topic detail & 🔔 subscription modal
 // ③ #run/<id> native Run process graph & node result readout
 // ④ #loop_definitions read-only Loop catalog/flow & #settings personal/tab views
 const fs = require('node:fs');
@@ -12,51 +12,41 @@ const {withPlatform, assert} = require('./browser-platform.cjs');
 withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   const startedAt = Date.now();
   // --- Seed public HTTP / Tool fixtures (zero private test_*.py coupling) ---
-  const ccCaptures = path.join(root, 'cc-sent');
-  fs.mkdirSync(ccCaptures, {recursive: true});
-  const ccCli = path.join(root, 'mock-cc-connect.py');
+  const sentDir = path.join(root, 'notify-sent');
+  fs.mkdirSync(sentDir, {recursive: true});
+  const notifyCmd = path.join(root, 'mock-notify.py');
   fs.writeFileSync(
-    ccCli,
+    notifyCmd,
     [
       '#!/usr/bin/env python3',
       'import json, pathlib, sys',
-      'out = pathlib.Path(' + JSON.stringify(ccCaptures) + ')',
+      'out = pathlib.Path(' + JSON.stringify(sentDir) + ')',
       'idx = len(list(out.glob("*.json")))',
-      '(out / f"{idx:03d}.json").write_text(json.dumps({"argv": sys.argv[1:], "body": sys.stdin.read()}, ensure_ascii=False), encoding="utf-8")',
+      '(out / f"{idx:03d}.json").write_text(sys.stdin.read(), encoding="utf-8")',
+      'print(json.dumps({"delivered": True}))',
     ].join('\n') + '\n',
     {mode: 0o755},
-  );
-  const ccToml = path.join(root, 'cc-bridge.toml');
-  fs.writeFileSync(
-    ccToml,
-    `data_dir = ${JSON.stringify(path.join(root, 'cc-data'))}\n\n[[projects]]\nname = "research-bot"\n[[projects.platforms]]\ntype = "feishu"\n`,
   );
 
   const ch = await api('notification-channels');
   await tool('notifications_config', {
-    action: 'configure_cc_connect',
-    revision: ch.cc_connect?.revision || 0,
-    connection: {executable: ccCli, config_path: ccToml},
-  });
-  const chAfterCc = await api('notification-channels');
-  await tool('notifications_config', {
     action: 'set_channels',
-    revision: chAfterCc.revision,
+    revision: ch.revision,
     channels: {
       'alice-dm': {
-        label: '👤 alice 飞书私聊',
-        channel: '飞书',
+        label: '👤 alice 私聊',
+        channel: 'command',
         identity: 'smoke',
         destination: 'p2p-alice',
-        command: ['python3', '-c', 'import sys; sys.stdin.read()'],
+        command: ['python3', notifyCmd],
         timeout: 10,
       },
       'team-group': {
         label: '📢 检索研究团队群',
-        channel: '飞书',
+        channel: 'command',
         identity: 'smoke',
         destination: 'group-team',
-        command: ['python3', '-c', 'import sys; sys.stdin.read()'],
+        command: ['python3', notifyCmd],
         timeout: 10,
       },
     },
@@ -163,34 +153,37 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
     await new Promise(r => setTimeout(r, 150));
   }
 
-  // Prepare a multi-round external research directory (>2000px wide flow graph + Champion + crashed round for Bucket ①)
-  const expDir = path.join(root, 'experiments', 'distill_1m_topic');
-  const completedRounds = [
-    ['round_0_baseline', 0.819],
-    ['round_1_sft', 0.823],
-    ['round_2_dpo', 0.826],
-    ['round_3_hard_neg', 0.830],
-    ['round_4_mix', 0.833],
-    ['round_5_curriculum', 0.836],
-    ['round_6_rerank', 0.839],
-    ['round_7_champion', 0.842],
-  ];
-  for (const [rName, f1Val] of completedRounds) {
-    fs.mkdirSync(path.join(expDir, rName), {recursive: true});
-    fs.writeFileSync(path.join(expDir, rName, 'metrics.json'), JSON.stringify({eval_f1: f1Val, status: 'completed'}));
-    fs.writeFileSync(path.join(expDir, rName, 'model.safetensors'), `${rName}-weights`);
-  }
-
-  fs.mkdirSync(path.join(expDir, 'round_8_crash'), {recursive: true});
-  fs.writeFileSync(
-    path.join(expDir, 'round_8_crash', 'train.log'),
-    [
-      'Traceback (most recent call last):',
-      '  File "train.py", line 88, in main',
-      '    load_weights("/mnt/shared/missing_teacher.safetensors")',
-      'FileNotFoundError: Missing teacher weights /mnt/shared/missing_teacher.safetensors',
-    ].join('\n'),
-  );
+  // Seed 1 external-push workflow topic with completed baseline rounds + crashed latest step (Bucket ①)
+  const extInit = await tool('report_external', {
+    external_key: 'distill-1m-smoke',
+    title: '外部蒸馏课题 1M',
+    owner: 'alice',
+    tags: ['distill'],
+    status: 'running',
+    stage: 'train',
+    headline: 'Round 7 达标 0.842',
+    metrics: {eval_f1: 0.842},
+    round_id: 'round_7_champion',
+    steps: [
+      {id: 'prep', label: '数据准备', status: 'completed'},
+      {id: 'train', label: '蒸馏训练', status: 'running'},
+    ],
+  });
+  const extTimelineId = extInit.timeline_id;
+  await tool('report_external', {
+    external_key: 'distill-1m-smoke',
+    status: 'failed',
+    stage: 'train',
+    headline: 'FileNotFoundError: Missing teacher weights',
+    incident: {
+      summary: 'Missing teacher weights',
+      excerpt: 'FileNotFoundError: Missing teacher weights /mnt/shared/missing_teacher.safetensors',
+    },
+    steps: [
+      {id: 'prep', label: '数据准备', status: 'completed'},
+      {id: 'train', label: '蒸馏训练', status: 'failed'},
+    ],
+  });
 
   // =========================================================================
   // ⓪ Static asset immutable caching, ETag / 304 Not Modified & <head> stylesheets
@@ -227,124 +220,45 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await unversionedScript.text();
 
   // =========================================================================
-  // ① #work/overview: 3-bucket urgency triage console & topic onboarding/jump
+  // ① #work/overview: 3-bucket urgency triage console & jump via Bucket ①
   // =========================================================================
   await page.goto(url + '/#work/overview');
   await page.locator('.triage-console-bar').waitFor();
-  await page.locator('.is-bucket-active').getByText('原生重排多轮实验').waitFor();
-  await page.locator('.is-bucket-completed .triage-series-fold').getByText(/#rerank-ab/).waitFor();
-
-  // Onboard the external experiment directory through the overview modal
-  await page.locator('button[data-companion-new]').click();
-  await page.locator('#companion-add-dialog[open]').waitFor();
-  await page.locator('#companion-add-path').fill(expDir);
-  await page.locator('#companion-preview-btn').click();
-  await page.locator('#companion-add-preview').getByText(/已识别为：/).waitFor();
-  await page.locator('#companion-add-title').fill('外部蒸馏课题 1M');
-  await page.locator('#companion-add-owner').fill('alice');
-  await page.locator('#companion-add-outlet').selectOption('__mute__');
-  await page.locator('#companion-add-form button[type="submit"]').click();
-
-  // Onboarding navigates directly to canonical #work/timelines/<id>
-  await page.locator('#timeline-page:not([hidden]) #timeline-title').filter({hasText: '外部蒸馏课题 1M'}).waitFor();
-  const onboardedHash = new URL(page.url()).hash;
-  assert.match(onboardedHash, /^#work\/timelines\//);
-  const compTimelineId = decodeURIComponent(onboardedHash.replace('#work/timelines/', '').split('?')[0]);
-  const topicMeta = await api(`topics/${encodeURIComponent(compTimelineId)}`);
-  const companionId = topicMeta.companion_id || topicMeta.companion?.id;
-  assert.ok(companionId, 'Expected companion_id on onboarded external topic');
-
-  // Return to #work/overview: verify all 3 buckets (① Attention, ② Active, ③ Completed) & jump via Bucket ①
-  await page.goto(url + '/#work/overview');
   const bucket1 = page.locator('.is-bucket-attention');
   await bucket1.getByText('外部蒸馏课题 1M').waitFor();
   await page.locator('.is-bucket-active').getByText('原生重排多轮实验').waitFor();
-  await page.locator('.is-bucket-completed').getByText(/#rerank-ab/).waitFor();
+  await page.locator('.is-bucket-completed .triage-series-fold').getByText(/#rerank-ab/).waitFor();
   await bucket1.locator('a.triage-title-link', {hasText: '外部蒸馏课题 1M'}).click();
 
   // =========================================================================
-  // ② #work/timelines/<id> & #work/companions/<id>: unified 3-layer view & 🔔 subscription modal
+  // ② #work/timelines/<id>: external-push panel & 🔔 subscription modal
   // =========================================================================
-  await page.locator('#timeline-page:not([hidden]) #topic-north-star').waitFor();
-  assert.match(await page.locator('#timeline-content #topic-north-star').innerText(), /0\.842/);
-  await page.locator('#timeline-content #topic-l1-vitals .vital-root-cause').filter({hasText: /FileNotFoundError/}).waitFor();
-  assert.equal(await page.locator('#timeline-content #topic-l1-vitals .vital-log-pre').isVisible(), false);
-  await page.locator('#timeline-content #topic-l2-section').waitFor();
-  await page.locator('#timeline-content #topic-l3-section').waitFor();
+  await page.locator('#timeline-page:not([hidden]) #timeline-topic-layers').waitFor();
+  assert.match(new URL(page.url()).hash, new RegExp(`^#work/timelines/${encodeURIComponent(extTimelineId)}`));
+  await page.locator('#timeline-content #topic-diagnosis').filter({hasText: /FileNotFoundError/}).waitFor();
   assert.equal(await page.locator('#timeline-toolbar').getByText('Timeline →').count(), 0);
 
-  // Verify default-open >2000px flow graph scrolls strictly inside .companion-graph-scroll and NEVER stretches the whole page
-  await page.locator('#timeline-content .spine-graph-fold[open] .companion-graph-scroll').waitFor();
-  const pageNoOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
-  assert.equal(pageNoOverflow, true, 'Expected document.documentElement.scrollWidth <= window.innerWidth when >2000px flow graph is open');
-  const graphMetrics = await page.evaluate(() => {
-    const fold = document.querySelector('#timeline-content .spine-graph-fold');
-    const scrollEl = document.querySelector('#timeline-content .companion-graph-scroll');
-    if (scrollEl) scrollEl.scrollLeft = 480;
-    return {
-      foldOpen: Boolean(fold && fold.open),
-      docScrollW: document.documentElement.scrollWidth,
-      winInnerW: window.innerWidth,
-      boxScrollW: scrollEl ? scrollEl.scrollWidth : 0,
-      boxClientW: scrollEl ? scrollEl.clientWidth : 0,
-      boxScrollLeft: scrollEl ? scrollEl.scrollLeft : 0,
-      winScrollX: window.scrollX,
-    };
-  });
-  assert.equal(graphMetrics.foldOpen, true);
-  assert.ok(graphMetrics.boxScrollW > 2000, `Expected flow graph scrollWidth > 2000px, got ${graphMetrics.boxScrollW}`);
-  assert.ok(graphMetrics.boxScrollW > graphMetrics.boxClientW, `Expected flow graph scrollWidth (${graphMetrics.boxScrollW}) > clientWidth (${graphMetrics.boxClientW})`);
-  assert.ok(graphMetrics.boxScrollLeft > 0 && graphMetrics.winScrollX === 0, 'Expected scrolling inside .companion-graph-scroll not to pan the outer window');
-
-  // Open 🔔 subscription modal, verify plain-language explainer, group lock, custom shared-bot outlet creation, test notice & save
+  // Open 🔔 subscription modal, send test notification, and save subscription
   await page.locator('#timeline-toolbar [data-topic-subscribe]').click();
-  await page.locator('#companion-sub-dialog[open]').waitFor();
-  assert.match(await page.locator('#companion-sub-dialog .topic-sub-explainer').innerText(), /不用一直开着网页盯进度/);
-  await page.locator('#companion-sub-outlet').selectOption('team-group');
-  assert.equal(await page.locator('#companion-sub-group-hint').isVisible(), true);
-  assert.equal(await page.locator('#companion-sub-preset-stoploss').isChecked(), true);
-
-  await page.locator('#companion-sub-toggle-outlet-form').click();
-  await page.locator('#companion-sub-outlet-builder:not([hidden])').waitFor();
-  assert.equal(await page.locator('#companion-sub-bot-hint').innerText(), 'research-bot');
-  await page.locator('#companion-sub-new-label').fill('张三 飞书私聊');
-  await page.locator('#companion-sub-new-owner').fill('zhangsan');
-  await page.locator('#companion-sub-new-dest').fill('ou_zhangsan_smoke');
-  await page.locator('#companion-sub-save-outlet-btn').click();
-  await page.locator('#companion-sub-test-status.is-success').filter({hasText: /已保存并自动选用出口/}).waitFor();
-
-  await page.locator('#companion-sub-preset-core').check();
-  await page.locator('#companion-sub-test-btn').click();
-  await page.locator('#companion-sub-test-status.is-success').filter({hasText: /测试消息已发送至「👤 张三 飞书私聊」/}).waitFor();
-  assert.ok(fs.readdirSync(ccCaptures).length >= 1, 'Expected mock cc-connect CLI to receive test notification');
-
-  await page.locator('#companion-sub-form button[type="submit"]').click();
-  await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*张三 飞书私聊/}).waitFor();
+  await page.locator('#topic-sub-dialog[open]').waitFor();
+  await page.locator('#topic-sub-outlet').selectOption('alice-dm');
+  await page.locator('#topic-sub-test-btn').click();
+  await page.locator('#topic-sub-test-status.is-ok').waitFor();
+  assert.ok(fs.readdirSync(sentDir).length >= 1, 'Expected mock notification adapter to receive test notification');
+  await page.locator('#topic-sub-form button[type="submit"]').click();
+  await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*alice 私聊/}).waitFor();
 
   // Reload #work/timelines/<id> directly: verify fast immutable-cached reload & 0 pageerror
   const reloadStart = performance.now();
   await page.reload();
-  await page.locator('#timeline-page:not([hidden]) #topic-north-star').waitFor();
+  await page.locator('#timeline-page:not([hidden]) #timeline-topic-layers').waitFor();
   const topicReloadMs = performance.now() - reloadStart;
-  assert.match(await page.locator('#timeline-content #topic-north-star').innerText(), /0\.842/);
-  await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*张三 飞书私聊/}).waitFor();
+  await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*alice 私聊/}).waitFor();
   assert.deepEqual(errors, []);
 
-  // Bidirectional #work/companions/<id> renders the identical 3-layer view, non-overflowing >2000px graph & subscription state
-  await page.goto(`${url}/#work/companions/${encodeURIComponent(companionId)}`);
-  await page.locator('#companion-page:not([hidden]) #topic-north-star').waitFor();
-  assert.match(await page.locator('#companion-detail-content #topic-north-star').innerText(), /0\.842/);
-  await page.locator('#companion-detail-content #topic-l1-vitals .vital-root-cause').filter({hasText: /FileNotFoundError/}).waitFor();
-  await page.locator('#companion-detail-content #topic-l2-section').waitFor();
-  await page.locator('#companion-detail-content #topic-l3-section').waitFor();
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-  await page.locator('#companion-page-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*张三 飞书私聊/}).waitFor();
-  assert.equal(await page.locator('[data-work-tab="tasks"].active').count(), 1);
-
-  // Native managed Run Timeline renders 3-layer view without duplicating .progress-focus card
+  // Native managed Run Timeline renders cleanly
   await page.goto(`${url}/#work/timelines/${encodeURIComponent(activeRun.timeline_id)}`);
-  await page.locator('#timeline-page:not([hidden]) #timeline-topic-layers').waitFor();
-  assert.equal(await page.locator('#timeline-content .progress-focus').count(), 0);
+  await page.locator('#timeline-page:not([hidden]) #timeline-title').filter({hasText: '原生重排多轮实验'}).waitFor();
 
   // =========================================================================
   // ③ #run/<id>: native Run process graph & node result inspection
@@ -380,17 +294,16 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await page.goto(`${url}/#settings/general`);
   const spacesForm = page.locator('#spaces-form');
   await spacesForm.waitFor();
-  await spacesForm.getByRole('textbox', {name: '远端服务器地址'}).fill('https://team.example.test');
+  await spacesForm.getByRole('textbox', {name: '团队中央服务器地址'}).fill('https://team.example.test');
   await spacesForm.getByRole('button', {name: '保存地址'}).click();
-  await page.getByText('远端服务器地址已保存', {exact: true}).waitFor();
+  await page.getByText('团队服务器地址已保存', {exact: true}).waitFor();
   await spacesForm.locator('#space-team-url').fill('');
   await spacesForm.getByRole('button').click();
   await page.getByText('远端服务器地址已清除', {exact: true}).waitFor();
 
   for (const [tab, selector] of [
+    ['executors', '#settings-content .settings-card'],
     ['notifications', '#notification-outlets'],
-    ['connections', '#communication-team'],
-    ['agents', '#communication-agent-add'],
   ]) {
     await page.locator(`[data-settings-tab="${tab}"]`).click();
     await page.locator(selector).waitFor();

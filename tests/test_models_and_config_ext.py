@@ -27,8 +27,9 @@ from loop_anything.runtime.agent_models import (
     validate_model_flag,
 )
 from loop_anything.runtime.agent_prompt import (
+    DEFAULTS,
     author_context,
-    render_prompt,
+    process_prompt,
     task_context,
     task_material,
 )
@@ -177,7 +178,6 @@ class DefaultModelAndMultiCliTests(unittest.TestCase):
         self.assertEqual(mode({'kind': 'agent', 'command': ['my-cli', 'run']}), 'executor')
         self.assertEqual(mode({'kind': 'agent', 'command': [sys.executable, '-c', 'pass'], 'agent_cli': 'codex'}), 'executor')
         self.assertEqual(mode({'kind': 'agent', 'command': ['claude', '-p', '-'], 'agent_cli': 'custom'}), 'executor')
-        self.assertEqual(mode({'kind': 'agent', 'dispatch': {'location': 'group', 'agent_id': 'a'}}), 'delegated')
         self.assertEqual(mode({'kind': 'agent'}), 'manual')
 
         # codex injection + replacement + separator preservation
@@ -381,7 +381,7 @@ class SkillAddendumTests(unittest.TestCase):
             },
         )
 
-        # Surface cleanly via author_context, task_material, task_context, and render_prompt
+        # Surface cleanly via author_context, task_material, task_context, and process_prompt
         plan_author_ctx = author_context(self.store, key, reloaded['loop_definition'], 'plan')
         self.assertEqual(plan_author_ctx['skill_addendum'], 'Team B: prioritize latency under 20ms.')
         self.assertEqual(plan_author_ctx['instructions'], 'Draft a concrete experiment plan.')
@@ -407,7 +407,7 @@ class SkillAddendumTests(unittest.TestCase):
 
         ctx = task_context(self.store, reloaded, execution, 'http://127.0.0.1:8000', 'first')
         self.assertEqual(ctx['skill_addendum'], 'Team B: prioritize latency under 20ms.')
-        rendered = render_prompt(execution['implementation'], 'task', ctx)
+        rendered = process_prompt(dict(execution['implementation']), ctx, DEFAULTS['task'])
         self.assertIn('Team B: prioritize latency under 20ms.', rendered)
         self.assertIn('"skill_addendum"', rendered)
 
@@ -471,7 +471,7 @@ class AgentNativePerspectiveFixesTests(unittest.TestCase):
         self.assertEqual(len(read_back['views']), 1)
         self.assertEqual(read_back['views'][0]['name'], 'agent_progress')
 
-        charts = monitoring.charts_for_run(self.store, run['id'])
+        charts = [c for c in monitoring.workbench_runs(self.store)['active_charts'] if c['run_id'] == run['id']]
         self.assertEqual(len(charts), 1)
         self.assertEqual(charts[0]['series'][0]['points'], [[1, 0.72], [2, 0.88]])
 

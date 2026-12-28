@@ -1,6 +1,5 @@
 """Read-only Workbench projection: unified Runs, External-Push Timelines, Tag groups, and observation charts."""
 import json
-from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.topic_alerts import STATUS_LABELS
 
 RUN_STATUS = "CASE WHEN json_extract(document,'$.superseded_by') IS NOT NULL THEN 'continued' ELSE json_extract(document,'$.status') END"
@@ -44,17 +43,8 @@ def run_charts(db, run):
     return charts
 
 
-def charts_for_run(store, run_id):
-    with store.connection() as db:
-        db.execute('BEGIN')
-        run = db.execute(RUN_HEADER + " FROM runs WHERE id=?", (run_id,)).fetchone()
-        if run is None:
-            raise Invalid('Unknown Run')
-        return run_charts(db, run)
-
-
 def _primary_project_tag(tags, owner=''):
-    skip = {'外部上报', '外部伴随', 'external', str(owner or '').strip().lower()}
+    skip = {'外部上报', 'external', str(owner or '').strip().lower()}
     cleaned = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip() and t.strip().lower() not in skip]
     for t in cleaned:
         if t.lower().startswith('project:'):

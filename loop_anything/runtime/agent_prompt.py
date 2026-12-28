@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 from loop_anything.paths import platform_skill_directory
 from loop_anything.packaging.packages import resolve_skill
-from loop_anything.runtime.model import Invalid
 
 ROUTING_INTRO = ("Use the triggered route’s instructions, any skill_addendum, source_records and candidate purposes to choose the next step. "
                  "Do not open installed platform or Loop launcher Skills; required instructions and tools are in this dispatch. "
@@ -18,13 +17,6 @@ Run context:
 {{context}}"""
 
 DEFAULTS = {'task': TASK_INTRO + ' ' + TOOL_GUIDANCE, 'routing': ROUTING_INTRO + ' ' + TOOL_GUIDANCE}
-
-
-def render_prompt(implementation, mode, context):
-    template = implementation.get('prompt', DEFAULTS[mode])
-    if not isinstance(template, str):
-        raise Invalid('Agent prompt must be a string')
-    return template.replace('{{context}}', json.dumps(context, ensure_ascii=False, indent=2))
 
 
 def process_prompt(config, context, template=None, indent=None):
@@ -50,18 +42,9 @@ def _rewrite_http_callback_url(raw_url, base):
         return raw_url
     clean = raw_url.strip()
     if clean.startswith('nas:'):
-        _, sep, fragment = clean.partition('#')
-        if sep:
-            fparts = [p for p in fragment.split('/') if p]
-            if len(fparts) == 3 and fparts[0] == 'communication':
-                return f'{base}/communication/{fparts[1]}/{fparts[2]}'
         return base
     from urllib.parse import urlsplit
     parsed = urlsplit(clean)
-    if parsed.fragment:
-        fparts = [p for p in parsed.fragment.split('/') if p]
-        if len(fparts) == 3 and fparts[0] == 'communication':
-            return f'{base}/communication/{fparts[1]}/{fparts[2]}'
     parts = [p for p in parsed.path.split('/') if p]
     if len(parts) >= 4 and parts[0] == 'runs' and parts[2] == 'executions':
         if len(parts) == 4:

@@ -48,12 +48,10 @@ node --test tests/*.test.js
 浏览器验收需要本机已有 Chrome，以及 Node 可找到的 Playwright：
 
 ```sh
-node tests/library-browser.cjs
-node tests/visual-browser.cjs
-node tests/web-agent-browser.cjs
+node tests/browser-smoke.cjs
 ```
 
-三个脚本各自启动临时平台和 Chrome，分别验证 Loop 阅读与下载、Timeline 和 Run 的结果展示，以及网页运行操作直接生效。普通测试使用模拟结果或本地命令，不调用真实模型。真实 Agent 场景需另外明确模型、环境和业务边界。
+脚本启动临时平台和 Chrome，验证 Loop 阅读、Timeline 与 Run 的结果展示及工作台交互。普通测试使用模拟结果或本地命令，不调用真实模型。真实 Agent 场景需另外明确模型、环境和业务边界。
 
 ## 构建
 
@@ -69,6 +67,6 @@ GitHub 源码入口使用根目录 `README.md`；安装 ZIP 和 wheel 作为 Rel
 
 ## 发布前
 
-检查实际拟提交清单与文档链接，验证从安装包在源码目录之外安装和启动。发布时由维护者确定仓库、许可证和版本说明，再上传源码与构建附件。当前源码尚未附带开源许可证，不能把准备好的文件视为已经授予某种许可证。
+检查实际拟提交清单与文档链接，验证从安装包在源码目录之外安装和启动。发布时由维护者核对版本说明、仓库与构建附件（仓库根目录已附带 Apache-2.0 `LICENSE`）。
 
 仅接受当前数据库、包与候选实现契约；候选统一使用 `options/default`，不提供旧字段转换或单实现简写。已有用户数据不自动改写。

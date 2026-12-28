@@ -31,20 +31,6 @@ def initialize(db):
             INSERT INTO platform_events(kind,timeline_id,run_id,subject,detail)
             VALUES('current_run',new.id,json_extract(new.document,'$.active_run_id'),new.id,'{}');
         END;
-        CREATE TRIGGER IF NOT EXISTS monitor_event_insert AFTER INSERT ON work_objects WHEN new.kind='monitor' BEGIN
-            INSERT INTO platform_events(kind,timeline_id,run_id,subject,detail)
-            SELECT 'monitor',(SELECT json_extract(document,'$.timeline_id') FROM runs WHERE id=json_extract(new.document,'$.run_id')),
-                   json_extract(new.document,'$.run_id'),new.id,json_object('status',json_extract(new.document,'$.status'));
-        END;
-        CREATE TRIGGER IF NOT EXISTS monitor_event_update AFTER UPDATE ON work_objects WHEN new.kind='monitor' AND (
-            json_extract(new.document,'$.sample') IS NOT json_extract(old.document,'$.sample') OR
-            json_extract(new.document,'$.error') IS NOT json_extract(old.document,'$.error') OR
-            json_extract(new.document,'$.status') IS NOT json_extract(old.document,'$.status')) BEGIN
-            INSERT INTO platform_events(kind,timeline_id,run_id,subject,detail)
-            SELECT 'monitor',(SELECT json_extract(document,'$.timeline_id') FROM runs WHERE id=json_extract(new.document,'$.run_id')),
-                   json_extract(new.document,'$.run_id'),new.id,json_object('status',json_extract(new.document,'$.status'),
-                   'sample',json_extract(new.document,'$.sample'),'error',json_extract(new.document,'$.error'));
-        END;
     """)
 
 

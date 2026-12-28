@@ -260,8 +260,8 @@ button.danger-quiet:hover { background: var(--danger-soft); border-color: var(--
 button.btn-ghost, .button.btn-ghost { border-color: transparent; background: transparent; color: var(--text-3); box-shadow: none; }
 button.btn-ghost:hover, .button.btn-ghost:hover { background: var(--surface-3); border-color: transparent; color: var(--text); }
 .close-dialog, .close-task-detail, .side-heading button, .tabs button, .segmented button,
-.monitor-tabs button, .metric-tabs button, .compare-metric-pills button, .progress-link,
-.run-menu button, .run-item, .card-title, .monitor-detail-button, .compare-remove, .tag-edit-btn { box-shadow: none; }
+.monitor-tabs button, .compare-metric-pills button, .progress-link,
+.run-menu button, .run-item, .card-title, .compare-remove, .tag-edit-btn { box-shadow: none; }
 
 /* ==========================================================================
    Form controls
@@ -622,17 +622,6 @@ dialog::backdrop { background: rgb(15 23 42 / .36); backdrop-filter: blur(2px); 
 .prompt-history pre, #prompt-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }
 .prompt-history pre { font-size: var(--fs-sm); }
 #prompt-preview { width: min(800px, 90vw); }
-
-#schedules-nav { text-decoration: none; border-radius: var(--r-md); }
-.schedules-content { padding: 0 clamp(18px, 3vw, var(--page-x)) 24px; }
-.schedule-registration { padding: 14px 18px; margin-bottom: 18px; }
-.schedule-registration summary, #schedules-list summary { cursor: pointer; }
-#schedules-list { display: grid; gap: 12px; }
-#schedules-list article { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow-xs); }
-#schedules-list .library-card-top { width: 100%; align-items: flex-start; gap: 12px; margin-bottom: 0; }
-#schedules-list .card-title { overflow-wrap: anywhere; }
-#schedules-list details { width: 100%; margin-top: 14px; }
-#schedules-list pre { max-height: 320px; overflow: auto; }
 
 .node-purpose { margin: 0 0 16px; padding: 12px 14px; border-left: 3px solid var(--accent); border-radius: 0 var(--r-md) var(--r-md) 0; background: var(--accent-soft); }
 .node-purpose h3 { margin: 0 0 5px; font-size: var(--fs-base); }

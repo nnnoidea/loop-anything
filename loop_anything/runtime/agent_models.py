@@ -69,10 +69,6 @@ def _executable_name(command):
     return PureWindowsPath(command[0]).name.lower().removesuffix('.exe')
 
 
-def codex_command(command):
-    return _executable_name(command) == 'codex'
-
-
 def resolve_adapter(command, *, agent_cli=None, model_flag=None):
     """Resolve the model-flag adapter for a built-in CLI or custom model_flag."""
     exe = _executable_name(command)
@@ -120,8 +116,6 @@ def adapter_for(config):
 
 
 def mode(config):
-    if config.get('dispatch'):
-        return 'delegated'
     command = config.get('command')
     if not command:
         return 'manual'

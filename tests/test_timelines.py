@@ -242,12 +242,7 @@ class TimelineStateAndContinuationTests(unittest.TestCase):
         new = self.c.second(old, mutate)
         self.assertEqual(selected(new, new['tasks']['cand_b'])[1]['prompt'], 'B {{context}}')
 
-        # Whole-work wait follows current Run while task observe stays exact; old Run status is 'continued'
-        with work.transaction(self.store) as db:
-            work.put(db, 'w1', dict(id='w1', timeline_id=old['timeline_id'], session_id='test',
-                                    sources={'r': {'kind': 'run', 'id': old['id']}},
-                                    condition={'op': 'eq', 'args': [{'path': 'r.status'}, 'completed']}, state='waiting'))
-        self.assertEqual(work.observe(self.store, {'kind': 'run', 'id': old['id']})['id'], new['id'])
+        # Old Run status is 'continued'
         self.assertEqual(list_runs(self.store, status='continued')['runs'][0]['id'], old['id'])
 
         # New entry writes revision 2 of 'a', yet dispatched cand_b and mixed-input join keep revision 1 ('A1')
@@ -357,16 +352,13 @@ class TimelineStorageAndToolsTests(unittest.TestCase):
         self.assertTrue(tools.respond('report_task', {'event': 'completed', 'report_id': 'c', 'task_id': 'initial',
                                                       'envelope': {'settings': {'objective': 'Store'}, 'outputs': {'result': 'evidence'}}})['ok'])
 
-        # Partitioned storage layout, rollback atomicity, and structural validity over _storage markers
+        # Partitioned storage layout and rollback atomicity
         run = self.store.get(run_id)
         with self.store.connection() as db:
             header = json.loads(db.execute('SELECT document FROM runs WHERE id=?', (run_id,)).fetchone()[0])
             for k in ('tasks', 'executions', 'records', 'history', 'loop_definition'):
                 self.assertNotIn(k, header)
             self.assertGreater(db.execute('SELECT count(*) FROM work_results').fetchone()[0], 0)
-            header['_storage'] = 999
-            db.execute('UPDATE runs SET document=? WHERE id=?', (json.dumps(header), run_id))
-            db.commit()
         self.assertEqual(Store(self.store.filename).get(run_id), run)
 
         with self.assertRaises(RuntimeError):

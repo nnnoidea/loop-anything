@@ -42,31 +42,11 @@ print(json.dumps({'summary':sys.argv[1]+str(len(scores)), 'series':[{'label':'sc
 
 
 class MonitoringTests(WorkContextFixture):
-    def test_dashboard_defaults_and_monitor_script_validation(self):
+    def test_workbench_runs_progress_attention_archive_and_privacy(self):
         self.assertNotIn('read_monitor_dashboard', {d['name'] for d in self.tools.definitions()})
-        first = monitoring.overview(self.store)
-        second = monitoring.overview(self.store)
-        for field in ('runs', 'monitors', 'result_charts', 'waits', 'scripts'):
-            self.assertEqual(first[field], [])
-            self.assertEqual(first[field], second[field])
-        self.assertEqual(self.store.list(), [])
+        empty = monitoring.workbench_runs(self.store)
+        self.assertEqual((empty['active_total'], empty['active'], empty['attention'], empty['active_charts']), (0, [], [], []))
 
-        with self.assertRaises(Invalid):
-            self.tools.call('manage_monitor', {
-                'action': 'register', 'script_id': 'bad', 'revision': 0,
-                'script': {'command': ['unused'], 'metrics': [{'key': 'count'}, {'key': 'count'}]},
-            })
-        self.assertEqual(self.tools.call('read_monitor', {'view': 'scripts'})['scripts'], [])
-
-        metrics = [{'key': f'metric{i}'} for i in range(20)]
-        self.tools.call('manage_monitor', {
-            'action': 'register', 'script_id': 'many', 'revision': 0,
-            'script': {'command': ['unused'], 'metrics': metrics},
-        })
-        scripts = self.tools.call('read_monitor', {'view': 'scripts'})['scripts']
-        self.assertEqual(scripts[0]['script']['metrics'], metrics)
-
-    def test_run_summaries_workbench_progress_pagination_and_external_privacy(self):
         receipt = self.start()
         self.initialize(receipt)
         self.engine.tick(receipt['run_id'])
@@ -77,53 +57,24 @@ class MonitoringTests(WorkContextFixture):
             next(iter(run['tasks'].values()))['status'] = 'fault'
         before = self.store.get(receipt['run_id'])
 
-        data = monitoring.overview(self.store)
-        self.assertEqual(data['counts']['running'], 1)
-        self.assertEqual(data['runs'][0]['attention_count'], 1)
-        self.assertEqual(data['runs'][0]['status'], 'running')
         wb = monitoring.workbench_runs(self.store)
         self.assertEqual(wb['active_total'], 1)
         self.assertEqual(wb['attention'][0]['id'], receipt['run_id'])
         self.assertEqual(wb['active'][0]['latest_progress'], '完成第 2 轮验证')
         self.assertTrue(wb['active'][0]['loop_name'])
-        payload = json.dumps(data)
+        payload = json.dumps(wb)
         self.assertNotIn(before['executions'][0]['token'], payload)
         self.assertNotIn('implementation', payload)
         self.assertEqual(before, self.store.get(receipt['run_id']))
 
         self.engine.command(receipt['run_id'], 'pause')
-        self.assertEqual(monitoring.overview(self.store)['counts']['paused'], 1)
+        wb_paused = monitoring.workbench_runs(self.store)
+        self.assertEqual(wb_paused['active'][0]['status'], 'paused')
 
-        # Pagination, archive exclusion, and loop-owned external observer projection
         archived = self.store.create(self.key, 'archived run')
         with self.store.edit(archived['id']) as current:
             current['archived_at'] = time.time()
-        ext_run = self.store.create(self.key, 'Existing external work')
-        with self.store.edit(ext_run['id']) as current:
-            task = add_task(current, {'id': 'observed', 'node': 'work', 'inputs': {}, 'outputs': {'value': {'id': 'observed.value'}}}, {'test': True})
-            task['execution_id'] = 'external-current'
-            current['executions'].append({
-                'id': 'external-current', 'task_id': task['id'], 'node': task['spec']['node'], 'external_id': 'batch-A',
-                'implementation': {'kind': 'external', 'command': ['private-submit'], 'observe': ['private-check']},
-                'status': 'waiting', 'token': 'private-token', 'observation_error': 'timeout',
-                'activity_progress_at': 10,
-                'activity_progress': {'external_status': 'RUNNING', 'progress': 0, 'metrics': {'loss': 0.25}},
-            })
-
-        page1 = monitoring.overview(self.store, limit=1)
-        page2 = monitoring.overview(self.store, limit=1, offset=1)
-        self.assertEqual(page1['total_runs'], 2)
-        self.assertNotEqual(page1['runs'][0]['id'], page2['runs'][0]['id'])
-        beyond = monitoring.overview(self.store, limit=1, offset=5)
-        self.assertEqual(beyond['offset'], 1)
-        self.assertEqual(beyond['runs'], page2['runs'])
-
-        reading = page1['external'][0]
-        self.assertEqual(reading['run_id'], ext_run['id'])
-        self.assertEqual((reading['business_status'], reading['external_id'], reading['sampled_at']), ('RUNNING', 'batch-A', 10))
-        self.assertEqual(reading['metrics'], {'loss': 0.25})
-        self.assertNotIn('private-', json.dumps(page1))
-        self.assertEqual(monitoring.overview(self.store, dashboard_only=True)['external'], [])
+        self.assertEqual(monitoring.workbench_runs(self.store)['active_total'], 1)
 
     def test_saved_chart_projection_and_continued_timeline_isolation(self):
         first = self.start()
@@ -135,29 +86,20 @@ class MonitoringTests(WorkContextFixture):
                 ('Results', old_id, {'summary': 'Two scores', 'series': series, 'image_png': 'excluded'}),
                 ('Text only', old_id, {'summary': 'no chart'}),
                 ('Previous Run', 'continued-from', {'series': series}),
-                ('Disabled', old_id, {'series': series}),
             ], 1):
-                if name != 'Disabled':
-                    db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?)',
-                               (old_id, name, timeline_id, f'gen-{idx}', '{}', 0, None))
+                db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?)',
+                           (old_id, name, timeline_id, f'gen-{idx}', '{}', 0, None))
                 db.execute('INSERT INTO observation_views(run_id,name,timeline_id,job_id,document) VALUES(?,?,?,?,?)',
                            (owner, name, timeline_id, idx, json.dumps({'run_id': owner, 'at': 100, 'view': view})))
 
         expected = [{'run_id': old_id, 'run_title': 'work', 'timeline_id': timeline_id,
                      'name': 'Results', 'summary': 'Two scores', 'at': 100, 'series': series}]
-        self.assertEqual(monitoring.overview(self.store)['result_charts'], expected)
-
-        def charts(group):
-            return monitoring.overview(self.store, run_group=group, charts_only=True, limit=1)
+        self.assertEqual(monitoring.workbench_runs(self.store)['active_charts'], expected)
 
         self.engine.command(old_id, 'pause')
-        self.assertEqual(charts('active')['result_charts'], expected)
+        self.assertEqual(monitoring.workbench_runs(self.store)['active_charts'], expected)
         self.engine.command(old_id, 'terminate')
-        unscored = self.store.create(self.key, 'No chart')
-        self.engine.command(unscored['id'], 'terminate')
-        self.assertEqual(charts('active')['total_runs'], 0)
-        self.assertEqual(charts('finished')['total_runs'], 1)
-        self.assertEqual(charts('finished')['result_charts'], expected)
+        self.assertEqual(monitoring.workbench_runs(self.store)['active_charts'], [])
 
         second = self.tools.call('start_run', {
             'key': self.key, 'timeline_id': timeline_id, 'title': 'Continued work', 'request_id': 'continued-chart',
@@ -169,69 +111,12 @@ class MonitoringTests(WorkContextFixture):
             db.execute('INSERT INTO observation_views(run_id,name,timeline_id,job_id,document) VALUES(?,?,?,?,?)',
                        (second['run_id'], 'Results', timeline_id, 99, json.dumps(new_view)))
 
-        self.assertEqual(charts('finished')['result_charts'], expected)
-        self.assertEqual(monitoring.charts_for_run(self.store, old_id), expected)
-        self.assertEqual(charts('active')['result_charts'][0]['series'][0]['points'], [[1, 2]])
+        active_charts = monitoring.workbench_runs(self.store)['active_charts']
+        self.assertEqual(len(active_charts), 1)
+        self.assertEqual(active_charts[0]['run_id'], second['run_id'])
+        self.assertEqual(active_charts[0]['series'][0]['points'], [[1, 2]])
         views_by_name = {v['name']: v['run_id'] for v in self.tools.call('observations', {'action': 'read', 'timeline_id': timeline_id})['views']}
         self.assertEqual(views_by_name['Results'], second['run_id'])
-
-    def test_sample_history_bounds_sampling_health_and_dashboard_visibility(self):
-        m = self.tools.call('manage_monitor', {
-            'action': 'start', 'request_id': 'history', 'interval': 10,
-            'script': {'command': ['unused'], 'display': 'bars', 'metrics': [{'key': 'count', 'label': 'Count', 'unit': '个'}]},
-        })['monitor']
-        with work.transaction(self.store) as db:
-            for i in range(245):
-                monitoring.record_sample(db, m['id'], str(i), {'count': i, 'status': 'running'}, None)
-            monitoring.record_sample(db, m['id'], 'error', None, 'timeout')
-            monitoring.record_sample(db, m['id'], 'error', None, 'timeout')
-
-        rows = self.tools.call('read_monitor', {'view': 'history', 'monitor_id': m['id'], 'limit': 240})['samples']
-        self.assertEqual(len(rows), 240)
-        self.assertEqual(rows[0]['data']['count'], 6)
-        self.assertEqual((rows[-1]['data'], rows[-1]['error'], rows[-1]['call_id']), (None, 'timeout', 'error'))
-        projected = self.tools.call('read_monitor', {'view': 'history', 'monitor_id': m['id'], 'metric': 'count', 'limit': 2})
-        self.assertEqual(projected['points'], [{'at': rows[-2]['at'], 'value': 244}, {'at': rows[-1]['at'], 'value': None}])
-
-        with work.transaction(self.store) as db:
-            m.update(sample={'at': time.time() - 1000, 'data': {'status': 'running', 'count': 5}}, error=None)
-            work.put(db, 'monitor', m)
-        row = monitoring.overview(self.store)['monitors'][0]
-        self.assertEqual((row['data_state'], row['sample']['data']['status']), ('stale', 'running'))
-        with work.transaction(self.store) as db:
-            m['error'] = 'timeout'
-            work.put(db, 'monitor', m)
-        row = monitoring.overview(self.store)['monitors'][0]
-        self.assertEqual((row['data_state'], row['status'], row['display'], row['metrics'][0]['unit']), ('error', 'running', 'bars', '个'))
-
-        # Visibility toggle & wait_for monitor condition
-        self.tools.call('manage_monitor', {
-            'action': 'register', 'script_id': 'shared', 'revision': 0,
-            'script': {'command': [sys.executable, '-c', 'print(\'{"count":1}\')']},
-        })
-        visible = self.tools.call('manage_monitor', {
-            'action': 'start', 'request_id': 'visible', 'script_id': 'shared', 'interval': 60, 'show_on_dashboard': True,
-        })['monitor']
-        run = self.start()
-        internal = self.tools.call('manage_monitor', {
-            'action': 'start', 'request_id': 'internal', 'script_id': 'shared', 'interval': 60, 'run_id': run['run_id'],
-        })['monitor']
-        self.engine.work.tick()
-        for future in list(self.engine.futures):
-            future.result(timeout=5)
-
-        wait = self.tools.call('wait_for', dict(
-            self.session, timeline_id=run['timeline_id'], key='internal',
-            sources={'m': {'kind': 'monitor', 'id': internal['id']}},
-            condition={'op': 'eq', 'args': [{'path': 'm.data.count'}, 1]},
-        ))['wait']
-        self.assertEqual(wait['state'], 'ready')
-        public = monitoring.overview(self.store, dashboard_only=True)
-        self.assertEqual([x['id'] for x in public['monitors']], [visible['id']])
-        self.assertEqual(public['waits'], [])
-        self.tools.call('manage_monitor', {'action': 'set_visibility', 'monitor_id': internal['id'], 'show_on_dashboard': True})
-        self.assertEqual({x['id'] for x in monitoring.overview(self.store, dashboard_only=True)['monitors']},
-                         {visible['id'], internal['id']})
 
 
 class ObservationTests(WorkContextFixture):
@@ -365,7 +250,7 @@ class ObservationTests(WorkContextFixture):
         self.finish()
         self.engine.tick(self.run_id)
         old_attempt = self.store.get(self.run_id)['tasks'][task]['execution_id']
-        pinned = self.tools.call('start_run', dict(self.session, key=self.key, title='pinned', request_id='pinned'))
+        pinned = self.tools.call('start_run', dict(key=self.key, title='pinned', request_id='pinned'))
 
         doc, _ = load_installed(self.store.filename, self.key)
         bp = copy.deepcopy(doc['loop_definition'])

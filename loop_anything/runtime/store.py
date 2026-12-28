@@ -199,7 +199,7 @@ class Store:
             db.commit()
         return {'id': draft_id, 'revision': revision, 'updated_at': now, 'loop_definition': loop_definition, 'implementations': implementations, **extra}
 
-    def create(self, key, title, inputs=None, settings=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None, draft_only=None):
+    def create(self, key, title, inputs=None, authorization='', acquire=False, bindings=None, fallback_node=None, global_agent_node=None, notification_command=None, notification_route=None, _db=None, created_by=None, timeline_id=None, continue_run_id=None, run_config=None, agent_executor=None, draft_only=None):
         import re
         from loop_anything.runtime.run_library import user_name
         from loop_anything.packaging.packages import resolve_key
@@ -263,8 +263,6 @@ class Store:
         effective_draft_only = bool(draft_only) or loop_draft_only
         defaults = dict(loop_definition.get('defaults', {}))
         defaults.update(inputs or {})
-        if settings:
-            raise Invalid('Initialize semantics through the entry result and Timeline tools')
         run = {'id': uid('run'), 'title': title, 'loop_key': key, 'loop_definition': loop_definition,
                'implementations': item['implementations'], 'inputs': defaults,
                'status': 'running', 'revision': 1, 'created_at': time.time(),
@@ -409,7 +407,6 @@ class Store:
         if row is None:
             raise Invalid('Unknown Run')
         run = json.loads(row[0])
-        run.pop('_storage', None)
         if not isinstance(run.get('agent_sessions'),list) or not isinstance(run.get('timeline_id'),str) or not run['timeline_id']:
             raise Invalid('Run needs a Timeline reference and agent sessions')
         self.load_method(db,run)
@@ -453,8 +450,6 @@ class Store:
             values = run.get(field, [])
             if field == 'tasks':
                 values = list(values.values())
-            if field == 'records':
-                values = [v for versions in values.values() for v in versions]
             old = {r[0]: (r[1], r[2]) for r in db.execute(
                 'SELECT item, position, document FROM timeline_parts WHERE run_id=? AND section=?', (run['id'], section))}
             retained = set()

@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 
 from loop_anything.packaging.packages import (
-    collect_assets, decode_assets, file_hash, installed_asset, installed_assets, json_bytes, load_installed, member_path,
+    decode_assets, file_hash, installed_asset, installed_assets, json_bytes, load_installed, member_path,
 )
 from loop_anything.runtime.model import Invalid
 
@@ -25,7 +25,7 @@ def platform_skill_bundle():
                 assets['scripts/' + path.name] = (path.read_bytes(), os.access(path, os.X_OK))
     refs_dir = source / 'references'
     if refs_dir.is_dir():
-        for ref_name in ('run.md', 'scoped-entry.md', 'communication.md'):
+        for ref_name in ('run.md', 'scoped-entry.md'):
             path = refs_dir / ref_name
             if path.is_file():
                 assets['references/' + path.name] = (path.read_bytes(), False)

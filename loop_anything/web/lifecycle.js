@@ -15,7 +15,7 @@ function executionRole(config,phase){
   if(!config)return {kind:'unknown',label:'未选用实现'};
   const roles={agent:['agent','Agent'],command:['script','脚本'],external:['external',phase==='submitting'?'提交脚本':phase==='waiting'?'外部任务 / 检查脚本':'脚本 / 外部任务'],timer:['platform','平台计时'],event:['platform','平台等待事件'],approval:['human','用户确认'],loop:['platform','平台调用子 Loop'],mock:['platform','平台模拟']};
   const [kind,label]=roles[config.kind]||['unknown','未声明'];
-  return {kind,label,detail:config.dispatch?.agent_id||config.executor||config.agent_cli||''};
+  return {kind,label,detail:config.executor||config.agent_cli||''};
 }
 function stateExecutionRole(config,state,context={},rule){
   if(state==='completed')return {kind:'idle',label:'本任务已结束',detail:'不再执行本任务；后续任务按转出关系和运行条件推进。'};

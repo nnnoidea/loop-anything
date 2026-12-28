@@ -1,4 +1,4 @@
-"""Consolidated tests for work sessions, waits, monitors, web assignments, builtin flow routing, and platform tools."""
+"""Consolidated tests for Timeline continuation, builtin flow routing, acceptance loops, and platform tools."""
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -20,12 +20,10 @@ from loop_anything.interfaces.agent_tasks import RunTools, acquire
 from loop_anything.interfaces.platform_tools import PlatformTools
 from loop_anything.packaging.packages import install, load_installed
 from loop_anything.packaging.skill_bundle import bundle
-from loop_anything.runtime import web_assignments as web, work
+from loop_anything.runtime import work
 from loop_anything.runtime.engine import Engine
-from loop_anything.runtime.local_tasks import TaskRegistry
 from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.store import Store
-from loop_anything.runtime.tool_client import module
 from tests.runtime_fixture import (
     WorkContextFixture, client_work, runtime_acquire, runtime_run, seeded_draft, update_work,
 )
@@ -86,7 +84,7 @@ class WorkContextAndFlowTests(WorkContextFixture):
         self.initialize(r)
         with self.store.edit(r['run_id']) as run:
             run['status'] = 'completed'
-        second = self.tools.call('start_run', dict(self.session, key=self.key, title='next', request_id='next', timeline_id=r['timeline_id']))
+        second = self.tools.call('start_run', dict(key=self.key, title='next', request_id='next', timeline_id=r['timeline_id']))
         self.assertEqual(self.tools.call('read_timeline', {'timeline_id': r['timeline_id']})['timeline']['active_run_id'], second['run_id'])
 
         # Loading a Run whose timeline_id was stripped fails validation without mutating SQLite
@@ -99,87 +97,17 @@ class WorkContextAndFlowTests(WorkContextFixture):
         with self.store.connection() as db:
             self.assertEqual(raw_before, db.execute('SELECT document FROM runs WHERE id=?', (second['run_id'],)).fetchone()[0])
 
-    def test_start_session_dedup_and_independent_wait_cancellation(self):
-        r = self.start()
-        self.assertEqual(r, self.start())
-        self.assertIn('first business tasks', r['next'])
-        run = self.store.get(r['run_id'])
-        self.assertEqual(run['starter_session_id'], self.session['session_id'])
-        self.engine.tick(run['id'])
-        self.assertEqual(self.store.get(run['id'])['executions'], [])
-
-        with self.store.edit(r['run_id']) as editable:
-            editable['status'] = 'completed'
-        base_wait = dict(self.session, timeline_id=r['timeline_id'], key='done',
-                         sources={'job': {'kind': 'run', 'id': r['run_id']}},
-                         condition={'op': 'eq', 'args': [{'path': 'job.status'}, 'completed']})
-        first = self.tools.call('wait_for', base_wait)['wait']
-        second = self.tools.call('wait_for', dict(base_wait, key='also-done'))['wait']
-        self.assertEqual((first['state'], second['state']), ('ready', 'ready'))
-        self.tools.call('manage_wait', dict(self.session, action='cancel', wait_id=first['id']))
-        self.assertEqual(self.tools.call('manage_wait', {'action': 'read', 'wait_id': second['id']})['wait']['state'], 'ready')
-        self.assertEqual(self.store.get(r['run_id'])['status'], 'completed')
-
-    def test_monitor_sampling_and_unknown_monitor_wait_guard(self):
-        script = {'command': [sys.executable, '-c', 'import sys,json; p=json.load(sys.stdin); print(json.dumps({"gpu":p["parameters"]["gpu"]}))']}
-        self.tools.call('manage_monitor', {'action': 'register', 'script_id': 'gpu', 'revision': 0, 'script': script})
-        self.assertEqual(self.tools.call('read_monitor', {'view': 'list'})['monitors'], [])
-        first = self.tools.call('manage_monitor', {'action': 'start', 'request_id': 'first', 'script_id': 'gpu', 'parameters': {'gpu': 8}, 'interval': 60})['monitor']
-        second = self.tools.call('manage_monitor', {'action': 'start', 'request_id': 'second', 'script': script, 'parameters': {'gpu': 4}, 'interval': 60})['monitor']
-        self.engine.work.tick()
-        for f in list(self.engine.futures):
-            f.result(timeout=5)
-        self.assertEqual(self.tools.call('read_monitor', {'monitor_id': first['id']})['monitor']['sample']['data']['gpu'], 8)
-        self.assertEqual(self.tools.call('read_monitor', {'monitor_id': second['id']})['monitor']['sample']['data']['gpu'], 4)
-
-        t = self.tools.call('manage_timeline', {'action': 'create'})['timeline']
-        ready_wait = self.tools.call('wait_for', dict(
-            self.session, timeline_id=t['id'], key='gpu',
-            sources={'gpu': {'kind': 'monitor', 'id': first['id']}},
-            condition={'op': 'ge', 'args': [{'path': 'gpu.data.gpu'}, 8]},
-        ))['wait']
-        self.assertEqual(ready_wait['state'], 'ready')
-        self.tools.call('manage_monitor', {'action': 'stop', 'monitor_id': first['id']})
-        self.assertEqual(self.tools.call('read_monitor', {'monitor_id': second['id']})['monitor']['status'], 'running')
-
-        missing_wait = self.tools.call('wait_for', dict(
-            self.session, timeline_id=t['id'], key='missing',
-            sources={'gpu': {'kind': 'monitor', 'id': 'missing'}},
-            condition={'op': 'eq', 'args': [{'op': 'eq', 'args': [{'path': 'gpu.data.gpu'}, 8]}, False]},
-        ))['wait']
-        self.assertEqual(missing_wait['state'], 'waiting')
-        self.assertTrue(missing_wait['error'])
-
-    def test_continue_run_preserves_external_identity_results_and_caller_waits(self):
+    def test_continue_run_preserves_external_identity_and_results(self):
         r = self.start()
         self.initialize(r)
         self.engine.tick(r['run_id'])
         old = self.store.get(r['run_id'])
         task = next(t for t in old['tasks'].values() if t['spec']['node'] == 'work')
-        wait = self.tools.call('wait_for', dict(
-            self.session, timeline_id=r['timeline_id'], key='external-wait',
-            sources={'original': {'kind': 'run', 'id': r['run_id']}},
-            condition={'op': 'eq', 'args': [{'path': 'original.status'}, 'completed']},
-        ))['wait']
-        next_session = self.tools.call('work_session', {
-            'action': 'register', 'native_session': {'provider': 'custom', 'id': 'replacement'},
-            'implementation': {'kind': 'agent', 'command': [sys.executable, '-c', 'pass'],
-                               'resume_command': [sys.executable, '-c', 'pass', '{{session_id}}', '{{prompt}}']},
-            'process_id': os.getpid(),
-        })
-        with self.store.edit(old['id']) as run:
-            for e in run['executions']:
-                e.pop('collaboration_caller_pid', None)
 
-        recovered = self.tools.call('start_run', dict(next_session, key=self.key, title='continued', request_id='recover', continue_run_id=old['id']))
+        recovered = self.tools.call('start_run', dict(key=self.key, title='continued', request_id='recover', continue_run_id=old['id']))
         new = self.store.get(recovered['run_id'])
         self.assertEqual(new['timeline_id'], old['timeline_id'])
         self.assertEqual(new['tasks'][task['id']]['continuation_source']['run_id'], old['id'])
-
-        moved = self.tools.call('manage_wait', {'action': 'read', 'wait_id': wait['id']})['wait']
-        self.assertEqual((moved['sources'], moved['condition'], moved['session_id']),
-                         (wait['sources'], wait['condition'], self.session['session_id']))
-        self.tools.call('manage_wait', dict(self.session, action='cancel', wait_id=wait['id']))
 
         self.engine.event(old['id'], 'event', 'result', {'value': 'original result'})
         self.engine.tick(old['id'])
@@ -188,48 +116,6 @@ class WorkContextAndFlowTests(WorkContextFixture):
         self.assertEqual(updated['tasks'][task['id']]['status'], 'completed')
         self.assertEqual(updated['records'][task['spec']['outputs']['value']['id']][-1]['value'], 'original result')
         self.assertFalse(any(t['spec']['node'] == '$flow_agent' for t in updated['tasks'].values()))
-
-    def test_session_wake_waits_for_original_process_and_source_change_with_exact_id(self):
-        sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-        self.addCleanup(lambda: sleeper.poll() is None and sleeper.kill())
-        target = self.root / 'wake.jsonl'
-        code = 'import sys,pathlib,json; f=open(sys.argv[1],"a"); f.write(json.dumps(sys.argv[2:])+"\\n"); f.close()'
-        registered = self.tools.call('work_session', {
-            'action': 'register',
-            'native_session': {'provider': 'custom', 'id': 'exact-original', 'cwd': str(self.root)},
-            'implementation': {'kind': 'agent', 'command': [sys.executable, '-c', 'pass'],
-                               'resume_command': [sys.executable, '-c', code, str(target), '{{session_id}}', '{{prompt}}']},
-            'process_id': sleeper.pid,
-        })
-        source = self.start()
-        message = '等评测完成后比较基线，若提升再等 GPU。'
-        wait = self.tools.call('wait_for', dict(
-            registered, timeline_id=source['timeline_id'], key='evaluate',
-            sources={'job': {'kind': 'run', 'id': source['run_id']}},
-            condition={'op': 'eq', 'args': [{'path': 'job.status'}, 'completed']}, message=message,
-        ))['wait']
-        self.assertEqual(wait['state'], 'waiting')
-        entries = self.tools.call('read_timeline', {'timeline_id': source['timeline_id']})['entries']
-        self.assertTrue(any(message in e['text'] and {'wait_id': wait['id']} in e['refs'] for e in entries))
-
-        # Source ready while original process is still alive -> must NOT wake yet
-        with self.store.edit(source['run_id']) as run:
-            run['status'] = 'completed'
-        self.engine.work.tick()
-        self.assertFalse(target.exists())
-
-        # Original process exits -> wakes once with exact native session ID and wait ID, then becomes handled
-        sleeper.terminate()
-        sleeper.wait(timeout=5)
-        self.engine.work.tick()
-        for f in list(self.engine.futures):
-            f.result(timeout=10)
-        lines = [json.loads(line) for line in target.read_text().splitlines()]
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(lines[0][0], 'exact-original')
-        self.assertIn(wait['id'], lines[0][1])
-        self.tools.call('manage_wait', dict(registered, action='acknowledge', wait_id=wait['id']))
-        self.assertEqual(self.tools.call('manage_wait', {'action': 'read', 'wait_id': wait['id']})['wait']['state'], 'handled')
 
     def test_flow_route_validation_unmatched_skip_and_inflight_hot_update(self):
         # Flow route without configured flow_agent cannot publish
@@ -317,237 +203,6 @@ t.call('finish',{})
         self.assertEqual(decision['outputs']['decision']['evidence'], 'scored')
         self.assertEqual(decision['outputs']['decision']['policy'], 'Use the scored result to select the next experiment.')
         self.assertEqual(decision['native_session']['id'], 'builtin-real-cli-session')
-
-
-class WebAssignmentAndReviewTests(WorkContextFixture):
-    def setUp(self):
-        super().setUp()
-        sp_env = patch.dict(os.environ, {'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json')})
-        sp_env.start()
-        self.addCleanup(sp_env.stop)
-        self.call = self.tools.call
-
-    def plan(self):
-        plan = web.start(self.store, dict(kind='plan', text='等待 GPU 后继续', request_id='plan'))
-        with self.store.connection() as db:
-            return plan, work.get(db, 'session', plan['id'])
-
-    def test_reviews_receive_their_workflow_and_plans_reference_their_guide(self):
-        plan, session = self.plan()
-        guides = self.root / 'references'
-        guides.mkdir()
-        marker = 'Contents of a long reference.'
-        for kind, name in [('plan', 'work.md'), ('review', 'loop-review.md')]:
-            reference = guides / name
-            reference.write_text(marker)
-            assignment = dict(session['assignment'], kind=kind, scope={'loop_id': self.key}, count=1)
-            for native in (None, {'id': 'previous-session', 'cwd': str(self.root)}):
-                with self.subTest(kind=kind, native=native), patch.object(web, 'platform_skill_directory', return_value=self.root):
-                    context = {'waits': []}
-                    command, prompt = web.launch(self.store, dict(session, assignment=assignment, native_session=native), context)
-                    self.assertEqual(context['timeline_id'], plan['timeline_id'])
-                    payload = json.loads(prompt.split('\n', 1)[1])
-                    self.assertEqual(set(payload['tools']), {t['name'] for t in self.tools.definitions()})
-                    if kind == 'review':
-                        self.assertIn('run_ids', payload['tools']['read_run']['arguments'])
-                        self.assertEqual(payload['tools']['observations']['required'], ['action'])
-                        self.assertIn(marker, payload['instructions'])
-                        self.assertNotIn('reference', payload)
-                    else:
-                        self.assertIn('arguments', payload['tools']['wait_for'])
-                        self.assertNotIn('arguments', payload['tools']['read_run'])
-                        self.assertEqual(payload['reference'], str(reference))
-                        self.assertNotIn(marker, prompt)
-                    self.assertEqual('resume' in command['command'], bool(native))
-
-    def test_plan_overview_step_timestamps_and_agent_state(self):
-        plan, s = self.plan()
-        tid = plan['timeline_id']
-
-        def report(key, at, steps):
-            with patch('loop_anything.runtime.timelines.time.time', return_value=at):
-                self.call('append_timeline', dict(timeline_id=tid, key=key, kind='progress', text=key, refs=[{'steps': steps}]))
-
-        first = {'title': '第一步', 'status': 'done', 'completed_at': 42}
-        second = {'title': '第二步', 'status': 'done'}
-        report('first', 100, [first, dict(second, status='waiting')])
-        report('second', 200, [second, first])
-        report('note', 300, [dict(second, note='已复核'), first])
-        self.assertEqual([st['completed_at'] for st in web.overview(self.store, 'plan')['items'][0]['steps']], [200, 100])
-        report('reopen', 400, [dict(second, status='active', completed_at=200), first])
-        self.assertNotIn('completed_at', web.overview(self.store, 'plan')['items'][0]['steps'][0])
-        report('done-again', 500, [second, first, {'title': '跳过', 'status': 'skipped'}])
-        self.assertEqual([st.get('completed_at') for st in web.overview(self.store, 'plan')['items'][0]['steps']], [500, 100, None])
-
-        def state():
-            return web.overview(self.store, 'plan')['items'][0]['agent_state']
-
-        def update(**changes):
-            with work.transaction(self.store) as db:
-                s.update(changes)
-                work.put(db, 'session', s)
-
-        self.assertEqual(state(), 'starting')
-        update(state='running')
-        self.assertEqual(state(), 'starting')
-        update(process_id=os.getpid(), process={'state': 'running'})
-        self.assertEqual(state(), 'running')
-        update(process={'state': 'exited'})
-        self.assertEqual(state(), 'idle')
-        update(state='unknown', process_id=None)
-        self.assertEqual(state(), 'unknown')
-        update(process_id=os.getpid())
-        self.assertEqual(state(), 'running')
-
-    def test_plan_waits_track_monitor_errors_and_pinned_schedule_registry(self):
-        first_reg = self.root / 'original'
-        second_reg = self.root / 'new'
-        with patch.dict(os.environ, {'LOOP_ANYTHING_SPACES': str(self.root / 'spaces.json')}):
-            spaces = module('spaces')
-            spaces.configure({'local_registry': str(first_reg)}, 0)
-            plan, s = self.plan()
-            job = TaskRegistry(first_reg).register(dict(name='取样', every=30, command=['echo', '42']))
-            spaces.configure({'local_registry': str(second_reg)}, 1)
-            sched_wait = self.call('wait_for', dict(
-                timeline_id=plan['timeline_id'], session_id=s['id'], session_token=s['token'],
-                key='job', sources={'job': {'kind': 'schedule', 'id': job['id']}},
-                condition={'op': 'eq', 'args': [{'path': 'job.status'}, 'registered']},
-            ))['wait']
-            self.assertEqual(work.poll_wait(self.store, sched_wait['id'])['state'], 'ready')
-
-        tid = plan['timeline_id']
-        monitor = self.call('manage_monitor', dict(
-            action='start', request_id='watch', interval=60,
-            script={'command': [sys.executable, '-c', 'raise SystemExit("采集失败")']},
-        ))['monitor']
-
-        def sample(command):
-            with work.transaction(self.store) as db:
-                m = work.get(db, 'monitor', monitor['id'])
-                m['call_id'] = 'sample-' + str(time.time_ns())
-                m['script']['script']['command'] = [sys.executable, '-c', command]
-                work.put(db, 'monitor', m)
-            self.engine.work.monitor(m)
-
-        wait = self.call('wait_for', dict(
-            timeline_id=tid, session_id=s['id'], session_token=s['token'], key='capacity',
-            sources={'gpu': {'kind': 'monitor', 'id': monitor['id']}},
-            condition={'op': 'ge', 'args': [{'path': 'gpu.data.free'}, 8]}, message='等待 8 张 GPU',
-        ))['wait']
-        self.call('append_timeline', dict(timeline_id=tid, key='steps', kind='progress', text='等待 8 张 GPU',
-                                          refs=[dict(steps=[dict(title='等资源', status='waiting')])]))
-        with work.transaction(self.store) as db:
-            s['state'], s['error'] = web.finished(db, s)
-            work.put(db, 'session', s)
-
-        def card():
-            return web.overview(self.store, 'plan')['items'][0]
-
-        self.assertEqual((card()['state'], card()['wait_messages'], card()['wait_errors']), ('idle', ['等待 8 张 GPU'], []))
-        sample('raise SystemExit("采集失败")')
-        work.poll_wait(self.store, wait['id'])
-        self.assertIn('采集失败', card()['wait_errors'][0]['error'])
-        sample('print(\'{"free":4}\')')
-        self.assertEqual(work.poll_wait(self.store, wait['id'])['state'], 'waiting')
-        self.assertFalse(card()['wait_errors'])
-        sample('print(\'{"free":8}\')')
-        self.assertEqual(work.poll_wait(self.store, wait['id'])['state'], 'ready')
-        self.assertFalse(card()['wait_messages'])
-
-    def test_stop_plan_follow_up_and_dead_process_recovery_keep_native_session(self):
-        plan, s = self.plan()
-        tid = plan['timeline_id']
-        native = {'provider': 'codex', 'id': 'original-plan-session', 'cwd': str(self.root)}
-        auth = {'session_id': s['id'], 'session_token': s['token']}
-        run = self.start()
-        wait = self.call('wait_for', dict(
-            auth, timeline_id=tid, key='ready', sources={'run': {'kind': 'run', 'id': run['run_id']}},
-            condition={'op': 'eq', 'args': [{'path': 'run.status'}, 'running']}, message='等待运行',
-        ))['wait']
-        self.assertEqual(work.poll_wait(self.store, wait['id'])['state'], 'ready')
-        other = self.call('wait_for', dict(
-            auth, timeline_id=tid, key='waiting', sources=wait['sources'],
-            condition={'op': 'eq', 'args': [{'path': 'run.status'}, 'paused']},
-        ))['wait']
-        self.call('append_timeline', dict(timeline_id=tid, key='original', kind='progress', text='旧进度',
-                                          refs=[dict(steps=[dict(title='原规划', status='done')])]))
-        with work.transaction(self.store) as db:
-            s.update(state='idle', native_session=native)
-            work.put(db, 'session', s)
-        self.assertTrue(web.overview(self.store, 'plan')['items'][0]['can_stop'])
-        self.assertEqual(web.stop_plan(self.store, s['id']), {'id': s['id'], 'state': 'stopped'})
-        self.engine.work.wake(s['id'], queued=True)
-        read_sess = self.call('work_session', dict(action='read', **auth))
-        self.assertEqual(read_sess['session']['state'], 'stopped')
-        self.assertEqual({(w['id'], w['state']) for w in read_sess['waits']}, {(wait['id'], 'cancelled'), (other['id'], 'cancelled')})
-        self.assertEqual(self.store.get(run['run_id'])['status'], 'running')
-
-        with self.assertRaises(Conflict):
-            web.follow_up(self.store, s['id'], dict(text='旧入口未扩权'))
-        web.follow_up(self.store, s['id'], dict(text='补充新指令'), instruction=True)
-        with self.assertRaises(Conflict):
-            web.follow_up(self.store, s['id'], dict(text='重复提交'), instruction=True)
-        with self.store.connection() as db:
-            resumed = work.get(db, 'session', s['id'])
-            self.assertEqual(resumed['native_session'], native)
-            self.assertEqual(web.finished(db, resumed)[0], 'failed')
-        config, _ = web.launch(self.store, resumed, {})
-        self.assertTrue('resume' in config['command'] and native['id'] in config['command'])
-        self.call('append_timeline', dict(timeline_id=tid, key='reply-result', kind='progress', text='新指令已处理',
-                                          refs=[dict(steps=[dict(title='新安排', status='done')])]))
-        with self.store.connection() as db:
-            self.assertEqual(web.finished(db, resumed)[0], 'completed')
-
-        # Dead process recovery requires confirmation and exited PID before requeuing original native session
-        with work.transaction(self.store) as db:
-            resumed.update(state='running', wake='original', process_id=os.getpid(), native_session=native)
-            work.put(db, 'session', resumed)
-        work.WorkRuntime(self.engine)
-        self.assertEqual(web.overview(self.store, 'plan')['items'][0]['state'], 'unknown')
-        self.assertFalse(web.overview(self.store, 'plan')['items'][0]['can_recover'])
-        with self.assertRaises(Conflict):
-            web.follow_up(self.store, s['id'], dict(text='', confirmed_stopped=True))
-
-        child = subprocess.Popen([sys.executable, '-c', 'pass'])
-        child.wait()
-        with work.transaction(self.store) as db:
-            updated = work.get(db, 'session', s['id'])
-            updated['process_id'] = child.pid
-            work.put(db, 'session', updated)
-        self.assertTrue(web.overview(self.store, 'plan')['items'][0]['can_recover'])
-        with self.assertRaises(Conflict):
-            web.follow_up(self.store, s['id'], dict(text='继续'))
-        web.follow_up(self.store, s['id'], dict(text='', confirmed_stopped=True))
-        self.assertEqual(web.overview(self.store, 'plan')['items'][0]['state'], 'queued')
-
-    def test_external_reports_use_the_same_loop_and_timeline_as_web(self):
-        run = self.start()
-        loop = self.store.get(run['run_id'])['loop_definition']['id']
-        tid = self.call('manage_timeline', {'action': 'create', 'title': '持续优化'})['timeline']['id']
-        meta = dict(loop_id=loop, run_count=1)
-        html = '<!DOCTYPE html><html lang="zh-CN"><title>回顾报告</title><p>面向用户的图文版</p></html>'
-
-        def publish(key, text, **args):
-            return self.call('append_timeline', dict(key=key, text=text, kind='progress', review=meta, timeline_id=tid, **args))
-
-        self.assertEqual(publish('manual', '手动报告'), publish('manual', '手动报告'))
-        new = web.start(self.store, dict(kind='review', request_id='web', loop_key=self.key, created_to=time.time() + 1))
-        self.assertEqual(new['timeline_id'], tid)
-        publish(new['id'] + ':report', '网页报告')
-        with self.store.connection() as db:
-            session = work.get(db, 'session', new['id'])
-            self.assertEqual(web.finished(db, session)[0], 'failed')
-        publish(new['id'] + ':report', '网页报告', review_html=html)
-        with self.store.connection() as db:
-            self.assertEqual(web.finished(db, session), ('completed', None))
-        scheduled = publish('scheduled/最新', '定时回顾发现新问题', review_html=html)
-        self.call('append_timeline', dict(timeline_id=tid, key='discussion', kind='progress', text='讨论一个改进'))
-        items = web.overview(self.store, 'review')['items']
-        self.assertEqual((items[0]['report_url'], items[0]['count']), (scheduled['report_url'], 1))
-        self.assertEqual(web.read_report_html(self.store, tid, 'scheduled/最新'), html.encode())
-        entry = next(e for e in self.call('read_timeline', dict(timeline_id=tid))['entries'] if e['key'] == 'scheduled/最新')
-        self.assertEqual(entry['text'], '定时回顾发现新问题')
-        self.assertNotIn('review_html', entry)
 
 
 class PlatformLoopAcceptanceTests(unittest.TestCase):
@@ -993,33 +648,8 @@ class PlatformToolsWorkflowTests(unittest.TestCase):
             'operation': 'command', 'arguments': {'action': 'retry_notification', 'notification_id': notices[-1]['id']},
         })['status'])
 
-    def test_cc_connect_sender_and_client_notification_auth_host_guards(self):
-        script = ROOT / 'skills/loop-anything-platform/scripts/notify_cc_connect.py'
-        spec = importlib.util.spec_from_file_location('notify_sender_test', script)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+    def test_client_notification_command_auth_and_host_guards(self):
         root = Path(self.tmp.name)
-        executable = root / 'cc-connect'
-        capture = root / 'sent.json'
-        executable.write_text('#!' + sys.executable + '\nimport sys,json,pathlib\npathlib.Path(' + repr(str(capture)) + ').write_text(json.dumps({"argv":sys.argv[1:],"text":sys.stdin.read()}))\n')
-        executable.chmod(0o755)
-        with patch.dict(os.environ, {'CC_PROJECT': 'project A', 'CC_SESSION_KEY': 'feishu:original', 'CC_DATA_DIR': str(root)}), \
-             patch.object(mod.shutil, 'which', return_value=str(executable)):
-            command = mod.sender_command()
-        payload = {'id': 'n1', 'title': 'Run', 'run_id': 'r1', 'message': 'a "quote"\n$(touch bad) `echo nope`'}
-        result = subprocess.run(command, input=json.dumps(payload), text=True, capture_output=True,
-                                env=dict(os.environ, CC_PROJECT='wrong', CC_SESSION_KEY='wrong', CC_DATA_DIR='/wrong'))
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual(['send', '--project', 'project A', '--session', 'feishu:original', '--data-dir', str(root.resolve()), '--stdin'],
-                         json.loads(capture.read_text())['argv'])
-        switched = subprocess.run(command, input=json.dumps(dict(payload, outlet={'identity': 'project B', 'destination': 'weixin:next'})), text=True, capture_output=True)
-        self.assertEqual(0, switched.returncode)
-        self.assertEqual(['send', '--project', 'project B', '--session', 'weixin:next', '--data-dir', str(root.resolve()), '--stdin'],
-                         json.loads(capture.read_text())['argv'])
-        with patch.dict(os.environ, {'CC_PROJECT': '', 'CC_SESSION_KEY': ''}):
-            with self.assertRaises(ValueError):
-                mod.sender_command()
-
         # call.py --notification-command @file forwarding
         call_script = ROOT / 'skills/loop-anything-platform/scripts/call.py'
         c_spec = importlib.util.spec_from_file_location('platform_client_test', call_script)

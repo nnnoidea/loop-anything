@@ -763,7 +763,7 @@ document.addEventListener('toggle',event=>{
   else openTimelineGroups.delete(group.dataset.timelineGroup);
 },true);
 
-/* ---------- Interactive Charts (Shared with monitoring.js) ---------- */
+/* ---------- Interactive Charts & Evidence Links ---------- */
 
 function sourceTaskLink(data,runId,taskId){
   if(!runId || !taskId || !data.runs?.some(r=>r.id===runId))return '';
@@ -947,7 +947,7 @@ function observationHTML(data,featured,opts={}){
     return Boolean(plan||view?.view?.image_png);
   });
   if(!names.length)return '';
-  const triggerLabels={result:'结果提交',state:'业务状态更新',task:'任务状态变化',run:'运行状态变化',current_run:'接续运行变化',run_deleted:'运行删除',monitor:'监控更新',signal:'指定事件发生'};
+  const triggerLabels={result:'结果提交',state:'业务状态更新',task:'任务状态变化',run:'运行状态变化',current_run:'接续运行变化',run_deleted:'运行删除',signal:'指定事件发生'};
   const showLead=Boolean(featured&&names.includes(featured));
   return '<section class="work-history">'+(showLead?'':'<h3>工作概览</h3>')+names.map(name=>{
     const view=views.get(name),plan=plans.get(name);
@@ -1097,7 +1097,6 @@ function timelineSections(data,id){
   const runLabelText=active?(typeof timelineRunLabel==='function'?timelineRunLabel(active.status):'当前执行 Run'):'';
   return {
     'work-intent':(data.timeline?.objective||data.timeline?.constraints)?`<div class="timeline-intent progress-intent"><p>${esc(data.timeline.objective||'尚未记录目标')}</p>${data.timeline.constraints?`<details><summary>约束条件</summary><p>${esc(data.timeline.constraints)}</p></details>`:''}</div>`:'',
-    'work-goals':'',
     'work-run-relation':active?`<div class="run-relation"><strong>${esc(runLabelText)}</strong>${runLink(active)}</div>`:'',
     'work-focus':suppressFocus?'':`<section class="progress-focus"><div class="focus-label">${esc(p?workEntryLabels[p.kind]:'当前进展')}${p?.at?`<time>${esc(runDate(p.at))}</time>`:''}</div>
       <h3>${esc(cleanHumanSummaryText(p?.text,'尚未提交业务进展'))}</h3>${evidenceHTML(p?.refs,id,data,p?.source_timeline_id)}${p?.evidence?.length?`<details class="focus-evidence"><summary>判断依据 · ${p.evidence.length}</summary>${evidenceHTML(p.evidence,id,data)}</details>`:''}${sourceTaskLink(data,p?.run_id,p?.task_id)}
@@ -1186,7 +1185,6 @@ async function fetchMergedTimelineTopic(id,after=0){
       ...topicData,
       timeline:{...(tlData.timeline||{}),...(topicData.timeline||{})},
       runs:topicData.runs?.length?topicData.runs:(tlData.runs||[]),
-      goals:topicData.goals?.length?topicData.goals:(tlData.goals||[]),
       entries:tlData.entries||topicData.entries||[],
       has_more:tlData.has_more??topicData.has_more??false,
       cursor:tlData.cursor??topicData.cursor,

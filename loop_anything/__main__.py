@@ -1,6 +1,5 @@
 import argparse
 import json
-import os
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -14,20 +13,6 @@ from loop_anything.paths import default_database, DEFAULT_PORT, DEFAULT_URL, pla
 
 def read(filename):
     return json.loads(Path(filename).read_text(encoding='utf-8'))
-
-
-def _pid_alive(pid):
-    if type(pid) is not int or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def _detect_running_platform_service():
@@ -77,12 +62,10 @@ def upgrade_main(args):
         active_ids = []
         for item in TaskRegistry(reg_dir).list():
             status = item['runtime'].get('status')
-            exec_doc = item.get('execution') or {}
-            exec_active = exec_doc.get('state') in ('starting', 'running')
-            if status in ('waiting', 'checking', 'running') or (exec_active and (type(exec_doc.get('pid')) is not int or _pid_alive(exec_doc['pid']))):
+            if status in ('waiting', 'running'):
                 active_ids.append(item['id'])
         if active_ids:
-            raise Invalid('Active local receiver/job running (' + ', '.join(active_ids) + '); stop first with: loop-anything client local stop ' + ' '.join(active_ids))
+            raise Invalid('Active local receiver running (' + ', '.join(active_ids) + '); stop first with: loop-anything client local stop ' + ' '.join(active_ids))
 
     spaces_mod = module('spaces')
     call_mod = module('call')
@@ -201,7 +184,7 @@ def main():
     commands.add_parser('spaces',add_help=False,help='Configure personal local/team addresses and default space')
     guardian = commands.add_parser('recovery-guardian', help='Monitor an existing local platform DB; only process explicitly selected repair policies')
     guardian.add_argument('--once', action='store_true')
-    commands.add_parser('client', help='NAS/HTTP calls and local scheduling/receiving tools')
+    commands.add_parser('client', help='NAS/HTTP calls and headless receiver tools')
     service = commands.add_parser('service', help='Manage the macOS background platform')
     service.add_argument('action', choices=['install', 'start', 'stop', 'status', 'remove'])
     service.add_argument('--port', type=int)
@@ -282,7 +265,7 @@ def main():
     upgrade = commands.add_parser('upgrade', help='Download the matching package wheel from the target platform and upgrade this installation')
     upgrade.add_argument('--url', help='Explicit platform URL (defaults to configured team or active space)')
     upgrade.add_argument('--space', choices=['local', 'team'], help='Configured space to upgrade from')
-    upgrade.add_argument('--root', help='Optional local schedule registry directory to inspect for active tasks')
+    upgrade.add_argument('--root', help='Optional local receiver registry directory to inspect for active receivers')
     upgrade.add_argument('--wait', type=float, default=30)
     args = parser.parse_args(sys.argv[1:] or ['serve', '--open'])
     if args.command == 'register':
@@ -293,8 +276,8 @@ def main():
         if args.db is not None:
             parser.error('upgrade downloads from a remote or configured platform URL/space, not --db')
         return upgrade_main(args)
-    if args.command in ('client', 'local'):
-        parser.error('Client commands use NAS/HTTP or a local registration directory, not --db. Put client/local directly after loop_anything.')
+    if args.command == 'client':
+        parser.error('Client commands use NAS/HTTP or a local receiver registry, not --db. Put client directly after loop_anything.')
     if args.command == 'service':
         from loop_anything.runtime.service import manage
         print(json.dumps(manage(args.action, args.db, args.port, args.host, args.open,space=args.space), ensure_ascii=False, indent=2))

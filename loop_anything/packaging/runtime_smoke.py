@@ -1,5 +1,4 @@
 """Explicit Agent startup probes and isolated execution of external lifecycle reports."""
-import copy
 import math
 import tempfile
 from pathlib import Path
@@ -118,9 +117,6 @@ def runtime_smoke(document, root, *, timeout=30, node_id=None, implementation_id
                 if config['kind'] == 'agent':
                     if config.get('executor'):
                         add(node, ident, 'agent_probe', 'unknown', 'Executor-bound Agent: test through the selected receiver; the command is not run on the service machine.')
-                        continue
-                    if config.get('dispatch'):
-                        add(node, ident, 'agent_probe', 'unknown', 'Group Agent: configure the Run group and explicitly test its remote member. Local command is not executed.')
                         continue
                     if not config.get('command'):
                         add(node, ident, 'agent_probe', 'unknown', 'Interactive Agent has no automatic command to probe.')

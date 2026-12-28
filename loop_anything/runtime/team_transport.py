@@ -8,7 +8,6 @@ spec = importlib.util.spec_from_file_location('_loop_anything_team_transport', p
 core = importlib.util.module_from_spec(spec)
 sys.modules.setdefault(spec.name, core)
 spec.loader.exec_module(core)
-connect = core.connect
 Nas = core.Nas
 address = core.address
 atomic_json = core.atomic_json

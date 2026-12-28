@@ -47,42 +47,6 @@ from tests.runtime_fixture import RuntimeFixture, seeded_draft, task_spec
 ROOT = Path(__file__).resolve().parents[1]
 
 
-NAS_NODE_CLI = r'''import json,sys
-from pathlib import Path
-state_path,mode,native,prompt=sys.argv[1:]
-c=json.loads(prompt.split('Run context:'+chr(10),1)[-1])
-sys.path.insert(0,str(Path(c['platform_client']).parent))
-from call import fetch
-def call(name,args):
- if not (name=='collaborate' and args.get('action') in ('request','read')):args=dict(args,run_id=c['run_id'],token=c['token'])
- v=fetch(c['platform_url']+'/api/tools',json.dumps({'tool':name,'arguments':args}).encode())
- assert v.get('ok'),v
- return v
-p=Path(state_path)
-if mode=='new':
- p.write_text(json.dumps({'session':native,'memory':'reasoning-before-assistance','calls':['new']}))
- call('control_run',{'action':'register_session','execution_id':c['execution_id'],'provider':'custom','session_id':native})
- helper=call('collaborate',{'action':'request','location':'local','agent_id':'helper','message':'find paper','source':{'run_id':c['run_id'],'task_id':c['task_id']},'token':c['token']})['request']
- call('collaborate',{'action':'wait','task_id':c['task_id'],'request_ids':[helper['id']],'seconds':30})
-else:
- state=json.loads(p.read_text());assert native==state['session']
- state['calls'].append(mode);p.write_text(json.dumps(state))
- call('read_task',{'task_id':c['task_id']})
- call('report_task',{'task_id':c['task_id'],'event':'completed','report_id':'after-assistance',
-  'envelope':{'settings':{'objective':'continuous reasoning'},'outputs':{'a':state['memory'],'b':c['assistance_results'][0]['result']['paper']}}})
-call('finish',{})
-'''
-
-NAS_HELPER_CLI = r'''import json,sys
-from pathlib import Path
-c=json.loads(sys.stdin.read())
-sys.path.insert(0,str(Path(c['platform_client']).parent))
-from call import fetch
-body=json.dumps({'tool':'communication_execute','arguments':{'request_id':c['request_id'],'token':c['token'],'tool':'complete','arguments':{'result':{'paper':'paper-found'}}}}).encode()
-assert fetch(c['platform_url']+'/api/tools',body)['ok']
-'''
-
-
 class TeamRuntimeAndExecutorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -119,73 +83,23 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         engine.executors.root = box.root
         return store, engine, box, module('platform_transport')
 
-    def test_local_runtime_deadlines_conditions_outage_retry_and_surviving_pid_guard(self):
-        registry = TaskRegistry(self.root / 'personal')
-        ran = self.root / 'ran'
-        ident = registry.register({
-            'name': 'Backup', 'every': 0.02, 'repeat': False,
-            'command': [sys.executable, '-c', f'from pathlib import Path; Path({str(ran)!r}).write_text("done")'],
-        })['id']
-        self.assertEqual(registry.list()[0]['runtime']['status'], 'registered')
-        LocalRuntime(registry, [ident]).run()
-        self.assertEqual((ran.read_text(), registry.show(ident)['runtime']['status']), ('done', 'completed'))
-
-        # Deadline cutoff between check and action expires without launching action; started action before cutoff completes then expires
-        checked, agent = self.root / 'checked', self.root / 'agent'
-        mark = lambda p: [sys.executable, '-c', 'import pathlib,sys;pathlib.Path(sys.argv[1]).touch()', str(p)]
-        cut_id = registry.register({'name': 'Cut', 'every': 1, 'check': mark(checked), 'command': mark(agent),
-                                    'until': '1970-01-01T00:25:00+00:00'})['id']
-        with patch('loop_anything.runtime.local_tasks.time', wraps=time) as clock:
-            clock.time.side_effect = lambda: 2000 if checked.exists() else 1000
-            rt = LocalRuntime(registry, [cut_id])
-            try:
-                rt.tick()
-                rt.items[cut_id]['future'].result(timeout=5)
-                self.assertTrue(checked.exists() and not agent.exists())
-                self.assertEqual(registry.show(cut_id)['runtime']['status'], 'expired')
-            finally:
-                rt.close()
-
-        # Receiver outage retries cleanly and stop closes receiver while other schedules remain registered
+    def test_local_runtime_receiver_outage_retry_and_stop(self):
+        registry = TaskRegistry(self.root / 'receivers')
+        with self.assertRaisesRegex(ValueError, 'Receiver registration supports'):
+            registry.register({'name': 'Legacy', 'every': 1, 'command': ['echo', 'nope']})
         recv_id = registry.register({'name': 'Receiver', 'every': 0.01, 'receiver': {'server': 'http://127.0.0.1:1'}})['id']
-        rt2 = LocalRuntime(registry, [recv_id])
-        self.addCleanup(rt2.close)
+        self.assertEqual(registry.list()[0]['runtime']['status'], 'registered')
+        rt = LocalRuntime(registry, [recv_id])
+        self.addCleanup(rt.close)
         with patch.object(Receiver, 'tick', side_effect=OSError('offline')):
-            rt2.move(rt2.items[recv_id], 'due')
-            rt2.execute(recv_id)
+            rt.execute(recv_id)
         self.assertEqual(registry.show(recv_id)['runtime']['status'], 'waiting')
+        self.assertEqual(registry.show(recv_id)['runtime']['error'], 'offline')
         registry.stop(recv_id)
-        rt2.last_control = 0
-        rt2.tick()
-        self.assertTrue(rt2.items[recv_id]['receiver'].closed)
-
-        # Killed scheduler cannot restart a surviving action PID until confirm_stopped
-        pids = self.root / 'pids'
-        survive_id = registry.register({
-            'name': 'Controlled', 'every': 0.01, 'repeat': False,
-            'command': [sys.executable, '-c', f'import os,time;from pathlib import Path;Path({str(pids)!r}).write_text(str(os.getpid()));time.sleep(30)'],
-        })['id']
-        argv = [sys.executable, '-m', 'loop_anything', 'client', 'local', '--root', str(registry.root), 'start', survive_id]
-        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            self.pump(lambda: None, lambda: pids.exists() and bool(pids.read_text().strip()) and bool((registry.show(survive_id).get('execution') or {}).get('pid')))
-            proc.kill()
-            proc.wait(5)
-            pid = int(pids.read_text().strip())
-            with self.assertRaisesRegex(Exception, 'Previous action|confirm'):
-                LocalRuntime(registry, [survive_id])
-            exec_id = registry.show(survive_id)['execution']['id']
-            os.killpg(pid, signal.SIGTERM)
-            registry.confirm_stopped(survive_id, exec_id, True)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(5)
-            if pids.exists():
-                try:
-                    os.killpg(int(pids.read_text().strip()), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+        rt.last_control = 0
+        rt.tick()
+        self.assertTrue(rt.items[recv_id]['receiver'].closed)
+        self.assertEqual(registry.show(recv_id)['runtime']['status'], 'stopped')
 
     def test_nas_tool_mailbox_idempotency_team_defaults_workspace_guard_and_mount_relocation(self):
         store, engine, box, client = self.setup_service(database_on_nas=True)
@@ -389,45 +303,17 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         self.pump(lambda: (receiver2.tick(), rep.executors.sync()), lambda: rep.executors.get('large-nas')['state'] == 'completed', 15)
         self.assertEqual((lcall().stdout, large_eff.read_text()), ('z' * size, 'x'))
 
-    def test_remote_agent_session_resume_over_nas_and_http_pty_terminal(self):
-        # 1. Remote Agent assistance wait + exact session resume over NAS ToolMailbox + Receiver
+    def test_local_pty_cursor_query(self):
+        pty_session = ProcessSession('local-pty', {'terminal': True})
+        qres = run_command([sys.executable, '-c', "import os,tty;tty.setraw(0);os.write(1,b'abc\\x1b[6n');assert os.read(0,64)==b'\\x1b[1;4R';print('query-ok')"],
+                           '', 3, session=pty_session)
+        self.assertIn('query-ok', qres.stdout)
+
+    def test_http_receiver_pty_terminal(self):
         base = RuntimeFixture()
         base.setUp()
         self.addCleanup(base.tearDown)
-        base.store.hosting_team = True
         engine = base.engine
-        box = ToolMailbox(base.store, self.root / 'team', engine)
-        engine.platform_url = 'nas://' + str(box.root)
-        engine.executors.root = box.root
-        receiver = Receiver({'server': engine.platform_url, 'capacity': 2}, self.root / 'receiver')
-        self.addCleanup(receiver.close)
-        receiver.tick()
-        engine.executors.sync()
-
-        script = self.root / 'nas_node.py'
-        script.write_text(NAS_NODE_CLI)
-        state_file = self.root / 'session.json'
-        PlatformTools(base.store).call('communication', {
-            'action': 'config', 'operation': 'agent', 'agent_id': 'helper',
-            'agent': {'name': 'helper', 'description': 'Find paper', 'local': True,
-                      'implementation': {'kind': 'agent', 'executor': receiver.ident, 'command': [sys.executable, '-c', NAS_HELPER_CLI], 'prompt': '{{context}}'}},
-        })
-        base.implementations['init'] = {'options': {'default': {
-            'kind': 'agent', 'executor': receiver.ident, 'terminal': True, 'agent_cli': 'custom', 'prompt': '{{context}}',
-            'command': [sys.executable, str(script), str(state_file), 'new', '{{session_id}}', '{{prompt}}'],
-            'resume_command': [sys.executable, str(script), str(state_file), 'resume', '{{session_id}}', '{{prompt}}'],
-        }}, 'default': 'default'}
-        key = base.store.publish(base.bp, base.implementations)['key']
-        rid = base.store.create(key, 'wait remotely')['id']
-        self.pump(lambda: (box.tick(), engine.executors.sync(), receiver.tick(), engine.communication.tick(), engine.tick(rid)),
-                  lambda: base.store.get(rid)['tasks']['init']['status'] in ('completed', 'fault') and self.settled(engine), 25)
-        run = base.store.get(rid)
-        self.assertEqual(run['tasks']['init']['status'], 'completed', run['history'])
-        mem = json.loads(state_file.read_text())
-        self.assertEqual(mem['calls'], ['new', 'resume'])
-        self.assertEqual([e['native_session']['id'] for e in run['executions']], [mem['session']] * 2)
-
-        # 2. HTTP Receiver interactive PTY terminal input + resize + local PTY \x1b[6n cursor query
         platform = PlatformTools(base.store)
 
         class Handler(BaseHTTPRequestHandler):
@@ -466,11 +352,6 @@ class TeamRuntimeAndExecutorTests(unittest.TestCase):
         self.pump(http_recv.tick, lambda: engine.executors.get('term-remote')['state'] == 'completed')
         out_txt = str(engine.terminals.read('run', 'attempt')['output'])
         self.assertTrue('received:from-user' in out_txt and 'columns=121' in out_txt)
-
-        pty_session = ProcessSession('local-pty', {'terminal': True})
-        qres = run_command([sys.executable, '-c', "import os,tty;tty.setraw(0);os.write(1,b'abc\\x1b[6n');assert os.read(0,64)==b'\\x1b[1;4R';print('query-ok')"],
-                           '', 3, session=pty_session)
-        self.assertIn('query-ok', qres.stdout)
 
 
 class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
@@ -619,13 +500,13 @@ class ClientSyncHandshakeAndWheelUpgradeTests(unittest.TestCase):
         self.assertEqual(skill_cache, materialize(pkg, self.root / 'platform_skills'))
 
         rewritten = receiver_context({
-            'platform_url': 'nas:///mnt/cluster/team#communication/req-42/tok-secret',
+            'platform_url': 'nas:///mnt/cluster/team',
             'execution_url': 'nas:///mnt/cluster/team',
             'platform_client': '/server/skills/loop-anything-platform/scripts/call.py',
-            'platform_guide': '/server/skills/loop-anything-platform/references/communication.md',
-            'context': {'platform_url': 'http://127.0.0.1:8767/communication/req-42/tok-secret', 'execution_url': None},
+            'platform_guide': '/server/skills/loop-anything-platform/references/flow-agent.md',
+            'context': {'platform_url': 'http://127.0.0.1:8767', 'execution_url': None},
         }, server_url='https://gateway.team.example/', platform_skill_root=skill_cache)
-        self.assertEqual(rewritten['platform_url'], 'https://gateway.team.example/communication/req-42/tok-secret')
+        self.assertEqual(rewritten['platform_url'], 'https://gateway.team.example')
         self.assertEqual(rewritten['context']['execution_url'], 'https://gateway.team.example')
         self.assertEqual(rewritten['platform_client'], str(skill_cache / 'scripts/call.py'))
 

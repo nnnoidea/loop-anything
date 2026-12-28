@@ -211,7 +211,7 @@ def main():
     parser.add_argument('tool', nargs='?', default='list')
     parser.add_argument('--arguments', default='{}', help='JSON object or @UTF8_JSON_FILE')
     parser.add_argument('--name', help='With list, show one tool and its full arguments. With profile, set the local display name.')
-    parser.add_argument('--created-by', help='Override human attribution for a new Run or standalone collaboration')
+    parser.add_argument('--created-by', help='Override human attribution for a new Run or Timeline')
     parser.add_argument('--url', help='Target for new work/discovery; cannot override existing work')
     parser.add_argument('--space',choices=['local','team'],help='Choose a configured space for this call')
     parser.add_argument('--work', help='Returned work_id for same-name resources or platform-wide follow-up; no address needed')

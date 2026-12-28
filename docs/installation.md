@@ -6,7 +6,7 @@
 
 团队共用一台中央平台服务（`serve --space team`）时，日常只需维护和升级中央机器，成员按实际用途选择接入方式：
 
-1. **日常交互与查看（大多数成员，无需安装平台）**：直接复制或下载团队导出的 `loop-anything-platform` Skill 目录（`scripts/call.py` 仅使用 Python 3.9+ 标准库），执行 `python3 scripts/call.py spaces --team-url <团队地址>`（办公网优先 HTTPS 地址，集群容器使用 `nas:///挂载目录`）与 `python3 scripts/call.py profile --name "<姓名>"`，配合浏览器访问中央团队网页即可发起任务、管理协作目标与查看指标。中央服务更新后，按提示执行 `python3 scripts/call.py sync` 即可同步 Skill。
+1. **日常交互与查看（大多数成员，无需安装平台）**：直接复制或下载团队导出的 `loop-anything-platform` Skill 目录（`scripts/call.py` 仅使用 Python 3.9+ 标准库），执行 `python3 scripts/call.py spaces --team-url <团队地址>`（办公网优先 HTTPS 地址，集群容器使用 `nas:///挂载目录`）与 `python3 scripts/call.py profile --name "<姓名>"`，配合浏览器访问中央团队网页即可发起任务与查看指标。中央服务更新后，按提示执行 `python3 scripts/call.py sync` 即可同步 Skill。
 2. **贡献个人开发机 Agent 或集群算力（按需启动接单端 `receiver`）**：需要由个人开发机／笔记本或集群执行机运行节点时，安装一次客户端并通过 `loop-anything client local` 启动 `receiver`（支持 `accept_kinds` 限定类型，如个人电脑仅设 `["agent"]` 只接 Agent 节点，再配合 `loop-anything spaces --agent-executor <executor_id>` 让中央 Loop 的集群脚本留在中央／集群、Agent 跑在本机）。远程执行时服务端按当前 `build` 自动将匹配的平台辅助脚本随任务下发到接单端缓存；仅当接单协议最低版本（`receiver_revision`）提高时才需执行 `loop-anything upgrade`。
 3. **Loop 构建与私人草稿调试（按需启用本地平台）**：需要私人草稿箱或离线回归回放时，在本机启用本地平台服务（未配置团队地址时默认启用；已配置团队地址时随时通过 `loop-anything service install` 按需启用）。
 
@@ -17,7 +17,7 @@
 3. 在源码或 ZIP 解压目录执行 `python3 install.py`（Windows 使用 `py -3 install.py`）。一次安装获得完整能力（CLI、接单端、Skill 导出与可选本地平台），不提供安装角色选择弹窗；安装器创建独立环境，返回启动文件和 Python 路径，并登记 `loop-anything` 命令。升级保留已有个人地址、任务登记目录与启动配置；需要时可提供团队地址、默认空间和端口参数，默认无需填写。
 4. **默认后台服务规则**：未配置团队地址时，macOS 默认注册并启动本地 `launchd` 后台服务（关闭 Agent、终端或网页不会停止平台，并记录实际本地地址），Windows/Linux 使用前台启动器；**当已配置团队地址**（安装传入 `--team-url` 或个人 `spaces.json` 已有 `team_url`，且此前未安装本地 `launchd` 服务）时，`install.py` 默认跳过注册本机常驻后台平台服务，也不自动填入默认 `local_url`，避免团队成员本机多出一套需要同步维护的冗余平台。后续若需要私人本地平台，随时执行 `loop-anything service install`（及 `loop-anything service start --open`）按需启用。
 5. 可选：执行 `loop-anything spaces --team-url <团队地址>`，或在本地网页「设置 → 常规」配置团队地址。未手动指定默认时，只记录一个地址就使用它，两个都有时优先团队。切换不上传、合并或迁移已有工作。
-6. 将平台 Skill 导出到当前 Agent 的 Skill 目录。派单和本机调度参考随同安装。
+6. 将平台 Skill 导出到当前 Agent 的 Skill 目录。无头接单执行端与外部上报参考随同安装。
 
 ```sh
 "<安装器返回的 Python 路径>" -m loop_anything skills --install-dir "<Agent Skill目录>" --url "<实际 NAS 或 HTTP 地址>"
@@ -25,7 +25,7 @@
 
 7. 重新加载 Skill，执行 `loop-anything check` 检查所选空间，并用 `loop-anything tool list` 查看工具目录。也可在导出的平台 Skill 根目录执行 `python3 scripts/call.py check` 和 `list`。检查不调用模型、不创建 Run。
 
-安装和查询不会启动旧定时任务或接单。需要执行时让 Agent 明确登记并启动。Agent 的模型、工具权限及启动参数由用户管理，Skill 安装不会替用户配置这些内容。
+安装和查询不会自动启动接单执行端。需要执行时让 Agent 或用户明确登记并启动。Agent 的模型、工具权限及启动参数由用户管理，Skill 安装不会替用户配置这些内容。
 
 安装时也可以填写个人配置，例如：
 
@@ -38,7 +38,7 @@ python3 install.py --port 8876
 
 ## 本地与团队空间
 
-安装 Loop Anything 后即可连接团队空间，或按需启用本地工作台。未手动指定时，按已记录地址自动选择，两个都有时优先团队。个人本地服务仅监听回环地址，默认允许休眠；历史定时任务和接单不会因为安装而自动启动。
+安装 Loop Anything 后即可连接团队空间，或按需启用本地工作台。未手动指定时，按已记录地址自动选择，两个都有时优先团队。个人本地服务仅监听回环地址，默认允许休眠；接单执行端不会因为安装而自动启动。
 
 ```sh
 loop-anything spaces
@@ -69,7 +69,7 @@ NAS 工具地址与网页地址可分别配置：`spaces --team-url nas:///挂�
 "<已安装的 Python 路径>" -m loop_anything register
 ```
 
-注册不启动服务、不创建数据库、不注册具名 Agent，也不启动接单或定时任务。
+注册不启动服务、不创建数据库，也不启动接单执行端。
 
 ## 本地预览
 
@@ -105,13 +105,13 @@ python3 -m loop_anything serve --demo --open
 
 原生配置位于 `~/Library/LaunchAgents/com.loop-anything.platform.plist`，日志位于用户数据目录的 `logs/`；没有第二套平台服务配置。安装时保存 PATH 和显式配置的服务环境，不会复制全部终端环境。其他必需环境变量可按需配置到该 plist 的 EnvironmentVariables，停止后修改，再启动。
 
-指定已有平台数据时，将 `--db 绝对路径` 放在 `serve` 等子命令前；平台不自动搬迁或合并数据库。平台状态 `/api/platform` 返回实际路径。换本地端口或平台数据时，用 `loop-anything spaces --local-url http://127.0.0.1:PORT --local-registry /绝对路径/workspace.db.schedules` 更新个人配置；已有任务仍使用其原地址。
+指定已有平台数据时，将 `--db 绝对路径` 放在 `serve` 等子命令前；平台不自动搬迁或合并数据库。平台状态 `/api/platform` 返回实际路径。换本地端口或平台数据时，用 `loop-anything spaces --local-url http://127.0.0.1:PORT --local-registry /绝对路径/workspace.db.receivers` 更新个人配置；已有任务仍使用其原地址。
 
-中央机器或完整本地安装升级前确认没有在途操作，再用新源码或安装包执行原安装命令。统一执行 `python3 install.py`，保留原 `--prefix`；安装器自动沿用已保存的后台服务配置，不再接收安装角色或部署模式参数。先正常停止本机调度和接单进程，升级后按需要明确启动。macOS 安装器先验证设置并备份原程序环境，再停止旧服务、更新并启动；可用性检查、安装或启动失败时恢复原环境、plist 和启动文件，只重新启动升级前正在运行的服务。如果恢复也失败，会保留备份并明确报告位置。不会以新库替代原平台数据。Windows/Linux 保留原前台启动器的平台数据和启动命令；显式 `--port` 只修改该命令的端口，不猜测自定义任务登记目录对应哪个数据库。前台平台先退出进程再升级。
+中央机器或完整本地安装升级前确认没有在途操作，再用新源码或安装包执行原安装命令。统一执行 `python3 install.py`，保留原 `--prefix`；安装器自动沿用已保存的后台服务配置，不再接收安装角色或部署模式参数。先正常停止本机接单进程，升级后按需要明确启动。macOS 安装器先验证设置并备份原程序环境，再停止旧服务、更新并启动；可用性检查、安装或启动失败时恢复原环境、plist 和启动文件，只重新启动升级前正在运行的服务。如果恢复也失败，会保留备份并明确报告位置。不会以新库替代原平台数据。Windows/Linux 保留原前台启动器的平台数据和启动命令；显式 `--port` 只修改该命令的端口，不猜测自定义接单登记目录对应哪个数据库。前台平台先退出进程再升级。
 
 团队成员客户端日常无需随中央服务频繁重装：
 - **Skill 按需显式同步**：当中央服务端 `build` 更新时，`call.py` 仅在 `stderr` 打印一行更新提示，不静默自动覆盖本机文件。在导出的平台 Skill 目录执行 `python3 scripts/call.py sync`（可选 `--space`／`--url`），脚本校验 `workspace_id` 一致后从服务端 `/api/skills`（或 NAS 同步入口）原子替换本地 Skill 目录（保留同级 `.loop-anything-platform.previous` 备份，不改动 `~/.config/loop-anything/` 个人配置），之后重新加载 Skill 并执行 `check`。
-- **接单端缓存下发与按需 `upgrade`**：远程执行任务时，服务端会按当前 `build` 将平台辅助脚本随执行资源一并下发到接单端缓存。接单端握手时上报 `receiver_revision`；若低于服务端最低要求，服务端将其标为“需升级”（`upgrade_required: true`）并暂停派发新任务。此时先执行 `loop-anything client local stop <ID>` 停止运行中的本机接单／调度任务，再执行 `loop-anything upgrade`（可选 `--space`／`--url`）即可直接从服务端 `/api/package` 拉取同版本包完成更新。
+- **接单端缓存下发与按需 `upgrade`**：远程执行任务时，服务端会按当前 `build` 将平台辅助脚本随执行资源一并下发到接单端缓存。接单端握手时上报 `receiver_revision`；若低于服务端最低要求，服务端将其标为“需升级”（`upgrade_required: true`）并暂停派发新任务。此时先执行 `loop-anything client local stop <ID>` 停止运行中的本机接单进程，再执行 `loop-anything upgrade`（可选 `--space`／`--url`）即可直接从服务端 `/api/package` 拉取同版本包完成更新。
 
 也可在中央机器上用原命令加 `--replace` 重新导出 Skill。安装器不转换旧数据格式，也不以新建空库替代已有平台数据。
 
@@ -127,7 +127,7 @@ python3 -m loop_anything serve --demo --open
 python3 -m loop_anything --db /绝对路径/runs.sqlite3 serve --space team --host 0.0.0.0
 ```
 
-macOS 若已启用本地后台服务，先执行 `loop-anything service stop`，再执行 `loop-anything service install --space team --host 0.0.0.0` 配置团队服务。未指定的平台数据和端口沿用已有配置。团队服务端（`--space team`）上启动的定时任务在服务重启后会自动恢复已启用状态（个人本地 `--space local` 定时任务保持重启不自动恢复）。
+macOS 若已启用本地后台服务，先执行 `loop-anything service stop`，再执行 `loop-anything service install --space team --host 0.0.0.0` 配置团队服务。未指定的平台数据和端口沿用已有配置。
 
 **混合接入（HTTPS 网关 + 集群 NAS）注意**：当中央服务同时开启 HTTP 与 `--team-dir` NAS 入口，并通过办公网身份代理网关对外暴露 HTTPS 域名时，若集群计算容器无法访问该办公网网关域名，服务端**不得**将 `--public-url` 设为该网关域名——应保留团队模式默认的 NAS 回调地址供集群容器回调，而经 HTTP(S) 连接的个人开发机 `receiver` 会自动使用自身配置的 `server` URL 改写下发任务上下文中的 `platform_url` 与 `execution_url`。
 
@@ -164,7 +164,7 @@ NAS 通信统一使用这个根目录，内部由平台管理：`api/` 保存平
 
 安装一次即可用 `loop-anything tool` 操作平台、`loop-anything client local run --server <URL> --accept-kinds agent` 一条命令启动本机无头接单执行端，以及在接单端需更新时用 `loop-anything upgrade` 从服务端同步包版本。
 
-导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录，支持 `python3 scripts/call.py sync` 按服务端 `build` 显式同步最新 Skill。如果希望日常按业务任务提问时就能让 Agent 直接定位并启动某个已安装的 Loop，可运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`（或 `--sync-loops`）导出极薄业务启动器 Skill。更新 Skill 不修改默认地址，也不启动旧任务；接单和个人调度仍需明确启动。
+导出的平台 Skill 与安装后的命令共用个人空间配置和原平台绑定记录，支持 `python3 scripts/call.py sync` 按服务端 `build` 显式同步最新 Skill。如果希望日常按业务任务提问时就能让 Agent 直接定位并启动某个已安装的 Loop，可运行 `loop-anything skills --loop <loop_id> --install-dir <Agent-Skill-目录> --replace`（或 `--sync-loops`）导出极薄业务启动器 Skill。更新 Skill 不修改默认地址，也不启动旧任务；接单执行端仍需明确启动。
 
 
-当前工作区的工具 API revision 为 19（共 30 个收敛后的平台工具，含外部工作流主动上报 `report_external`、直接推送观测视图 `observations(action="put_view")`、跨 Timeline 横向对比 `compare_timelines` 与离线决策节点回归评测 `check_loop(mode="eval_cases" | "replay")`）。平台不为旧工具名或旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。
+当前工作区的工具 API revision 为 20（包含外部工作流主动上报 `report_external`、直接推送观测视图 `observations(action="put_view")`、跨 Timeline 横向对比 `compare_timelines`、发布别名与安全护栏以及离线决策节点回归评测 `check_loop(mode="eval_cases" | "replay")`）。平台不为旧工具名或旧实现增加兼容转换或回退，也不按存储格式编号人为拒绝可用数据；读取时校验实际所需结构。安装包构建和验证使用独立临时平台数据，不自动替换正在运行的用户平台数据。

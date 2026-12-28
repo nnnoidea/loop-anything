@@ -178,14 +178,13 @@ test('roundGraph and parallelRows preserve cross-round handoff decisions, untagg
   assert.deepEqual(history.parallelRows(pNodes, pLinks, levels), [['a', 'b'], ['decision'], ['c', 'd'], ['review'], ['unrelated']]);
 });
 
-test('Run workspace usability hints surface true idle state, active node links, recorded user actions, and original-chat notification summary', () => {
+test('Run workspace usability hints surface true idle state, active node links, and recorded user actions', () => {
   const ctx = vm.createContext({esc, routeHash: r => `#run/${r.id}/task/${r.task}`});
   const loadSlice = (file, begin, end) => {
     const text = fs.readFileSync(`loop_anything/web/${file}`, 'utf8');
     vm.runInContext(text.slice(text.indexOf(begin), text.indexOf(end, text.indexOf(begin))), ctx);
   };
   loadSlice('settings.js', 'function runIdleHint(', 'function runTaskLink(');
-  loadSlice('communication.js', 'function groupNotificationSummary(', 'async function editGroupNotifications(');
   loadSlice('workspace.js', 'function runningNodesHTML(', 'function taskCard(');
 
   const idleVal = {status: 'running', settings: {}, tasks: {a: {status: 'completed'}}};
@@ -218,10 +217,6 @@ test('Run workspace usability hints surface true idle state, active node links, 
   });
   assert.equal(deferred.label, '等待用户处理');
   assert.equal(deferred.note, '请确认第七轮预算上限。');
-
-  assert.match(ctx.groupNotificationSummary({}), /原会话通知/);
-  assert.doesNotMatch(ctx.groupNotificationSummary({}), /通信仅保留平台记录/);
-  assert.match(ctx.groupNotificationSummary({x: {enabled: true, sender_name: '机器', route: '通知'}}), /无原聊天来源时/);
 
   const nodes = {}, tasks = {}, executions = [];
   for (const [id, status, attempt] of [
@@ -336,7 +331,7 @@ test('eval runs, read-only cases, diagnostic review, errored replays, and A/B pa
 
   const reviewItems = [{id: 's1', title: '<Iter> Loop', state: 'completed', count: 4, reported_at: 1000, scope: {loop_id: 'iter-opt'}, report_url: '/api/assignments/review/report?k=1'}];
   assert.match(ctx.loopDiagnosticReviewHTML('iter-opt', reviewItems, true), /&lt;Iter&gt; Loop[\s\S]*?覆盖 4 个 Run[\s\S]*?查看报告/);
-  assert.match(ctx.loopDiagnosticReviewHTML('other-loop', reviewItems, true, 'pkg-2'), /还没有运行复盘报告[\s\S]*?data-review-key="pkg-2"/);
+  assert.match(ctx.loopDiagnosticReviewHTML('other-loop', reviewItems, true, 'pkg-2'), /还没有已发布的运行复盘报告[\s\S]*?data-review-loop="other-loop"/);
 
   // Errored replay without bogus removals & HTML escaping
   const errHtml = ctx.evalResultsHTML({

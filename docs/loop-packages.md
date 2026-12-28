@@ -24,7 +24,7 @@
 
 每个导出包自动带 `config.example.json`；作者提供同名资源时原样保留。安装后，接收方配置保存在服务工作区的 `loop-configs/<安装key>.json`，不修改包内定义或资源，不随再次导出泄漏。`loop_config(action="read_config")` 返回实际路径与 revision，`loop_config(action="set_config")` 保存配置；新 Run 快照配置，旧 Run 和重试保持原样。
 
-配置支持启动参数、候选选择、命令／cwd／executor／具名 Agent 等执行字段，以及既有内置流程 Agent。网页「技术资料 → 运行配置文件」可查看和下载；草稿在「技术资料 → 运行配置模板」查看分享模板。字段、覆盖顺序和例子见 [平台 Skill 运行配置](../skills/loop-anything-platform/references/loop-config.md)。没有配置仍沿用现有 Loop；安装不探测外部服务或启动业务任务。
+配置支持启动参数、候选选择、命令／cwd／executor 等执行字段，以及既有内置流程 Agent。网页「技术资料 → 运行配置文件」可查看和下载；草稿在「技术资料 → 运行配置模板」查看分享模板。字段、覆盖顺序和例子见 [平台 Skill 运行配置](../skills/loop-anything-platform/references/loop-config.md)。没有配置仍沿用现有 Loop；安装不探测外部服务或启动业务任务。
 
 ## 工作台与构建分工
 
