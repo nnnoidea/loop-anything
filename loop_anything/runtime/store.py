@@ -378,8 +378,6 @@ class Store:
         if not isinstance(run.get('agent_sessions'),list) or not isinstance(run.get('timeline_id'),str) or not run['timeline_id']:
             raise Invalid('Run needs a Timeline reference and agent sessions')
         self.load_method(db,run)
-        from loop_anything.runtime.timelines import materialize_retained
-        materialize_retained(run)
         for field, section in self.PARTS.items():
             if field == 'history' and not include_history:
                 run[field] = []
@@ -390,8 +388,11 @@ class Store:
                 run[field] = {v['id']: v for v in rows}
             else:
                 run[field] = rows
-        entry=next((t for t in run['tasks'].values() if t['origin'].get('entry') and t['spec']['node']==run['loop_definition'].get('entry')),None)
-        if entry:run['loop_definition']['seed']['id']=entry['id']
+        entry_node = run['loop_definition'].get('entry')
+        entry = (next((t for t in run['tasks'].values() if t['origin'].get('entry') and not t.get('contract_id') and t['spec']['node'] == entry_node), None)
+                 or next((t for t in run['tasks'].values() if t['origin'].get('entry') and t['spec']['node'] == entry_node), None))
+        if entry and run['loop_definition'].get('seed'):
+            run['loop_definition']['seed']['id'] = entry['id']
         if run.get('timeline_id'):
             from loop_anything.runtime import timelines
             timeline=timelines.get(db,run['timeline_id'])
@@ -440,7 +441,7 @@ class Store:
                         record_task_fault(db, run, value)
                     if any(value.get(k)!=previous.get(k) for k in ('status','revision','execution_id')):
                         from loop_anything.runtime.events import emit
-                        emit(db,'task',run['timeline_id'],run['id'],key,{'node':timelines.logical_node(run,value['spec']['node']),
+                        emit(db,'task',run['timeline_id'],run['id'],key,{'node':value['spec']['node'],
                              'status':value['status'],'previous':previous.get('status'),'revision':value.get('revision')})
                 if old.get(key) != (position, document):
                     db.execute('INSERT OR REPLACE INTO timeline_parts VALUES (?,?,?,?,?)',

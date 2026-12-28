@@ -480,8 +480,11 @@ def discover_targets_for_execution(store, run, execution, *, config=None, extra_
     if isinstance(cwd, str) and cwd.strip():
         dir_specs.append({'path': cwd.strip(), 'role': 'cwd'})
 
-    bp = run.get('loop_definition') or {}
-    node = (bp.get('nodes') or {}).get(execution.get('node', ''), {})
+    from loop_anything.runtime import timelines
+    try:
+        node = timelines.node_for_attempt(run, execution)
+    except (KeyError, ValueError):
+        node = {}
     if node and node.get('resources'):
         try:
             from loop_anything.runtime.shared_resources import resolve as resolve_resources

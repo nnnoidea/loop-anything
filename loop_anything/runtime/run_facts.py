@@ -89,14 +89,21 @@ def projection(source):
         if source in ('attempts','tasks','history'):
             node = {'attempts':"json_extract(p.document,'$.node')",'tasks':"json_extract(p.document,'$.spec.node')",
                     'history':"json_extract(a.document,'$.node')"}[source]
-            retained = "json_extract(r.document,'$.retained_nodes.'||json_quote("+node+")"
-            columns['node'] = "coalesce("+retained+"||'.node_id'),"+node+")"
+            cid = {'attempts':"json_extract(p.document,'$.contract_id')",'tasks':"json_extract(p.document,'$.contract_id')",
+                   'history':"json_extract(a.document,'$.contract_id')"}[source]
+            hc_base = "CASE WHEN "+cid+" IS NOT NULL THEN json_extract(r.document,'$.historical_contracts.'||json_quote("+cid+")"
+            hc_key = hc_base+"||'.loop_key') END"
+            hc_label = hc_base+"||'.node.label') END"
+            hc_version = hc_base+"||'.loop_version') END"
+            columns['node'] = node
             stamped = {'attempts':"json_extract(p.document,'$.loop_key')",'tasks':"json_extract(p.document,'$.loop_key')",
                        'history':"json_extract(a.document,'$.loop_key')"}[source]
-            joins += " LEFT JOIN loop_definitions prior ON prior.key=coalesce("+stamped+","+retained+"||'.loop_key'))"
-            columns['label'] = ("coalesce("+retained+"||'.node.label'),"
-                                "json_extract(l.document,'$.nodes.'||json_quote("+node+")||'.label'),"+node+")")
-            columns['version'] = "coalesce(json_extract(prior.document,'$.version'),json_extract(l.document,'$.version'))"
+            joins += " LEFT JOIN loop_definitions prior ON prior.key=coalesce("+hc_key+","+stamped+")"
+            columns['label'] = (
+                "CASE WHEN "+cid+" IS NOT NULL THEN coalesce("+hc_label+","+node+") "
+                "ELSE coalesce(json_extract(l.document,'$.nodes.'||json_quote("+node+")||'.label'),"+node+") END"
+            )
+            columns['version'] = "coalesce(NULLIF("+hc_version+",''),json_extract(prior.document,'$.version'),json_extract(l.document,'$.version'))"
         if source == 'attempts':
             joins += """ LEFT JOIN timeline_parts t ON t.run_id=r.id AND t.section='tasks'
                          AND t.item=json_extract(p.document,'$.task_id')
@@ -222,8 +229,7 @@ def _resolve_target_runs(db, run_ids=None, *, loop_id=None):
         " json_extract(l.document,'$.version') AS version,"
         " " + RUN_STATUS + " AS status,"
         " json_extract(r.document,'$.created_at') AS created_at,"
-        " json_extract(r.document,'$.timeline_id') AS timeline_id,"
-        " json_extract(r.document,'$.retained_nodes') AS retained_nodes"
+        " json_extract(r.document,'$.timeline_id') AS timeline_id"
         " FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')"
     )
     where = []
@@ -417,21 +423,11 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
         }
 
     run_meta = {}
-    retained_by_run = {}
     timeline_by_run = {}
     for r in run_rows:
         rid = r['run_id']
         run_meta[rid] = r
         timeline_by_run[rid] = r.get('timeline_id') or ''
-        raw_ret = r.get('retained_nodes')
-        retained_by_run[rid] = json.loads(raw_ret) if isinstance(raw_ret, str) and raw_ret else {}
-
-    def logical_node(rid, node_id):
-        if not node_id:
-            return ''
-        ret = retained_by_run.get(rid) or {}
-        entry = ret.get(node_id)
-        return entry.get('node_id', node_id) if isinstance(entry, dict) else node_id
 
     ids_json = json.dumps(list(run_meta))
     tasks_by_run = defaultdict(dict)
@@ -480,8 +476,7 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
         elif kind in ('route_fired', 'route_skipped'):
             src_task_id = det.get('task_id')
             src_task = tasks_by_run[rid].get(src_task_id) if src_task_id else None
-            src_node_raw = (src_task or {}).get('spec', {}).get('node') or det.get('node_id') or ''
-            src_node = logical_node(rid, src_node_raw)
+            src_node = (src_task or {}).get('spec', {}).get('node') or det.get('node_id') or ''
             event = det.get('event') or 'completed'
             route_id = det.get('route_id') or ''
             is_flow = bool(det.get('flow_agent'))
@@ -552,7 +547,7 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
             src_node_raw = trigger.get('node_id')
             if not src_node_raw and trigger.get('task_id') in tasks_map:
                 src_node_raw = (tasks_map[trigger['task_id']].get('spec') or {}).get('node')
-            src_node = logical_node(rid, src_node_raw or '')
+            src_node = src_node_raw or ''
             event = trigger.get('event') or 'completed'
             route_id = trigger.get('route_id') or origin.get('route_id') or ''
 
@@ -579,7 +574,7 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
                 if isinstance(p, str) and p
             })
             planned_nodes = sorted({
-                logical_node(rid, (t.get('spec') or {}).get('node'))
+                (t.get('spec') or {}).get('node')
                 for t in planned
                 if (t.get('spec') or {}).get('node')
             })

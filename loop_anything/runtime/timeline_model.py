@@ -202,7 +202,7 @@ def validate_fallback(bp, implementations, node_id):
         check_parameters(config, {}, 'Fallback ' + ident + ' parameters')
 
 
-def check_task(bp, tasks):
+def check_task(bp, tasks, *, node=None):
     if not isinstance(tasks.get('id'), str) or not tasks['id']:
         raise Invalid('Task needs a stable id')
     if 'implementation' in tasks and tasks['implementation'] is not None and (not isinstance(tasks['implementation'], str) or not tasks['implementation']):
@@ -211,7 +211,8 @@ def check_task(bp, tasks):
         raise Invalid('Task round must be a nonempty display label')
     if 'ref' in tasks and (not isinstance(tasks['ref'], str) or not tasks['ref'].strip()):
         raise Invalid('Task ref must be nonempty text')
-    node = bp['nodes'].get(tasks.get('node'))
+    if node is None:
+        node = bp['nodes'].get(tasks.get('node'))
     if node is None:
         raise Invalid('Task must target a declared node')
     after = tasks.get('after', [])
@@ -263,12 +264,13 @@ def validate_settings(settings):
         raise Invalid('Objective and constraints must be natural-language text')
 
 
-def validate_result(bp, node_id, outputs):
-    node = bp['nodes'][node_id]
+def validate_result(bp, node_id, outputs, *, node=None, records=None):
+    node = node if node is not None else bp['nodes'][node_id]
+    records = records if records is not None else bp['records']
     if not isinstance(outputs, dict) or set(outputs) != set(node['outputs']):
         raise Invalid('All declared outputs must be submitted together to finish')
     for name, spec in node['outputs'].items():
-        contract(outputs[name], bp['records'][spec['record_type']], name)
+        contract(outputs[name], records[spec['record_type']], name)
 
 
 def validate_global_agent(bp, implementations, node_id):

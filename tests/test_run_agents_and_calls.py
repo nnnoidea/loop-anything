@@ -308,13 +308,17 @@ class RunAgentTests(unittest.TestCase):
         self.assertEqual([(f['label'], f['value']) for f in detail['tasks']['quality']['node_details']['facts']],
                          [('样本', 100), ('总容量', 8)])
 
-        # Retained node details fallback stays within the same Loop id
+        # Historical node details fallback stays within the same Loop id
         prev_key = self.store.publish(self.bp, self.implementations)['key']
         other_key = self.store.publish(dict(self.bp, id='another-loop'), self.implementations)['key']
         specs = [{'title': '结果', 'fields': [{'label': '结果', 'sources': [{'path': 'outputs.result'}]}]}]
         n_reason = self.bp['nodes']['reason']
-        fake_run = {'loop_definition': dict(self.bp, nodes={'reason': dict(n_reason, details=specs), 'older': n_reason, 'other': n_reason}),
-                    'loop_key': 'new', 'retained_nodes': {'older': {'node_id': 'reason', 'loop_key': prev_key}, 'other': {'node_id': 'reason', 'loop_key': other_key}}}
+        fake_run = {'loop_definition': dict(self.bp, nodes={'reason': dict(n_reason, details=specs)}),
+                    'loop_key': 'new',
+                    'historical_contracts': {
+                        'older': {'node_id': 'reason', 'loop_key': prev_key, 'node': n_reason},
+                        'other': {'node_id': 'reason', 'loop_key': other_key, 'node': n_reason},
+                    }}
         with self.store.connection() as db:
             res_specs = specifications(db, fake_run)
         self.assertEqual(res_specs['older'], specs)

@@ -63,8 +63,8 @@ def validate_routes(bp):
                     raise Invalid(str(exc), path=here + ['when']) from None
 
 
-def original_method(store, run, retained):
-    source_id = retained['source_run_id']
+def original_method(store, run, entry):
+    source_id = entry['source_run_id']
     if source_id == run['id']:
         return run
     try:
@@ -74,21 +74,25 @@ def original_method(store, run, retained):
 
 
 def reported_tasks(store, run, execution, envelope):
-    """A late report may declare a child using its original port contract."""
-    from loop_anything.runtime.timelines import retain_node
+    """A late report may declare a child using its original port contract (cross-Run continuation)."""
+    from loop_anything.runtime import timelines
+    from loop_anything.runtime.implementations import selected
     specs = envelope.get('tasks', [])
-    retained = run.get('retained_nodes', {}).get(execution['node'])
-    if not specs or not retained:
-        return specs
-    source = original_method(store, run, retained)
+    entry = timelines.attempt_contract(run, execution)
+    if not specs or not entry:
+        return specs, {}
+    source = original_method(store, run, entry)
     if source is run:
-        return specs
+        return specs, {}
     specs = copy.deepcopy(specs)
+    bound = {}
     for spec in specs:
         if spec.get('node') in source['loop_definition']['nodes']:
-            spec['node'] = retain_node(run, source, spec)
-            spec.pop('implementation', None)
-    return specs
+            impl_id, impl = selected(source, {'spec': spec})
+            bound[spec['id']] = timelines.freeze_contract(
+                run, source, spec['node'], implementation_id=impl_id, implementation=impl,
+            )
+    return specs, bound
 
 
 def prepare_routes(store, run, execution, report, context):
@@ -96,21 +100,23 @@ def prepare_routes(store, run, execution, report, context):
 
     This also protects timer/event callers which catch errors within Store.edit.
     """
+    from loop_anything.runtime import timelines
+    from loop_anything.runtime.implementations import selected
     if run.get('superseded_by'):return [], [], None
-    node = run['loop_definition']['nodes'][execution['node']]
+    node = timelines.node_for_attempt(run, execution)
     routes = [r for r in node.get('routes', []) if r['event'] == report['event']]
     if not routes:
         return [], [], None
     shadow = copy.deepcopy(run)
-    retained=run.get('retained_nodes',{}).get(execution['node'])
-    source=run
-    if retained:
-        source=original_method(store,run,retained)
+    entry = timelines.attempt_contract(run, execution)
+    source = original_method(store, run, entry) if entry else run
     actor = owner_for(run, execution['token']) if execution['implementation']['kind'] == 'agent' else None
-    for spec in attach_tasks(shadow, reported_tasks(store, shadow, execution, report.get('envelope', {})), execution['task_id'], actor):
-        add_task(shadow, spec, {'execution': execution['id']})
-    task_spec = run['tasks'][execution['task_id']]['spec']
-    context = dict(context, task={'id': execution['task_id'], 'node': retained['node_id'] if retained else execution['node'],
+    rep_specs, rep_contracts = reported_tasks(store, shadow, execution, report.get('envelope', {}))
+    for spec in attach_tasks(shadow, rep_specs, execution['task_id'], actor):
+        add_task(shadow, spec, {'execution': execution['id']}, contract_id=rep_contracts.get(spec['id']))
+    task = run['tasks'][execution['task_id']]
+    task_spec = task['spec']
+    context = dict(context, task={'id': execution['task_id'], 'node': execution['node'],
                                  'outputs': task_spec['outputs'], 'round': task_spec.get('round')})
     from loop_anything.runtime.task_refs import resolve_task_references, describe_references
     prepared, firings = [], []
@@ -132,10 +138,20 @@ def prepare_routes(store, run, execution, report, context):
                 if route.get('flow_agent'):
                     from loop_anything.runtime.flow_agent import prepare
                     spec, origin = prepare(run, execution, report, route, current)
-                    if retained and source is not run:
-                        from loop_anything.runtime.timelines import retain_node
-                        spec['node']=retain_node(shadow,source,spec)
-                    prepared.append((spec, origin))
+                    flow_cid = None
+                    if source is not run:
+                        if '$flow_agent' in source['loop_definition']['nodes']:
+                            fa_impl = source['implementations']['$flow_agent']['options']['default']
+                            flow_cid = timelines.freeze_contract(
+                                shadow, source, '$flow_agent', implementation_id='default', implementation=fa_impl,
+                            )
+                        elif task.get('flow_agent_contract_id'):
+                            flow_cid = task['flow_agent_contract_id']
+                    elif '$flow_agent' not in run['loop_definition']['nodes']:
+                        flow_cid = task.get('flow_agent_contract_id')
+                        if not flow_cid or flow_cid not in (shadow.get('historical_contracts') or {}):
+                            raise Invalid('Flow Agent is not configured for this route')
+                    prepared.append((spec, origin, flow_cid))
                     firing['batches'].append({'task_ids': [spec['id']]})
                     continue
                 values, steps = expand(route['values'], current), expand(route.get('steps', {}), current)
@@ -146,27 +162,30 @@ def prepare_routes(store, run, execution, report, context):
                 key = ['route', execution['id'], report['report_id'], route['id'], index]
                 specs = build_plan(source['loop_definition'], route['plan'], digest(key), values, steps,
                                    expand(route['round'], current) if 'round' in route else None, summary, defer_references=True, resolved_overrides=True)
-                if retained and source is not run:
-                    from loop_anything.runtime.timelines import retain_node
+                spec_contracts = {}
+                if source is not run:
                     for spec in specs:
-                        spec['node']=retain_node(shadow,source,spec)
-                        spec.pop('implementation',None)
+                        impl_id, impl = selected(source, {'spec': spec})
+                        spec_contracts[spec['id']] = timelines.freeze_contract(
+                            shadow, source, spec['node'], implementation_id=impl_id, implementation=impl,
+                        )
                 origin = {'execution': execution['id'], 'route_id': route['id'], 'report_id': report['report_id'],
                           'plan': route['plan'], 'batch_id': summary['batch_id'], 'item_index': index}
                 for spec in attach_tasks(shadow, specs, execution['task_id'], actor):
-                    prepared.append((spec, origin))
+                    prepared.append((spec, origin, spec_contracts.get(spec['id'])))
                 firing['batches'].append(dict(summary, task_ids=[s['id'] for s in specs]))
             firing['status'] = 'fired' if firing['batches'] else 'skipped'
             firings.append(firing)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise Invalid('Route ' + route['id'] + ': ' + str(exc), path=['nodes', execution['node'], 'routes', route['id']]) from None
-    resolved = resolve_task_references([spec for spec, _ in prepared], [t['spec'] for t in shadow['tasks'].values()])
-    prepared = [(spec, original[1]) for spec, original in zip(resolved, prepared)]
-    for spec, origin in prepared:
-        try:add_task(shadow, spec, origin)
+    resolved = resolve_task_references([spec for spec, _, _ in prepared], [t['spec'] for t in shadow['tasks'].values()])
+    prepared = [(spec, original[1], original[2]) for spec, original in zip(resolved, prepared)]
+    for spec, origin, cid in prepared:
+        try:add_task(shadow, spec, origin, contract_id=cid)
         except Invalid as exc:raise Invalid('Route ' + origin['route_id'] + ': ' + str(exc)) from None
     for firing in firings:
         for batch in firing['batches']:
             batch['references'] = describe_references([s for s in resolved if s['id'] in batch['task_ids']])
     validate_task_dependencies(shadow)
-    return prepared, firings, shadow.get('retained_nodes') if retained else None
+    changed_contracts = shadow.get('historical_contracts') if shadow.get('historical_contracts') != run.get('historical_contracts') else None
+    return prepared, firings, changed_contracts

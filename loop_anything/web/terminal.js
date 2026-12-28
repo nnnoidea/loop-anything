@@ -17,7 +17,7 @@ function terminalSend(view,body){
 async function openTerminal(executionId,sessionId=null){
   closeTerminal();
   const attempt=run.executions.find(e=>e.id===executionId);if(!attempt)return;
-  $('terminal-title').textContent=`${nodeLabel(attempt.node)} · 第 ${attempt.attempt} 次执行`;
+  $('terminal-title').textContent=`${attemptNode(attempt)?.label || nodeLabel(attempt.node)} · 第 ${attempt.attempt} 次执行`;
   $('terminal-status').textContent='连接中…';$('terminal-error').textContent='';$('terminal-screen').replaceChildren();$('terminal-session').replaceChildren();$('terminal-interrupt').disabled=true;$('terminal-recover').hidden=true;
   terminalDialog.showModal();
   const term=new Terminal({convertEol:!attempt.implementation.terminal,disableStdin:true,cursorBlink:true,fontSize:13,scrollback:10000,theme:{background:'#151923',foreground:'#e4e8ef'},linkHandler:{activate:()=>{}}});

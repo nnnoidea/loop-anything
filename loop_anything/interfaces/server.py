@@ -322,8 +322,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     run = store.get(parts[2])
                     attempt = engine.execution(run, query['execution'][0])
                     port = query['output'][0]
-                    node = run['loop_definition']['nodes'][attempt['node']]
-                    schema = run['loop_definition']['records'][node['outputs'][port]['record_type']]
+                    from loop_anything.runtime import timelines
+                    node = timelines.node_for_attempt(run, attempt)
+                    schemas = timelines.schemas_for_attempt(run, attempt)
+                    schema = schemas[node['outputs'][port]['record_type']]
                     value = attempt['outputs'][port]
                     for key in json.loads(query.get('path', ['[]'])[0]):
                         if schema['type'] == 'array' and type(key) is int:
@@ -334,8 +336,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                             raise Invalid('Invalid artifact field')
                     if schema.get('format') != 'file' or not isinstance(value, str):
                         raise Invalid('This output is not a declared file')
-                    from loop_anything.runtime.timelines import task_resources
-                    resource_key,_=task_resources(run,attempt['node'])
+                    resource_key, _ = timelines.resources_for_attempt(run, attempt)
                     _, package_root = load_installed(store.filename, resource_key)
                     directory = Path(attempt['implementation'].get('cwd') or package_root)
                     base = (directory if directory.is_absolute() else Path(package_root) / directory).resolve()
@@ -363,9 +364,9 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             elif len(parts) == 5 and parts[:2] == ['api', 'runs'] and parts[3] == 'snapshot':
                 run = store.get(parts[2])
                 execution = engine.execution(run, parts[4])
-                from loop_anything.interfaces.agent_tasks import node_for
+                from loop_anything.runtime import timelines
                 self.send({'snapshot': run, 'execution_id': execution['id'], 'token': execution.get('token'),
-                           'settings_revision': execution['settings_revision'], 'output_contract': node_for(run, execution['node'])['outputs']})
+                           'settings_revision': execution['settings_revision'], 'output_contract': timelines.node_for_attempt(run, execution)['outputs']})
             else:
                 if parts == ['favicon.ico']:
                     self.send_response(204)

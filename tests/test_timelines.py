@@ -272,7 +272,8 @@ class TimelineStateAndContinuationTests(unittest.TestCase):
         done = self.store.get(new['id'])
         joined = next(x for x in done['executions'] if x['task_id'] == 'join')
         self.assertEqual(joined['inputs']['items'], ['A1', 'future'])
-        follow = next(x for x in done['executions'] if done.get('retained_nodes', {}).get(x['node'], {}).get('node_id') == 'produce' and x['task_id'] != 'cand_b')
+        follow = next(x for x in done['executions'] if x['node'] == 'produce' and x['task_id'] != 'cand_b')
+        self.assertIn(follow.get('contract_id'), done.get('historical_contracts', {}))
         self.assertEqual(follow['inputs']['source'], 'original')
 
     def test_retained_package_resources_follow_original_loop_after_removal(self):

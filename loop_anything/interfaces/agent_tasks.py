@@ -117,9 +117,8 @@ def gated(run, tasks):
         if not hook.get('enabled', True) or hook['action'] != 'pause' or hook['phase'] != 'before':
             continue
         target = hook['target']
-        from loop_anything.runtime.timelines import logical_node
         node = tasks['spec']['node']
-        if target.get('node', node) not in (node, logical_node(run, node)) or target.get('tasks', tasks['id']) != tasks['id']:
+        if target.get('node', node) != node or target.get('tasks', tasks['id']) != tasks['id']:
             continue
         firings = [f for f in run['hook_firings'] if f['hook'] == hook['id']]
         current = next((f for f in firings if f['tasks'] == tasks['id']), None)
@@ -135,15 +134,16 @@ def run_snapshot(store, run, owner):
     """Execution overview derived from the Run; task details stay in read_task."""
     from collections import Counter
     from loop_anything.packaging.packages import resolve_skill
+    from loop_anything.runtime import timelines
     from loop_anything.runtime.timelines import public_status
     executions={e['id']:e for e in run['executions']}
     tasks=[]
     for task in run['tasks'].values():
         attempt=executions.get(task.get('execution_id'),{})
-        node=node_for(run,task['spec']['node'])
-        tasks.append({'task_id':task['id'],'node':run.get('retained_nodes',{}).get(task['spec']['node'],{}).get('node_id',task['spec']['node']),
+        node=timelines.node_for_task(run,task)
+        tasks.append({'task_id':task['id'],'node':task['spec']['node'],
                       'label':node.get('label',task['spec']['node']),'status':task['status'],
-                      'kind':'decision' if task['spec']['node']=='$flow_agent' else 'business',
+                      'kind':'decision' if (task['spec']['node']=='$flow_agent' or task.get('origin',{}).get('flow_agent')) else 'business',
                       'execution_id':task.get('execution_id'),'lifecycle_state':attempt.get('lifecycle_state'),
                       'wait_reasons':copy.deepcopy(task.get('wait_reasons',[])),
                       'error':attempt.get('error') or task.get('budget_error'),
@@ -204,8 +204,9 @@ def task_list(run, runtime, owner=None):
         elif tasks['status'] not in PENDING | ENDED | {'executing', 'decision', 'waiting', 'approval', 'waiting_user', 'retrying'}:
             add({'id': 'state:' + tasks['id'] + ':' + tasks['status'], 'kind': 'unexpected', 'task_id': tasks['id'], 'reason': 'Unknown Task state'})
         elif implementation.get('kind') == 'agent' and (tasks['status'] in ('decision', 'executing') or (tasks['status'] == 'ready' and run['status'] == 'running')):
+            from loop_anything.runtime import timelines
             add({'id': 'task:' + tasks['id'], 'kind': 'task', 'task_id': tasks['id'],
-                 'node': tasks['spec']['node'], 'reason': node_for(run, tasks['spec']['node']).get('instructions') or tasks['spec']['node']})
+                 'node': tasks['spec']['node'], 'reason': timelines.node_for_task(run, tasks).get('instructions') or tasks['spec']['node']})
         elif tasks['status'] not in ENDED:
             waiting.append({'id': 'task:' + tasks['id'], 'kind': 'waiting', 'task_id': tasks['id'], 'status': tasks['status'],
                             'reason': copy.deepcopy(tasks.get('wait_reasons')) or 'Script, event, approval or pause gate'})
@@ -218,6 +219,7 @@ def task_list(run, runtime, owner=None):
         add(item)
     for event in run['events']:
         known = any(b.get('kind') == 'event' and b.get('event') == event['name'] for entry in run['implementations'].values() for b in options(entry).values())
+        known = known or any((selected(run, t)[1] or {}).get('kind') == 'event' and (selected(run, t)[1] or {}).get('event') == event['name'] for t in run['tasks'].values() if t['status'] not in ENDED)
         known = known or any(n.get('reply',{}).get('event')==event['name'] and n['reply'].get('key')==event.get('key') for n in run['notifications'])
         if event.get('consumed_by') == 'rejected' or (not known and not event.get('consumed_by')):
             add({'id': 'event:' + event['id'], 'kind': 'unexpected', 'reason': 'Unrecognized/rejected event', 'event': event})
@@ -280,24 +282,26 @@ def change_task_in_run(run, arguments, actor=None):
     if op == 'update':
         if tasks['status'] not in PENDING or tasks.get('execution_id'):
             raise Conflict('Only unstarted Tasks can be updated')
+        from loop_anything.runtime import timelines
         from loop_anything.runtime.timeline_model import check_task
         spec = dict(tasks['spec'])
         for field in ('inputs', 'parameters', 'implementation', 'after'):
             if field in arguments:
                 spec[field] = (None if field == 'implementation' and arguments[field] == '' else copy.deepcopy(arguments[field]))
-        check_task(run['loop_definition'], spec)
-        check_selection(run, spec)
+        check_task(run['loop_definition'], spec, node=timelines.node_for_task(run, tasks))
+        check_selection(run, spec, contract_id=tasks.get('contract_id'))
         tasks.update(spec=spec, status='planned')
     elif op == 'retry':
         if tasks['status'] not in ('fault', 'stale', 'waiting_user', 'cancelled', 'retrying') or tasks.get('budget_error'):
             raise Conflict('Only failed/stale tasks can retry; budgets remain enforced')
+        from loop_anything.runtime import timelines
         from loop_anything.runtime.timeline_model import check_task
         spec = copy.deepcopy(tasks['spec'])
         for field in ('inputs', 'parameters', 'implementation', 'after'):
             if field in arguments:
                 spec[field] = (None if field == 'implementation' and arguments[field] == '' else copy.deepcopy(arguments[field]))
-        check_task(run['loop_definition'], spec)
-        check_selection(run, spec)
+        check_task(run['loop_definition'], spec, node=timelines.node_for_task(run, tasks))
+        check_selection(run, spec, contract_id=tasks.get('contract_id'))
         if current:
             revoke_execution_token(current)
         tasks.update(spec=spec, status='planned', execution_id=None, settings_revision=run['settings']['revision'])
@@ -784,36 +788,44 @@ class RunTools:
             return read(self.store, timeline_id=run['timeline_id'], collection=coll,
                         **{k: arguments[k] for k in ('type', 'id', 'revision', 'offset', 'limit') if k in arguments})
         if name == 'read_task':
+            from loop_anything.runtime import timelines
             from loop_anything.runtime.flow_agent import decisions, route_receipts
+            from loop_anything.runtime.lifecycle import definition
+            from loop_anything.runtime.shared_resources import resolve as resolve_resources
             tasks = run['tasks'].get(arguments['task_id'])
             if not tasks:
                 raise Invalid('Unknown business Task')
-            node = node_for(run, tasks['spec']['node'])
-            from loop_anything.runtime.timelines import task_resources
-            from loop_anything.runtime.shared_resources import resolve as resolve_resources
-            resource_key, _ = task_resources(run, tasks['spec']['node'])
-            values, sources, missing = self.runtime.resolve_inputs(run, tasks)
-            from loop_anything.runtime.lifecycle import definition
-            config = selected(run, tasks)[1]
-            lifecycle = definition(config) if config else None
             attempt = execution(run, tasks['execution_id']) if tasks.get('execution_id') else {}
+            contract_doc = timelines.attempt_contract(run, attempt) if attempt else timelines.task_contract(run, tasks)
+            node = contract_doc['node'] if contract_doc is not None else node_for(run, tasks['spec']['node'])
+            schemas = contract_doc['schemas'] if contract_doc is not None else run['loop_definition']['records']
+            resource_key = contract_doc['loop_key'] if contract_doc is not None else run['loop_key']
             if attempt:
                 values, sources, missing = copy.deepcopy(attempt['inputs']), copy.deepcopy(attempt['sources']), []
+            else:
+                values, sources, missing = self.runtime.resolve_inputs(run, tasks)
+            impl_id, config = selected(run, tasks)
+            lifecycle = definition(config) if config else None
+            if contract_doc is not None:
+                impl_options = ({contract_doc.get('implementation_id') or 'default': copy.deepcopy(contract_doc['implementation'])}
+                                if contract_doc.get('implementation') else {})
+            else:
+                impl_options = options(run['implementations'].get(tasks['spec']['node']))
             execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'wait_deadline', 'activity_progress', 'activity_progress_at', 'last_progress_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
                     'route_receipts': route_receipts(run, tasks['id']),
                     'lifecycle': lifecycle, 'execution_state': execution_state, 'last_transition': last_transition, 'task': tasks, 'task_revision': tasks.get('revision'), 'inputs': values, 'sources': sources, 'missing': missing,
                     'parameter_schema': node.get('parameter_schema'),
-                    'implementation_id': selected(run, tasks)[0], 'implementation': selected(run, tasks)[1],
-                    'implementation_options': options(run['implementations'].get(tasks['spec']['node'])),
-                    'node_id': run['retained_nodes'][tasks['spec']['node']]['node_id'] if tasks['spec']['node'] in run.get('retained_nodes', {}) else tasks['spec']['node'],
+                    'implementation_id': impl_id, 'implementation': config,
+                    'implementation_options': impl_options,
+                    'node_id': tasks['spec']['node'],
                     'instructions': node.get('instructions', ''), 'routes': node.get('routes', []),
                     'skills': [resolve_skill(self.store.filename, resource_key, skill) for skill in node.get('skills', [])],
                     'resources': resolve_resources(self.store, node),
                     'settings_schema': node.get('agent_settings_schema'),
                     'assertions': node.get('assertions', []),
-                    'outputs': {p: run['loop_definition']['records'][s['record_type']] for p, s in node['outputs'].items()},
+                    'outputs': {p: schemas[s['record_type']] for p, s in node['outputs'].items()},
                     'constraints': run['settings'].get('constraints', '')}
 
 

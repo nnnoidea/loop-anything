@@ -42,6 +42,9 @@ let runViewRequest=null, runViewFailure=null;
 const runViewTimeout=25000;
 const time = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12:false});
 const nodeLabel = id => run?.loop_definition.nodes[id]?.label || id;
+const taskNode = (t, r=run) => (t?.contract_id && r?.historical_contracts?.[t.contract_id]) || r?.loop_definition?.nodes?.[t?.spec?.node] || null;
+const attemptNode = (a, r=run) => (a?.contract_id && r?.historical_contracts?.[a.contract_id]) || r?.loop_definition?.nodes?.[a?.node] || null;
+const attemptRecords = (a, r=run) => (a?.contract_id && r?.historical_contracts?.[a.contract_id]?.records) || r?.loop_definition?.records || {};
 async function api(url, data, {signal, timeout} = {}) {
   const timer = timeout && typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeout) : null;
   const effective = signal && timer && typeof AbortSignal?.any === 'function' ? AbortSignal.any([signal, timer]) : (signal || timer || undefined);

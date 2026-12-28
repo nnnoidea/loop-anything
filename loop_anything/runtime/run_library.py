@@ -159,8 +159,12 @@ def list_runs(store, query='', status='', created_by=None, loop_key='', loop_id=
             if row['status'] in ('running','paused'):
                 issue=db.execute("""SELECT t.item AS task_id,
                     coalesce(json_extract(r.document,'$.task_dispositions.'||json_quote(t.item)||'.reason'),
-                             json_extract(l.document,'$.nodes.'||json_quote(json_extract(t.document,'$.spec.node'))||'.label'),
-                             json_extract(t.document,'$.spec.node')) AS label
+                             CASE WHEN json_extract(t.document,'$.contract_id') IS NOT NULL
+                                  THEN coalesce(json_extract(r.document,'$.historical_contracts.'||json_quote(json_extract(t.document,'$.contract_id'))||'.node.label'),
+                                                json_extract(t.document,'$.spec.node'))
+                                  ELSE coalesce(json_extract(l.document,'$.nodes.'||json_quote(json_extract(t.document,'$.spec.node'))||'.label'),
+                                                json_extract(t.document,'$.spec.node'))
+                             END) AS label
                     FROM timeline_parts t JOIN runs r ON r.id=t.run_id
                     LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
                     WHERE t.run_id=? AND t.section='tasks'
@@ -253,7 +257,7 @@ def manage_loop(store, key=None, draft_id=None, revision=None, archived=None, de
         if delete:
             if key:
                 if db.execute("""SELECT 1 FROM runs WHERE json_extract(document,'$.loop_key')=? OR EXISTS
-                        (SELECT 1 FROM json_each(document,'$.retained_nodes') WHERE json_extract(value,'$.loop_key')=?)
+                        (SELECT 1 FROM json_each(document,'$.historical_contracts') WHERE json_extract(value,'$.loop_key')=?)
                         LIMIT 1""",(key,key)).fetchone():
                     raise Conflict('Runs still reference this Loop version; archive it to hide it while retaining history')
                 def calls(implementations):
