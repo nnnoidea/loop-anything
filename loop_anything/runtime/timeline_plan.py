@@ -22,7 +22,7 @@ def add_task(run, spec, origin, *, contract_id=None):
     from loop_anything.runtime.implementations import check_selection
     old = run['tasks'].get(spec['id'])
     if old:
-        if old['spec'] != spec or old.get('parent_id') != parent_id or old.get('contract_id') != contract_id:
+        if old['spec'] != spec or old.get('parent_id') != parent_id or (contract_id is not None and old.get('contract_id') != contract_id):
             raise Conflict('Task id already names a different plan: ' + spec['id'])
         return old
     from loop_anything.runtime.task_refs import reference_index

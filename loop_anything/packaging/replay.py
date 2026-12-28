@@ -192,15 +192,23 @@ def _extract_case_document(store, run_id, task_id, *, execution_id=None, name=No
     node_spec = contract_doc['node'] if contract_doc is not None else bp.get('nodes', {}).get(node_id, {})
     source_loop_key = contract_doc['loop_key'] if contract_doc is not None else (execution.get('loop_key') or run.get('loop_key', ''))
     source_loop_version = (contract_doc.get('loop_version') if contract_doc is not None else None) or ''
-    if not source_loop_version:
-        if source_loop_key == run.get('loop_key'):
-            source_loop_version = bp.get('version', '')
-        elif source_loop_key:
-            with store.connection() as vdb:
-                vrow = vdb.execute("SELECT json_extract(document,'$.version') FROM loop_definitions WHERE key=?", (source_loop_key,)).fetchone()
-                source_loop_version = (vrow[0] if vrow and vrow[0] else '') or bp.get('version', '')
     loop_id = bp['id']
     loop_name = bp.get('name') or loop_id
+    if source_loop_key == run.get('loop_key'):
+        source_loop_version = source_loop_version or bp.get('version', '')
+    elif source_loop_key:
+        with store.connection() as vdb:
+            vrow = vdb.execute(
+                "SELECT json_extract(document,'$.id'), json_extract(document,'$.name'), json_extract(document,'$.version') "
+                "FROM loop_definitions WHERE key=?",
+                (source_loop_key,),
+            ).fetchone()
+            if vrow:
+                loop_id = vrow[0] or loop_id
+                loop_name = vrow[1] or loop_id
+                source_loop_version = source_loop_version or vrow[2] or bp.get('version', '')
+            else:
+                source_loop_version = source_loop_version or bp.get('version', '')
     node_label = node_spec.get('label') or node_id
     timeline_id = run.get('timeline_id', '')
     exec_id = execution['id']

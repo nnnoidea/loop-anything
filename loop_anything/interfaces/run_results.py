@@ -47,14 +47,15 @@ def measurement_values(value, record_type):
 
 
 def display_fields(value, schema, port, label, path=()):
+    schema = mapping(schema)
     if schema.get('format') == 'file' and isinstance(value, str) and value.strip():
         name = value.replace('\\', '/').rsplit('/', 1)[-1]
         if name:
             yield {'label': label or name, 'file': {'port': port, 'path': list(path), 'name': name}}
     elif isinstance(value, dict):
-        for key, field in schema.get('properties', {}).items():
+        for key, field in mapping(schema.get('properties')).items():
             if key in value and key not in LOG_FIELDS:
-                yield from display_fields(value[key], field, port, field.get('title') or TEXT_FIELDS.get(key), (*path, key))
+                yield from display_fields(value[key], field, port, mapping(field).get('title') or TEXT_FIELDS.get(key), (*path, key))
     elif isinstance(value, list) and mapping(schema.get('items')).get('format') == 'file':
         for index, item in enumerate(value):
             yield from display_fields(item, schema['items'], port, label, (*path, index))
@@ -78,7 +79,7 @@ def display_results(node, output_schemas, outputs):
         measurements = measurement_values(value, record_type)
         for name, number in measurements.items():
             readings.setdefault(name, {'label': name, 'value': number, 'source': 'outputs'})
-        for field in display_fields(value, schema, port, schema.get('title') or output.get('title') or port):
+        for field in display_fields(value, schema, port, mapping(schema).get('title') or output.get('title') or port):
             if 'value' in field:
                 readings.setdefault(field['label'], dict(field, source='outputs'))
             elif 'text' not in field or field['text'] not in declared_text:

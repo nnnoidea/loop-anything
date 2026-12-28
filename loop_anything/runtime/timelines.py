@@ -517,12 +517,21 @@ def continue_from(store, db, run, source_id):
         from loop_anything.runtime.store import uid
         ident=uid('task');entry['id']=entry['spec']['id']=ident
         run['tasks'][ident]=entry;run['loop_definition']['seed']['id']=ident
+    from loop_anything.runtime.implementations import choose
     for ident,task in source['tasks'].items():
         item=copy.deepcopy(task)
-        if refreshed:
-            item['contract_id']=freeze_task_contract(run,source,task)
-        elif item.get('contract_id'):
+        if item.get('contract_id'):
             freeze_contract(run,source,item['spec']['node'],contract_id=item['contract_id'])
+        else:
+            nid=item['spec']['node']
+            effective_changed=(
+                refreshed
+                or source['loop_definition']['nodes'].get(nid)!=run['loop_definition']['nodes'].get(nid)
+                or choose(source['implementations'],nid,source['settings'].get('bindings'),item['spec'].get('implementation'))
+                   !=choose(run['implementations'],nid,run['settings'].get('bindings'),item['spec'].get('implementation'))
+            )
+            if effective_changed:
+                item['contract_id']=freeze_task_contract(run,source,task)
         if item.get('flow_agent_contract_id'):
             freeze_contract(run,source,'$flow_agent',contract_id=item['flow_agent_contract_id'])
         elif refreshed and item['status'] not in ('completed','skipped') and '$flow_agent' not in run['loop_definition']['nodes']:
@@ -606,7 +615,17 @@ def advance_continuations(store, run, runtime):
             outputs={port:record['value'] for port,record in committed.items()}
             e=runtime.new_execution(run,task,{'kind':'event','event':'continuation-result'},
                                     attempt.get('inputs',{}),{'continuation':dict(ref,execution_id=attempt.get('id'))})
-            e['continuation_record_refs']={port:{'record':r['id'],'revision':r['revision']} for port,r in committed.items()}
+            e['continuation_record_refs']={}
+            for port,r in committed.items():
+                prod=next((x for x in source['executions'] if x['id']==r.get('producer')),None) or attempt
+                prior=((prod.get('continuation_record_refs') or {}).get(port) or {}).get('artifact_origin') if prod else None
+                if prior:
+                    origin_meta=copy.deepcopy(prior)
+                else:
+                    prod_key,_=resources_for_attempt(source,prod) if prod else (source['loop_key'],{})
+                    prod_cwd=(prod.get('implementation') or {}).get('cwd') if prod else None
+                    origin_meta={'loop_key':prod_key,**({'cwd':prod_cwd} if prod_cwd else {})}
+                e['continuation_record_refs'][port]={'record':r['id'],'revision':r['revision'],'artifact_origin':origin_meta}
             e['status']='waiting';task['status']='waiting'
             runtime.report_in_run(run,e,{'event':'completed','report_id':'continued:'+str(attempt.get('id')),
                                         'envelope':{'outputs':outputs}},'continuation')
@@ -743,6 +762,9 @@ def output_records(run,task):
 
 def completed_counts(run,items,node_of):
     counts=dict.fromkeys(run['loop_definition']['nodes'],0)
+    for entry in (run.get('historical_contracts') or {}).values():
+        if entry.get('node_id'):
+            counts.setdefault(entry['node_id'],0)
     for item in items:
         if item['status']=='completed':
             node=node_of(item)

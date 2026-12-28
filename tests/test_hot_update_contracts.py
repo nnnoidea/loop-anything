@@ -1093,60 +1093,98 @@ vm.runInContext(`
         self.assertIs(pbg_b['enabled'], True)
         self.assertEqual(pbg_b['nodes'], ['train'])
 
-        # --- Case 2: _validate_active_routes catches renamed values refs & broken step schemas (static & dynamic) ---
-        bp_r4, impl_r4, assets_r4 = _base_loop('4')
-        bp_r4['plans']['follow_plan']['parameters'] = {'type': 'object'}  # No 'required' in schema!
-        bp_r4['nodes']['wait_node']['routes'] = [
-            {'id': 'static-r', 'event': 'completed', 'plan': 'follow_plan', 'values': {'tag': 'static-val'}},
-        ]
-        kr4 = self._install_pkg(bp_r4, impl_r4, assets_r4)
-        run2 = self.store.create(kr4, 'route-dryrun-static')
-        r2 = run2['id']
-        self.engine.tick(r2)
-        self._complete_agent_attempt(r2, 'init', {'out': {'seed': 'ok'}}, tasks=[
-            task_spec('w_static', 'wait_node', inputs={}, outputs={'res': 'w_static.res'}),
-        ])
-        self.engine.tick(r2)
-        # v5 renames values.tag -> values.renamed_key inside plan step (still no 'required' in plan parameters!)
-        bp_r5, impl_r5, assets_r5 = copy.deepcopy(bp_r4), copy.deepcopy(impl_r4), copy.deepcopy(assets_r4)
-        bp_r5['version'] = '5-renamed-ref'
-        bp_r5['plans']['follow_plan']['steps']['step1']['inputs']['cfg'] = {'literal': {'$': 'values.renamed_key'}}
-        bp_r5['nodes']['wait_node']['routes'][0]['values'] = {'renamed_key': 'ok'}
-        kr5 = self._install_pkg(bp_r5, impl_r5, assets_r5)
-        ow2 = self.platform.call('acquire_run', {'run_id': r2})
-        with self.assertRaises(Conflict) as exc2:
-            self.platform.call('control_run', {'action': 'update_method', 'run_id': r2, 'key': kr5, 'token': ow2['token']})
-        self.assertIn('static-r', str(exc2.exception))
-        self.assertIn('follow_plan', str(exc2.exception))
-        self.assertEqual(self.store.get(r2)['loop_key'], kr4)
+        # Fix #3: pre_burn_gate with nodes=['legacy'] AND tasks=['init'] keeps gate enabled for 'init' after deleting 'legacy'
+        run1c = self.store.create(v4_key, 'pbg-tasks-survive')
+        r1c = run1c['id']
+        self.engine.tick(r1c)
+        ow1c = self.platform.call('acquire_run', {'run_id': r1c})
+        RunTools(self.store, r1c, ow1c['token']).call('control_run', {
+            'action': 'change_settings',
+            'revision': self.store.get(r1c)['settings']['revision'],
+            'change': {'pre_burn_gate': {'enabled': True, 'seconds': 60, 'nodes': ['legacy'], 'tasks': ['init']}},
+        })
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r1c, 'key': v5_key, 'token': ow1c['token']})
+        RunTools(self.store, r1c, ow1c['token']).call('finish', {})
+        after1c = self.store.get(r1c)
+        pbg_c = after1c['settings']['pre_burn_gate']
+        self.assertIs(pbg_c['enabled'], True)
+        self.assertNotIn('nodes', pbg_c)
+        self.assertEqual(pbg_c['tasks'], ['init'])
+        self.assertIsNotNone(self.engine.timeline_runtime._soft_gate_spec(after1c, after1c['tasks']['init']))
 
-        # Also test dynamic values (string interpolation '{values.renamed_key}' & dynamic route values)
-        bp_d4, impl_d4, assets_d4 = copy.deepcopy(bp_r4), copy.deepcopy(impl_r4), copy.deepcopy(assets_r4)
-        bp_d4['version'] = '4-dyn'
-        bp_d4['nodes']['wait_node']['routes'] = [
-            {'id': 'dyn-r', 'event': 'completed', 'plan': 'follow_plan', 'values': {'tag': {'$': 'outputs.res.note'}}},
+        # --- Case 2: Simplified structural _validate_active_routes (#1 bool schema + #5 no false rejections) ---
+        bp_s4, impl_s4, assets_s4 = _base_loop('4')
+        bp_s4['plans']['bool_true_plan'] = {
+            'parameters': True,
+            'steps': {
+                'base': {'node': 'train', 'inputs': {'cfg': {'literal': 'ok'}}},
+                'opt': {
+                    'node': 'train',
+                    'when': {'path': 'values.fresh'},
+                    'inputs': {'cfg': {'literal': {'$': 'values.opt_cfg'}}},
+                },
+            },
+        }
+        bp_s4['nodes']['wait_node']['routes'] = [
+            {
+                'id': 'r-bool-and-valid', 'event': 'completed', 'plan': 'bool_true_plan',
+                'values': {'fresh': False, 'lit_path': {'path': 'values.not_a_ref'}},
+                'steps': {'base': {'implementation': ''}},
+            },
         ]
-        kd4 = self._install_pkg(bp_d4, impl_d4, assets_d4)
-        run2d = self.store.create(kd4, 'route-dryrun-dyn')
-        r2d = run2d['id']
-        self.engine.tick(r2d)
-        self._complete_agent_attempt(r2d, 'init', {'out': {'seed': 'ok'}}, tasks=[
-            task_spec('w_dyn', 'wait_node', inputs={}, outputs={'res': 'w_dyn.res'}),
+        ks4 = self._install_pkg(bp_s4, impl_s4, assets_s4)
+        rs_a = self.store.create(ks4, 'follow-bool-true')
+        rs_b = self.store.create(ks4, 'follow-peer')
+        for r_item in (rs_a, rs_b):
+            self.engine.tick(r_item['id'])
+            ow_tmp = self.platform.call('acquire_run', {'run_id': r_item['id']})
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': r_item['id'], 'follow': True, 'token': ow_tmp['token']})
+            RunTools(self.store, r_item['id'], ow_tmp['token']).call('finish', {})
+        self._complete_agent_attempt(rs_a['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('w_bool', 'wait_node', inputs={}, outputs={'res': 'w_bool.res'}),
         ])
-        self.engine.tick(r2d)
-        bp_d5 = copy.deepcopy(bp_d4)
-        bp_d5['version'] = '5-dyn-broken'
-        bp_d5['plans']['follow_plan']['steps']['step1']['inputs']['cfg'] = {'literal': 'prefix-{values.renamed_key}'}
-        bp_d5['nodes']['wait_node']['routes'][0]['values'] = {'renamed_key': {'$': 'outputs.res.note'}}
-        kd5 = self._install_pkg(bp_d5, impl_d4, assets_d4)
-        ow2d = self.platform.call('acquire_run', {'run_id': r2d})
-        with self.assertRaises(Conflict) as exc2d:
-            self.platform.call('control_run', {'action': 'update_method', 'run_id': r2d, 'key': kd5, 'token': ow2d['token']})
-        self.assertIn('dyn-r', str(exc2d.exception))
-        self.assertIn('follow_plan', str(exc2d.exception))
-        self.assertEqual(self.store.get(r2d)['loop_key'], kd4)
-        RunTools(self.store, r2, ow2['token']).call('finish', {})
-        RunTools(self.store, r2d, ow2d['token']).call('finish', {})
+        self.engine.tick(rs_a['id'])
+
+        # Publishing v5 with parameters: True + when=False + implementation="" + literal {"path": ...} succeeds for BOTH Runs!
+        bp_s5 = copy.deepcopy(bp_s4)
+        bp_s5['version'] = '5-bool-true'
+        ks5 = self._install_pkg(bp_s5, impl_s4, assets_s4, publish=True)
+        self.assertEqual(self.store.get(rs_a['id'])['loop_key'], ks5)
+        self.assertEqual(self.store.get(rs_b['id'])['loop_key'], ks5)
+        with self.store.connection() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM published_methods WHERE key=?', (ks5,)).fetchone()[0], 1)
+
+        # Structural rejections still reject atomically: parameters=False, unknown step override, undeclared additionalProperties=False key
+        ow_sa = self.platform.call('acquire_run', {'run_id': rs_a['id']})
+        bp_s6_false = copy.deepcopy(bp_s5)
+        bp_s6_false['version'] = '6-bool-false'
+        bp_s6_false['plans']['bool_true_plan']['parameters'] = False
+        ks6_false = self._install_pkg(bp_s6_false, impl_s4, assets_s4)
+        with self.assertRaises(Conflict) as exc_false:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': rs_a['id'], 'key': ks6_false, 'token': ow_sa['token']})
+        self.assertIn('bool_true_plan', str(exc_false.exception))
+
+        bp_s6_step = copy.deepcopy(bp_s5)
+        bp_s6_step['version'] = '6-missing-step'
+        bp_s6_step['plans']['bool_true_plan']['steps'].pop('base')
+        bp_s6_step['nodes']['wait_node']['routes'][0]['steps'] = {}
+        ks6_step = self._install_pkg(bp_s6_step, impl_s4, assets_s4)
+        with self.assertRaises(Conflict) as exc_step:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': rs_a['id'], 'key': ks6_step, 'token': ow_sa['token']})
+        self.assertIn('base', str(exc_step.exception))
+
+        bp_s6_extra = copy.deepcopy(bp_s5)
+        bp_s6_extra['version'] = '6-extra-key'
+        bp_s6_extra['plans']['bool_true_plan']['parameters'] = {
+            'type': 'object', 'properties': {'fresh': {'type': 'boolean'}}, 'additionalProperties': False,
+        }
+        bp_s6_extra['nodes']['wait_node']['routes'][0]['values'] = {'fresh': False}
+        ks6_extra = self._install_pkg(bp_s6_extra, impl_s4, assets_s4)
+        with self.assertRaises(Conflict) as exc_extra:
+            self.platform.call('control_run', {'action': 'update_method', 'run_id': rs_a['id'], 'key': ks6_extra, 'token': ow_sa['token']})
+        self.assertIn('lit_path', str(exc_extra.exception))
+        self.assertEqual(self.store.get(rs_a['id'])['loop_key'], ks5)
+        RunTools(self.store, rs_a['id'], ow_sa['token']).call('finish', {})
 
         # --- Case 3: Cross-Run reported_tasks rejects malformed spec cleanly & nonexistent implementation ---
         bp_c1, impl_c1, assets_c1 = _base_loop('1')
@@ -1221,83 +1259,198 @@ vm.runInContext(`
         with self.assertRaises(Conflict):
             file_snapshots.discover_targets_for_execution(self.store, broken_run, broken_exec)
 
-        # --- Case 6: Conditional 'when' plan steps with omitted untaken-branch keys pass update_method; taken/unconditional missing keys reject ---
-        bp_w4, impl_w4, assets_w4 = _base_loop('4')
-        bp_w4['plans']['cond_plan'] = {
-            'parameters': {'type': 'object'},
-            'steps': {
-                'base': {'node': 'train', 'inputs': {'cfg': {'literal': {'$': 'values.base_cfg'}}}},
-                'opt_step': {
-                    'node': 'train',
-                    'when': {'path': 'values.fresh'},
-                    'inputs': {'cfg': {'literal': {'$': 'values.opt_cfg'}}},
-                },
-            },
-        }
-        bp_w4['nodes']['wait_node']['routes'] = [
-            {'id': 'cond-static', 'event': 'completed', 'plan': 'cond_plan', 'values': {'fresh': False, 'base_cfg': 'ok'}},
-        ]
-        kw4 = self._install_pkg(bp_w4, impl_w4, assets_w4)
-        rw = self.store.create(kw4, 'cond-when-static')
-        self.engine.tick(rw['id'])
-        self._complete_agent_attempt(rw['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
-            task_spec('w_cond', 'wait_node', inputs={}, outputs={'res': 'w_cond.res'}),
-        ])
-        self.engine.tick(rw['id'])
-        # Identical v5 bump with fresh=False & omitted opt_cfg MUST succeed cleanly!
-        bp_w5 = copy.deepcopy(bp_w4)
-        bp_w5['version'] = '5-when-ok'
-        kw5 = self._install_pkg(bp_w5, impl_w4, assets_w4)
-        ow_w = self.platform.call('acquire_run', {'run_id': rw['id']})
-        self.platform.call('control_run', {'action': 'update_method', 'run_id': rw['id'], 'key': kw5, 'token': ow_w['token']})
-        self.assertEqual(self.store.get(rw['id'])['loop_key'], kw5)
-        # v6 flips opt_step condition so fresh==False IS taken (still missing opt_cfg) -> MUST reject atomically!
-        bp_w6 = copy.deepcopy(bp_w5)
-        bp_w6['version'] = '6-when-taken-missing'
-        bp_w6['plans']['cond_plan']['steps']['opt_step']['when'] = {'op': 'eq', 'args': [{'path': 'values.fresh'}, False]}
-        kw6 = self._install_pkg(bp_w6, impl_w4, assets_w4)
-        with self.assertRaises(Conflict) as exc_w6:
-            self.platform.call('control_run', {'action': 'update_method', 'run_id': rw['id'], 'key': kw6, 'token': ow_w['token']})
-        self.assertIn('cond-static', str(exc_w6.exception))
-        self.assertIn('cond_plan', str(exc_w6.exception))
-        self.assertEqual(self.store.get(rw['id'])['loop_key'], kw5)
-        RunTools(self.store, rw['id'], ow_w['token']).call('finish', {})
+    def test_codex_triaged_fixes_bindings_settings_overlay_counts_idempotency_bool_schema_artifact_and_replay(self):
+        """Regression tests for triaged surgical fixes #4, #7, #9, #10, #13, #15, #16, #17."""
+        from loop_anything.interfaces.run_results import display_results
+        from loop_anything.interfaces.server import resolve_artifact_file
 
-        # Dynamic values on conditional 'when' step: omitting opt_cfg passes, omitting 'when' key rejects
-        bp_wd4 = copy.deepcopy(bp_w4)
-        bp_wd4['version'] = '4-when-dyn'
-        bp_wd4['nodes']['wait_node']['routes'] = [
-            {'id': 'cond-dyn', 'event': 'completed', 'plan': 'cond_plan',
-             'values': {'fresh': {'$': 'outputs.res.note'}, 'base_cfg': 'ok'}},
-        ]
-        kwd4 = self._install_pkg(bp_wd4, impl_w4, assets_w4)
-        rwd = self.store.create(kwd4, 'cond-when-dyn')
-        self.engine.tick(rwd['id'])
-        self._complete_agent_attempt(rwd['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
-            task_spec('w_cdyn', 'wait_node', inputs={}, outputs={'res': 'w_cdyn.res'}),
-        ])
-        self.engine.tick(rwd['id'])
-        bp_wd5 = copy.deepcopy(bp_wd4)
-        bp_wd5['version'] = '5-when-dyn-ok'
-        bp_wd5['plans']['cond_plan']['steps']['opt_step']['when'] = {
-            'op': 'and',
-            'args': [{'path': 'values.fresh'}, {'op': 'ge', 'args': [{'path': 'values.threshold'}, 1]}],
+        # --- Fix #4: explicit bindings[node]=None preserved across hot-update (never reverts to auto-executing default) ---
+        bp4, impl4, assets4 = _base_loop('4')
+        k4 = self._install_pkg(bp4, impl4, assets4)
+        bp5, impl5, assets5 = _base_loop('5')
+        k5 = self._install_pkg(bp5, impl5, assets5)
+        r_bind = self.store.create(k4, 'null-binding-run')
+        self.engine.tick(r_bind['id'])
+        ow_b = self.platform.call('acquire_run', {'run_id': r_bind['id']})
+        rt_b = RunTools(self.store, r_bind['id'], ow_b['token'])
+        rt_b.call('control_run', {
+            'action': 'change_settings',
+            'revision': self.store.get(r_bind['id'])['settings']['revision'],
+            'change': {'bindings': {'train': None}},
+        })
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r_bind['id'], 'key': k5, 'token': ow_b['token']})
+        after_b = self.store.get(r_bind['id'])
+        self.assertIn('train', after_b['settings']['bindings'])
+        self.assertIsNone(after_b['settings']['bindings']['train'])
+        rt_b.call('edit_tasks', {'action': 'add_task', 'key': 'tr-unbound', 'node_id': 'train', 'inputs': {'cfg': {'literal': 'x'}}})
+        rt_b.call('finish', {})
+        self.engine.tick(r_bind['id'])
+        tr_unbound = next(t for t in self.store.get(r_bind['id'])['tasks'].values() if t['spec']['node'] == 'train')
+        self.assertEqual(tr_unbound['status'], 'blocked')
+        self.assertTrue(any(w.get('reason') == 'missing_implementation' for w in tr_unbound['wait_reasons']))
+
+        # --- Fix #7: same-name node switching agent->approval resets global_agent_node/fallback_node cleanly ---
+        bp_g4, impl_g4, assets_g4 = _base_loop('4')
+        bp_g4['nodes']['helper'] = {
+            'label': 'Helper Agent', 'instructions': 'help', 'inputs': {},
+            'outputs': {'out': {'record_type': 'init.out'}},
         }
-        kwd5 = self._install_pkg(bp_wd5, impl_w4, assets_w4)
-        ow_wd = self.platform.call('acquire_run', {'run_id': rwd['id']})
-        self.platform.call('control_run', {'action': 'update_method', 'run_id': rwd['id'], 'key': kwd5, 'token': ow_wd['token']})
-        self.assertEqual(self.store.get(rwd['id'])['loop_key'], kwd5)
-        # Renaming 'values.fresh' in 'when' itself to 'values.flag' must reject atomically!
-        bp_wd6 = copy.deepcopy(bp_wd5)
-        bp_wd6['version'] = '6-when-dyn-bad'
-        bp_wd6['plans']['cond_plan']['steps']['opt_step']['when'] = {'path': 'values.flag'}
-        bp_wd6['nodes']['wait_node']['routes'][0]['values'] = {'flag': {'$': 'outputs.res.note'}, 'base_cfg': 'ok'}
-        kwd6 = self._install_pkg(bp_wd6, impl_w4, assets_w4)
-        with self.assertRaises(Conflict) as exc_wd6:
-            self.platform.call('control_run', {'action': 'update_method', 'run_id': rwd['id'], 'key': kwd6, 'token': ow_wd['token']})
-        self.assertIn('cond-dyn', str(exc_wd6.exception))
-        self.assertIn('cond_plan', str(exc_wd6.exception))
-        RunTools(self.store, rwd['id'], ow_wd['token']).call('finish', {})
+        impl_g4['helper'] = {'default': 'default', 'options': {'default': {'kind': 'agent', 'prompt': 'HELP {{context}}'}}}
+        bp_g4['global_agent_node'] = 'helper'
+        bp_g4['fallback_node'] = 'helper'
+        kg4 = self._install_pkg(bp_g4, impl_g4, assets_g4)
+        bp_g5, impl_g5, assets_g5 = copy.deepcopy(bp_g4), copy.deepcopy(impl_g4), copy.deepcopy(assets_g4)
+        bp_g5['version'] = '5-helper-approval'
+        bp_g5['global_agent_node'] = None
+        bp_g5['fallback_node'] = None
+        impl_g5['helper'] = {'default': 'default', 'options': {'default': {'kind': 'approval'}}}
+        kg5 = self._install_pkg(bp_g5, impl_g5, assets_g5)
+        r_g = self.store.create(kg4, 'kind-switch-settings')
+        self.engine.tick(r_g['id'])
+        ow_g = self.platform.call('acquire_run', {'run_id': r_g['id']})
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r_g['id'], 'key': kg5, 'token': ow_g['token']})
+        after_g = self.store.get(r_g['id'])
+        self.assertIsNone(after_g['settings'].get('global_agent_node'))
+        self.assertIsNone(after_g['settings'].get('fallback_node'))
+        # Subsequent unrelated change_settings must succeed (not fail with "must name a declared Agent node")
+        RunTools(self.store, r_g['id'], ow_g['token']).call('control_run', {
+            'action': 'change_settings',
+            'revision': after_g['settings']['revision'],
+            'change': {'termination_signal': 'ok-after-kind-switch'},
+        })
+        RunTools(self.store, r_g['id'], ow_g['token']).call('finish', {})
+
+        # --- Fix #9: same-loop_key continuation preserves source task's run_overlay cwd ---
+        r_ov_src = self.store.create(
+            k4, 'overlay-src',
+            run_config={'implementations': {'init': {'default': {'cwd': 'original-dir'}}}},
+        )
+        r_ov_cont = self.store.create(
+            k4, 'overlay-cont',
+            timeline_id=r_ov_src['timeline_id'],
+            continue_run_id=r_ov_src['id'],
+        )
+        cont_init = r_ov_cont['tasks']['init']
+        self.assertIn(cont_init['contract_id'], r_ov_cont['historical_contracts'])
+        self.assertEqual(r_ov_cont['historical_contracts'][cont_init['contract_id']]['implementation'].get('cwd'), 'original-dir')
+        self.engine.tick(r_ov_cont['id'])
+        init_exec = next(e for e in self.store.get(r_ov_cont['id'])['executions'] if e['task_id'] == 'init')
+        self.assertEqual(init_exec['implementation'].get('cwd'), 'original-dir')
+
+        # --- Fix #10: deleted node with assertion `completed.<node> == 0` commits its first completion cleanly ---
+        bp_a4, impl_a4, assets_a4 = _base_loop('4')
+        bp_a4['nodes']['legacy']['assertions'] = [
+            {'message': 'first legacy must see completed.legacy == 0',
+             'test': {'op': 'eq', 'args': [{'path': 'completed.legacy'}, 0]}},
+        ]
+        ka4 = self._install_pkg(bp_a4, impl_a4, assets_a4)
+        bp_a5, impl_a5, assets_a5 = _base_loop('5')
+        bp_a5['nodes'].pop('legacy')
+        bp_a5['nodes']['init']['plan_nodes'] = ['train', 'wait_node', 'approve_node']
+        bp_a5['records'].pop('legacy.out')
+        impl_a5.pop('legacy')
+        ka5 = self._install_pkg(bp_a5, impl_a5, assets_a5)
+        r_a = self.store.create(ka4, 'deleted-zero-count-assertion')
+        self.engine.tick(r_a['id'])
+        self._complete_agent_attempt(r_a['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('leg_first', 'legacy', inputs={'tag': {'literal': 'L0'}}, outputs={'result': 'leg_first.result'}),
+        ])
+        self.engine.tick(r_a['id'])
+        ow_a = self.platform.call('acquire_run', {'run_id': r_a['id']})
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r_a['id'], 'key': ka5, 'token': ow_a['token']})
+        RunTools(self.store, r_a['id'], ow_a['token']).call('finish', {})
+        # Completing leg_first AFTER v5 deleted 'legacy' must see completed.legacy == 0 and commit!
+        self._complete_agent_attempt(r_a['id'], 'leg_first', {'result': {'artifact': 'legacy_v4.txt', 'score': 99.0}})
+        self.assertEqual(self.store.get(r_a['id'])['tasks']['leg_first']['status'], 'completed')
+
+        # --- Fix #13: add_task key idempotency survives hot-update version bump ---
+        r_id = self.store.create(k4, 'idempotent-task-key')
+        self.engine.tick(r_id['id'])
+        ow_i = self.platform.call('acquire_run', {'run_id': r_id['id']})
+        rt_i = RunTools(self.store, r_id['id'], ow_i['token'])
+        req_add = {'action': 'add_task', 'key': 'same-key-1', 'node_id': 'train', 'inputs': {'cfg': {'literal': 'v'}}}
+        first_res = rt_i.call('edit_tasks', req_add)
+        self.platform.call('control_run', {'action': 'update_method', 'run_id': r_id['id'], 'key': k5, 'token': ow_i['token']})
+        frozen_cid = self.store.get(r_id['id'])['tasks'][first_res['tasks'][0]['id']]['contract_id']
+        self.assertIsNotNone(frozen_cid)
+        second_res = rt_i.call('edit_tasks', req_add)
+        self.assertEqual(second_res['tasks'][0]['id'], first_res['tasks'][0]['id'])
+        self.assertEqual(self.store.get(r_id['id'])['tasks'][first_res['tasks'][0]['id']]['contract_id'], frozen_cid)
+        rt_i.call('finish', {})
+
+        # --- Fix #15: boolean `true` record schema renders workspace & display_results without crashing ---
+        bp_b4, impl_b4, assets_b4 = _base_loop('4')
+        bp_b4['records']['legacy.out'] = True
+        kb4 = self._install_pkg(bp_b4, impl_b4, assets_b4)
+        r_bool = self.store.create(kb4, 'bool-record-schema')
+        self.engine.tick(r_bool['id'])
+        self._complete_agent_attempt(r_bool['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('leg_bool', 'legacy', inputs={'tag': {'literal': 'b'}}, outputs={'result': 'leg_bool.result'}),
+        ])
+        self.engine.tick(r_bool['id'])
+        self._complete_agent_attempt(r_bool['id'], 'leg_bool', {'result': {'summary': 'anything goes'}})
+        ws_bool = read_workspace(self.store, self.engine.timeline_runtime, r_bool['id'], {'task': 'leg_bool'})
+        self.assertEqual(ws_bool['tasks']['leg_bool']['status'], 'completed')
+        readings, content = display_results(bp_b4['nodes']['legacy'], bp_b4['records'], {'result': {'summary': 'ok'}})
+        self.assertIsInstance(readings, list)
+        self.assertIsInstance(content, list)
+
+        # --- Fix #16: continuation proxy `/artifact` serves file from original producer's cwd subdir (and enforces boundary) ---
+        bp_p4, impl_p4, assets_p4 = _base_loop('4')
+        impl_p4['train']['options']['impl_a']['cwd'] = 'subdir'
+        assets_p4['report.pdf'] = (b'WRONG_ROOT_PDF', False)
+        assets_p4['subdir/report.pdf'] = (b'RIGHT_SUBDIR_PDF', False)
+        kp4 = self._install_pkg(bp_p4, impl_p4, assets_p4)
+        r_psrc = self.store.create(kp4, 'artifact-src')
+        self.engine.tick(r_psrc['id'])
+        self._complete_agent_attempt(r_psrc['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('tr_art', 'train', inputs={'cfg': {'literal': 'a'}}, outputs={'metrics': 'tr_art.metrics'}),
+        ])
+        self.engine.tick(r_psrc['id'])
+        # Continue into a second Run while tr_art is in-flight
+        r_pcont = self.store.create(k5, 'artifact-cont', timeline_id=r_psrc['timeline_id'], continue_run_id=r_psrc['id'])
+        # Complete tr_art in source Run (writing relative 'report.pdf' inside subdir)
+        self._complete_agent_attempt(r_psrc['id'], 'tr_art', {'metrics': {'values': {'accuracy': 0.9}, 'report': 'report.pdf'}})
+        self.engine.tick(r_pcont['id'])
+        after_pcont = self.store.get(r_pcont['id'])
+        proxy_exec = next(e for e in after_pcont['executions'] if e['task_id'] == 'tr_art')
+        origin_meta = proxy_exec['continuation_record_refs']['metrics']['artifact_origin']
+        self.assertEqual(origin_meta, {'loop_key': kp4, 'cwd': 'subdir'})
+        # Call server.py resolve_artifact_file directly (the exact /api/runs/<id>/artifact code path)
+        target_ok = resolve_artifact_file(self.store, after_pcont, proxy_exec, 'metrics', ['report'])
+        self.assertEqual(target_ok.read_bytes(), b'RIGHT_SUBDIR_PDF')
+        # Path traversal '../report.pdf' outside subdir MUST still be blocked!
+        bad_proxy = copy.deepcopy(proxy_exec)
+        bad_proxy['outputs']['metrics']['report'] = '../report.pdf'
+        with self.assertRaises(Invalid):
+            resolve_artifact_file(self.store, after_pcont, bad_proxy, 'metrics', ['report'])
+
+        # --- Fix #17: cross-Loop continued attempt replay case indexes source loop_id & loop_name ---
+        bp_alpha, impl_alpha, assets_alpha = _base_loop('4')
+        bp_alpha['id'] = 'loop-alpha'
+        bp_alpha['name'] = 'Alpha Loop'
+        k_alpha = self._install_pkg(bp_alpha, impl_alpha, assets_alpha)
+        bp_beta, impl_beta, assets_beta = _base_loop('1')
+        bp_beta['id'] = 'loop-beta'
+        bp_beta['name'] = 'Beta Loop'
+        k_beta = self._install_pkg(bp_beta, impl_beta, assets_beta)
+        r_alpha = self.store.create(k_alpha, 'alpha-src')
+        self.engine.tick(r_alpha['id'])
+        self._complete_agent_attempt(r_alpha['id'], 'init', {'out': {'seed': 'ok'}}, tasks=[
+            task_spec('tr_alpha', 'train', inputs={'cfg': {'literal': 'alpha'}}, outputs={'metrics': 'tr_alpha.metrics'}),
+        ])
+        r_beta = self.store.create(k_beta, 'beta-cont', timeline_id=r_alpha['timeline_id'], continue_run_id=r_alpha['id'])
+        self.engine.tick(r_beta['id'])
+        self._complete_agent_attempt(r_beta['id'], 'tr_alpha', {'metrics': {'values': {'accuracy': 0.91}, 'report': 'train_report_v4.txt'}})
+        tr_alpha_exec = next(e for e in self.store.get(r_beta['id'])['executions'] if e['task_id'] == 'tr_alpha')
+        cap = replay.capture_case(self.store, r_beta['id'], 'tr_alpha', execution_id=tr_alpha_exec['id'])
+        doc_alpha = replay.read_case(self.store, cap['case_id'])['case']
+        self.assertEqual(doc_alpha['loop_id'], 'loop-alpha')
+        self.assertEqual(doc_alpha['loop_name'], 'Alpha Loop')
+        self.assertEqual(doc_alpha['source']['loop_key'], k_alpha)
+        self.assertEqual(doc_alpha['baseline']['loop_version'], '4')
+        listed = replay.list_cases(self.store, loop_id='loop-alpha')['cases']
+        self.assertTrue(any(c['id'] == cap['case_id'] for c in listed))
 
 
 if __name__ == '__main__':

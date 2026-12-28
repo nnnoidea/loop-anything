@@ -1,112 +1,17 @@
 """Apply an installed Loop version to future work in the same Run."""
 import copy
-import re
 
 from loop_anything.runtime import observations, timelines
-from loop_anything.runtime.implementations import options, selected
-from loop_anything.runtime.model import Conflict, Invalid, contract
+from loop_anything.runtime.implementations import options
+from loop_anything.runtime.model import Conflict, Invalid
 
 TERMINAL_TASK_STATUSES = ('completed', 'cancelled', 'skipped', 'stale')
-_TEMPLATE_REF = re.compile(r'\{([\w.]+)\}')
 
 
-def _is_static_value(value):
-    if isinstance(value, dict):
-        if set(value) == {'$'}:
-            return False
-        return all(_is_static_value(v) for v in value.values())
-    if isinstance(value, list):
-        return all(_is_static_value(v) for v in value)
-    if isinstance(value, str):
-        return not _TEMPLATE_REF.search(value)
-    return True
-
-
-def _collect_value_keys(obj, out):
-    if isinstance(obj, dict):
-        if set(obj) == {'$'} and isinstance(obj['$'], str):
-            parts = obj['$'].split('.')
-            if len(parts) >= 2 and parts[0] == 'values':
-                out.add(parts[1])
-            return
-        if set(obj) == {'path'}:
-            ref = obj['path']
-            parts = ref.split('.') if isinstance(ref, str) else ref
-            if isinstance(parts, list) and len(parts) >= 2 and parts[0] == 'values' and isinstance(parts[1], str):
-                out.add(parts[1])
-            return
-        for val in obj.values():
-            _collect_value_keys(val, out)
-    elif isinstance(obj, list):
-        for item in obj:
-            _collect_value_keys(item, out)
-    elif isinstance(obj, str):
-        for match in _TEMPLATE_REF.finditer(obj):
-            parts = match[1].split('.')
-            if len(parts) >= 2 and parts[0] == 'values':
-                out.add(parts[1])
-
-
-def _collect_when_value_keys(expr, out):
-    if not isinstance(expr, dict):
-        return
-    if set(expr) == {'path'}:
-        _collect_value_keys(expr, out)
-        return
-    op = expr.get('op')
-    args = expr.get('args', [])
-    if op in ('and', 'or'):
-        if args:
-            _collect_when_value_keys(args[0], out)
-        return
-    for arg in args:
-        _collect_when_value_keys(arg, out)
-
-
-def _plan_value_keys(plan, route_steps):
-    keys = set()
-    if route_steps is not None and (not isinstance(route_steps, dict) or set(route_steps) == {'$'}):
-        return keys
-    literal_steps = route_steps or {}
-    for step_key, step in plan.get('steps', {}).items():
-        ov = literal_steps.get(step_key)
-        if ov is not None and (not isinstance(ov, dict) or set(ov) == {'$'}):
-            continue
-        ov_dict = ov or {}
-        if ov_dict.get('skip') is True or ('skip' in ov_dict and ov_dict['skip'] is not False):
-            continue
-        if 'when' in step:
-            _collect_when_value_keys(step['when'], keys)
-            continue
-        if isinstance(step.get('each'), str) and step['each']:
-            keys.add(step['each'].split('.')[0])
-        raw_ov_inputs = ov_dict.get('inputs')
-        if raw_ov_inputs is None or (isinstance(raw_ov_inputs, dict) and set(raw_ov_inputs) != {'$'}):
-            ov_inputs = raw_ov_inputs or {}
-            for port, raw in step.get('inputs', {}).items():
-                if port not in ov_inputs:
-                    _collect_value_keys(raw, keys)
-        raw_ov_params = ov_dict.get('parameters')
-        if raw_ov_params is None or (isinstance(raw_ov_params, dict) and set(raw_ov_params) != {'$'}):
-            ov_params = raw_ov_params or {}
-            pt = step.get('parameters', {})
-            if isinstance(pt, dict) and set(pt) != {'$'}:
-                pt = {k: v for k, v in pt.items() if k not in ov_params}
-            _collect_value_keys(pt, keys)
-        for field in ('ref', 'after_refs'):
-            if field in step:
-                _collect_value_keys(step[field], keys)
-    return keys
-
-
-def _validate_active_routes(old, new_bp, new_impls, next_bindings):
-    """Reject hot-updates atomically when an active task's route cannot legally expand in the new Loop."""
-    from loop_anything.runtime.implementations import check_selection
-    from loop_anything.runtime.timeline_model import check_task
-    from loop_anything.runtime.timeline_plan import build_plan
+def _validate_active_routes(old, new_bp, new_impls):
+    """Reject hot-updates atomically when an active task's route is structurally incompatible with the new Loop."""
     new_plans = new_bp.get('plans', {})
     new_nodes = new_bp.get('nodes', {})
-    target_run = {'loop_definition': new_bp, 'implementations': new_impls, 'settings': {'bindings': next_bindings}}
     for task in old['tasks'].values():
         if task['status'] in TERMINAL_TASK_STATUSES:
             continue
@@ -135,75 +40,22 @@ def _validate_active_routes(old, new_bp, new_impls, next_bindings):
                     f"Cannot update Loop: active task {task['id']!r} (node {node_id!r}) route {route_id!r} "
                     f"references plan {plan_name!r} which does not exist in target Loop version"
                 )
-            plan_steps = new_plan.get('steps', {})
-            for step_key, step in plan_steps.items():
-                step_impl = step.get('implementation')
-                if step_impl is not None and step_impl not in options(new_impls.get(step['node'])):
-                    raise Conflict(
-                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} plan {plan_name!r} "
-                        f"step {step_key!r} references missing implementation {step_impl!r}"
-                    )
             route_steps = route.get('steps')
             if isinstance(route_steps, dict) and set(route_steps) != {'$'}:
-                unknown_steps = sorted(set(route_steps) - set(plan_steps))
+                unknown_steps = sorted(set(route_steps) - set(new_plan.get('steps', {})))
                 if unknown_steps:
                     raise Conflict(
                         f"Cannot update Loop: active task {task['id']!r} route {route_id!r} overrides missing "
                         f"step(s) {', '.join(unknown_steps)} in plan {plan_name!r}"
                     )
-                for step_key, override in route_steps.items():
-                    if not isinstance(override, dict) or set(override) == {'$'}:
-                        continue
-                    bad_fields = sorted(set(override) - {'skip', 'inputs', 'parameters', 'implementation'})
-                    if bad_fields:
-                        raise Conflict(
-                            f"Cannot update Loop: active task {task['id']!r} route {route_id!r} has invalid step "
-                            f"override field(s) {', '.join(bad_fields)} for plan {plan_name!r}"
-                        )
-                    step_node_id = plan_steps[step_key]['node']
-                    step_node = new_nodes[step_node_id]
-                    ov_impl = override.get('implementation')
-                    if isinstance(ov_impl, str) and not _TEMPLATE_REF.search(ov_impl):
-                        if ov_impl not in options(new_impls.get(step_node_id)):
-                            raise Conflict(
-                                f"Cannot update Loop: active task {task['id']!r} route {route_id!r} selects unknown "
-                                f"implementation {ov_impl!r} for step {step_key!r} in plan {plan_name!r}"
-                            )
-                    ov_inputs = override.get('inputs')
-                    if isinstance(ov_inputs, dict) and set(ov_inputs) != {'$'}:
-                        unknown_ports = sorted(set(ov_inputs) - set(step_node.get('inputs', {})))
-                        if unknown_ports:
-                            raise Conflict(
-                                f"Cannot update Loop: active task {task['id']!r} route {route_id!r} supplies unknown "
-                                f"input port(s) {', '.join(unknown_ports)} for step {step_key!r} in plan {plan_name!r}"
-                            )
-                    ov_params = override.get('parameters')
-                    if (isinstance(ov_params, dict) and _is_static_value(ov_params)
-                            and 'parameter_schema' in step_node):
-                        step_pt = plan_steps[step_key].get('parameters', {})
-                        if isinstance(step_pt, dict) and _is_static_value(step_pt):
-                            merged_params = dict(step_pt, **ov_params)
-                            try:
-                                contract(merged_params, step_node['parameter_schema'], f'route {route_id} step {step_key} parameters')
-                            except Invalid as exc:
-                                raise Conflict(
-                                    f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                                    f"plan {plan_name!r}: {exc}"
-                                ) from None
-                        else:
-                            ps = step_node['parameter_schema']
-                            for pk, pv in ov_params.items():
-                                prop_schema = ps.get('properties', {}).get(pk, ps.get('additionalProperties', True))
-                                try:
-                                    contract(pv, prop_schema, f'route {route_id} step {step_key} parameters.{pk}')
-                                except Invalid as exc:
-                                    raise Conflict(
-                                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                                        f"plan {plan_name!r}: {exc}"
-                                    ) from None
-            route_values = route.get('values')
             param_schema = new_plan.get('parameters', {'type': 'object'})
-            if isinstance(route_values, dict) and set(route_values) != {'$'}:
+            if param_schema is False:
+                raise Conflict(
+                    f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
+                    f"plan {plan_name!r}: plan parameters are forbidden by schema"
+                )
+            route_values = route.get('values')
+            if isinstance(param_schema, dict) and isinstance(route_values, dict) and set(route_values) != {'$'}:
                 missing_req = [k for k in param_schema.get('required', []) if k not in route_values]
                 if missing_req:
                     raise Conflict(
@@ -217,44 +69,6 @@ def _validate_active_routes(old, new_bp, new_impls, next_bindings):
                             f"Cannot update Loop: active task {task['id']!r} route {route_id!r} supplies undeclared "
                             f"parameter(s) {', '.join(extra)} for plan {plan_name!r}"
                         )
-                for key_name, raw_val in route_values.items():
-                    if _is_static_value(raw_val):
-                        prop_schema = param_schema.get('properties', {}).get(key_name, param_schema.get('additionalProperties', True))
-                        try:
-                            contract(raw_val, prop_schema, f'route {route_id} values.{key_name}')
-                        except Invalid as exc:
-                            raise Conflict(
-                                f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                                f"plan {plan_name!r}: {exc}"
-                            ) from None
-            route_steps_val = route.get('steps', {})
-            if isinstance(route_values, dict) and _is_static_value(route_values) and _is_static_value(route_steps_val):
-                static_round = route['round'] if ('round' in route and _is_static_value(route['round'])) else None
-                try:
-                    specs = build_plan(
-                        new_bp, plan_name, 'validate-route',
-                        route_values, route_steps_val, static_round,
-                        defer_references=True, resolved_overrides=True,
-                    )
-                    for spec in specs:
-                        check_spec = copy.deepcopy(spec)
-                        for port, src in list(check_spec.get('inputs', {}).items()):
-                            if isinstance(src, dict) and ('task_ref' in src or 'task_refs' in src):
-                                check_spec['inputs'][port] = {'record': '__deferred__'}
-                        check_task(new_bp, check_spec)
-                        check_selection(target_run, check_spec)
-                except (Invalid, KeyError, IndexError, TypeError, ValueError) as exc:
-                    raise Conflict(
-                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                        f"plan {plan_name!r}: {exc}"
-                    ) from None
-            elif isinstance(route_values, dict) and set(route_values) != {'$'}:
-                missing_val_refs = sorted(_plan_value_keys(new_plan, route_steps) - set(route_values))
-                if missing_val_refs:
-                    raise Conflict(
-                        f"Cannot update Loop: active task {task['id']!r} route {route_id!r} cannot expand "
-                        f"plan {plan_name!r}: missing values key(s) {', '.join(missing_val_refs)}"
-                    )
 
 
 def apply(store,run,key):
@@ -278,9 +92,11 @@ def apply(store,run,key):
     candidate={'loop_definition':configured['loop_definition'],'implementations':configured['implementations']}
     materialize(candidate,root)
     next_bindings=dict(configured.get('bindings',{}))
+    candidate_nodes=candidate['loop_definition']['nodes']
     for node,choice in run['settings'].get('bindings',{}).items():
-        if choice in options(candidate['implementations'].get(node)):next_bindings[node]=choice
-    _validate_active_routes(run,candidate['loop_definition'],candidate['implementations'],next_bindings)
+        if node not in candidate_nodes:continue
+        if choice is None or choice in options(candidate['implementations'].get(node)):next_bindings[node]=choice
+    _validate_active_routes(run,candidate['loop_definition'],candidate['implementations'])
 
     old=copy.deepcopy(run)
     run['loop_key']=key
@@ -327,10 +143,14 @@ def apply(store,run,key):
         run['loop_definition']['seed']['id'] = entry['id']
 
     run['settings']['bindings']=next_bindings
-    for field in ('fallback_node','global_agent_node'):
+    from loop_anything.runtime.timeline_model import validate_fallback, validate_global_agent
+    for field, validator in (('fallback_node', validate_fallback), ('global_agent_node', validate_global_agent)):
         selected_node = run['settings'].get(field)
-        if selected_node and selected_node not in run['loop_definition']['nodes']:
-            run['settings'][field]=run['loop_definition'].get(field)
+        if selected_node:
+            try:
+                validator(run['loop_definition'], run['implementations'], selected_node)
+            except Invalid:
+                run['settings'][field] = run['loop_definition'].get(field)
     live_nodes = run['loop_definition']['nodes']
     run['settings']['hooks'] = [
         h for h in run['settings'].get('hooks', [])
@@ -343,7 +163,8 @@ def apply(store,run,key):
             pbg['nodes'] = kept_nodes
         else:
             pbg.pop('nodes', None)
-            pbg['enabled'] = False
+            if not (isinstance(pbg.get('tasks'), list) and pbg['tasks']):
+                pbg['enabled'] = False
     # A customization of an inherited view ends when the author removes that view.
     # A complete Run-local arrangement still has its own steps.
     for name in old['loop_definition'].get('observations', {}):
