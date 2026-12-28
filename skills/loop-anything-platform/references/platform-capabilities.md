@@ -10,15 +10,16 @@ During design discussion, proactively select features relevant to the user goal 
 | --- | --- | --- | --- |
 | An existing Skill needs situational next-step decisions | Natural-language flow decisions alongside deterministic rules | Separate long work/waits, encode known transitions, and let a flow agent handle uncertain decisions. Gradually graduate repeated consistent choices into deterministic routes via route_graduation_hints. | [Flow agent](flow-agent.md) |
 | A reusable Loop already handles part of the work | Nodes can call existing Loops | Configure target, inputs, and result mapping; the platform creates a child Run, waits, and returns results without custom startup/polling scripts. | [Loop calls](loop-calls.md) |
-| Long training, queues, or external results | Agents appear only when judgment is needed | Separate planning, automatic execution/waiting, and analysis. The platform runs short periodic query scripts or receives completion events, then advances to the next decision. | [Lifecycle/observation](#lifecycle), [durable waits](#waits) |
+| Long training, queues, or external results | Agents appear only when judgment is needed | Separate planning, automatic execution/waiting, and analysis. Use polling `command` + `observe` or passive callbacks (`observe` omitted + `report_task` + optional `wait_timeout` -> `timeout` route), then advance to the next decision. | [Lifecycle/observation](#lifecycle), [passive external](#passive_external), [durable waits](#waits) |
 | Experiment counts, branches, or next rounds depend on results | Results can generate later Tasks | Define reusable templates. Agents submit round parameters; the platform expands work and aggregates results. Explicit conditions determine another round or completion. | [Event routes](#event_routes), [plans](#plans), [termination](#termination) |
 | Work spans days, sessions, or entry points | Business state persists independently of chat | Divide long work into stages and persist goals/progress/results in Timeline; later agents read current facts to continue. | [Storage](#timeline_storage), [recovery](#execution_recovery) |
 | Different tools, compute, or machine environments | Mix execution methods in one Loop | Divide by responsibility/resource: run cluster scripts on compute hosts and route Agent nodes to personal devboxes via headless client receivers (`agent_executor`). | [Candidates](#implementation_selection), [executors](#headless_execution) |
 | A team shares a central server or NAS | One central server and lightweight clients | The server keeps state machines, Timelines, and trajectories; most teammates use the stdlib Skill + central web UI, and start headless receivers only where compute/Agents run. | [Team service](#team_service), [execution](#headless_execution) |
 | Multiple specialties, stage-specific methods, or a long handbook | Separate Loop and node Skills/instructions | Share objectives and constraints. Give each node its own method and the routing Agent its next-step policy. Customize per team with `skill_addendum` instead of forking. | [Author Skills](#author_skills), [Loop config](loop-config.md) |
 | Multiple Loops consult the same reference or knowledge base | Shared resources | Register the resource once (location + Skill + preview), then declare its ID on the nodes that can benefit from it. | [Shared resources](shared-resources.md) |
-| Existing external Agents or scripts | External Agent push & Migration Handoff | Push status/rounds/config/metrics directly onto first-class Timelines via `report_external` (HTTP or NAS) or `scripts/wrap_external.py`, then let the external Agent decompose it into a real modular native Loop on the same Timeline via Migration Handoff. | [External push](external-push.md) |
-| Need to verify Skill/route edits safely before rolling out | Trajectory review & offline A/B replay | Capture historical decision points into `eval_cases` and run isolated baseline-vs-candidate A/B `replay` before publishing a new Loop version. | [Testing & replay](testing.md), [Loop review](loop-review.md) |
+| Existing external Agents or scripts | External Agent push, step skeleton & Migration Handoff | Push status, optional Agent-declared `steps` (visual Step Progress Rail), rounds, config, and metrics onto first-class Timelines via `report_external` (HTTP or NAS) or `scripts/wrap_external.py --steps`, then decompose into a real modular native Loop on the same Timeline via Migration Handoff. | [External push](external-push.md) |
+| Need to verify Skill/route edits safely or run automated meta-optimization | Offline A/B replay, frozen eval cases & `draft_only` guardrails | Capture and lock (`locked: true`) regression `eval_cases`, run isolated baseline-vs-candidate A/B `replay`, and restrict meta-optimization Runs with `draft_only: true` so Agents iterate on drafts without publishing, mutating aliases, or altering locked benchmarks. | [Testing & replay](testing.md), [Meta guardrails](#meta_guardrails), [Loop review](loop-review.md) |
+| Teams want stable release pointers with safe promotion and rollback | Published Loop release aliases | Point mutable aliases (`alias -> immutable pkg-...`) via `manage_loop(action="set_alias")` with instant rollback via `previous_key`; `start_run` and `kind="loop"` child calls pin the resolved key at creation so in-flight Runs never drift. | [Release aliases](#release_aliases), [Run guide](run.md) |
 | Research/debugging reveals new information or direction | Revise future work during a Run | Preserve existing facts/results and adjust future Tasks, parameters, or dependencies. The first plan need not enumerate every path. | [Task edits](#task_edits), [Run control](#run_control) |
 
 Respect actual integration prerequisites: external systems need submit/query scripts or event callbacks; dynamic work needs templates/routes/completion conditions; client receivers must be explicitly started and bound; exact resumption needs native session IDs and commands. Timeline business state does not restore arbitrary chat context. The platform waits between short queries, without resident agent/script polling loops.
@@ -84,8 +85,8 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## offline_replay
 
 - Activation: operator
-- Platform handles: Freezes point-in-time historical decision snapshots (Timeline state, results, entries, observations, resolved inputs, and historical baseline outputs/planned tasks) and replays a single Agent decision node against a Loop draft or installed version in an isolated throwaway store without touching live Runs, submitting external jobs, or delivering external notifications.
-- Author provides: Capture failed or notable historical Agent decisions with check_loop(mode=eval_cases, operation=capture) into a reusable regression suite, iterate on the draft Skill/prompt/node, and run check_loop(mode=replay) across individual cases or the entire suite (or dry_run=true for zero-token prompt inspection) to compare baseline vs candidate decisions.
+- Platform handles: Freezes point-in-time historical decision snapshots (Timeline state, results, entries, observations, resolved inputs, and historical baseline outputs/planned tasks) into reusable eval cases (supporting locked freeze protection) and replays a single Agent decision node against a Loop draft, installed version, or release alias in an isolated throwaway store without touching live Runs, submitting external jobs, or delivering external notifications.
+- Author provides: Capture failed or notable historical Agent decisions with check_loop(mode=eval_cases, operation=capture, locked=...) into a reusable regression suite, iterate on the draft Skill/prompt/node, and run check_loop(mode=replay) across individual cases or the entire suite (or dry_run=true for zero-token prompt inspection) to compare baseline vs candidate decisions.
 - Configuration: `check_loop(mode=eval_cases)`, `check_loop(mode=replay)`
 - Limits: Replays run only the selected local Agent decision node (supporting local_command/agent_command central overrides for remote-executor cases); downstream planned tasks are recorded as structured planned_tasks rather than executed. Eval cases remain in the platform database and are not bundled into exported Loop ZIPs.
 - Tools: check_loop, edit_loop, read_loop, read_run
@@ -94,20 +95,40 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## run_library
 
 - Activation: operator
-- Platform handles: Server-side paginated summaries by person, Loop, status, and dates; meaningful progress updates activity, and child Runs inherit attribution. Archival preserves history; deletion protects references and live executions.
+- Platform handles: Server-side paginated summaries by person, Loop, status, and dates; meaningful progress updates activity, and child Runs inherit attribution. Archival preserves history; deletion protects references, active release aliases, and live executions.
 - Author provides: Set the caller's name once and pass created_by on creation. Query with filters/next_offset; use control_run(action=submit_request, operation=update_run/delete_run) to change title, attribution, archival or delete ended Runs.
 - Configuration: `call.py profile --name`, `start_run.created_by`, `list_runs`, `control_run(action=submit_request)`, `manage_loop(action=archive/delete)`
 - Limits: Attribution is not an account or permission boundary. Reads/unchanged polling do not refresh activity. Deletion leaves native sessions and external artifacts. Archive referenced Loop versions instead of deleting them.
 - Tools: list_runs, start_run, control_run, list_loops, manage_loop
 - Reference: [references/run.md](run.md)
 
+## release_aliases
+
+- Activation: operator
+- Platform handles: Persists mutable release aliases (alias -> immutable pkg-... key) in SQLite with atomic updates, previous_key + bounded swap history for instant rollback, and delete protection on aliased versions. start_run and kind=loop child calls resolve aliases at creation time and pin the resolved immutable key + resolved_from_alias on the Run.
+- Author provides: Publish immutable Loop versions as usual, then bind/promote/roll back named aliases via manage_loop(action=set_alias/delete_alias/list_aliases). Callers launch Runs or child Loops by alias:<name> or alias name without risking mid-Run drift.
+- Configuration: `manage_loop(action=set_alias/delete_alias/list_aliases)`, `start_run.key/alias`, `implementations.*.loop.key`, `list_loops.aliases`
+- Limits: Alias names match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}, never start with pkg-, cannot target archived or nonexistent keys, and never mutate already-running Runs when repointed.
+- Tools: manage_loop, list_loops, start_run, edit_loop
+- Reference: [references/run.md](run.md)
+
+## meta_guardrails
+
+- Activation: configured/operator
+- Platform handles: Protects frozen eval_cases (locked=true) against mutation or deletion unless explicit unlock=true is supplied by an authorized caller, and enforces opt-in draft_only execution scope server-side over Run-scoped HTTP routes (/runs/<run_id>/executions/<token>/api/tools) and NAS ToolMailbox caller credentials (inherited automatically by child Runs and continuations).
+- Author provides: Mark canonical benchmark cases locked=true on capture/update, and launch meta-optimization Runs with start_run(draft_only=true) or limits.draft_only=true so dispatched Agents iterate freely on drafts and offline replays while humans review and promote releases.
+- Configuration: `check_loop(mode=eval_cases, locked/unlock)`, `start_run.draft_only`, `Loop.limits.draft_only`
+- Limits: Under draft_only=true, manage_loop(publish/set_alias/delete_alias/archive/delete), locked eval_case edits/deletes, unlock=true, and spawning non-draft_only child Runs are rejected with Conflict. Capturing new eval_cases and editing drafts remain allowed.
+- Tools: start_run, check_loop, manage_loop, edit_loop
+- Reference: [references/testing.md](testing.md)
+
 ## loop_calls
 
 - Activation: declared
-- Platform handles: Creates and links child Runs, starts their own entry or the caller-specified seed Task, durably waits in the parent node, and validates returned results. Recovery/retry reuses the same child Run.
-- Author provides: Choose an installed Loop on this service and declare loop.key, input and result mappings. For a target without an entry, supply its first Task in loop.seed.
+- Platform handles: Creates and links child Runs (resolving release aliases at launch time and pinning the resolved immutable key), starts their own entry or the caller-specified seed Task, durably waits in the parent node, and validates returned results. Recovery/retry reuses the same child Run.
+- Author provides: Choose an installed Loop (immutable key or release alias) on this service and declare loop.key, input and result mappings. For a target without an entry, supply its first Task in loop.seed.
 - Configuration: `edit_loop(action=set_implementation).loop`, `read_task.execution_state.child_run_id`, `read_run.parent_call`
-- Limits: One Task maps to one child Run; new execution requires a new call Task. Parent/child pause or terminate separately; the child uses its own completion conditions. Ancestor-recursive calls are unsupported.
+- Limits: One Task maps to one child Run; new execution requires a new call Task. Parent/child pause or terminate separately; the child uses its own completion conditions. Ancestor-recursive calls (including via aliases) are unsupported.
 - Tools: edit_loop, list_loops, read_task, read_run, read_timeline_data, control_run
 - Reference: [references/loop-calls.md](loop-calls.md)
 
@@ -331,6 +352,16 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Tools: edit_loop, report_task, edit_tasks
 - Reference: [references/build-reference.md](build-reference.md)
 
+## passive_external
+
+- Activation: declared
+- Platform handles: Enters waiting without polling when kind=external omits observe (with or without command), accepts transport-agnostic report_task progress/completed/failed callbacks with (run_id, execution_id, token) and idempotent report_id, revokes callback tokens on terminal transitions, preserves wait_deadline across restarts, and injects standard timeout lifecycle events when wait_timeout expires.
+- Author provides: Declare kind=external without observe (optionally omitting command for pure external handoff) and set optional wait_timeout plus custom lifecycle/routes on timeout if fallback or retry is desired. External callers report back via HTTP /api/tools, NAS ToolMailbox, call.py, or report.py.
+- Configuration: `implementations.*.kind=external`, `implementations.*.wait_timeout`, `implementations.*.lifecycle`, `report_task(execution_id, token)`
+- Limits: Classic command+observe polling remains unchanged. Passive callbacks do not schedule observe probes; after terminal state, retired callback tokens only authenticate idempotent replays of already-committed report_id values.
+- Tools: edit_loop, report_task, read_task, check_loop
+- Reference: [references/contracts.md](contracts.md)
+
 ## waits
 
 - Activation: declared
@@ -414,10 +445,10 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 ## external_push
 
 - Activation: operator
-- Platform handles: External Agents and fail-safe script callbacks (or client-side wrap_external.py) push structured status, rounds, config, metrics, artifacts, and errors directly onto first-class Timelines via report_external (HTTP & NAS) or POST /api/external/report—with 1:1 external_key upsert, server-side heartbeat stall watchdog, unified async alerts, cross-Timeline config_diffs, and structured Migration Handoff.
-- Author provides: Call report_external from external Agents or script hooks (using a stable external_key and project:* tags), and use GET /api/topics/<timeline_id>/handoff when ready to decompose the external workflow into a real modular native Loop on the exact same Timeline.
-- Configuration: `report_external`, `POST /api/external/report`, `scripts/wrap_external.py`, `manage_timeline(action=external_control)`
-- Limits: Zero server-side directory polling; payloads capped at 256 KiB; stray pushes rejected with 409 Conflict once a native Run owns the Timeline.
+- Platform handles: External Agents and fail-safe script callbacks (or client-side wrap_external.py) push structured status, optional Agent-declared step skeletons (steps), rounds, config, metrics, artifacts, and errors directly onto first-class Timelines via report_external (HTTP & NAS) or POST /api/external/report—with 1:1 external_key upsert, stage auto-derivation + visual Step Progress Rail + Overview step pills, server-side heartbeat stall watchdog, unified async alerts, cross-Timeline config_diffs, and structured Migration Handoff.
+- Author provides: Call report_external from external Agents or script hooks (using a stable external_key, optional steps up to 30 items, and project:* tags), and use GET /api/topics/<timeline_id>/handoff when ready to decompose the external workflow into a real modular native Loop on the exact same Timeline.
+- Configuration: `report_external`, `report_external.steps`, `POST /api/external/report`, `scripts/wrap_external.py --steps`, `manage_timeline(action=external_control)`
+- Limits: Zero server-side directory polling or heuristic stage guessing; steps are 100% Agent-declared (max 30); payloads capped at 256 KiB; stray pushes rejected with 409 Conflict once a native Run owns the Timeline.
 - Tools: report_external, manage_timeline
 - Reference: [references/external-push.md](external-push.md)
 
@@ -552,21 +583,23 @@ A source produces several resolved parameter sets; execute each and aggregate th
 
 ### external_job
 
-An external submission needs repeated status queries, then result consumption.
+An external job needs either periodic status queries (command + observe) or a transport-agnostic passive callback (observe omitted, optional wait_timeout), then result consumption.
 
 ```json
 {
-  "use_when": "An external submission needs repeated status queries, then result consumption.",
+  "use_when": "An external job needs either periodic status queries (command + observe) or a transport-agnostic passive callback (observe omitted, optional wait_timeout), then result consumption.",
   "capabilities": [
     "implementation_selection",
     "lifecycle",
+    "passive_external",
     "execution_recovery",
     "event_routes"
   ],
   "configuration": [
-    "An external candidate uses command for submission and observe for queries; submitted saves external_id.",
-    "Observers report progress/completed or declared failure events; lifecycle defines retry/agent handling.",
-    "Completion routes can generate successors; inputs/after make consumers await results."
+    "Polling mode: kind=external uses command for submission and observe for periodic queries; submitted saves external_id.",
+    "Passive callback mode: omit observe (and optionally command), set optional wait_timeout, and have external callers invoke report_task(run_id, execution_id, token, report_id, event=progress|completed|failed) over HTTP or NAS.",
+    "When wait_timeout expires while waiting, the scheduler injects event=timeout (default waiting->fault, overridable via lifecycle and node routes).",
+    "Completion or timeout routes can generate successors; inputs/after make consumers await results."
   ],
   "loop_configuration": {
     "tool": "read_capabilities",
@@ -576,7 +609,7 @@ An external submission needs repeated status queries, then result consumption.
     "reference": "references/loop-config.md",
     "guidance": "When sharing or moving a Loop, expose paths/services as startup inputs and provide config.example.json. Recipients adapt agents/environments with separate runtime configuration or per-Run overlays."
   },
-  "author_provides": "External APIs, execution identity, status translation, artifact checks, and submission idempotency.",
+  "author_provides": "External APIs or callback caller, execution identity, status translation, artifact checks, and submission idempotency.",
   "verification": [
     "check_loop"
   ]

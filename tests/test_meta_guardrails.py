@@ -553,6 +553,37 @@ console.log(html);
         self.assertIn('已锁定', out)
         self.assertEqual(out.count('已锁定'), 2)  # title attr + visible badge on the locked case only
 
+    def test_routing_ledger_preserves_scoped_execution_url_isolation(self):
+        from loop_anything.runtime.tool_client import module as client_module
+        routing = client_module('routing')
+        ledger_path = Path(self.tmp.name) / 'routing.sqlite3'
+        ledger = routing.Ledger(ledger_path)
+        try:
+            base_url = 'http://127.0.0.1:8877'
+            scoped_url = f'{base_url}/runs/run-draft/executions/tok-secret'
+            self.assertTrue(routing._is_scoped_url(scoped_url))
+            self.assertFalse(routing._is_scoped_url(base_url))
+
+            with ledger.db:
+                normal_work = ledger.create(base_url, 'ws-1')
+                scoped_work = ledger.create(scoped_url, 'ws-1')
+
+            # Completing a call on the scoped URL must NEVER overwrite normal_work's URL.
+            ledger.verify(scoped_work, 'ws-1', url=scoped_url)
+            self.assertEqual(ledger.get(normal_work)['url'], base_url)
+            self.assertEqual(ledger.get(scoped_work)['url'], scoped_url)
+
+            # Completing a normal call or rebinding workspace must NEVER strip scoped_work's URL.
+            ledger.verify(normal_work, 'ws-1', url='http://127.0.0.1:9900')
+            self.assertEqual(ledger.get(normal_work)['url'], 'http://127.0.0.1:9900')
+            self.assertEqual(ledger.get(scoped_work)['url'], scoped_url)
+
+            ledger.rebind('http://127.0.0.1:9911', workspace_id='ws-1')
+            self.assertEqual(ledger.get(normal_work)['url'], 'http://127.0.0.1:9911')
+            self.assertEqual(ledger.get(scoped_work)['url'], scoped_url)
+        finally:
+            ledger.close()
+
 
 if __name__ == '__main__':
     unittest.main()

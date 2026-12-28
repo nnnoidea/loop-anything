@@ -12,7 +12,7 @@ from loop_anything.runtime.implementations import options, validate_implementati
 from loop_anything.runtime import agent_models
 
 TEMPLATE = 'config.example.json'
-FIELDS = {'command', 'observe', 'cwd', 'timeout', 'executor', 'dispatch', 'agent_cli', 'resume_command', 'terminal', 'model_flag'}
+FIELDS = {'command', 'observe', 'cwd', 'timeout', 'wait_timeout', 'executor', 'dispatch', 'agent_cli', 'resume_command', 'terminal', 'model_flag'}
 
 
 def template(document):

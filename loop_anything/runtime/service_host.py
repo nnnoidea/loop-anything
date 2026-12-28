@@ -45,7 +45,7 @@ class ServiceHost:
                             record(self.engine.store.filename, 'sqlite_writer_busy')
                         except Exception:
                             traceback.print_exc()
-            scheduler = Scheduler(self.stop)
+            scheduler = Scheduler(self.stop, wake=getattr(self.engine, 'wakeup', None) if name == 'local' else None)
             scheduler.add(safe, interval)
             thread = threading.Thread(target=scheduler.run, name='loop-' + name, daemon=True)
             self.schedulers.append(scheduler)
@@ -55,6 +55,8 @@ class ServiceHost:
 
     def close(self):
         self.stop.set()
+        if hasattr(self.engine, 'wake'):
+            self.engine.wake()
         for thread in self.threads:
             thread.join(timeout=5)
         self.engine.close()

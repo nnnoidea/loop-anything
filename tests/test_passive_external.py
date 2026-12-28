@@ -775,6 +775,52 @@ class PassiveExternalTests(unittest.TestCase):
         self.assertTrue(cmd_res['passed'], [(s['name'], s['error'], s['assertions']) for s in cmd_res['scenarios']])
         self.assertFalse(any(c['observe'] for c in cmd_res['scenarios'][0]['intercepted_calls']))
 
+    def test_edit_loop_and_config_wait_timeout_plus_scheduler_wakeup(self):
+        from loop_anything.capabilities import required_capabilities
+        from loop_anything.packaging.configuration import patch as patch_impl
+        from loop_anything.runtime.scheduling import Scheduler
+
+        tools = PlatformTools(self.store)
+        created = tools.call('edit_loop', {'action': 'create', 'name': 'Passive Authoring Check'})
+        draft_id = created['draft_id']
+        rev = created['revision']
+        res = tools.call('edit_loop', {
+            'action': 'put_node', 'draft_id': draft_id, 'revision': rev,
+            'node_id': 'job', 'label': 'External Job',
+            'outputs': [{'name': 'result', 'type': 'string'}],
+        })
+        rev = res['revision']
+        res = tools.call('edit_loop', {
+            'action': 'set_implementation', 'draft_id': draft_id, 'revision': rev,
+            'node_id': 'job', 'kind': 'external', 'wait_timeout': 120,
+        })
+        draft_doc = tools.call('read_loop', {'draft_id': draft_id})['loop']
+        self.assertEqual(draft_doc['implementations']['job']['options']['default']['wait_timeout'], 120)
+        self.assertIn('passive_external', required_capabilities(draft_doc['loop_definition'], draft_doc['implementations']))
+
+        patched = patch_impl({'kind': 'external', 'wait_timeout': 120}, {'wait_timeout': 300}, 'job')
+        self.assertEqual(patched['wait_timeout'], 300)
+
+        # Scheduler wired to engine.wakeup wakes promptly instead of waiting out the long interval.
+        stop = threading.Event()
+        fired = threading.Event()
+        self.engine.wakeup.clear()
+        scheduler = Scheduler(stop, wake=self.engine.wakeup)
+        scheduler.add(lambda: fired.set(), interval=5.0, immediate=False)
+        t = threading.Thread(target=scheduler.run, daemon=True)
+        t.start()
+        try:
+            time.sleep(0.05)
+            self.assertFalse(fired.is_set())
+            t0 = time.monotonic()
+            self.engine.wake('run-test')
+            self.assertTrue(fired.wait(timeout=1.0), 'Scheduler did not wake promptly on engine.wake()')
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            stop.set()
+            self.engine.wake()
+            t.join(timeout=2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

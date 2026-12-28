@@ -17,7 +17,12 @@ def sibling(name):
 
 
 def _is_scoped_url(url):
-    return not isinstance(url, str) or '/communication/' in url or '#communication/' in url
+    return (
+        not isinstance(url, str)
+        or '/communication/' in url
+        or '#communication/' in url
+        or ('/runs/' in url and '/executions/' in url)
+    )
 
 
 def probe_workspace(url, timeout=2.0):
@@ -209,7 +214,7 @@ class Ledger:
             return 0
         with self.db:
             cur = self.db.execute(
-                "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%'",
+                "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%' AND url NOT LIKE '%/runs/%/executions/%'",
                 (clean, workspace_id, clean),
             )
             return cur.rowcount
@@ -342,7 +347,7 @@ class Ledger:
                 clean = url.strip().rstrip('/')
                 if not _is_scoped_url(clean):
                     self.db.execute(
-                        "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%'",
+                        "UPDATE works SET url=? WHERE workspace=? AND url!=? AND url NOT LIKE '%/communication/%' AND url NOT LIKE '%#communication/%' AND url NOT LIKE '%/runs/%/executions/%'",
                         (clean, identity, clean),
                     )
                 elif row['url'] != clean:
