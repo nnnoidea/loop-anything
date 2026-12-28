@@ -199,6 +199,8 @@ def main():
     parser.add_argument('--db', help='Platform database (defaults to the user data directory); use an absolute path for existing platform data')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('spaces',add_help=False,help='Configure personal local/team addresses and default space')
+    guardian = commands.add_parser('recovery-guardian', help='Monitor an existing local platform DB; only process explicitly selected repair policies')
+    guardian.add_argument('--once', action='store_true')
     commands.add_parser('client', help='NAS/HTTP calls and local scheduling/receiving tools')
     service = commands.add_parser('service', help='Manage the macOS background platform')
     service.add_argument('action', choices=['install', 'start', 'stop', 'status', 'remove'])
@@ -305,6 +307,9 @@ def main():
         if not explicit_db:
             return client_main(['tool',args.name,'--arguments',args.arguments,*(['--url',args.url] if args.url is not None else []),*(['--space',args.space] if args.space else []),*(['--output',args.output] if args.output else []),*(['--work',args.work] if args.work else []),*(['--request-id',args.request_id] if args.request_id else []),'--wait',str(args.wait)])
     args.db = args.db or str(default_database())
+    if args.command == 'recovery-guardian':
+        from loop_anything.runtime.recovery_guardian import run as monitor_recovery
+        return monitor_recovery(args.db, args.once)
     if args.command == 'check':
         import subprocess
         client = platform_skill_directory() / 'scripts/call.py'

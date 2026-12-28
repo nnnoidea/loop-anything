@@ -45,6 +45,8 @@ class Store:
             shared_resources.initialize(db)
             events.initialize(db)
             observations.initialize(db)
+            from loop_anything.runtime import recovery
+            recovery.initialize(db)
             from loop_anything.runtime.run_library import initialize
             initialize(db)
             from loop_anything.packaging.replay import initialize as initialize_replay
@@ -401,6 +403,9 @@ class Store:
                     emit(db,'signal',run['timeline_id'],run['id'],value['signal'],{'task_id':value['tasks'],'phase':value['phase']})
                 if field=='tasks' and old.get(key) != (position,document):
                     previous=json.loads(old[key][1]) if key in old else {}
+                    if value.get('status') == 'fault' and previous.get('status') != 'fault':
+                        from loop_anything.runtime.recovery import record_task_fault
+                        record_task_fault(db, run, value)
                     if any(value.get(k)!=previous.get(k) for k in ('status','revision','execution_id')):
                         from loop_anything.runtime.events import emit
                         emit(db,'task',run['timeline_id'],run['id'],key,{'node':timelines.logical_node(run,value['spec']['node']),

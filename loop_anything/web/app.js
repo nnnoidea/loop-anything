@@ -214,7 +214,15 @@ function renderRun({preserveSelection=false}={}) {
 }
 function loadSettings(preserveSelection){
   const markup=`${['running','paused'].includes(run.status)&&!run.superseded_by?'<label><input type="checkbox" id="follow-loop-updates" '+(run.follow_loop_updates?'checked':'')+'> 自动应用此 Loop 的新版本</label>':''}<p>目标和约束保存在所属 Timeline 中，可在对话中让 Agent 调整。</p>${run.timeline_id?'<button data-work-timeline="'+esc(run.timeline_id)+'">查看所属 Timeline</button>':''}${run.settings.objective?`<h3>目标</h3><p>${esc(run.settings.objective)}</p>`:''}${run.settings.constraints?`<h3>约束</h3><p>${esc(run.settings.constraints)}</p>`:''}`;
-  updateMarkup($('run-settings-readonly'),markup,preserveSelection);
+  const policy=run.recovery;
+  const repair=policy&&!run.superseded_by?`<fieldset><legend>故障处理 · 本 Run</legend>
+    <label><input id="run-view-repair" type="checkbox" ${['agent_view','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned||run.identity_read_only?'disabled':''}> 观测视图写入失败时，让 Agent 尝试恢复</label>
+    <label><input id="run-task-review" type="checkbox" ${['agent_tasks','agent_view_and_tasks'].includes(policy.mode)?'checked':''} ${policy.loop_owned||run.identity_read_only?'disabled':''}> 业务节点失败时，让 Agent 只读诊断，不重新提交</label>
+    <p class="small muted">${policy.loop_owned?'此 Run 已由 Loop 自行恢复。':'只重新发布已验证的计算结果，不重跑节点或脚本。'}</p>
+    ${!policy.guardian?.active||!policy.guardian?.agent?'<p class="small recovery-warning">独立监护未在线或未配置 Agent，不能保证自动处理。</p>':''}
+    <label>故障通知 <select id="run-view-notify" ${run.identity_read_only?'disabled':''}><option value="existing">沿用现有订阅</option><option value="immediate" ${policy.notify==='immediate'?'selected':''}>立即通知</option><option value="unverified" ${policy.mode==='off'?'disabled':''} ${policy.notify==='unverified'?'selected':''}>未恢复或需人工时通知</option></select></label>
+    ${policy.latest?`<p>最近事件：${esc(policy.latest.name)} · ${esc(policy.latest.detail)}</p>`:''}</fieldset>`:'';
+  updateMarkup($('run-settings-readonly'),markup+repair,preserveSelection);
 }
 function runViewErrorHTML(message){
   return `<div class="notice run-view-error" role="alert"><span>${esc(message)}</span><button data-retry-run-view>重试</button></div>`;
@@ -314,6 +322,15 @@ window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
 }));
 
 document.addEventListener('change',event=>{
+  if(['run-view-repair','run-task-review','run-view-notify'].includes(event.target.id)&&run){
+    const id=run.id, view=$('run-view-repair').checked, tasks=$('run-task-review').checked;
+    const mode=view?(tasks?'agent_view_and_tasks':'agent_view'):(tasks?'agent_tasks':'off');
+    const notify=$('run-view-notify').value;
+    $('run-view-repair').disabled=$('run-task-review').disabled=$('run-view-notify').disabled=true;
+    safely(async()=>{try{await platformCall('control_run',{action:'submit_request',operation:'set_recovery',run_id:id,request_id:randomKey(),
+      arguments:{mode,notify:mode==='off'&&notify==='unverified'?'existing':notify}});}finally{await refresh();}});
+    return;
+  }
   if(event.target.id!=='follow-loop-updates'||!run)return;
   const checkbox=event.target,follow=checkbox.checked,id=run.id;
   checkbox.disabled=true;

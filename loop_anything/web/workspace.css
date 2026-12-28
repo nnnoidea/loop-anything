@@ -215,6 +215,7 @@
 /* Long server-side config paths remain readable in narrow startup/config dialogs. */
 #launch-summary code,.loop-config-modal code{white-space:normal;overflow-wrap:anywhere;word-break:break-word}
 #run-settings-readonly{padding:14px;overflow-wrap:anywhere}
+#run-settings-readonly .recovery-warning{color:var(--warning-text)}
 
 /* Compact, paginated library: author groups stay separate from execution details. */
 .run-filters { margin: 8px 12px; font-size: 12px; }

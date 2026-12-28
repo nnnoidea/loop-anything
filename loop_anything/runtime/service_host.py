@@ -1,6 +1,7 @@
 """Service scheduling independent of the optional HTTP/web interface."""
 import threading
 import traceback
+from loop_anything.runtime.recovery import sqlite_busy
 from loop_anything.runtime.scheduling import Scheduler
 from loop_anything.runtime.store import Store
 
@@ -20,6 +21,8 @@ class ServiceHost:
             try:
                 self.engine.tick(run['id'])
             except Exception as exc:
+                if sqlite_busy(exc):
+                    raise
                 with self.engine.store.edit(run['id']) as current:
                     current['status'] = 'paused'
                     Store.log(current, 'engine_error', str(exc))
@@ -34,8 +37,14 @@ class ServiceHost:
             def safe(fn=callback):
                 try:
                     fn()
-                except Exception:
+                except Exception as error:
                     traceback.print_exc()
+                    if sqlite_busy(error):
+                        from loop_anything.runtime.recovery_guardian import record
+                        try:
+                            record(self.engine.store.filename, 'sqlite_writer_busy')
+                        except Exception:
+                            traceback.print_exc()
             scheduler = Scheduler(self.stop)
             scheduler.add(safe, interval)
             thread = threading.Thread(target=scheduler.run, name='loop-' + name, daemon=True)

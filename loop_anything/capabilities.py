@@ -46,11 +46,13 @@ CAPABILITIES = {
     'runtime_smoke': ('Explicit Agent startup and isolated lifecycle checks; distinct from static validation and simulated workflow tests.', ['check_loop'], 'references/build.md'),
     'external_push': ('Agent-native external push reporting (report_external tool over HTTP/NAS + POST /api/external/report) directly onto first-class Timelines with 1:1 external_key upsert, heartbeat stall watchdog, unified async alerts, cross-Timeline config_diffs, client-side wrap_external.py, and structured Migration Handoff for external Agents to decompose into native Loops.', ['report_external', 'manage_timeline'], 'references/external-push.md'),
     'notifications': ('Single unified event-level notification pipeline (fault, stall, waiting_user, completed, highlight) over generic webhook or command transports (with optional contrib adapters for IM providers).', ['notify', 'notifications_config', 'send_event', 'control_run'], 'references/notifications.md'),
+    'recovery_guardian': ('Opt-in per-Run fault recovery policies (agent_view, agent_tasks, agent_view_and_tasks) and an independent local recovery-guardian process that probes SQLite writability into a sidecar journal, emits deduplicated operational webhook alerts, and runs bounded read-only repair/diagnostic agents without replaying side-effecting commands.', ['start_run', 'control_run'], 'references/run.md'),
 }
 
 EXTENSION_CAPABILITIES = frozenset({
     'external_push',
     'notifications',
+    'recovery_guardian',
 })
 
 CAPABILITY_TIERS = {

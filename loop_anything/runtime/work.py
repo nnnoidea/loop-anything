@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 from loop_anything.runtime.model import Invalid, Conflict, digest
 from loop_anything.runtime.store import uid
-from loop_anything.runtime import observations, timelines
+from loop_anything.runtime import observations, recovery, recovery_guardian, timelines
 
 
 def initialize(db):
@@ -107,6 +107,8 @@ def start_run(store, a):
             fields['agent_executor'] = a['agent_executor']
         run = store.create(a['key'], a['title'], authorization=a.get('constraints', ''), timeline_id=timeline_id,
                            continue_run_id=source, _db=db, **fields)
+        if 'recovery_policy' in a:
+            recovery.configure_run(db, run, a['recovery_policy'])
         if 'pre_burn_gate' in a and a['pre_burn_gate'] is not None:
             from loop_anything.runtime.timeline_runtime import validate_pre_burn_gate
             validate_pre_burn_gate(a['pre_burn_gate'], run['loop_definition']['nodes'])
@@ -371,10 +373,17 @@ class WorkRuntime:
     def __init__(self, engine):
         self.engine = engine
         self.store = engine.store
+        recovery_guardian.run_guarded(recovery_guardian.reconcile_receipts, self.store)
+        self._receipt_check = time.monotonic()
         with transaction(self.store) as db:
             observations.recover(db, self.store)
 
     def tick(self):
+        if time.monotonic() - self._receipt_check >= 5:
+            self._receipt_check = time.monotonic()
+            recovery_guardian.run_guarded(recovery_guardian.reconcile_receipts, self.store)
+            recovery.expire_claims(self.store)
+        recovery.drain_notices(self.store)
         observations.release_receipts(self.engine)
         for job in observations.collect(self.store):
             self.engine.spawn(observations.execute, self.engine, job)

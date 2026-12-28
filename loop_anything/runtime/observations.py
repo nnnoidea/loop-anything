@@ -247,7 +247,8 @@ def condition_matches(db, expression, facts):
 
 
 def recover(db, store):
-    # Read-only observation jobs can safely re-run after a service restart.
+    db.execute("""UPDATE observation_jobs SET status='failed',error='上次脚本执行结果未知，未自动重跑'
+        WHERE status IN ('preparing','running') AND remote_call IS NULL AND json_type(input,'$.executing_step')='integer'""")
     db.execute("UPDATE observation_jobs SET status='pending',process_pid=NULL WHERE status IN ('claimed','preparing','running')")
 
 
@@ -350,6 +351,10 @@ def execute(engine, job):
                 from loop_anything.runtime.host_runtime import run_command
                 from loop_anything.runtime.process_session import ProcessSession
                 session = ProcessSession(ident, step) if step['kind'] == 'agent' or step.get('terminal') else None
+                with transaction(engine.store) as db:
+                    if not db.execute("UPDATE observation_jobs SET input=json_set(input,'$.executing_step',?) WHERE id=? AND status='running'",
+                                      (index, job['id'])).rowcount:
+                        return
                 process = run_command(step['command'], prompt, step.get('timeout'), cwd, engine.stopping, session, context)
             if process.returncode:
                 raise Invalid(process.stderr.strip() or 'Observation command failed')
@@ -359,7 +364,7 @@ def execute(engine, job):
             previous = output
             with transaction(engine.store) as db:
                 changed = db.execute("""UPDATE observation_jobs
-                    SET input=json_set(input,'$.step',?,'$.previous',json(?)),process_pid=NULL,remote_call=NULL WHERE id=?""",
+                    SET input=json_set(json_remove(input,'$.executing_step'),'$.step',?,'$.previous',json(?)),process_pid=NULL,remote_call=NULL WHERE id=?""",
                     (index + 1, encode(output), job['id'])).rowcount
             if step.get('executor'):
                 engine.executors.applied(ident)
@@ -397,9 +402,20 @@ def execute(engine, job):
             db.execute("DELETE FROM observation_jobs WHERE run_id=? AND name=? AND (id=? OR (status='failed' AND id<?))",
                        (job['run_id'], job['name'], job['id'], job['id']))
     except Exception as exc:
-        with transaction(engine.store) as db:
-            changed = db.execute("UPDATE observation_jobs SET status='failed',error=?,input=NULL WHERE id=?", (str(exc), job['id']))
+        detected = time.time()
+        from loop_anything.runtime import recovery, recovery_guardian
+        shared_busy = recovery.sqlite_busy(exc)
+        if shared_busy:
+            recovery_guardian.run_guarded(recovery_guardian.record, engine.store.filename, 'sqlite_writer_busy')
+        with recovery_guardian.persist_outcome(engine.store, 'observation', job['run_id'], job['id'], job['generation']), transaction(engine.store) as db:
+            changed = db.execute("UPDATE observation_jobs SET status='failed',error=? WHERE id=?", (str(exc), job['id']))
             if changed.rowcount:
+                if shared_busy or not recovery.record_failure(db, job, detected):
+                    db.execute('UPDATE observation_jobs SET input=NULL WHERE id=?', (job['id'],))
+                else:
+                    db.execute("""UPDATE observation_jobs SET input=NULL WHERE id=? AND
+                        (length(CAST(input AS BLOB))>1048576 OR coalesce(json_extract(input,'$.step'),0)!=?)""",
+                        (job['id'], len(config['steps'])))
                 log_outcome(engine.store, db, job, 'failed', str(exc))
 
 

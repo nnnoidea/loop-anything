@@ -431,6 +431,16 @@ Read the relevant mechanism when implementing a design. activation=automatic mea
 - Tools: notify, notifications_config, send_event, control_run
 - Reference: [references/notifications.md](notifications.md)
 
+## recovery_guardian
+
+- Activation: operator
+- Platform handles: Applies strictly opt-in per-Run recovery policies (republishing validated observation-view checkpoints and producing read-only fault diagnosis hints) alongside an independent recovery-guardian process that probes SQLite writability into an adjacent sidecar journal and posts minimal operational webhook alerts.
+- Author provides: Opt in per Run via start_run(recovery_policy=...) or control_run(action=submit_request, operation=set_recovery), and optionally supervise `loop-anything --db <path> recovery-guardian` with LOOP_RECOVERY_OPERATIONS_WEBHOOK and LOOP_REPAIR_AGENT_* environment variables.
+- Configuration: `start_run.recovery_policy`, `control_run(action=submit_request, operation=set_recovery)`, `recovery-guardian`
+- Limits: Default off; child and continued Runs do not inherit policies. Never replays side-effecting commands, never grants repair agents database/shell/token access, and rejects Runs already managed by Loop fallback_node or global_agent_node.
+- Tools: start_run, control_run
+- Reference: [references/run.md](run.md)
+
 ## Common compositions
 
 ### flow_agent_decision

@@ -61,7 +61,7 @@ _CONTROL_RUN_SCHEMAS = {
                                           ['run_id', 'task_id', 'operation', 'reason']),
     'submit_request': object_schema({
         'request_id': T, 'run_id': T,
-        'operation': {'enum': ['command', 'update_run', 'delete_run', 'edit_tasks', 'follow_loop_updates', 'refresh_observation', 'set_task_rounds']},
+        'operation': {'enum': ['command', 'update_run', 'delete_run', 'edit_tasks', 'follow_loop_updates', 'refresh_observation', 'set_task_rounds', 'set_recovery']},
         'arguments': O, 'message': TEXT,
     }, ['request_id', 'run_id', 'operation', 'arguments']),
     'read_request': object_schema({'request_id': T}, ['request_id']),
@@ -123,7 +123,7 @@ def definitions():
     )
     control_props['operation'] = {
         'type': 'string',
-        'enum': ['retry_monitor', 'retry', 'cancel', 'command', 'update_run', 'delete_run', 'edit_tasks', 'follow_loop_updates', 'refresh_observation', 'set_task_rounds'],
+        'enum': ['retry_monitor', 'retry', 'cancel', 'command', 'update_run', 'delete_run', 'edit_tasks', 'follow_loop_updates', 'refresh_observation', 'set_task_rounds', 'set_recovery'],
         'description': 'Sub-operation for resolve_continuation or submit_request.',
     }
     control_props['token'] = TEXT

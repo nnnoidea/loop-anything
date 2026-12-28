@@ -248,6 +248,11 @@ def read_workspace(store, runtime, run_id, query):
     with store.connection() as db:
         db.execute('BEGIN')
         run = store._load(db, run_id, include_history=False, include_arrangements=False)
+        from loop_anything.runtime import recovery, recovery_guardian
+        repair_policy = recovery.policy(db, run_id)
+        repair_event = db.execute('''SELECT name,state,detail,detected FROM view_repairs WHERE run_id=?
+            UNION ALL SELECT task_id,state,detail,detected FROM task_reviews WHERE run_id=? ORDER BY detected DESC LIMIT 1''',
+            (run_id, run_id)).fetchone()
         reasons = cancellation_reasons(db, run) if tab == 'task-history' else {}
         history, total = activity_page(db, run_id, offset) if tab == 'activity' else ([], 0)
         changed = [row[0] for row in db.execute("""SELECT DISTINCT json_extract(document, '$.detail.tasks')
@@ -267,6 +272,9 @@ def read_workspace(store, runtime, run_id, query):
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
                 'archived_at', 'last_activity_at', 'superseded_by', 'identity_read_only', 'follow_loop_updates')
     view['timeline'] = pick(run.get('timeline') or {}, 'active_run_id', 'title', 'objective')
+    view['recovery'] = dict(repair_policy, guardian=recovery_guardian.status(store.filename),
+                            latest=dict(repair_event) if repair_event else None,
+                            loop_owned=bool(run['settings'].get('fallback_node') or run['settings'].get('global_agent_node')))
     settings = run['settings']
     view['settings'] = dict(pick(settings, 'revision', 'objective', 'constraints', 'notification_route'),
                             completion_rule=True if settings.get('completion_rule') is not None else None,

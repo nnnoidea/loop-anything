@@ -64,7 +64,7 @@ Loop Anything stays intentionally lean—every module directly serves modular ed
 | Layer | Capabilities |
 | --- | --- |
 | **Core Platform** | Modular editable Loops, node contracts, `skill_addendum` & multi-CLI configuration · Deterministic state machine (`plans`, `routes`, `lifecycle`, `waits`, `flow_agent`) · Persistent Timelines (`tags`, zero-input `project:*` grouping, `external_ref`), live Run state-machine canvas, observations & cross-Timeline config-diff comparison · Loop Evolution (`version_efficiency`, `route_graduation_hints`), `eval_cases` & paired offline A/B `replay` · Central team server, headless client executors (`client local`) & Shared Resources |
-| **Optional Extensions** | Agent-native External Push (`report_external`, `POST /api/external/report`, `wrap_external.py`), heartbeat stall watchdog & Agent Migration Handoff · Single unified event-level notification pipeline (`fault`, `stall`, `waiting_user`, `completed`, `highlight`) over generic HTTP `webhook` or `command` transports (plus optional `contrib/transports/` IM scripts) |
+| **Optional Extensions** | Agent-native External Push (`report_external`, `POST /api/external/report`, `wrap_external.py`), heartbeat stall watchdog & Agent Migration Handoff · Single unified event-level notification pipeline (`fault`, `stall`, `waiting_user`, `completed`, `highlight`) over generic HTTP `webhook` or `command` transports (plus optional `contrib/transports/` IM scripts) · Opt-in per-Run fault recovery & independent SQLite `recovery-guardian` sidecar ([recovery-guardian.md](docs/recovery-guardian.md)) |
 
 ## Open the platform locally
 
@@ -78,4 +78,4 @@ Open the [local workbench](http://127.0.0.1:8877/#work/overview) or browse the [
 
 To start tracking your own work, follow the installation guide to run `python3 install.py` and load the platform Skill into your agent. Use a local space for personal work, or connect to a central team space to share Loops, Timelines, and optimization trajectories with colleagues.
 
-[Installation and upgrades](docs/installation.md) · [Workbench guide](docs/user-guide.md) · [Agent integration](docs/agent-integration.md) · [Platform Skill](skills/loop-anything-platform/SKILL.md) · [External push & migration handoff](skills/loop-anything-platform/references/external-push.md) · [Development](docs/development.md)
+[Installation and upgrades](docs/installation.md) · [Workbench guide](docs/user-guide.md) · [Agent integration](docs/agent-integration.md) · [Platform Skill](skills/loop-anything-platform/SKILL.md) · [External push & migration handoff](skills/loop-anything-platform/references/external-push.md) · [Opt-in recovery & guardian](docs/recovery-guardian.md) · [Development](docs/development.md)

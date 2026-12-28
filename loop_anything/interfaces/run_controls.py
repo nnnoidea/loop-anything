@@ -32,6 +32,9 @@ def call(store, name, a):
                     contract(args,object_schema({'changes':{'type':'array'}}),'arguments')
                     apply_task_changes(store,run,args['changes'])
                     result = {'applied':True}
+                elif op == 'set_recovery':
+                    from loop_anything.runtime.recovery import configure_run
+                    result = configure_run(db, run, args)
                 elif op == 'refresh_observation':
                     from loop_anything.runtime.observations import refresh
                     contract(args, object_schema({'name': {'type': 'string', 'minLength': 1}}, ['name']), 'arguments')

@@ -64,7 +64,7 @@ Loop Anything 坚持极致克制，每一处能力都直接服务于「节点可
 | 层级 | 包含能力 |
 | --- | --- |
 | **核心能力（Core）** | 模块化可编辑 Loop、节点契约、`skill_addendum` 与多 CLI 模型配置 · 确定性状态机（`plans`、`routes`、`lifecycle`、`waits`、`flow_agent`） · 持久化 Timeline（`tags` 零录入 `project:*` 聚合、`external_ref`）、Run 实时活状态机流程图、观测曲线与跨 Timeline 配置 Diff 横向对比 · Loop 复盘与演进（`version_efficiency`、`route_graduation_hints`）、回归用例集与离线 A/B 回放 · 中央团队服务、无头执行端（`client local`）与共享资源 |
-| **可选扩展（Extensions）** | Agent 原生外部工作流主动上报（`report_external`、`POST /api/external/report`、`wrap_external.py`）、服务端心跳看门狗与迁移交接（Migration Handoff） · 统一单通道事件级通知管道（`fault` / `stall` / `waiting_user` / `completed` / `highlight`），原生支持通用 HTTP Webhook 与 Command 出口（IM 桥接通过可选 `contrib/transports/` 脚本按需接入） |
+| **可选扩展（Extensions）** | Agent 原生外部工作流主动上报（`report_external`、`POST /api/external/report`、`wrap_external.py`）、服务端心跳看门狗与迁移交接（Migration Handoff） · 统一单通道事件级通知管道（`fault` / `stall` / `waiting_user` / `completed` / `highlight`），原生支持通用 HTTP Webhook 与 Command 出口（IM 桥接通过可选 `contrib/transports/` 脚本按需接入） · 按 Run 显式开启的故障恢复策略与独立 SQLite 写可用性监护进程（`recovery-guardian`，见[恢复与监护说明](docs/recovery-guardian.md)） |
 
 ## 在本地打开平台
 
@@ -78,4 +78,4 @@ python3 -m loop_anything --db ./.loop-anything/preview/preview.db serve --demo -
 
 开始记录自己的工作时，按安装指南运行 `python3 install.py` 并给常用的 Agent 加载平台 Skill。本地空间保存个人工作，连接中央团队空间后即可与同事共享 Loop、Timeline 与执行优化轨迹。
 
-[安装与升级](docs/installation.md) · [工作台使用手册](docs/user-guide.md) · [Agent 接入](docs/agent-integration.md) · [平台 Skill](skills/loop-anything-platform/SKILL.md) · [外部工作流主动上报与迁移](skills/loop-anything-platform/references/external-push.md) · [开发说明](docs/development.md)
+[安装与升级](docs/installation.md) · [工作台使用手册](docs/user-guide.md) · [Agent 接入](docs/agent-integration.md) · [平台 Skill](skills/loop-anything-platform/SKILL.md) · [外部工作流主动上报与迁移](skills/loop-anything-platform/references/external-push.md) · [按 Run 故障恢复与独立监护](docs/recovery-guardian.md) · [开发说明](docs/development.md)
