@@ -8,7 +8,9 @@ import json
 import time
 import math
 from loop_anything.paths import platform_skill_directory
-from loop_anything.runtime.lifecycle import definition as lifecycle_definition, monitor_ended, revoke_execution_token, wait_values
+from loop_anything.runtime.lifecycle import (TERMINAL, definition as lifecycle_definition,
+                                           is_passive_external, monitor_ended,
+                                           revoke_execution_token, wait_values)
 from loop_anything.runtime.model import digest
 from loop_anything.runtime.timeline_model import (SEMANTIC_FIELDS, ENDING_FIELDS, check_task, settings_defaults,
                             validate_settings, validate_result, validate_fallback)
@@ -163,6 +165,35 @@ def result_summary(node, port, value):
 class TimelineRuntime:
     def __init__(self, engine):
         self.engine, self.store = engine, engine.store
+
+    def wake(self, run_id=None):
+        engine = getattr(self, 'engine', None)
+        wake_fn = getattr(engine, 'wake', None)
+        if callable(wake_fn):
+            wake_fn(run_id)
+        else:
+            from loop_anything.runtime.engine import wake_engines
+            wake_engines(self.store, run_id)
+
+    def _enter_passive_waiting(self, run, e, task, now=None, reason='External execution waiting for callback'):
+        now = time.time() if now is None else now
+        lifecycle = lifecycle_definition(e['implementation'])
+        prev_state = e.get('lifecycle_state', lifecycle['initial'])
+        states = ({lifecycle['initial']} | {r['from'] for r in lifecycle['transitions']}
+                  | {r['to'] for r in lifecycle['transitions']})
+        if prev_state == 'submitting' and 'waiting' in states:
+            e['lifecycle_state'] = 'waiting'
+            Store.log(run, 'transition', reason, e['id'],
+                      {'from': prev_state, 'event': 'waiting', 'to': 'waiting', 'source': 'engine', 'accepted': True})
+        e['status'] = 'waiting'
+        task['status'] = 'waiting'
+        wait_timeout = e['implementation'].get('wait_timeout')
+        if wait_timeout is not None:
+            e.setdefault('wait_deadline', now + wait_timeout)
+            e['wake_at'] = e['wait_deadline']
+        else:
+            e.pop('wake_at', None)
+        e.pop('poll_after', None)
 
     def resolve_inputs(self, run, tasks):
         values, sources, missing = {}, {}, []
@@ -538,7 +569,21 @@ class TimelineRuntime:
                         if e['wait']['until'] <= time.time():
                             try:self.report_in_run(run,e,{'event':'completed','report_id':'timer:'+e['id'],'envelope':{'outputs':e['wait']['outputs']}},'engine')
                             except Invalid as exc:self.report_in_run(run,e,{'event':'process_error','report_id':'timer-error:'+e['id'],'detail':{'message':str(exc)}},'engine')
-                    elif e['wake_at'] <= time.time():
+                    elif implementation['kind'] == 'external':
+                        now = time.time()
+                        deadline = e.get('wait_deadline')
+                        if deadline is not None and deadline <= now:
+                            self.report_in_run(
+                                run,
+                                e,
+                                {'event': 'timeout', 'report_id': 'timeout:' + e['id'],
+                                 'detail': {'message': 'External waiting deadline reached'}},
+                                'engine',
+                            )
+                        elif implementation.get('observe') and e.get('wake_at') is not None and e['wake_at'] <= now:
+                            e['status'] = tasks['status'] = 'executing'
+                            jobs.append((copy.deepcopy(e), True))
+                    elif e.get('wake_at') is not None and e['wake_at'] <= time.time():
                         e['status'] = tasks['status'] = 'executing'
                         jobs.append((copy.deepcopy(e), True))
                 candidates = sorted(run['tasks'].values(), key=lambda task: scope_for(run, task) is not None)
@@ -586,6 +631,8 @@ class TimelineRuntime:
                             self.report_in_run(run,e,{'event':'process_error','report_id':'wait-config:'+e['id'],'detail':{'message':str(exc)}},'engine')
                     elif implementation['kind'] == 'approval':
                         e['status'] = 'approval'
+                    elif implementation['kind'] == 'external' and not implementation.get('command'):
+                        self._enter_passive_waiting(run, e, tasks)
                     elif implementation['kind'] == 'agent' and not implementation.get('command') and not implementation.get('dispatch'):
                         e['status'] = 'decision'
                     else:
@@ -848,6 +895,12 @@ class TimelineRuntime:
                    'detail': report.get('detail', {}), 'outputs': report.get('envelope', {}).get('outputs', {})}
         task = run['tasks'][e['task_id']]
         decision = decide_transition(lifecycle, state, event, context, task['spec'].get('parameters', {}))
+        if (decision['rule'] is None and is_passive_external(e['implementation']) and state == 'submitting'
+                and event == 'timeout' and not e.get('worker_active')
+                and not any(r['from'] == 'submitting' and r['event'] == 'timeout' for r in lifecycle['transitions'])
+                and any(r['from'] == 'waiting' and r['event'] == 'timeout' for r in lifecycle['transitions'])):
+            state = 'waiting'
+            decision = decide_transition(lifecycle, state, event, context, task['spec'].get('parameters', {}))
         rule, matches, issue = decision['rule'], decision['matches'], decision['issue']
         if rule and rule['to'] == 'retry' and issue is None:
             try:
@@ -879,8 +932,9 @@ class TimelineRuntime:
                 issue = str(exc)
         # Decide and apply within the same Store.edit transaction: no stale decision
         # queue or second state store. Result validation/commit remains the writer's job.
+        now = time.time()
         effects = transition_effects(decision, report, kind, external_id, delay,
-                                     time.time(), issue=issue)
+                                     now, issue=issue)
         matched, target = effects['accepted'], effects['target']
         for field in effects['remove_execution']:
             e.pop(field, None)
@@ -888,6 +942,39 @@ class TimelineRuntime:
             self.commit_in_run(run, e, report.get('envelope', {}))
         e.update(effects['execution'])
         task.update(effects['task'])
+        passive_external = is_passive_external(e['implementation'])
+        if matched:
+            if target in TERMINAL:
+                e.pop('wait_deadline', None)
+                if passive_external:
+                    e.pop('wake_at', None)
+                    e.pop('poll_after', None)
+                    revoke_execution_token(e)
+            elif kind == 'external':
+                if event == 'timeout':
+                    e.pop('wait_deadline', None)
+                wait_timeout = e['implementation'].get('wait_timeout')
+                if passive_external:
+                    e.pop('poll_after', None)
+                    if target == 'waiting' or e.get('status') == 'waiting':
+                        e['status'] = 'waiting'
+                        task['status'] = 'waiting'
+                        if wait_timeout is not None and event != 'timeout':
+                            e.setdefault('wait_deadline', now + wait_timeout)
+                            e['wake_at'] = e['wait_deadline']
+                        else:
+                            e.pop('wake_at', None)
+                    else:
+                        e.pop('wake_at', None)
+                else:
+                    if e.get('status') == 'waiting' and wait_timeout is not None and event != 'timeout':
+                        e.setdefault('wait_deadline', now + wait_timeout)
+        else:
+            e.pop('wait_deadline', None)
+            if passive_external:
+                e.pop('wake_at', None)
+                e.pop('poll_after', None)
+                revoke_execution_token(e)
         if matched:
             if routed_nodes is not None:
                 from loop_anything.runtime.timelines import materialize_retained
@@ -911,6 +998,13 @@ class TimelineRuntime:
         if external_id:
             detail['external_id'] = external_id
         Store.log(run, 'transition', event if matched else e['error'], e['id'], detail)
+        if matched and event == 'progress':
+            e['last_progress_at'] = now
+            detail_payload = report.get('detail', {})
+            if isinstance(detail_payload, dict) and 'outputs' in detail_payload:
+                e.setdefault('activity_progress', {})['outputs'] = copy.deepcopy(detail_payload['outputs'])
+                e['activity_progress_at'] = now
+            run['last_activity_at'] = now
         if matched:
             for index,notice in enumerate(notices):enqueue(self.store,run,'transition:'+e['id']+':'+report['report_id']+':'+str(index),notice,task['id'],e['id'])
             self.apply_hooks(run,task,'transition',detail)
@@ -965,11 +1059,14 @@ class TimelineRuntime:
                 raise Invalid('Submit Agent results with report_task')
             self.check_owner(run, e, token)
             self.report_in_run(run, e, {'event': 'completed', 'report_id': 'submit:' + digest(envelope), 'envelope': envelope}, 'submission')
+        self.wake(run_id)
 
     def execute(self, run_id, e, snapshot, observe=False, invocation=None, reconnect=False):
         from loop_anything.runtime.executors import RemotePending
         from loop_anything.runtime.agent_prompt import DEFAULTS, process_prompt
         implementation = self.engine.implementation(e['implementation'])
+        if observe and not implementation.get('observe'):
+            return
         exit_error = None
         deferred=False
         before_file_snap = None
@@ -987,13 +1084,17 @@ class TimelineRuntime:
             else:
                 from loop_anything.runtime.shared_resources import resolve as resolve_resources
                 node = node_for(snapshot, e['node'])
+                platform_url = getattr(self.engine, 'platform_url', None)
+                tool_url = (platform_url.rstrip('/') + '/api/tools') if isinstance(platform_url, str) and platform_url.strip() else None
                 request = {'workspace_id':self.engine.workspace_id,'run_id': run_id, 'execution_id': e['id'], 'task_id': e['task_id'], 'token': e['token'],
                            'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
                            'inputs': e['inputs'], 'parameters': e['parameters'], 'external_id': e.get('external_id'),
                            'timeline': snapshot, 'handbook': snapshot['loop_definition']['handbook'],
                            'node_instructions': node.get('instructions', ''), 'output_contract': node['outputs'],
                            'resources': resolve_resources(self.store, node),
-                           'platform_url': getattr(self.engine, 'platform_url', None),
+                           'platform_url': platform_url,
+                           'tool_url': tool_url,
+                           'wait_timeout': implementation.get('wait_timeout'),
                            'report_client': str(platform_skill_directory() / 'scripts/report.py'),
                            'lifecycle': lifecycle_definition(implementation), 'state': e.get('lifecycle_state'),
                            'invocation_id': invocation, 'observing': observe}
@@ -1064,6 +1165,7 @@ class TimelineRuntime:
             if result.returncode:
                 raise Invalid('Handler failed: ' + (result.stdout if implementation.get('terminal') else result.stderr)[-1500:])
             envelope = None
+            passive_external = is_passive_external(implementation)
             with self.store.edit(run_id) as run:
                 current = self.engine.execution(run, e['id'])
                 if implementation['kind'] == 'agent':
@@ -1076,13 +1178,19 @@ class TimelineRuntime:
                 self.check_owner(run, current, e['token'])
                 reported = current.get('call_reported', False)
                 if not reported and result.stdout.strip():
-                    envelope = json.loads(result.stdout)
+                    if passive_external:
+                        try:
+                            envelope = json.loads(result.stdout)
+                        except json.JSONDecodeError:
+                            envelope = None
+                    else:
+                        envelope = json.loads(result.stdout)
                 if envelope is not None:
                     if not isinstance(envelope, dict):
                         raise Invalid('Script response must be an object')
                     report = dict(envelope, report_id=envelope.get('report_id', invocation))
                     self.report_in_run(run, current, report, 'monitor' if observe else 'script')
-                elif not reported:
+                elif not reported and not passive_external:
                     raise Invalid('Program exited without reporting a result')
                 if observe and current['status'] == 'executing' and reported:
                     # A replay acknowledges a prior report; checking is over but its business state stays unchanged.
@@ -1090,7 +1198,9 @@ class TimelineRuntime:
                     run['tasks'][e['task_id']]['status'] = 'waiting'
                 if implementation['kind'] == 'command' and current['status'] not in END | {'fault'}:
                     raise Invalid('Program exited before completing its task')
-                if implementation['kind'] == 'external' and not current.get('external_id') and current['status'] not in END | {'fault'}:
+                if passive_external and current['status'] not in END | {'fault'} and current.get('lifecycle_state') not in TERMINAL:
+                    self._enter_passive_waiting(run, current, run['tasks'][e['task_id']])
+                elif implementation['kind'] == 'external' and not current.get('external_id') and current['status'] not in END | {'fault'}:
                     raise Invalid('Submitter exited without an external task ID or result')
         except RemotePending:
             deferred=True
@@ -1162,6 +1272,8 @@ class TimelineRuntime:
                 if implementation.get('executor'):
                     try:self.engine.executors.applied(invocation)
                     except Invalid:pass
+                if not self.engine.stopping.is_set():
+                    self.wake(run_id)
 
     def deliver(self, run_id, notification, snapshot):
         from loop_anything.runtime.notifications import NotificationNotSent, RETRY_BACKOFF_SECONDS, deliver_command
@@ -1387,10 +1499,20 @@ class TimelineRuntime:
                     owner['recovery_required'] = True
         for e in run['executions']:
             if e['id'] in remote:continue
+            if e['status'] == 'waiting' and is_passive_external(e['implementation']):
+                e.pop('poll_after', None)
+                if e.get('wait_deadline') is not None:
+                    e['wake_at'] = e['wait_deadline']
+                else:
+                    e.pop('wake_at', None)
+                continue
             if e['status'] == 'executing':
                 if e['implementation']['kind'] == 'external' and e.get('external_id'):
-                    e.update(status='waiting', wake_at=0)
-                    run['tasks'][e['task_id']]['status'] = 'waiting'
+                    if is_passive_external(e['implementation']):
+                        self._enter_passive_waiting(run, e, run['tasks'][e['task_id']], reason='Recovered passive external execution')
+                    else:
+                        e.update(status='waiting', wake_at=0)
+                        run['tasks'][e['task_id']]['status'] = 'waiting'
                 else:
                     self.report_in_run(run, e, {'event': 'process_error', 'report_id': uid('recovery'),
                         'detail': {'message': 'Engine interrupted; inspect external effects before retry'}}, 'engine')

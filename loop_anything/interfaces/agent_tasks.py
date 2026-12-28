@@ -7,7 +7,8 @@ import time
 from types import SimpleNamespace
 from loop_anything.runtime.model import Conflict, Invalid, digest, contract
 from loop_anything.runtime.store import Store, uid
-from loop_anything.runtime.lifecycle import TERMINAL, revoke_execution_token, monitor_token_matches
+from loop_anything.runtime.lifecycle import (TERMINAL, callback_token_retired, is_passive_external,
+                                           monitor_token_matches, revoke_execution_token)
 from loop_anything.runtime.task_scope import owner_for, require_scope, scope_available, scope_for, contains, attach_tasks, process_active
 
 PENDING = {'planned', 'ready', 'blocked', 'held'}
@@ -497,7 +498,7 @@ class RunTools:
             ('edit_tasks', 'Preview or atomically apply task edits. Supply changes=[{tool,arguments},...] for an atomic batch, or action=add_task|build_plan|change_task with its fields directly (for change_task pass operation=update|cancel|retry and reason). preview=true returns diffs without persisting. Requires a valid scoped execution identity.', edit_props, [], False),
             ('notify', 'Queue one notification or question. Stable key deduplicates. Uses the Run default outlet unless route is supplied. Scripts need current execution_id/token and task_id; Agents need scope; runtime callers use their supplied execution identity; other thinking Agents do not block it. reply needs event/key/schema, and does not pause the Run.', {'key': text, 'message': text, 'route': text, 'event_kind': {'type': 'string', 'enum': ['fault', 'stall', 'waiting_user', 'completed', 'highlight', 'test']}, 'reply': obj, 'task_id': text, 'execution_id': text}, ['key', 'message'], False),
             ('send_event', 'Submit an external event or reply, independently of the notification channel. Stable event_id deduplicates; name/key identify the wait. Optional notification_id validates the question schema. Agents must own the target wait Task or global scope; user input without token is allowed.', {'event_id': text, 'name': text, 'payload': obj, 'key': text, 'notification_id': text, 'task_id': text}, ['event_id', 'name', 'payload'], False),
-            ('report_task', 'Report an explicit lifecycle event. Scripts/monitors use their execution_id and token; Agents use their current execution identity. Use a stable report_id for retries. For completed, put every declared port under envelope.outputs, for example {"outputs":{"result":"..."}}. Inspect accepted=true; stale=true is a recorded late monitor report, not a new failure. Uncovered transitions are recorded as issues. finish separately releases Agent scope.', {'task_id': text, 'execution_id': text, 'report_id': text, 'event': text, 'envelope': envelope, 'detail': obj, 'external_id': text, 'poll_after': {'type': 'number'}}, ['task_id', 'report_id', 'event'], False),
+            ('report_task', 'Report an explicit lifecycle event. Scripts, monitors, and passive external callbacks use their execution_id and token (task_id may be omitted when execution_id is supplied); Agents use their current execution identity. Use a stable report_id for retries. For completed, put every declared port under envelope.outputs, for example {"outputs":{"result":"..."}}. Inspect accepted=true; stale=true is a recorded late monitor report, not a new failure. Uncovered transitions are recorded as issues. finish separately releases Agent scope.', {'task_id': text, 'execution_id': text, 'report_id': text, 'event': text, 'envelope': envelope, 'detail': obj, 'external_id': text, 'poll_after': {'type': 'number'}}, ['report_id', 'event'], False),
             ('control_run', 'Control Run lifecycle (pause, resume, terminate, release_gate, retry_notification), patch authorized Run settings (change_settings), or register your execution’s native CLI session (register_session).', control_props, ['action'], False),
             ('defer_task', 'Record why an item must wait for user authorization/input. This is not successful execution and must not hide tasks you can do.', {'task_id': text, 'reason': text}, ['task_id', 'reason'], False),
             ('finish', 'Finish after your wake-up task is completed/deferred and in-scope issues are handled, releasing this token and scope. Pass action=resolve_request with resolve_request_id to mark a user request fulfilled without releasing scope, or pass resolve_request_id with default action=finish to resolve and finish together.', {'action': {'type': 'string', 'enum': ['finish', 'resolve_request']}, 'resolve_request_id': text}, [], False)]
@@ -553,172 +554,191 @@ class RunTools:
             return self._read(run, name, arguments, owner)
         arguments = copy.deepcopy(arguments)
         with self.store.edit(self.run_id) as run:
-            owner = require_owner(run, self.token) if owner_for(run, self.token) else None
-            if name in ('notify', 'send_event'):
-                from loop_anything.runtime.notifications import enqueue, receive_event
-                task_id = arguments.get('task_id')
-                if task_id is not None and task_id not in run['tasks']:
-                    raise Invalid('Unknown Task')
-                if name == 'notify':
-                    if run['status'] in ('completed', 'terminated'):
-                        raise Conflict('Run ended')
-                    e = next((e for e in run['executions'] if e['id'] == arguments.get('execution_id') and e['task_id'] == task_id), None)
-                    if e and e['implementation']['kind'] in ('command', 'external') and self.token and self.token == e.get('token'):
-                        self.runtime.check_owner(run, e, self.token)
-                        if arguments.get('route', 'default') not in ('default', 'workspace', run['settings'].get('notification_route')):
-                            raise Invalid('Script notifications use the Run outlet')
-                    else:
-                        if self.token is not None and not self.token:
-                            raise Conflict('Use the execution identity supplied by the platform to send notifications')
-                        guard_write(run, self.token, task_id)
-                    notice = {k: arguments[k] for k in ('message', 'route', 'event_kind', 'reply') if k in arguments}
-                    row = enqueue(self.store, run, 'notice:' + arguments['key'], notice, task_id, e['id'] if e else None)
-                    return {'notification_id': row['id'], 'status': row['status']}
-                if self.token:
-                    require_scope(run, require_owner(run, self.token), task_id)
-                    if task_id:
-                        task = run['tasks'][task_id]; config = selected(run, task)[1] or {}
-                        if config.get('kind') != 'event' or config.get('event') != arguments['name']:
-                            raise Invalid('Event does not address the owned wait')
-                        values, sources, missing = self.runtime.resolve_inputs(run, task)
-                        from loop_anything.runtime.lifecycle import wait_values
-                        expected = wait_values(config, {'inputs': values, 'parameters': task['spec'].get('parameters', {}), 'settings': run['settings']})['key']
-                        if expected != arguments.get('key'):
-                            raise Invalid('Event key does not address the owned wait')
-                if arguments.get('notification_id'):
-                    notice = next((n for n in run['notifications'] if n['id'] == arguments['notification_id']), None)
-                    reply = (notice or {}).get('reply')
-                    if not reply or (reply['event'], reply['key']) != (arguments['name'], arguments.get('key')):
-                        raise Invalid('Reply does not match this question')
-                    contract(arguments['payload'], reply['schema'], 'reply')
-                event = receive_event(run, arguments['event_id'], arguments['name'], arguments['payload'], arguments.get('key'), task_id)
-                return {'event_id': event['id'], 'recorded': True}
-            if name == 'report_task':
-                tasks = run['tasks'].get(arguments['task_id'])
-                if not tasks:
-                    raise Invalid('Unknown business Task')
-                current = execution(run, tasks['execution_id']) if tasks.get('execution_id') else None
-                reported_execution = next((e for e in run['executions'] if e['id'] == arguments.get('execution_id') and e['task_id'] == tasks['id']), None)
-                report = {k: v for k, v in arguments.items() if k not in ('task_id', 'execution_id')}
-                if reported_execution and monitor_token_matches(reported_execution, self.token):
-                    return self.runtime.report_in_run(run, reported_execution, report, 'monitor', stale=reported_execution.get('token') != self.token)
-                if current and current.get('token') == self.token and self.token:
-                    if arguments.get('execution_id', current['id']) != current['id']:
-                        raise Conflict('Execution changed')
-                    if current['implementation']['kind'] in ('command', 'external'):
-                        if arguments.get('execution_id') != current['id']:
-                            raise Invalid('Script reports require execution_id')
-                        if report['report_id'] not in current.get('reports', {}):
-                            self.runtime.check_owner(run, current, self.token)
-                        return self.runtime.report_in_run(run, current, report, 'monitor' if current.get('external_id') else 'script')
-                    if owner and report['report_id'] in current.get('reports', {}):
-                        require_scope(run, owner, tasks['id'])
-                        return self.runtime.report_in_run(run, current, report, 'agent')
-            owner = require_owner(run, self.token)
-            if name == 'control_run' and arguments['action'] == 'register_session':
-                sub = {k: v for k, v in arguments.items() if k != 'action'}
-                contract(sub, object_schema({'execution_id': {'type': 'string'}, 'provider': {'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
-                                             'session_id': {'type': 'string'}, 'cwd': {'type': 'string'}}, ['execution_id', 'provider', 'session_id']), 'arguments')
-                target = execution(run, sub['execution_id'])
-                if target['implementation']['kind'] != 'agent' or target.get('token') != self.token or (owner.get('execution_id') is not None and owner['execution_id'] != target['id']):
-                    raise Conflict('Register only your own active Agent execution')
-                require_scope(run, owner, target['task_id'])
-                from loop_anything.runtime.native_sessions import bind
-                return {'native_session': bind(run, target, sub['provider'], sub['session_id'], 'agent_report', sub.get('cwd'))}
-            if name == 'report_task':
-                tasks = run['tasks'].get(arguments['task_id'])
-                if not tasks:
-                    raise Invalid('Unknown business Task')
-            if run['status'] in ('terminated', 'completed') and not (name == 'finish' and arguments.get('action', 'finish') == 'finish' and 'resolve_request_id' not in arguments):
-                raise Conflict('Run ended')
-            if name == 'report_task':
-                require_scope(run, owner, tasks['id'])
-                if not scope_available(run, tasks['id'], self.token):
-                    raise Conflict('Another Agent is executing this Task')
-                current = execution(run, tasks['execution_id']) if tasks.get('execution_id') else None
-                if current and current.get('token') != self.token and owner_for(run, current.get('token')):
-                    raise Conflict('Another Agent owns this execution')
-                implementation = selected(run, tasks)[1] or {}
-                if implementation.get('kind') != 'agent':
-                    raise Invalid('Agent cannot fabricate script/event/approval results')
-                if tasks['status'] in ENDED or tasks['status'] == 'fault':
-                    raise Conflict('Task must be pending or owned; inspect/retry failures first')
-                self.runtime.apply_hooks(run, tasks, 'before')
-                if tasks.get('execution_id'):
-                    e = execution(run, tasks['execution_id'])
-                    if owner['kind'] == 'interactive' and not owner.get('execution_id'):
-                        e['token'] = self.token
+            result = self._mutate_in_run(run, name, arguments)
+        if name in ('report_task', 'send_event'):
+            self.runtime.wake(self.run_id)
+        return result
+
+    def _mutate_in_run(self, run, name, arguments):
+        owner = require_owner(run, self.token) if owner_for(run, self.token) else None
+        if name in ('notify', 'send_event'):
+            from loop_anything.runtime.notifications import enqueue, receive_event
+            task_id = arguments.get('task_id')
+            if task_id is not None and task_id not in run['tasks']:
+                raise Invalid('Unknown Task')
+            if name == 'notify':
+                if run['status'] in ('completed', 'terminated'):
+                    raise Conflict('Run ended')
+                e = next((e for e in run['executions'] if e['id'] == arguments.get('execution_id') and e['task_id'] == task_id), None)
+                if e and e['implementation']['kind'] in ('command', 'external') and self.token and self.token == e.get('token'):
                     self.runtime.check_owner(run, e, self.token)
+                    if arguments.get('route', 'default') not in ('default', 'workspace', run['settings'].get('notification_route')):
+                        raise Invalid('Script notifications use the Run outlet')
                 else:
-                    values, sources, missing = self.runtime.resolve_inputs(run, tasks)
-                    if missing or gated(run, tasks):
-                        raise Conflict('Task inputs or gate are not ready')
-                    if run['status'] != 'running':
-                        raise Conflict('Run is paused; edit its plan without starting another Task')
-                    self.runtime.check_budget(run, tasks)
-                    e = self.runtime.new_execution(run, tasks, implementation, values, sources)
+                    if self.token is not None and not self.token:
+                        raise Conflict('Use the execution identity supplied by the platform to send notifications')
+                    guard_write(run, self.token, task_id)
+                notice = {k: arguments[k] for k in ('message', 'route', 'event_kind', 'reply') if k in arguments}
+                row = enqueue(self.store, run, 'notice:' + arguments['key'], notice, task_id, e['id'] if e else None)
+                return {'notification_id': row['id'], 'status': row['status']}
+            if self.token:
+                require_scope(run, require_owner(run, self.token), task_id)
+                if task_id:
+                    task = run['tasks'][task_id]; config = selected(run, task)[1] or {}
+                    if config.get('kind') != 'event' or config.get('event') != arguments['name']:
+                        raise Invalid('Event does not address the owned wait')
+                    values, sources, missing = self.runtime.resolve_inputs(run, task)
+                    from loop_anything.runtime.lifecycle import wait_values
+                    expected = wait_values(config, {'inputs': values, 'parameters': task['spec'].get('parameters', {}), 'settings': run['settings']})['key']
+                    if expected != arguments.get('key'):
+                        raise Invalid('Event key does not address the owned wait')
+            if arguments.get('notification_id'):
+                notice = next((n for n in run['notifications'] if n['id'] == arguments['notification_id']), None)
+                reply = (notice or {}).get('reply')
+                if not reply or (reply['event'], reply['key']) != (arguments['name'], arguments.get('key')):
+                    raise Invalid('Reply does not match this question')
+                contract(arguments['payload'], reply['schema'], 'reply')
+            event = receive_event(run, arguments['event_id'], arguments['name'], arguments['payload'], arguments.get('key'), task_id)
+            return {'event_id': event['id'], 'recorded': True}
+        tasks = None
+        report = None
+        if name == 'report_task':
+            task_id = arguments.get('task_id')
+            exec_id = arguments.get('execution_id')
+            if task_id is None:
+                if not exec_id:
+                    raise Invalid('report_task requires task_id or execution_id')
+                matched_exec = next((e for e in run['executions'] if e['id'] == exec_id), None)
+                if not matched_exec:
+                    raise Invalid('Unknown execution')
+                task_id = matched_exec['task_id']
+            tasks = run['tasks'].get(task_id)
+            if not tasks:
+                raise Invalid('Unknown business Task')
+            current = execution(run, tasks['execution_id']) if tasks.get('execution_id') else None
+            reported_execution = next((e for e in run['executions'] if e['id'] == exec_id and e['task_id'] == tasks['id']), None)
+            report = {k: v for k, v in arguments.items() if k not in ('task_id', 'execution_id')}
+            if reported_execution and monitor_token_matches(reported_execution, self.token):
+                return self.runtime.report_in_run(run, reported_execution, report, 'monitor', stale=reported_execution.get('token') != self.token)
+            if reported_execution and callback_token_retired(reported_execution, self.token):
+                if report['report_id'] in reported_execution.get('reports', {}):
+                    return self.runtime.report_in_run(run, reported_execution, report, 'callback')
+                raise Conflict('Execution token has been revoked')
+            if current and current.get('token') == self.token and self.token:
+                if arguments.get('execution_id', current['id']) != current['id']:
+                    raise Conflict('Execution changed')
+                if current['implementation']['kind'] in ('command', 'external'):
+                    if arguments.get('execution_id') != current['id']:
+                        raise Invalid('Script reports require execution_id')
+                    if report['report_id'] not in current.get('reports', {}):
+                        self.runtime.check_owner(run, current, self.token)
+                    source = ('callback' if is_passive_external(current['implementation'])
+                              else 'monitor' if current.get('external_id') else 'script')
+                    return self.runtime.report_in_run(run, current, report, source)
+                if owner and report['report_id'] in current.get('reports', {}):
+                    require_scope(run, owner, tasks['id'])
+                    return self.runtime.report_in_run(run, current, report, 'agent')
+        owner = require_owner(run, self.token)
+        if name == 'control_run' and arguments['action'] == 'register_session':
+            sub = {k: v for k, v in arguments.items() if k != 'action'}
+            contract(sub, object_schema({'execution_id': {'type': 'string'}, 'provider': {'type': 'string', 'enum': ['codex', 'claude', 'gemini', 'custom']},
+                                         'session_id': {'type': 'string'}, 'cwd': {'type': 'string'}}, ['execution_id', 'provider', 'session_id']), 'arguments')
+            target = execution(run, sub['execution_id'])
+            if target['implementation']['kind'] != 'agent' or target.get('token') != self.token or (owner.get('execution_id') is not None and owner['execution_id'] != target['id']):
+                raise Conflict('Register only your own active Agent execution')
+            require_scope(run, owner, target['task_id'])
+            from loop_anything.runtime.native_sessions import bind
+            return {'native_session': bind(run, target, sub['provider'], sub['session_id'], 'agent_report', sub.get('cwd'))}
+        if run['status'] in ('terminated', 'completed') and not (name == 'finish' and arguments.get('action', 'finish') == 'finish' and 'resolve_request_id' not in arguments):
+            raise Conflict('Run ended')
+        if name == 'report_task':
+            require_scope(run, owner, tasks['id'])
+            if not scope_available(run, tasks['id'], self.token):
+                raise Conflict('Another Agent is executing this Task')
+            current = execution(run, tasks['execution_id']) if tasks.get('execution_id') else None
+            if current and current.get('token') != self.token and owner_for(run, current.get('token')):
+                raise Conflict('Another Agent owns this execution')
+            implementation = selected(run, tasks)[1] or {}
+            if implementation.get('kind') != 'agent':
+                raise Invalid('Agent cannot fabricate script/event/approval results')
+            if tasks['status'] in ENDED or tasks['status'] == 'fault':
+                raise Conflict('Task must be pending or owned; inspect/retry failures first')
+            self.runtime.apply_hooks(run, tasks, 'before')
+            if tasks.get('execution_id'):
+                e = execution(run, tasks['execution_id'])
+                if owner['kind'] == 'interactive' and not owner.get('execution_id'):
                     e['token'] = self.token
-                    e.update(status='decision')
-                    tasks['status'] = 'decision'
-                if e.get('started_at') is None:
-                    e['started_at'] = time.time()
-                receipt = self.runtime.report_in_run(run, e, report, 'agent')
-                return dict(receipt, next='read_run(view=next)')
-            if name == 'control_run':
-                action = arguments['action']
-                sub = {k: v for k, v in arguments.items() if k != 'action'}
-                if action == 'change_settings':
-                    contract(sub, object_schema({'revision': {'type': 'integer'}, 'change': {'type': 'object'}}, ['revision', 'change']), 'arguments')
-                    self.runtime.change_settings_in_run(run, sub['revision'], sub['change'], self.token)
-                else:
-                    sub_schema = (
-                        object_schema({'hook_firing': {'type': 'string', 'minLength': 1}}, ['hook_firing']) if action == 'release_gate'
-                        else object_schema({'notification_id': {'type': 'string', 'minLength': 1}}, ['notification_id']) if action == 'retry_notification'
-                        else object_schema({}, [])
-                    )
-                    contract(sub, sub_schema, 'arguments')
-                    self.runtime.command_in_run(run, action, hook_firing=sub.get('hook_firing'),
-                                                notification_id=sub.get('notification_id'), operator_token=self.token)
-            elif name == 'defer_task':
-                tasks = task_list(run, self.runtime, owner)
-                item = next((t for t in tasks['items'] if t['id'] == arguments['task_id']), None)
-                if item is None or not arguments['reason'].strip():
-                    raise Invalid('Choose a current task and explain the required user input')
-                run.setdefault('task_dispositions', {})[arguments['task_id']] = {'status': 'waiting_user', 'reason': arguments['reason']}
-                if arguments['task_id'].startswith('task:'):
-                    tasks = run['tasks'][arguments['task_id'].split(':', 1)[1]]
-                    tasks['status'] = 'waiting_user'
-                    if tasks.get('execution_id'):
-                        execution(run, tasks['execution_id'])['status'] = 'waiting_user'
-                Store.log(run, 'waiting_user', arguments['reason'], detail={'task': arguments['task_id'], 'task_id': item.get('task_id')})
-            elif name == 'finish':
-                action = arguments.get('action', 'finish')
-                req_id = arguments.get('resolve_request_id')
-                if action == 'resolve_request' and not req_id:
-                    raise Invalid('resolve_request_id is required for action=resolve_request')
-                if req_id:
-                    require_scope(run, owner)
-                    request = next((r for r in run.get('user_requests', []) if r['id'] == req_id), None)
-                    if not request:
-                        raise Invalid('Unknown user request')
-                    request['status'] = 'completed'
-                if action == 'resolve_request':
-                    return {'updated': True, 'next': 'read_run(view=next)'}
-                if owner.get('resume_session'):
-                    release_in_run(run, self.token)
-                    return {'finished': True, 'continuation': True}
-                tasks = task_list(run, self.runtime, owner)
-                primary = run['tasks'].get(owner.get('task_id'), {})
-                attempt = execution(run, primary['execution_id']) if primary.get('execution_id') else {}
-                handed_off = attempt.get('lifecycle_state') == 'agent'
-                unresolved = [i for i in tasks['items']
-                              if i.get('task_id') == owner.get('task_id') and owner.get('task_id') is not None
-                              and not handed_off]
-                if unresolved and not run['settings'].get('termination_signal', '').strip():
-                    raise Conflict('Run still has actionable tasks: ' + ', '.join(t['id'] for t in unresolved))
+                self.runtime.check_owner(run, e, self.token)
+            else:
+                values, sources, missing = self.runtime.resolve_inputs(run, tasks)
+                if missing or gated(run, tasks):
+                    raise Conflict('Task inputs or gate are not ready')
+                if run['status'] != 'running':
+                    raise Conflict('Run is paused; edit its plan without starting another Task')
+                self.runtime.check_budget(run, tasks)
+                e = self.runtime.new_execution(run, tasks, implementation, values, sources)
+                e['token'] = self.token
+                e.update(status='decision')
+                tasks['status'] = 'decision'
+            if e.get('started_at') is None:
+                e['started_at'] = time.time()
+            receipt = self.runtime.report_in_run(run, e, report, 'agent')
+            return dict(receipt, next='read_run(view=next)')
+        if name == 'control_run':
+            action = arguments['action']
+            sub = {k: v for k, v in arguments.items() if k != 'action'}
+            if action == 'change_settings':
+                contract(sub, object_schema({'revision': {'type': 'integer'}, 'change': {'type': 'object'}}, ['revision', 'change']), 'arguments')
+                self.runtime.change_settings_in_run(run, sub['revision'], sub['change'], self.token)
+            else:
+                sub_schema = (
+                    object_schema({'hook_firing': {'type': 'string', 'minLength': 1}}, ['hook_firing']) if action == 'release_gate'
+                    else object_schema({'notification_id': {'type': 'string', 'minLength': 1}}, ['notification_id']) if action == 'retry_notification'
+                    else object_schema({}, [])
+                )
+                contract(sub, sub_schema, 'arguments')
+                self.runtime.command_in_run(run, action, hook_firing=sub.get('hook_firing'),
+                                            notification_id=sub.get('notification_id'), operator_token=self.token)
+        elif name == 'defer_task':
+            tasks = task_list(run, self.runtime, owner)
+            item = next((t for t in tasks['items'] if t['id'] == arguments['task_id']), None)
+            if item is None or not arguments['reason'].strip():
+                raise Invalid('Choose a current task and explain the required user input')
+            run.setdefault('task_dispositions', {})[arguments['task_id']] = {'status': 'waiting_user', 'reason': arguments['reason']}
+            if arguments['task_id'].startswith('task:'):
+                tasks = run['tasks'][arguments['task_id'].split(':', 1)[1]]
+                tasks['status'] = 'waiting_user'
+                if tasks.get('execution_id'):
+                    execution(run, tasks['execution_id'])['status'] = 'waiting_user'
+            Store.log(run, 'waiting_user', arguments['reason'], detail={'task': arguments['task_id'], 'task_id': item.get('task_id')})
+        elif name == 'finish':
+            action = arguments.get('action', 'finish')
+            req_id = arguments.get('resolve_request_id')
+            if action == 'resolve_request' and not req_id:
+                raise Invalid('resolve_request_id is required for action=resolve_request')
+            if req_id:
+                require_scope(run, owner)
+                request = next((r for r in run.get('user_requests', []) if r['id'] == req_id), None)
+                if not request:
+                    raise Invalid('Unknown user request')
+                request['status'] = 'completed'
+            if action == 'resolve_request':
+                return {'updated': True, 'next': 'read_run(view=next)'}
+            if owner.get('resume_session'):
                 release_in_run(run, self.token)
-                return {'finished': True}
-            return {'updated': True, 'next': 'read_run(view=next)'}
+                return {'finished': True, 'continuation': True}
+            tasks = task_list(run, self.runtime, owner)
+            primary = run['tasks'].get(owner.get('task_id'), {})
+            attempt = execution(run, primary['execution_id']) if primary.get('execution_id') else {}
+            handed_off = attempt.get('lifecycle_state') == 'agent'
+            unresolved = [i for i in tasks['items']
+                          if i.get('task_id') == owner.get('task_id') and owner.get('task_id') is not None
+                          and not handed_off]
+            if unresolved and not run['settings'].get('termination_signal', '').strip():
+                raise Conflict('Run still has actionable tasks: ' + ', '.join(t['id'] for t in unresolved))
+            release_in_run(run, self.token)
+            return {'finished': True}
+        return {'updated': True, 'next': 'read_run(view=next)'}
 
     def _read(self, run, name, arguments, owner):
         from loop_anything.packaging.packages import resolve_skill
@@ -779,7 +799,7 @@ class RunTools:
             attempt = execution(run, tasks['execution_id']) if tasks.get('execution_id') else {}
             if attempt:
                 values, sources, missing = copy.deepcopy(attempt['inputs']), copy.deepcopy(attempt['sources']), []
-            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
+            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'wait_deadline', 'activity_progress', 'activity_progress_at', 'last_progress_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
                     'route_receipts': route_receipts(run, tasks['id']),

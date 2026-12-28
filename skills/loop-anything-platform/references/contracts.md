@@ -93,3 +93,42 @@ Direct `edit_tasks(action="add_task")` calls also support `ref`, `after_refs`, `
 ```
 
 It accepts optional `steps` overrides, `bindings`, and `round`, validates parameters against node and effective-candidate contracts, checks internal dependencies, and returns expanded `tasks`, `references`, and `omitted` steps. Because `preview_plan` runs outside any live Run, references to pre-existing Run tasks cannot resolve here—use [scenario testing](testing.md) to verify multi-step Run behavior end to end.
+
+## Passive external execution callbacks and `wait_timeout`
+
+Candidates with `kind: "external"` support two modes:
+
+- **Polling mode (`command` + `observe`):** unchanged. `command` submits the external job and reports `submitted` with `external_id`; the scheduler invokes `observe` after `poll_after` intervals until a terminal transition occurs.
+- **Passive callback mode (`observe` omitted, with or without `command`):**
+  - **With `command`:** the runtime executes `command` with standard request JSON on stdin (`run_id`, `task_id`, `execution_id`, `token`, `inputs`, `parameters`, `platform_url`, `tool_url`, `wait_timeout`). `command` may report `submitted` (with `external_id`), complete immediately, or exit `0` cleanly without a terminal report—entering `waiting` without polling and without invoking any `observe` command.
+  - **Without `command`:** the execution transitions directly into `waiting` with an active execution `token` and optional `wait_deadline = now + wait_timeout`, ready for an external caller to hand back results.
+
+### Transport-agnostic `report_task` callback
+
+While an external execution is `waiting`, any external caller over any supported platform transport (HTTP `POST /api/tools`, `nas:///` ToolMailbox, `call.py`, `report.py`, or `RunTools`) can report lifecycle events using `(run_id, execution_id, token)` (and optional `task_id`):
+
+- `progress` — optional `detail` (`phase`, `progress`, `metrics`, `outputs`) updates activity and progress metadata without needing `observe`.
+- `completed` — commits validated `envelope.outputs` and fires declared `routes` atomically.
+- `failed` — records failure (`detail.message`) and runs the declared lifecycle transition and routes.
+
+Use a stable `report_id` for idempotent retries. On any terminal transition (`completed`, `fault`, `retry`, `agent`, `cancelled`), the passive execution's `token` is revoked immediately: replaying an already-accepted `report_id` returns `duplicate: true`, while any new report with a revoked or invalid token is rejected with `conflict`.
+
+### `wait_timeout` and `timeout` lifecycle routing
+
+`wait_timeout` is an optional positive finite number (in seconds) on `kind: "external"` candidates. When the execution enters `waiting`, `wait_deadline` is recorded (`now + wait_timeout`) and preserved across restarts. If `wait_deadline` expires while the execution is still `waiting`, the scheduler injects a standard engine event:
+
+```json
+{"event": "timeout", "report_id": "timeout:<execution_id>", "detail": {"message": "External waiting deadline reached"}}
+```
+
+The default `external` lifecycle transitions `waiting + timeout -> fault`. Authors can override `lifecycle` (for example, to `retry` or `agent`) and declare node `routes` on `event: "timeout"` for custom fallback or escalation:
+
+```json
+{
+  "kind": "external",
+  "command": ["python3", "scripts/dispatch_job.py"],
+  "wait_timeout": 1800
+}
+```
+
+Scenario tests (`check_loop(mode="test")`) support passive external candidates and simulated `progress`, `timeout`, and `completed` reports without executing commands.

@@ -20,6 +20,8 @@ def template(kind):
     if kind in ('external','loop'):
         rows += [{'from': 'submitting', 'event': 'submitted', 'to': 'waiting'},
                  {'from': 'waiting', 'event': 'check_error', 'to': 'waiting'}]
+    if kind == 'external':
+        rows.append({'from': 'waiting', 'event': 'timeout', 'to': 'fault'})
     return {'initial': initial, 'transitions': rows}
 
 
@@ -87,16 +89,31 @@ def validate(value):
         raise Invalid('Transition source is unreachable from initial')
 
 
+def is_passive_external(implementation):
+    return isinstance(implementation, dict) and implementation.get('kind') == 'external' and not implementation.get('observe')
+
+
 def revoke_execution_token(execution):
-    # Retired monitor credentials only authenticate evidence; they never regain write access.
-    if execution['implementation']['kind'] == 'external' and execution.get('external_id') and execution.get('token'):
-        execution.setdefault('retired_monitor_tokens', []).append(digest(execution['token']))
+    # Retired monitor credentials only authenticate evidence; passive callback credentials only authenticate idempotent retries.
+    impl = execution['implementation']
+    if impl['kind'] == 'external' and execution.get('token'):
+        if impl.get('observe') and execution.get('external_id'):
+            execution.setdefault('retired_monitor_tokens', []).append(digest(execution['token']))
+        elif not impl.get('observe'):
+            execution.setdefault('retired_callback_tokens', []).append(digest(execution['token']))
     execution['token'] = None
 
 
 def monitor_token_matches(execution, token):
-    return bool(token and execution['implementation']['kind'] == 'external' and execution.get('external_id') and
+    impl = execution['implementation']
+    return bool(token and impl['kind'] == 'external' and impl.get('observe') and execution.get('external_id') and
                 (execution.get('token') == token or digest(token) in execution.get('retired_monitor_tokens', [])))
+
+
+def callback_token_retired(execution, token):
+    impl = execution['implementation']
+    return bool(token and impl['kind'] == 'external' and not impl.get('observe') and
+                digest(token) in execution.get('retired_callback_tokens', []))
 
 
 def monitor_ended(run, execution):

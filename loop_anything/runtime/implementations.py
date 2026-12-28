@@ -29,8 +29,8 @@ def validate_implementation(implementation):
             raise Invalid('loop.seed must be a child Task specification',path=['loop','seed'])
         if any(k in call and not isinstance(call[k],dict) for k in ('inputs','result')):
             raise Invalid('Loop inputs/result mappings must be objects',path=['loop'])
-        if set(implementation)&{'command','observe','cwd','timeout','executor','event','wait'}:
-            raise Invalid('Loop calls use the service scheduler; clear command/observe/cwd/timeout/executor/event/wait')
+        if set(implementation)&{'command','observe','cwd','timeout','wait_timeout','executor','event','wait'}:
+            raise Invalid('Loop calls use the service scheduler; clear command/observe/cwd/timeout/wait_timeout/executor/event/wait')
     elif 'loop' in implementation:raise Invalid('loop configuration belongs to kind=loop',path=['loop'])
     if 'executor' in implementation:
         if implementation['kind'] not in ('agent','command','external'):
@@ -71,10 +71,12 @@ def validate_implementation(implementation):
     for cmd in ('command', 'observe'):
         if cmd in implementation and (not isinstance(implementation[cmd], list) or not implementation[cmd] or not all(isinstance(x, str) and x and '\x00' not in x for x in implementation[cmd])):
             raise Invalid(cmd + ' must be nonempty argv', path=[cmd])
-    if implementation['kind'] in ('command', 'external') and not implementation.get('command'):
+    if 'observe' in implementation and implementation['kind'] != 'external':
+        raise Invalid('observe belongs to external implementations only', path=['observe'])
+    if implementation['kind'] == 'command' and not implementation.get('command'):
         raise Invalid('Command implementation needs command', path=['command'])
-    if implementation['kind'] == 'external' and not implementation.get('observe'):
-        raise Invalid('External implementation needs observe', path=['observe'])
+    if implementation['kind'] == 'external' and implementation.get('observe') and not implementation.get('command'):
+        raise Invalid('External implementation with observe needs command', path=['command'])
     if 'parameter_schema' in implementation:
         try:
             check_schema(implementation['parameter_schema'])
@@ -91,6 +93,12 @@ def validate_implementation(implementation):
     timeout = implementation.get('timeout')
     if 'timeout' in implementation and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
         raise Invalid('Timeout must be positive', path=['timeout'])
+    if 'wait_timeout' in implementation:
+        if implementation['kind'] != 'external':
+            raise Invalid('wait_timeout belongs to external implementations only', path=['wait_timeout'])
+        wait_timeout = implementation['wait_timeout']
+        if type(wait_timeout) not in (int, float) or not math.isfinite(wait_timeout) or wait_timeout <= 0:
+            raise Invalid('wait_timeout must be a positive finite number', path=['wait_timeout'])
     if 'cwd' in implementation and (not isinstance(implementation['cwd'], str) or not implementation['cwd'] or '\x00' in implementation['cwd']):
         raise Invalid('cwd must be a nonempty path', path=['cwd'])
     if implementation['kind'] == 'event' and not implementation.get('event'):

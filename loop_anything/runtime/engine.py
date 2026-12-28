@@ -1,9 +1,33 @@
 """Thin host for the Timeline scheduler; declared report routes use the Timeline writer."""
+from pathlib import Path
 from threading import Event, Lock
 from concurrent.futures import ThreadPoolExecutor
+from weakref import WeakSet
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.machine_identity import workspace_info
 from loop_anything.runtime.timeline_runtime import TimelineRuntime
+
+_ENGINES_LOCK = Lock()
+_ENGINES = {}
+
+
+def _store_key(store):
+    filename = getattr(store, 'filename', None)
+    if not filename:
+        return None
+    return str(Path(filename).resolve())
+
+
+def wake_engines(store, run_id=None):
+    """Signal any live Engine instances bound to the same store without blocking."""
+    key = _store_key(store)
+    if key is None:
+        return
+    with _ENGINES_LOCK:
+        engines = list(_ENGINES.get(key, ()))
+    for engine in engines:
+        if not engine.stopping.is_set():
+            engine.wake(run_id)
 
 
 class Engine:
@@ -13,6 +37,11 @@ class Engine:
         self._futures_lock = Lock()
         self.futures = set()
         self.stopping = Event()
+        self.wakeup = Event()
+        self._store_key = _store_key(store)
+        if self._store_key is not None:
+            with _ENGINES_LOCK:
+                _ENGINES.setdefault(self._store_key, WeakSet()).add(self)
         self.identity = workspace_info(store)
         self.workspace_id = self.identity['workspace_id']
         self.timeline_runtime = TimelineRuntime(self)
@@ -41,8 +70,42 @@ class Engine:
         with self._futures_lock:
             self.futures = {f for f in self.futures if not f.done()}
 
+    def wake(self, run_id=None):
+        """Wake a waiting scheduler event/condition promptly without blocking the caller."""
+        event = getattr(self, 'wakeup', None)
+        if event is not None:
+            if hasattr(event, 'set'):
+                event.set()
+            elif hasattr(event, 'notify_all'):
+                with event:
+                    event.notify_all()
+        hook = getattr(self, 'on_wake', None)
+        if callable(hook):
+            try:
+                hook(run_id)
+            except Exception:
+                pass
+
+    def wait_for_wake(self, timeout=None):
+        """Wait until wake() is signaled or timeout expires, clearing the event if set."""
+        event = getattr(self, 'wakeup', None)
+        if event is None or not hasattr(event, 'wait'):
+            return False
+        signaled = event.wait(timeout)
+        if signaled and hasattr(event, 'clear'):
+            event.clear()
+        return signaled
+
     def close(self):
+        if self._store_key is not None:
+            with _ENGINES_LOCK:
+                group = _ENGINES.get(self._store_key)
+                if group is not None:
+                    group.discard(self)
+                    if not group:
+                        _ENGINES.pop(self._store_key, None)
         self.stopping.set()
+        self.wake()
         self.pool.shutdown(wait=True)
 
     def mounted_path(self, value):
@@ -92,13 +155,16 @@ class Engine:
 
     def submit(self, run_id, execution_id, token, envelope):
         self.current(run_id)
-        return self.timeline_runtime.submit(run_id, execution_id, token, envelope)
+        result = self.timeline_runtime.submit(run_id, execution_id, token, envelope)
+        self.wake(run_id)
+        return result
 
     def event(self, run_id, event_id, name, payload, key=None):
         self.current(run_id)
         from loop_anything.runtime.notifications import receive_event
         with self.store.edit(run_id) as run:
             receive_event(run, event_id, name, payload, key)
+        self.wake(run_id)
 
     def recover(self):
         claims = [j for j in self.executors.pending() if j['metadata'].get('kind') in ('task', 'resume')]
