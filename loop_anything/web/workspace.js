@@ -1,6 +1,6 @@
 'use strict';
 let selectedTask=null,taskOrder='graph',taskSearch='',taskStatus='',taskRound='',taskEdit=null,taskChanges=new Set(),taskNumbers=new Map();
-const expandedRounds=new Set(),inlineTaskDetail=window.matchMedia('(max-width:960px)');
+const expandedRounds=new Set(),inlineTaskDetail=window.matchMedia('(max-width:959.98px)');
 const roundStateKey=id=>'loop-anything.open-rounds.'+id;
 function restoreRounds(id){
   expandedRounds.clear();
@@ -450,8 +450,8 @@ function revealRunTask(id,keepPosition=false,opts={}){
   if(!run||selectedTask!==id)return;
   const card=document.querySelector(`.process-body [data-task-row="${CSS.escape(id)}"]`);
   if(card?.closest('.dependency-scroll'))positionGraph(card,null,keepPosition,opts);
-  else card?.scrollIntoView({block:'nearest'});
-  if(!inlineTaskDetail.matches)return;
+  else if(!keepPosition)card?.scrollIntoView({block:'nearest'});
+  if(opts.scrollDetail===false||!inlineTaskDetail.matches)return;
   const host=runGraphVerticalScroller();
   runTaskReturn=card?{id,runId:run.id,host,top:host===window?window.scrollY:host.scrollTop}:null;
   const detail=$('task-detail');

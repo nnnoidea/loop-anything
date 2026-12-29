@@ -464,7 +464,7 @@ function pickPriorityTaskForTopology(value){
   return tasks[0]?.id||null;
 }
 
-function setRunLens(lens,{syncRoute=true}={}){
+function setRunLens(lens,{syncRoute=true,focusTask=false}={}){
   const next=['cockpit','topology','journal'].includes(lens)?lens:'cockpit';
   activeLens=next;
   activeTab='task-history';
@@ -481,7 +481,7 @@ function setRunLens(lens,{syncRoute=true}={}){
     renderRun({preserveSelection:true});
     if(next==='topology')requestAnimationFrame(()=>{
       if(typeof sizeTaskGraph==='function')sizeTaskGraph();
-      if(selectedTask&&run?.tasks?.[selectedTask]&&typeof revealRunTask==='function')revealRunTask(selectedTask,true);
+      if(selectedTask&&run?.tasks?.[selectedTask]&&typeof revealRunTask==='function')revealRunTask(selectedTask,true,{scrollDetail:focusTask});
     });
   }
 }
@@ -530,8 +530,9 @@ function renderRunCockpit(preserveSelection=false){
     },
     onFocusTask:taskId=>{
       if(!run?.tasks?.[taskId])return;
+      const fromOtherLens=activeLens!=='topology';
       selectedTask=taskId;
-      setRunLens('topology');
+      setRunLens('topology',{focusTask:fromOtherLens});
     },
     onFocusRound:roundKey=>{
       cockpitFocusedRound=roundKey;

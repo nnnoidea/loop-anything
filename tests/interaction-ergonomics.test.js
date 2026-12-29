@@ -744,3 +744,54 @@ test('strict same-entity SWR, serial isolation, trailing forced refresh, signatu
   assert.match(notifSrc, /e\.submitter\|\|e\.target\.querySelector\('button\[type="submit"\]'\)/);
 });
 
+test('switching to Topology lens keeps vertical scroll on narrow screens (<960px) and in list view without jumping to #task-detail', () => {
+  const scrolled = [];
+  let focusedClose = false;
+  const detailEl = {
+    scrollIntoView: opts => scrolled.push('detail:' + (opts?.block || '')),
+    querySelector: sel => (sel === '[data-close-task]' ? {focus: () => { focusedClose = true; }} : null),
+  };
+  const cardEl = {
+    closest: () => null, // time/list view (outside .dependency-scroll)
+    scrollIntoView: opts => scrolled.push('card:' + (opts?.block || '')),
+  };
+  const rafs = [];
+  const wsCtx = vm.createContext({
+    CSS: {escape: s => String(s)},
+    window: {
+      scrollY: 0,
+      matchMedia: q => ({matches: q.includes('max-width:959.98px')}),
+      addEventListener() {},
+      scrollTo() {},
+    },
+    document: {
+      querySelector: sel => (sel.includes('[data-task-row="t1"]') ? cardEl : null),
+      createElement: () => ({addEventListener() {}, querySelector() { return null; }, style: {}, dataset: {}}),
+      body: {append() {}},
+      addEventListener() {},
+    },
+    $: id => (id === 'task-detail' ? detailEl : id === 'run-graph-dialog' ? {open: false, addEventListener() {}} : {addEventListener() {}, style: {}, dataset: {}}),
+    run: {id: 'r1', tasks: {t1: {id: 't1', status: 'executing', spec: {node: 'train'}}}},
+    selectedTask: 't1',
+    positionGraph() {},
+    sizeTaskGraph() {},
+    requestAnimationFrame: fn => rafs.push(fn),
+  });
+  vm.runInContext(fs.readFileSync('loop_anything/web/workspace.js', 'utf8'), wsCtx);
+  vm.runInContext('selectedTask = "t1";', wsCtx);
+
+  // Lens switch calls revealRunTask(id, true, {scrollDetail: false}): MUST NOT scroll card or #task-detail
+  wsCtx.revealRunTask('t1', true, {scrollDetail: false});
+  assert.deepEqual(scrolled, [], 'Lens switch to Topology must not scroll to card or bottom #task-detail');
+  assert.equal(focusedClose, false, 'Lens switch must not steal focus to #task-detail close button');
+
+  // Explicit node click on narrow screen (<960px) without scrollDetail:false still reveals #task-detail
+  wsCtx.revealRunTask('t1', true, {});
+  assert.deepEqual(scrolled, ['detail:start']);
+  assert.equal(focusedClose, true);
+
+  // Verify app.js setRunLens passes {scrollDetail:focusTask} and workspace.js avoids 960px overlap
+  const appSrc = fs.readFileSync('loop_anything/web/app.js', 'utf8');
+  assert.match(appSrc, /revealRunTask\(selectedTask,true,\{scrollDetail:focusTask\}\)/);
+});
+
