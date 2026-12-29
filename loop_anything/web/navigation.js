@@ -2,7 +2,75 @@
 // Clean streamlined routing across the 3 core sections: Work, Loop, Settings.
 let activeRoute={type:'home'}, navigationSerial=0;
 let pendingRunNavigation=null;
-const editorSessions=new Map(),runReturns=new Map(),routeScroll=new Map();
+const editorSessions=new Map(),runReturns=new Map(),historyScroll=new Map(),routeLastScroll=new Map();
+let navKeySeq=0,activeNavKey='',displayedNavKey='',displayedHash='',lastKnownScrollY=0,pendingPreserveY=null,isApplyingRoute=false,targetRouteHash='';
+
+if(typeof history!=='undefined'&&'scrollRestoration' in history){
+  try{history.scrollRestoration='manual';}catch{}
+}
+function currentScrollY(){
+  return typeof window!=='undefined'&&typeof window.scrollY==='number'&&Number.isFinite(window.scrollY)?window.scrollY:0;
+}
+function nextNavKey(){
+  return 'nav-'+(++navKeySeq)+'-'+(typeof randomKey==='function'?randomKey().slice(0,8):Date.now().toString(36));
+}
+function currentNavKey(){
+  const st=typeof history!=='undefined'?history.state:null;
+  return st&&typeof st==='object'&&typeof st.navKey==='string'?st.navKey:'';
+}
+function stateWithNavKey(navKey){
+  const base=typeof history!=='undefined'&&history.state&&typeof history.state==='object'?history.state:{};
+  return {...base,navKey:navKey||base.navKey||nextNavKey()};
+}
+function scheduleAfterPaint(fn){
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(fn);
+  else fn();
+}
+function isSameViewContext(prev,next){
+  if(!prev||!next)return false;
+  const norm=r=>r.type==='home'?'overview':r.type;
+  const pt=norm(prev),nt=norm(next);
+  if(pt!==nt)return false;
+  if(['overview','timelines','compare','evals','settings','rsi','run-list','catalog'].includes(nt))return true;
+  if(['run','editor','timeline','resources'].includes(nt))return (prev.id||'')===(next.id||'');
+  return false;
+}
+function classifyScrollMode({previous,next,fromPopstate=false,restoreScroll=false,initial=false}={}){
+  const sameHash=Boolean(previous&&next&&routeHash(previous)===routeHash(next));
+  if(fromPopstate)return 'restore';
+  if(next?.focus&&(!sameHash||initial))return 'focus';
+  if(initial)return 'none';
+  if(restoreScroll)return 'restore';
+  if(sameHash||isSameViewContext(previous,next))return 'preserve';
+  return 'top';
+}
+function commitHistory(nextHash,{replace=false,external=false,sameHash=false,navKey=''}={}){
+  if(typeof history==='undefined')return;
+  if(external){
+    if(navKey){activeNavKey=navKey;return;}
+    const existing=currentNavKey();
+    if(existing){activeNavKey=existing;return;}
+    activeNavKey=nextNavKey();
+    history.replaceState(stateWithNavKey(activeNavKey),'',nextHash);
+    return;
+  }
+  if(replace||sameHash){
+    activeNavKey=currentNavKey()||activeNavKey||nextNavKey();
+    history.replaceState(stateWithNavKey(activeNavKey),'',nextHash);
+    return;
+  }
+  activeNavKey=nextNavKey();
+  history.pushState(stateWithNavKey(activeNavKey),'',nextHash);
+}
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+  window.addEventListener('scroll',()=>{
+    if(isApplyingRoute)return;
+    const y=currentScrollY();
+    lastKnownScrollY=y;
+    if(displayedNavKey)historyScroll.set(displayedNavKey,y);
+    if(displayedHash)routeLastScroll.set(displayedHash,y);
+  },{passive:true});
+}
 
 function routeHash(route){
   if(route.type==='settings')return '#settings/'+(route.tab||'general');
@@ -126,30 +194,77 @@ async function openRun(route){
   }
 }
 
-async function navigateTo(route,{replace=false,external=false,capture=true,skipCatalogReload=false}={}){
+async function navigateTo(route,{replace=false,external=false,capture=true,skipCatalogReload=false,fromPopstate=false,restoreScroll=false,initial=false,navKey=''}={}){
   if(route.type==='loop')route={type:'editor',id:route.key};
-  if(pendingRunNavigation?.target===routeHash(route))return false;
+  const nextHash=routeHash(route);
+  if(!external&&!fromPopstate&&pendingRunNavigation?.target===nextHash)return false;
   pendingRunNavigation?.controller.abort();
   pendingRunNavigation=null;
-  const previous=activeRoute,serial=++navigationSerial;
+  if(typeof cancelTaskSearchTimer==='function')cancelTaskSearchTimer();
+  const previous=activeRoute,prevHash=routeHash(previous),serial=++navigationSerial;
+  const sameHash=prevHash===nextHash;
+  const scrollMode=classifyScrollMode({previous,next:route,fromPopstate,restoreScroll,initial});
   runViewRequest?.controller.abort();
   const fullscreenEditor=previous.type==='editor'&&$('reader-flow-dialog')?.open;
   const fullscreenRun=previous.type==='run'&&$('run-graph-dialog')?.open;
-  const previousTop=fullscreenEditor?readerFlowPageTop:fullscreenRun?runGraphPageTop:window.scrollY;
-  routeScroll.set(routeHash(previous),previousTop);
+  const liveY=currentScrollY();
+  const previousTop=fullscreenEditor?(typeof readerFlowPageTop==='number'?readerFlowPageTop:0)
+    :fullscreenRun?(typeof runGraphPageTop==='number'?runGraphPageTop:0)
+    :(fromPopstate&&!liveY&&lastKnownScrollY?lastKnownScrollY:liveY);
+  if(!initial&&!isApplyingRoute){
+    const saveHash=displayedHash||prevHash;
+    const saveKey=displayedNavKey||activeNavKey;
+    routeLastScroll.set(saveHash,previousTop);
+    if(saveKey)historyScroll.set(saveKey,previousTop);
+  }
+  const preserveTop=scrollMode==='preserve'?(isApplyingRoute&&pendingPreserveY!==null?pendingPreserveY:previousTop):0;
+  pendingPreserveY=scrollMode==='preserve'?preserveTop:null;
+  targetRouteHash=nextHash;
+  isApplyingRoute=true;
 
   if(capture&&page==='editor'&&route.type==='editor'&&route.id===previous.id&&route.id===editor?.routeId){
-    if(route.node&&!Object.hasOwn(editor.loop_definition.nodes,route.node)){toast('节点已不存在，请重新选择。');if(external)history.replaceState(null,'',routeHash(previous));return false;}
-    if(fullscreenEditor&&route.tab==='review')setReaderFlowFullscreen(false,false);
-    if(!external)history[replace?'replaceState':'pushState'](null,'',routeHash(route));
-    activeRoute=structuredClone(route);editSelection=route.node?{node:route.node}:null;
-    if(typeof renderEditorTabs==='function')renderEditorTabs();
-    if(route.tab!=='review'){
-      renderProperties();
-      const pane=editorPage.querySelector('.editor-right');if(pane)pane.scrollTop=0;
+    if(route.node&&!Object.hasOwn(editor.loop_definition.nodes,route.node)){
+      toast('节点已不存在，请重新选择。');
+      if(external)history.replaceState(stateWithNavKey(activeNavKey),'',prevHash);
+      pendingPreserveY=null;isApplyingRoute=false;targetRouteHash=prevHash;
+      return false;
     }
-    updateNavigationUI();
-    return true;
+    if(fullscreenEditor&&route.tab==='review')setReaderFlowFullscreen(false,false);
+    commitHistory(nextHash,{replace,external,sameHash,navKey});
+    activeRoute=structuredClone(route);editSelection=route.node?{node:route.node}:null;
+    try{
+      const tabReady=typeof renderEditorTabs==='function'?renderEditorTabs():null;
+      if(tabReady&&typeof tabReady.then==='function')await tabReady;
+      if(serial!==navigationSerial)return false;
+      if(route.tab!=='review'){
+        renderProperties();
+        const pane=editorPage.querySelector('.editor-right');if(pane)pane.scrollTop=0;
+      }
+      updateNavigationUI();
+      if(scrollMode==='restore'){
+        const saved=(fromPopstate&&navKey&&historyScroll.has(navKey))?historyScroll.get(navKey):(routeLastScroll.get(nextHash)??0);
+        window.scrollTo(0,saved);
+        scheduleAfterPaint(()=>{
+          if(serial!==navigationSerial)return;
+          window.scrollTo(0,saved);
+          lastKnownScrollY=currentScrollY();
+          displayedNavKey=activeNavKey;displayedHash=nextHash;
+          pendingPreserveY=null;isApplyingRoute=false;
+        });
+      }else{
+        scheduleAfterPaint(()=>{
+          if(serial!==navigationSerial)return;
+          if(scrollMode==='preserve'&&currentScrollY()!==preserveTop)window.scrollTo(0,preserveTop);
+          lastKnownScrollY=currentScrollY();
+          displayedNavKey=activeNavKey;displayedHash=nextHash;
+          pendingPreserveY=null;isApplyingRoute=false;
+        });
+      }
+      return true;
+    }catch(error){
+      if(serial===navigationSerial){pendingPreserveY=null;isApplyingRoute=false;targetRouteHash=routeHash(activeRoute);}
+      throw error;
+    }
   }
   if(capture&&page==='editor')rememberEditor();
   try{
@@ -162,10 +277,10 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
     if(serial!==navigationSerial)return false;
     if(fullscreenEditor&&(route.type!=='editor'||previous.id!==route.id||route.tab==='review'))setReaderFlowFullscreen(false,false);
     if($('run-graph-dialog')?.open&&(route.type!=='run'||route.id!==previous.id))setRunGraphExpanded(false,false);
-    if(!external)history[replace?'replaceState':'pushState'](null,'',routeHash(route));
+    commitHistory(nextHash,{replace,external,sameHash,navKey});
     activeRoute=structuredClone(route);
     if(route.type==='settings'){page='settings';await renderSettings(route.tab||'general');}
-    else if(route.type==='overview'||route.type==='home'){page='overview';refreshWorkOverview(true);}
+    else if(route.type==='overview'||route.type==='home'){page='overview';await refreshWorkOverview(true);}
     else if(route.type==='timelines'){page='timelines';await showWorkLibrary();}
     else if(route.type==='timeline'){page='timeline';await showWorkTimeline(route.id);}
     else if(route.type==='compare'){page='compare';await showComparePage(route);}
@@ -187,7 +302,7 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
       editor=session.editor;if(route.node&&!Object.hasOwn(editor.loop_definition.nodes,route.node))throw new Error('节点已不存在，请返回草稿总览。');
       editSelection=route.node?{node:route.node}:null;page='editor';
       populateMeta();renderEditor();renderProperties();
-      if(typeof renderEditorTabs==='function')renderEditorTabs();
+      if(typeof renderEditorTabs==='function')await renderEditorTabs();
     }else if(route.type==='run'){
       if(previous.type!=='run')runReturns.set(route.id,structuredClone(previous));
       const runChanged=previous.type!=='run'||previous.id!==route.id;
@@ -198,28 +313,68 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
       }
       activeLens=route.lens?route.lens:(route.task?'topology':'cockpit');
       selected=route.id;run=nextRun;filterNode=null;page='runs';renderRun();
-    }else{page='overview';refreshWorkOverview(true);}
+    }else{page='overview';await refreshWorkOverview(true);}
     if(serial!==navigationSerial)return false;
     showPage();
     updateNavigationUI();
-    if(route.focus){
-      requestAnimationFrame(()=>{
+    if(scrollMode==='focus'){
+      scheduleAfterPaint(()=>{
         if(serial!==navigationSerial)return;
         const target=$(route.focus==='diagnosis'?'topic-diagnosis':'topic-'+route.focus);
-        if(target){target.classList.add('is-focus-target');target.scrollIntoView({block:'center',behavior:'smooth'});}
+        if(target){
+          target.classList.add('is-focus-target');
+          target.scrollIntoView({block:'center',behavior:typeof scrollBehavior==='function'?scrollBehavior():'smooth'});
+        }
+        lastKnownScrollY=currentScrollY();
+        displayedNavKey=activeNavKey;displayedHash=nextHash;
+        pendingPreserveY=null;isApplyingRoute=false;
+      });
+    }else if(scrollMode==='restore'){
+      const saved=(fromPopstate&&navKey&&historyScroll.has(navKey))
+        ?historyScroll.get(navKey)
+        :(routeLastScroll.get(nextHash)??0);
+      window.scrollTo(0,saved);
+      scheduleAfterPaint(()=>{
+        if(serial!==navigationSerial)return;
+        window.scrollTo(0,saved);
+        lastKnownScrollY=currentScrollY();
+        displayedNavKey=activeNavKey;displayedHash=nextHash;
+        pendingPreserveY=null;isApplyingRoute=false;
+      });
+    }else if(scrollMode==='top'){
+      window.scrollTo(0,0);
+      lastKnownScrollY=0;
+      scheduleAfterPaint(()=>{
+        if(serial!==navigationSerial)return;
+        displayedNavKey=activeNavKey;displayedHash=nextHash;
+        pendingPreserveY=null;isApplyingRoute=false;
       });
     }else{
-      window.scrollTo(0,routeScroll.get(routeHash(route))||0);
+      scheduleAfterPaint(()=>{
+        if(serial!==navigationSerial)return;
+        if(scrollMode==='preserve'&&currentScrollY()!==preserveTop)window.scrollTo(0,preserveTop);
+        lastKnownScrollY=currentScrollY();
+        displayedNavKey=activeNavKey;displayedHash=nextHash;
+        pendingPreserveY=null;isApplyingRoute=false;
+      });
     }
-    if(page==='runs')requestAnimationFrame(()=>{
+    if(page==='runs')scheduleAfterPaint(()=>{
       if(serial!==navigationSerial)return;
       if(activeLens==='topology'&&typeof sizeTaskGraph==='function')sizeTaskGraph();
-      if(route.task&&nextRun.tasks[route.task])revealRunTask(route.task);
+      if(scrollMode!=='restore'&&route.task&&nextRun.tasks[route.task])revealRunTask(route.task);
     });
     return true;
   }catch(error){
     if(serial!==navigationSerial)return false;
-    if(external){activeRoute={type:'overview'};history.replaceState(null,'','#work/overview');page='overview';showPage();updateNavigationUI();}
+    pendingPreserveY=null;isApplyingRoute=false;
+    if(external){
+      activeRoute={type:'overview'};targetRouteHash='#work/overview';
+      commitHistory('#work/overview',{replace:true});
+      displayedNavKey=activeNavKey;displayedHash='#work/overview';
+      page='overview';showPage();updateNavigationUI();
+    }else{
+      targetRouteHash=routeHash(activeRoute);
+    }
     toast(route.type==='run'?'无法打开运行详情 · '+error.message:error.message);return false;
   }
 }
@@ -265,6 +420,22 @@ function updateNavigationUI(){
 
 document.addEventListener('click',event=>{
   const link=event.target.closest('[data-route-link]');
-  if(link && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.button===0){event.preventDefault();safely(()=>navigateTo(parseRoute(link.hash)));}
+  if(link && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.button===0){
+    event.preventDefault();
+    const dlg=link.closest?.('dialog[open]');
+    if(dlg&&dlg.id!=='run-graph-dialog'&&dlg.id!=='reader-flow-dialog')dlg.close();
+    const restoreScroll=Boolean(link.matches?.('.back-link,[data-back-link]')||link.closest?.('#run-navigation .run-nav-left,#breadcrumbs'));
+    safely(()=>navigateTo(parseRoute(link.hash),{restoreScroll}));
+  }
 });
-window.addEventListener('hashchange',()=>safely(()=>navigateTo(parseRoute(location.hash),{external:true})));
+window.addEventListener('popstate',()=>{
+  const poppedKey=currentNavKey();
+  const h=typeof location!=='undefined'?location.hash||'':'';
+  safely(()=>navigateTo(parseRoute(h),{external:true,fromPopstate:Boolean(poppedKey),navKey:poppedKey}));
+});
+window.addEventListener('hashchange',()=>{
+  const h=typeof location!=='undefined'?location.hash||'':'';
+  const parsedHash=routeHash(parseRoute(h));
+  if(parsedHash===routeHash(activeRoute)||parsedHash===targetRouteHash)return;
+  safely(()=>navigateTo(parseRoute(h),{external:true}));
+});

@@ -2343,13 +2343,21 @@
         const resolved = (typeof location !== 'undefined' && location?.origin && rawHref.startsWith('/'))
           ? location.origin + rawHref
           : rawHref;
-        const ok = typeof root.copyTextReliable === 'function' ? await root.copyTextReliable(resolved) : false;
-        if(typeof root.toast === 'function')root.toast(ok ? '链接已复制到剪贴板' : '复制失败，请手动复制');
+        if(typeof root.copyWithFeedback === 'function'){
+          await root.copyWithFeedback(target, resolved, '链接已复制到剪贴板', '复制失败，请手动复制');
+        }else{
+          const ok = typeof root.copyTextReliable === 'function' ? await root.copyTextReliable(resolved) : false;
+          if(typeof root.toast === 'function')root.toast(ok ? '链接已复制到剪贴板' : '复制失败，请手动复制');
+        }
         return;
       }
       if(d.cockpitCopy){
-        const ok = typeof root.copyTextReliable === 'function' ? await root.copyTextReliable(d.cockpitCopy) : false;
-        if(typeof root.toast === 'function')root.toast(ok ? '已复制到剪贴板' : '复制失败，请手动复制');
+        if(typeof root.copyWithFeedback === 'function'){
+          await root.copyWithFeedback(target, d.cockpitCopy, '已复制到剪贴板', '复制失败，请手动复制');
+        }else{
+          const ok = typeof root.copyTextReliable === 'function' ? await root.copyTextReliable(d.cockpitCopy) : false;
+          if(typeof root.toast === 'function')root.toast(ok ? '已复制到剪贴板' : '复制失败，请手动复制');
+        }
       }
     }));
 

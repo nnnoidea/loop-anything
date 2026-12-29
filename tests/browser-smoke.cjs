@@ -369,6 +369,150 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
     await page.locator(selector).waitFor();
   }
 
+  // =========================================================================
+  // ⑤ Interaction ergonomics: 3-mode scroll preservation & Back restore,
+  //    Top-Layer popover #toast over <dialog>, drag-safe backdrop dismiss,
+  //    and Escape closing <details class="run-menu">
+  // =========================================================================
+  await page.setViewportSize({width: 1280, height: 320});
+  await page.goto(url + '/#work/overview');
+  await page.locator('.triage-console-bar').waitFor();
+  const activeRunLink = page.locator('.is-bucket-active a.triage-title-link', {hasText: '原生重排多轮实验'});
+  await activeRunLink.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(80);
+  const overviewTargetY = await page.evaluate(() => window.scrollY);
+  assert.ok(overviewTargetY > 100, `Expected overview scrolled down (>100) before clicking Run link, got ${overviewTargetY}`);
+
+  // Forward to Run -> Mode (c) lands cleanly at scrollY === 0
+  await activeRunLink.click();
+  await page.locator('#workspace:not([hidden]) #run-title').filter({hasText: '原生重排多轮实验'}).waitFor();
+  await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => window.scrollY), 0, 'Forward navigation to Run should reset scroll to 0');
+
+  // Scroll down inside Run while keeping #run-cockpit-bar visible below .topbar,
+  // then switch Cockpit Lenses -> Mode (a) preserves scrollY within ±5px (never jumps to 0!)
+  const runBarTop = await page.locator('#run-cockpit-bar').evaluate(el => el.getBoundingClientRect().top + window.scrollY);
+  const maxRunScroll = await page.evaluate(() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight));
+  const runTargetY = Math.max(60, Math.min(Math.floor(runBarTop - 56), Math.floor(maxRunScroll * 0.6)));
+  assert.ok(maxRunScroll >= runTargetY, `Expected scrollable Run workspace (max=${maxRunScroll}, target=${runTargetY})`);
+  await page.evaluate(y => window.scrollTo(0, y), runTargetY);
+  await page.waitForTimeout(80);
+  await page.locator('#run-cockpit-bar [data-cockpit-lens="journal"]').click();
+  await page.locator('#run-cockpit-view .cockpit-rounds-stack').waitFor();
+  await page.waitForTimeout(80);
+  const journalScroll = await page.evaluate(() => ({y: window.scrollY, max: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)}));
+  const expectedJournalY = Math.min(runTargetY, journalScroll.max);
+  assert.ok(Math.abs(journalScroll.y - expectedJournalY) <= 5, `Expected switching to Lens C to preserve scrollY (~${expectedJournalY}), got ${journalScroll.y}`);
+  await page.locator('#run-cockpit-bar [data-cockpit-lens="cockpit"]').click();
+  await page.locator('#run-cockpit-view .cockpit-stage').waitFor();
+  await page.waitForTimeout(80);
+  const cockpitScroll = await page.evaluate(() => ({y: window.scrollY, max: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)}));
+  const expectedCockpitY = Math.min(journalScroll.y, cockpitScroll.max);
+  assert.ok(Math.abs(cockpitScroll.y - expectedCockpitY) <= 5, `Expected switching back to Cockpit lens to preserve scrollY (~${expectedCockpitY}), got ${cockpitScroll.y}`);
+
+  // Escape closes open <details class="run-menu">
+  await page.locator('#workspace .run-menu summary').click();
+  assert.equal(await page.locator('#workspace .run-menu').evaluate(el => el.open), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#workspace .run-menu').evaluate(el => el.open), false, 'Escape should close details.run-menu');
+
+  // Browser Back restores overview scrollY post-render
+  await page.goBack();
+  await page.locator('#work-overview-page:not([hidden]) .triage-console-bar').waitFor();
+  await page.waitForTimeout(150);
+  const restoredBackY = await page.evaluate(() => window.scrollY);
+  assert.ok(Math.abs(restoredBackY - overviewTargetY) <= 25, `Expected browser Back to restore scrollY~${overviewTargetY}, got ${restoredBackY}`);
+
+  // UI Back link (#run-navigation .run-nav-left a) also restores overview scrollY cleanly
+  await page.locator('.is-bucket-active a.triage-title-link', {hasText: '原生重排多轮实验'}).click();
+  await page.locator('#workspace:not([hidden]) #run-navigation .run-nav-left a').waitFor();
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+  await page.locator('#run-navigation .run-nav-left a').click();
+  await page.locator('#work-overview-page:not([hidden]) .triage-console-bar').waitFor();
+  await page.waitForTimeout(150);
+  const restoredUiBackY = await page.evaluate(() => window.scrollY);
+  assert.ok(Math.abs(restoredUiBackY - overviewTargetY) <= 25, `Expected UI Back link to restore scrollY~${overviewTargetY}, got ${restoredUiBackY}`);
+
+  // Same-view tag filter on #work/timelines preserves scrollY within ±5px (SWR + Mode a)
+  await page.goto(url + '/#work/timelines');
+  await page.locator('#timelines-list .timeline-filter-bar').waitFor();
+  const tagChip = page.locator('#timelines-list .timeline-filter-bar a.tag-chip', {hasText: '#rerank-ab'});
+  await tagChip.waitFor();
+  const filterTop = await tagChip.evaluate(el => el.getBoundingClientRect().top + window.scrollY);
+  const tlTargetY = Math.max(60, Math.floor(filterTop - 60));
+  await page.evaluate(y => window.scrollTo(0, y), tlTargetY);
+  await page.waitForTimeout(80);
+  await tagChip.click();
+  await page.locator('#timelines-list .timeline-filter-bar a.tag-chip.active', {hasText: '#rerank-ab'}).waitFor();
+  await page.waitForTimeout(80);
+  const tagScroll = await page.evaluate(() => ({y: window.scrollY, max: Math.max(0, document.documentElement.scrollHeight - window.innerHeight)}));
+  const expectedTagY = Math.min(tlTargetY, tagScroll.max);
+  assert.ok(Math.abs(tagScroll.y - expectedTagY) <= 5, `Expected same-view tag filter to preserve scrollY (~${expectedTagY}), got ${tagScroll.y}`);
+
+  // Fullscreen #run-graph-dialog: following a [data-route-link] out returns #inspect cleanly to #run-inspect-home
+  await page.setViewportSize({width: 1280, height: 720});
+  await page.goto(`${url}/#run/${encodeURIComponent(activeRun.run_id)}?lens=topology`);
+  await page.locator('#workspace:not([hidden]) [data-graph-expand]').click();
+  await page.locator('#run-graph-dialog[open] #run-graph-content #inspect').waitFor();
+  await page.evaluate(() => {
+    const a = document.createElement('a');
+    a.href = '#work/overview';
+    a.dataset.routeLink = '';
+    a.id = 'smoke-fullscreen-exit-link';
+    a.textContent = '返回总览';
+    document.getElementById('inspect').prepend(a);
+  });
+  await page.locator('#smoke-fullscreen-exit-link').click();
+  await page.locator('#work-overview-page:not([hidden]) .triage-console-bar').waitFor();
+  const graphReturnedHome = await page.evaluate(() => ({
+    dialogOpen: document.getElementById('run-graph-dialog').open,
+    inspectInHome: Boolean(document.getElementById('run-inspect-home').contains(document.getElementById('inspect'))),
+  }));
+  assert.equal(graphReturnedHome.dialogOpen, false, 'Fullscreen graph dialog should close on route exit');
+  assert.equal(graphReturnedHome.inspectInHome, true, '#inspect must be moved back into #run-inspect-home');
+
+  // Dialog + Top-Layer popover #toast placement + drag-safe backdrop dismiss checks
+  await page.locator('#work-overview-page [data-external-connect]').click();
+  const extDialog = page.locator('#external-connect-dialog[open]');
+  await extDialog.waitFor();
+  // Trigger toast while modal dialog is open -> renders cleanly at bottom center in Top Layer
+  await page.evaluate(() => toast('模态框上方提示正常显示', 0));
+  const toastState = await page.evaluate(() => {
+    const el = document.getElementById('toast');
+    const r = el.getBoundingClientRect();
+    return {
+      text: el.textContent,
+      popoverOpen: typeof el.matches === 'function' ? el.matches(':popover-open') : false,
+      visible: r.width > 0 && r.height > 0,
+      centerDelta: Math.abs((r.left + r.width / 2) - window.innerWidth / 2),
+      bottomGap: window.innerHeight - r.bottom,
+    };
+  });
+  assert.equal(toastState.text, '模态框上方提示正常显示');
+  assert.equal(toastState.popoverOpen, true, 'Expected #toast to open in Top Layer via popover="manual"');
+  assert.equal(toastState.visible, true, 'Expected #toast to have visible bounding box above dialog');
+  assert.ok(toastState.centerDelta <= 20, `Expected #toast horizontally centered (delta=${toastState.centerDelta})`);
+  assert.ok(toastState.bottomGap >= 16 && toastState.bottomGap <= 36, `Expected #toast near bottom (~24px), got gap=${toastState.bottomGap}`);
+
+  // Dragging from inside dialog onto backdrop MUST NOT dismiss dialog
+  const dlgBox = await extDialog.boundingBox();
+  assert.ok(dlgBox && dlgBox.x > 10, 'Expected centered dialog with visible backdrop margin');
+  await page.mouse.move(dlgBox.x + 40, dlgBox.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  assert.equal(await page.locator('#external-connect-dialog').evaluate(el => el.open), true, 'Drag-out to backdrop must not close dialog');
+
+  // Clicking directly on backdrop closes ordinary dialog cleanly
+  await page.mouse.click(5, 5);
+  assert.equal(await page.locator('#external-connect-dialog').evaluate(el => el.open), false, 'Backdrop click should close ordinary dialog');
+
+  // Escape also closes ordinary dialog cleanly
+  await page.locator('#work-overview-page [data-external-connect]').click();
+  await extDialog.waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#external-connect-dialog').evaluate(el => el.open), false, 'Escape should close ordinary dialog');
+
   assert.deepEqual(errors, []);
   console.log(`browser-smoke passed in ${((Date.now() - startedAt) / 1000).toFixed(2)}s (topic reload ${topicReloadMs.toFixed(0)}ms, 0 pageerror)`);
 }).catch(error => {

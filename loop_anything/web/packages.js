@@ -46,16 +46,21 @@ document.addEventListener('click',event=>safely(async()=>{
   switch(button.id){
     case 'loop-package':showPackage(true);break;
     case 'import-loop-package':showPackage(false);break;
-    case 'package-export':{const result=editor.installedKey?await api('packages/export',await api('packages/read',{key:editor.installedKey})):await platformCall('manage_loop',{action:'export',draft_id:editor.id});downloadPackage(result.base64,editor.loop_definition.id);$('package-result').textContent='已导出，未启动任何任务。';break;}
+    case 'package-export':await withButtonBusy(button,async()=>{const result=editor.installedKey?await api('packages/export',await api('packages/read',{key:editor.installedKey})):await platformCall('manage_loop',{action:'export',draft_id:editor.id});downloadPackage(result.base64,editor.loop_definition.id);$('package-result').textContent='已导出，未启动任何任务。';});break;
     case 'package-edit':{
       if(!uploadedPackage)return;
-      const imported=await api('packages/draft',{base64:uploadedPackage.encoded});
-      rememberEditor();editor={...imported};
-      packageDialog.close();openEditor();break;}
+      await withButtonBusy(button,async()=>{
+        const imported=await api('packages/draft',{base64:uploadedPackage.encoded});
+        rememberEditor();editor={...imported};
+        packageDialog.close();openEditor();
+      },{syncDisabled:()=>!uploadedPackage});break;}
     case 'package-install':{
-      if(!uploadedPackage)return;const installed=await api('packages/install',{base64:uploadedPackage.encoded});
-      await loadCatalog();packageDialog.close();await openLoop(installed.key);
-      toast('已安装 Loop');break;}
+      if(!uploadedPackage)return;
+      await withButtonBusy(button,async()=>{
+        const installed=await api('packages/install',{base64:uploadedPackage.encoded});
+        await loadCatalog();packageDialog.close();await openLoop(installed.key);
+        toast('已安装 Loop');
+      },{syncDisabled:()=>!uploadedPackage});break;}
   }
 }));
 
@@ -142,30 +147,37 @@ document.addEventListener('click',event=>safely(async()=>{
   const d=button.dataset;
   if(d.loopAliases){await renderLoopAliasDialog(d.loopAliases);return;}
   if(d.aliasPoint&&d.aliasTarget){
-    await platformCall('manage_loop',{action:'set_alias',alias:d.aliasPoint,key:d.aliasTarget});
-    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
-    toast(`已将 @${d.aliasPoint} 切换到当前版本`);return;
+    await withButtonBusy(button,async()=>{
+      await platformCall('manage_loop',{action:'set_alias',alias:d.aliasPoint,key:d.aliasTarget});
+      await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+      toast(`已将 @${d.aliasPoint} 切换到当前版本`);
+    });return;
   }
   if(d.aliasRollback&&d.aliasPrev){
-    await platformCall('manage_loop',{action:'set_alias',alias:d.aliasRollback,key:d.aliasPrev,note:'Rollback to previous release'});
-    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
-    toast(`已将 @${d.aliasRollback} 回滚到上一版本`);return;
+    await withButtonBusy(button,async()=>{
+      await platformCall('manage_loop',{action:'set_alias',alias:d.aliasRollback,key:d.aliasPrev,note:'Rollback to previous release'});
+      await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+      toast(`已将 @${d.aliasRollback} 回滚到上一版本`);
+    });return;
   }
   if(d.aliasDelete){
-    await platformCall('manage_loop',{action:'delete_alias',alias:d.aliasDelete});
-    await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
-    toast(`已删除别名 @${d.aliasDelete}`);return;
+    await withButtonBusy(button,async()=>{
+      await platformCall('manage_loop',{action:'delete_alias',alias:d.aliasDelete});
+      await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
+      toast(`已删除别名 @${d.aliasDelete}`);
+    });return;
   }
 }));
 
 document.addEventListener('submit',event=>{
   if(event.target.id!=='loop-alias-form')return;
   event.preventDefault();
-  safely(async()=>{
+  const btn=event.target.querySelector('[type=submit]');
+  safely(()=>withButtonBusy(btn,async()=>{
     const alias=$('loop-alias-name').value.trim();
     const note=$('loop-alias-note').value.trim();
     await platformCall('manage_loop',{action:'set_alias',alias,key:activeAliasTargetKey,...(note?{note}:{})});
     await loadCatalog();await renderLoopAliasDialog(activeAliasTargetKey);
     toast(`已绑定别名 @${alias}`);
-  });
+  }));
 });

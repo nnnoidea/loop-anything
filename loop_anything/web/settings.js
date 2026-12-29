@@ -91,9 +91,7 @@ function renderRunPanel(tab,issues,detailError){
     held+notificationCards()+noticeScheduleHTML(run,run.settings.bindings||{});
 }
 document.addEventListener('click',event=>safely(async()=>{
-  const d=event.target.closest('button')?.dataset;if(!d||!run)return;
-  if(d.releaseGate)await api(`runs/${run.id}/command`,{action:'release_gate',hook_firing:d.releaseGate});
-  else if(d.retryNotification)await api(`runs/${run.id}/command`,{action:'retry_notification',notification_id:d.retryNotification});
-  else return;
-  await refresh();
+  const button=event.target.closest('button'),d=button?.dataset;if(!d||!run)return;
+  if(d.releaseGate)await withButtonBusy(button,async()=>{await api(`runs/${run.id}/command`,{action:'release_gate',hook_firing:d.releaseGate});await refresh();});
+  else if(d.retryNotification)await withButtonBusy(button,async()=>{await api(`runs/${run.id}/command`,{action:'retry_notification',notification_id:d.retryNotification});await refresh();});
 }));

@@ -1,6 +1,6 @@
 'use strict';
 
-let workOverviewBusy=false,workOverviewLast=0,workOverviewSignature='';
+let workOverviewBusy=false,workOverviewLast=0,workOverviewSignature='',workOverviewPromise=null,workOverviewQueuedForce=false;
 function resetWorkOverviewCache(){workOverviewSignature='';workOverviewLast=0;}
 
 /* ---------- Helpers for Sanitized Human Summaries & 30s Urgency Triage ---------- */
@@ -186,22 +186,6 @@ function renderExternalStepRailHTML(steps,stepProgress){
   </section>`;
 }
 
-async function copyTextReliable(text){
-  const str=String(text||'');
-  if(!str)return false;
-  if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
-    try{await navigator.clipboard.writeText(str);return true;}catch(_){}
-  }
-  try{
-    const ta=document.createElement('textarea');
-    ta.value=str;ta.style.position='fixed';ta.style.opacity='0';
-    document.body.appendChild(ta);ta.select();
-    const ok=document.execCommand('copy');
-    ta.remove();
-    return Boolean(ok);
-  }catch(_){return false;}
-}
-
 let externalSnippetsCache=null,externalConnectActiveTab='agent';
 const EXTERNAL_CONNECT_META={
   agent:{field:'agent_prompt',hint:'直接粘贴给 Claude Code / Codex / OpenCode / Cursor 等外部 Agent，让它在跑实验或写脚本回调时自动向看板上报。'},
@@ -245,9 +229,12 @@ async function openAgentHandoffDialog({title,intro,pillsHtml,prompt,copyLabel='�
   if($('handoff-intro'))$('handoff-intro').textContent=intro||'复制下方指令发给你的本地 Coding Agent（Claude Code / Codex / Gemini / OpenCode / Cursor）。';
   if($('handoff-context-pills'))$('handoff-context-pills').innerHTML=pillsHtml||'';
   if($('handoff-prompt-text'))$('handoff-prompt-text').value=prompt||'';
-  if($('handoff-copy-btn'))$('handoff-copy-btn').textContent=copyLabel;
+  if($('handoff-copy-btn')){
+    if(typeof resetCopyButton==='function')resetCopyButton($('handoff-copy-btn'));
+    $('handoff-copy-btn').textContent=copyLabel;
+  }
   if(!dlg.open)dlg.showModal();
-  if(prompt){
+  if(prompt&&typeof copyTextReliable==='function'){
     const copied=await copyTextReliable(prompt);
     toast(copied?'指令已复制到剪贴板，可直接粘贴给你的外部 Agent':'已生成指令，请点击下方按钮复制');
   }
@@ -317,16 +304,18 @@ async function openTopicSubDialog(topicId){
 
 async function closeExternalTopic(timelineId,button){
   if(!confirm('确定将该外部上报课题标记为「已结束」吗？这会清除当前运行/停滞告警状态，保留全部历史曲线与记录。'))return;
-  if(button)button.disabled=true;
-  try{
+  const run=async()=>{
     await api('topics/'+encodeURIComponent(timelineId)+'/external-control',{operation:'close'});
     toast('已标记结束');
     resetWorkOverviewCache();
-    if(page==='timeline'&&activeRoute.id===timelineId)await showWorkTimeline(timelineId);
+    if(page==='timeline'&&activeRoute.id===timelineId)await refreshObservations(true);
     else if(page==='overview')await refreshWorkOverview(true);
     else if(page==='timelines')await showWorkLibrary(false);
-  }finally{
-    if(button)button.disabled=false;
+  };
+  if(typeof withButtonBusy==='function')await withButtonBusy(button,run);
+  else{
+    if(button)button.disabled=true;
+    try{await run();}finally{if(button)button.disabled=false;}
   }
 }
 
@@ -527,7 +516,7 @@ function renderTriageItemHTML(item,isAttention=false){
 function renderTriageCompletedGroupHTML(group){
   const compareHref=routeHash({type:'compare',tag:group.tag});
   return `<li class="triage-series-item">
-    <details class="triage-series-fold">
+    <details class="triage-series-fold" data-preserve-key="${esc(group.groupKey||group.tag||group.title)}">
       <summary>
         <div class="triage-series-head-left">
           <span class="five-state-pill is-completed">✅ 完结专题组</span>
@@ -649,24 +638,45 @@ function workOverviewHTML(runs){
 }
 
 async function refreshWorkOverview(force=false){
-  if(page!=='overview'||workOverviewBusy||(!force&&Date.now()-workOverviewLast<6000))return;
-  workOverviewBusy=true;workOverviewLast=Date.now();
-  try{
-    const runs=await api('workbench',undefined,{signal:AbortSignal.timeout(runViewTimeout)});
+  if(page!=='overview')return;
+  if(workOverviewBusy){
+    if(!force)return workOverviewPromise;
+    workOverviewQueuedForce=true;
+    await workOverviewPromise;
     if(page!=='overview')return;
-    const html=workOverviewHTML(runs);
-    if(html!==workOverviewSignature){
-      $('work-overview-content').innerHTML=html;
-      workOverviewSignature=html;
-    }
-  }catch(error){
-    if(page==='overview'&&!workOverviewSignature)$('work-overview-content').innerHTML=`<p class="notice">读取工作台失败 · ${esc(error.message)}</p>`;
-  }finally{workOverviewBusy=false;}
+    return workOverviewBusy?workOverviewPromise:refreshWorkOverview(true);
+  }
+  if(!force&&Date.now()-workOverviewLast<6000)return;
+  workOverviewBusy=true;workOverviewLast=Date.now();
+  workOverviewPromise=(async()=>{
+    try{
+      const sig=typeof globalThis.AbortSignal?.timeout==='function'?globalThis.AbortSignal.timeout(runViewTimeout):undefined;
+      const runs=await api('workbench',undefined,{signal:sig});
+      if(page!=='overview')return;
+      const html=workOverviewHTML(runs);
+      const box=$('work-overview-content');
+      if(html!==workOverviewSignature&&box){
+        if(typeof patchPreservingState==='function')patchPreservingState(box,html,{preserveSelection:!force});
+        else{box.innerHTML=html;box.lastMarkup=html;}
+        if(box.lastMarkup===html)workOverviewSignature=html;
+      }
+    }catch(error){
+      if(page==='overview'&&!workOverviewSignature){
+        const box=$('work-overview-content');
+        if(box){box.innerHTML=`<p class="notice">读取工作台失败 · ${esc(error.message)}</p>`;box.lastMarkup='';}
+      }
+    }finally{workOverviewBusy=false;workOverviewPromise=null;}
+  })();
+  await workOverviewPromise;
+  if(workOverviewQueuedForce&&page==='overview'){
+    workOverviewQueuedForce=false;
+    return refreshWorkOverview(true);
+  }
 }
 
 /* ---------- Tasks Library (#work/timelines) ---------- */
 
-let workReadSerial=0;
+let workLibrarySerial=0,workTimelineSerial=0;
 const workEntryLabels={note:'记录',progress:'进展',decision:'决定',action:'执行',change:'目标 / 限制变更',view:'工作概览',state:'业务状态',result:'已保存结果',alert:'异常诊断',milestone:'里程碑'};
 const timelineGroupPages=new Map(),openTimelineGroups=new Set(),selectedCompareTimelines=new Set();
 let currentTimelineTags=[];
@@ -743,31 +753,60 @@ let libraryReadAt=0,libraryMarkup='',timelineQueryTimer;
 async function showWorkLibrary(background=false){
   if(background && Date.now()-libraryReadAt<10000)return;
   libraryReadAt=Date.now();
-  const serial=++workReadSerial;
+  const serial=++workLibrarySerial;
   const activeTag=activeRoute.tag||'';
   const query=($('timelines-query')?.value||'').trim();
-  if(!background)$('timelines-list').innerHTML='<p class="empty-inline">正在读取任务…</p>';
-  const args={...(activeTag?{tag:activeTag}:{}),...(query?{query}:{}),limit:(activeTag||query)?30:6};
-  const data=await workbenchPage(args);
-  if(serial!==workReadSerial||page!=='timelines')return;
-  const tags=data.tags||[];
-  const tagBar=(tags.length||activeTag)?`<div class="timeline-filter-bar"><div class="tag-list"><a class="tag-chip ${activeTag?'':'active'}" href="#work/timelines" data-route-link>全部</a>${tags.map(t=>`<a class="tag-chip ${activeTag===t.tag?'active':''}" href="${esc(routeHash({type:'timelines',tag:t.tag}))}" data-route-link>#${esc(t.tag)} <span>${t.count}</span></a>`).join('')}</div>${activeTag?`<a class="button primary" href="${esc(routeHash({type:'compare',tag:activeTag}))}" data-route-link>对比 #${esc(activeTag)} →</a>`:''}</div>`:'';
-  let bodyHTML;
-  if(activeTag||query){
-    bodyHTML=data.timelines.length?timelineCards(data.timelines):`<div class="work-empty"><span aria-hidden="true">◎</span><h3>没有匹配的任务</h3><p>${activeTag?`标签 #${esc(activeTag)} 下暂无符合条件的任务。`:'换个关键词试试，或清空搜索条件。'}</p></div>`;
-  }else{
-    bodyHTML=data.groups.length?(data.timelines.length?timelineCards(data.timelines):'')+'<h3 class="work-section-title">按 Loop 浏览</h3>'+data.groups.map(g=>{
-      const key=JSON.stringify(g.loop_id);
-      return `<details class="timeline-group" data-timeline-group="${esc(key)}" ${openTimelineGroups.has(key)?'open':''}><summary><span class="timeline-group-icon" aria-hidden="true">${g.loop_id===null?'◎':'◇'}</span><span class="timeline-group-name"><strong>${esc(g.name)}</strong><small>${g.loop_id===null?'外部上报工作流或未绑定 Loop 的课题':esc(g.loop_id)}</small></span><span class="timeline-group-count">${g.count} 条 Timeline</span><span class="timeline-group-chevron" aria-hidden="true">›</span></summary><div class="timeline-group-body"></div></details>`;
-    }).join(''):'<div class="work-empty"><span aria-hidden="true">◎</span><h3>从一件想做的事开始</h3><p>与 Agent 讨论目标，或点击右上角「+ 接入外部工作流」让外部 Agent 主动上报，统一追踪课题结论与异常止损。</p></div>';
+  const listEl=$('timelines-list');
+  const hasContent=typeof hasRenderedContent==='function'?hasRenderedContent(listEl):Boolean(listEl?.innerHTML?.trim());
+  let loadToken=0;
+  if(!background){
+    if(hasContent&&typeof beginLoading==='function')loadToken=beginLoading(listEl);
+    else if(hasContent&&typeof setLoadingState==='function')setLoadingState(listEl,true);
+    else if(listEl)listEl.innerHTML='<p class="empty-inline">正在读取任务…</p>';
   }
-  const html=tagBar+timelineCompareBarHTML()+bodyHTML;
-  if(background && html===libraryMarkup)return;
-  $('timelines-list').innerHTML=html;libraryMarkup=html;
-  await Promise.all([...$('timelines-list').querySelectorAll('[data-timeline-group][open]')].map(group=>loadTimelineGroup(group)));
+  try{
+    const args={...(activeTag?{tag:activeTag}:{}),...(query?{query}:{}),limit:(activeTag||query)?30:6};
+    const data=await workbenchPage(args);
+    if(serial!==workLibrarySerial||page!=='timelines')return;
+    const tags=data.tags||[];
+    const tagBar=(tags.length||activeTag)?`<div class="timeline-filter-bar"><div class="tag-list"><a class="tag-chip ${activeTag?'':'active'}" href="#work/timelines" data-route-link>全部</a>${tags.map(t=>`<a class="tag-chip ${activeTag===t.tag?'active':''}" href="${esc(routeHash({type:'timelines',tag:t.tag}))}" data-route-link>#${esc(t.tag)} <span>${t.count}</span></a>`).join('')}</div>${activeTag?`<a class="button primary" href="${esc(routeHash({type:'compare',tag:activeTag}))}" data-route-link>对比 #${esc(activeTag)} →</a>`:''}</div>`:'';
+    let bodyHTML;
+    if(activeTag||query){
+      bodyHTML=data.timelines.length?timelineCards(data.timelines):`<div class="work-empty"><span aria-hidden="true">◎</span><h3>没有匹配的任务</h3><p>${activeTag?`标签 #${esc(activeTag)} 下暂无符合条件的任务。`:'换个关键词试试，或清空搜索条件。'}</p></div>`;
+    }else{
+      bodyHTML=data.groups.length?(data.timelines.length?timelineCards(data.timelines):'')+'<h3 class="work-section-title">按 Loop 浏览</h3>'+data.groups.map(g=>{
+        const key=JSON.stringify(g.loop_id);
+        return `<details class="timeline-group" data-timeline-group="${esc(key)}" ${openTimelineGroups.has(key)?'open':''}><summary><span class="timeline-group-icon" aria-hidden="true">${g.loop_id===null?'◎':'◇'}</span><span class="timeline-group-name"><strong>${esc(g.name)}</strong><small>${g.loop_id===null?'外部上报工作流或未绑定 Loop 的课题':esc(g.loop_id)}</small></span><span class="timeline-group-count">${g.count} 条 Timeline</span><span class="timeline-group-chevron" aria-hidden="true">›</span></summary><div class="timeline-group-body"></div></details>`;
+      }).join(''):'<div class="work-empty"><span aria-hidden="true">◎</span><h3>从一件想做的事开始</h3><p>与 Agent 讨论目标，或点击右上角「+ 接入外部工作流」让外部 Agent 主动上报，统一追踪课题结论与异常止损。</p></div>';
+    }
+    const html=tagBar+timelineCompareBarHTML()+bodyHTML;
+    if(background && html===libraryMarkup)return;
+    if(background && ((typeof hasTextSelection==='function'&&hasTextSelection(listEl))||(typeof hasFocusedFormControl==='function'&&hasFocusedFormControl(listEl))))return;
+    const savedBodies=new Map();
+    for(const group of (listEl?.querySelectorAll?.('[data-timeline-group][open]')||[])){
+      const gb=group.querySelector?.('.timeline-group-body');
+      if(gb?.innerHTML)savedBodies.set(group.dataset.timelineGroup,{html:gb.innerHTML,lastMarkup:gb.lastMarkup,loaded:group.dataset.loaded});
+    }
+    listEl.innerHTML=html;libraryMarkup=html;
+    const openGroups=[...(listEl?.querySelectorAll?.('[data-timeline-group][open]')||[])];
+    for(const group of openGroups){
+      const saved=savedBodies.get(group.dataset.timelineGroup);
+      if(saved){
+        const gb=group.querySelector?.('.timeline-group-body');
+        if(gb){gb.innerHTML=saved.html;gb.lastMarkup=saved.lastMarkup;}
+        if(saved.loaded)group.dataset.loaded=saved.loaded;
+      }
+    }
+    await Promise.all(openGroups.map(group=>loadTimelineGroup(group,undefined,{background:background||savedBodies.has(group.dataset.timelineGroup)})));
+  }finally{
+    if(loadToken){
+      if(typeof endLoading==='function')endLoading(listEl,loadToken);
+      else if(serial===workLibrarySerial&&typeof setLoadingState==='function')setLoadingState(listEl,false);
+    }
+  }
 }
 
-async function loadTimelineGroup(element,offset){
+async function loadTimelineGroup(element,offset,{background=false}={}){
   if(offset===undefined&&element.dataset.loading==='true')return;
   element.dataset.loading='true';
   const key=element.dataset.timelineGroup,loopId=JSON.parse(key);
@@ -776,16 +815,33 @@ async function loadTimelineGroup(element,offset){
   const request=Symbol('timeline-group');
   timelineGroupPages.set(key,{offset,request});
   const body=element.querySelector('.timeline-group-body');
-  body.innerHTML='<p class="small muted">正在读取…</p>';
+  const hasBody=typeof hasRenderedContent==='function'?hasRenderedContent(body):Boolean(body?.innerHTML?.trim());
+  let loadToken=0;
+  if(!background){
+    if(hasBody&&typeof beginLoading==='function')loadToken=beginLoading(body);
+    else if(hasBody&&typeof setLoadingState==='function')setLoadingState(body,true);
+    else body.innerHTML='<p class="small muted">正在读取…</p>';
+  }
   try{
     const data=await workbenchPage({...(loopId===null?{unbound:true}:{loop_id:loopId}),offset,limit:12});
     if(!element.isConnected||timelineGroupPages.get(key)?.request!==request)return;
-    if(offset&&offset>=data.total)return loadTimelineGroup(element,data.total?Math.floor((data.total-1)/12)*12:0);
+    if(offset&&offset>=data.total)return loadTimelineGroup(element,data.total?Math.floor((data.total-1)/12)*12:0,{background});
     element.dataset.loaded='true';
-    body.innerHTML=timelineCards(data.timelines)+`<div class="timeline-group-pagination"><span>${data.total?`${offset+1}–${offset+data.timelines.length} / ${data.total}`:'暂无 Timeline'}</span><div><button data-timeline-page="${Math.max(0,offset-12)}" ${offset?'':'disabled'}>上一页</button><button data-timeline-page="${data.next_offset??offset}" ${data.next_offset===null?'disabled':''}>下一页</button></div></div>`;
+    const nextHtml=timelineCards(data.timelines)+`<div class="timeline-group-pagination"><span>${data.total?`${offset+1}–${offset+data.timelines.length} / ${data.total}`:'暂无 Timeline'}</span><div><button data-timeline-page="${Math.max(0,offset-12)}" ${offset?'':'disabled'}>上一页</button><button data-timeline-page="${data.next_offset??offset}" ${data.next_offset===null?'disabled':''}>下一页</button></div></div>`;
+    if(background&&typeof hasTextSelection==='function'&&hasTextSelection(body))return;
+    if(body.lastMarkup!==nextHtml){body.innerHTML=nextHtml;body.lastMarkup=nextHtml;}
   }catch(error){
-    if(element.isConnected&&timelineGroupPages.get(key)?.request===request)body.innerHTML=`<p class="small monitor-warning">读取失败：${esc(error.message)}</p><button data-timeline-page="${offset}">重试</button>`;
-  }finally{if(timelineGroupPages.get(key)?.request===request)element.dataset.loading='false';}
+    if(element.isConnected&&timelineGroupPages.get(key)?.request===request&&!background){
+      body.innerHTML=`<p class="small monitor-warning">读取失败：${esc(error.message)}</p><button data-timeline-page="${offset}">重试</button>`;
+      body.lastMarkup='';
+    }
+  }finally{
+    if(timelineGroupPages.get(key)?.request===request)element.dataset.loading='false';
+    if(loadToken){
+      if(typeof endLoading==='function')endLoading(body,loadToken);
+      else if(timelineGroupPages.get(key)?.request===request&&typeof setLoadingState==='function')setLoadingState(body,false);
+    }
+  }
 }
 document.addEventListener('toggle',event=>{
   const group=event.target;
@@ -1049,7 +1105,7 @@ function bindTimelineCockpit(layersEl,id){
       if(activeRoute?.type==='timeline'&&activeRoute.id===id&&typeof history!=='undefined'){
         const nextRoute={type:'timeline',id,...(timelineActiveLens!=='cockpit'?{lens:timelineActiveLens}:{})};
         activeRoute=nextRoute;
-        history.replaceState(null,'',routeHash(nextRoute));
+        history.replaceState(history.state??null,'',routeHash(nextRoute));
       }
       repatch();
     },
@@ -1073,7 +1129,7 @@ function bindTimelineCockpit(layersEl,id){
         const target=layersEl.querySelector(`[data-cockpit-round="${CSS.escape(roundKey)}"]`);
         if(target){
           if(target.tagName==='DETAILS')target.open=true;
-          target.scrollIntoView({block:'center',behavior:'smooth'});
+          target.scrollIntoView({block:'center',behavior:typeof scrollBehavior==='function'?scrollBehavior():'smooth'});
         }
       });
     },
@@ -1114,7 +1170,7 @@ function renderTimelineHistoryRunsHTML(others,id,duplicates){
   const pager=totalPages>1
     ?`<div class="run-pagination">${cur>0?`<button type="button" data-tl-history-page="${cur-1}" data-tl-history-id="${esc(id)}">上一页</button>`:''}<small>第 ${cur+1} / ${totalPages} 页 · 共 ${others.length} 次历史 Run</small>${cur<totalPages-1?`<button type="button" data-tl-history-page="${cur+1}" data-tl-history-id="${esc(id)}">下一页</button>`:''}</div>`
     :'';
-  return `<section class="timeline-linked"><h3>历史 Run（${others.length}）</h3><details class="loop-run-history" ${others.length<=5?'open':''}><summary>查看历史执行记录 · ${others.length} 次</summary>${slice.map(rowHTML).join('')}${pager}</details></section>`;
+  return `<section class="timeline-linked"><h3>历史 Run（${others.length}）</h3><details class="loop-run-history" data-preserve-key="history-runs:${esc(id)}" ${others.length<=5?'open':''}><summary>查看历史执行记录 · ${others.length} 次</summary>${slice.map(rowHTML).join('')}${pager}</details></section>`;
 }
 
 function timelineSections(data,id){
@@ -1188,19 +1244,23 @@ function renderTimelineUnifiedChrome(data,id){
   const extRef=data.external_ref||data.timeline?.external_ref;
   if(badgesEl){
     const extBadge=extRef?.url&&/^https?:\/\//i.test(String(extRef.url).trim())?`<a class="tag-chip tag-chip-sm" href="${esc(String(extRef.url).trim())}" target="_blank" rel="noopener noreferrer">↗ ${esc(extRef.label||extRef.system||'外部链接')}</a>`:'';
-    badgesEl.innerHTML=`<span class="topic-source-badge ${isExt?'is-readonly':(hasRun?'is-managed':'is-pending')}">${isExt?'外部上报':(hasRun?'托管 Loop':'课题')}</span>${owner?`<span class="topic-owner-chip">👤 ${esc(owner)}</span>`:''}${extBadge}`;
+    const badgesHtml=`<span class="topic-source-badge ${isExt?'is-readonly':(hasRun?'is-managed':'is-pending')}">${isExt?'外部上报':(hasRun?'托管 Loop':'课题')}</span>${owner?`<span class="topic-owner-chip">👤 ${esc(owner)}</span>`:''}${extBadge}`;
+    if(typeof updateMarkup==='function')updateMarkup(badgesEl,badgesHtml,true);
+    else if(badgesEl.lastMarkup!==badgesHtml){badgesEl.innerHTML=badgesHtml;badgesEl.lastMarkup=badgesHtml;}
   }
   if(barEl){
     const active=(data.runs||[]).find(r=>r.id===data.timeline?.active_run_id)||data.runs?.[0];
     const sub=data.subscription||{};
     const subOn=typeof sub.subscribed==='boolean'?sub.subscribed:Boolean(sub.route&&sub.route!=='workspace');
     const canClose=isExt&&['running','stalled','waiting_user','failed'].includes(data.status||'');
-    barEl.innerHTML=`<button id="timeline-refresh" class="btn-ghost">刷新</button>
+    const barHtml=`<button id="timeline-refresh" class="btn-ghost">刷新</button>
       ${active?`<a class="button btn-ghost" href="${esc(routeHash({type:'run',id:active.id,lens:'topology'}))}" data-route-link>拓扑与执行过程 (Run) →</a>`:''}
       ${data.can_migrate_to_loop?`<button type="button" class="primary l1-upgrade-btn" data-handoff-timeline="${esc(id)}">✦ 复制迁移指令给 Agent</button>`:''}
       ${canClose?`<button type="button" class="btn-ghost" data-external-close="${esc(id)}">标记结束</button>`:''}
       <button type="button" class="topic-subscribe-capsule ${subOn?'is-subscribed':'is-neutral'}" data-topic-subscribe="${esc(id)}">${subOn?`🔔 ${esc(sub.label||'已订阅')}`:'🔕 通知订阅'}</button>
       <button id="timeline-download" class="btn-ghost">下载 Timeline</button>`;
+    if(typeof updateMarkup==='function')updateMarkup(barEl,barHtml,true);
+    else if(barEl.lastMarkup!==barHtml){barEl.innerHTML=barHtml;barEl.lastMarkup=barHtml;}
   }
 }
 
@@ -1244,109 +1304,155 @@ async function fetchMergedTimelineTopic(id,after=0){
   return merged;
 }
 
-let timelinePollAt=0,timelinePolling=false;
+let timelinePollAt=0,timelinePolling=false,timelinePollPromise=null,timelineQueuedForce=false;
 async function refreshObservations(force=false){
-  const id=activeRoute.id,root=$('timeline-content'),serial=workReadSerial;
-  if(!root||timelinePolling||(!force&&Date.now()-timelinePollAt<5000))return;
+  const id=activeRoute.id,root=$('timeline-content'),serial=workTimelineSerial;
+  if(!root||page!=='timeline'||!id)return;
+  if(timelinePolling){
+    if(!force)return timelinePollPromise;
+    timelineQueuedForce=true;
+    await timelinePollPromise;
+    if(page!=='timeline'||activeRoute.id!==id||serial!==workTimelineSerial)return;
+    return timelinePolling?timelinePollPromise:refreshObservations(true);
+  }
+  if(!force&&Date.now()-timelinePollAt<5000)return;
   timelinePolling=true;timelinePollAt=Date.now();
-  try{
-    const data=await fetchMergedTimelineTopic(id,0);
-    if(!data||page!=='timeline'||activeRoute.id!==id||serial!==workReadSerial)return;
-    currentTimelineTopicData=data;
-    $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
-    renderTimelineModeSwitch(data,id);
-    renderTimelineUnifiedChrome(data,id);
-    const layersEl=$('timeline-topic-layers');
-    if(layersEl){
-      const nextLayers=renderExternalTopicPanelHTML(data,id);
-      layersEl.hidden=!nextLayers;
-      if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.patchDOM==='function'){
-        RunCockpit.patchDOM(layersEl,nextLayers,{preserveSelection:true});
-      }else if(layersEl.lastMarkup!==nextLayers){
-        layersEl.innerHTML=nextLayers;layersEl.lastMarkup=nextLayers;
+  timelinePollPromise=(async()=>{
+    try{
+      const data=await fetchMergedTimelineTopic(id,0);
+      if(!data||page!=='timeline'||activeRoute.id!==id||serial!==workTimelineSerial)return;
+      currentTimelineTopicData=data;
+      $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
+      if(!$('timeline-tags-form'))renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[],false);
+      renderTimelineModeSwitch(data,id);
+      renderTimelineUnifiedChrome(data,id);
+      const layersEl=$('timeline-topic-layers');
+      if(layersEl){
+        const nextLayers=renderExternalTopicPanelHTML(data,id);
+        layersEl.hidden=!nextLayers;
+        if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.patchDOM==='function'){
+          RunCockpit.patchDOM(layersEl,nextLayers,{preserveSelection:!force});
+        }else if(layersEl.lastMarkup!==nextLayers){
+          layersEl.innerHTML=nextLayers;layersEl.lastMarkup=nextLayers;
+        }
+        if(nextLayers)bindTimelineCockpit(layersEl,id);
       }
-      if(nextLayers)bindTimelineCockpit(layersEl,id);
-    }
-    const archive=$('work-entries');
-    if(archive && data.entries?.length){
-      const first=archive.latestSequence||0;
-      const recent=data.entries.filter(e=>e.sequence>first);
-      if(recent.length){
-        if(!first || (data.has_more && recent.length===data.entries.length)){
-          archive.innerHTML=data.entries.map(e=>workEntryHTML(e,id,data)).join('')+olderEntriesButton(data,id);
-        }else archive.insertAdjacentHTML('afterbegin',recent.map(e=>workEntryHTML(e,id,data)).join(''));
-        archive.latestSequence=data.entries[0].sequence;
+      const archive=$('work-entries');
+      if(archive && data.entries?.length){
+        const first=archive.latestSequence||0;
+        const recent=data.entries.filter(e=>e.sequence>first);
+        if(recent.length){
+          if(!first || (data.has_more && recent.length===data.entries.length)){
+            archive.innerHTML=data.entries.map(e=>workEntryHTML(e,id,data)).join('')+olderEntriesButton(data,id);
+          }else archive.insertAdjacentHTML('afterbegin',recent.map(e=>workEntryHTML(e,id,data)).join(''));
+          archive.latestSequence=data.entries[0].sequence;
+        }
       }
-    }
-    for(const [key,html] of Object.entries(timelineSections(data,id))){
-      const section=$(key);
-      if(section&&section.lastMarkup!==html){
-        const opened=[...(section.querySelectorAll?.('details[open]')||[])].map(el=>el.querySelector?.('summary')?.textContent);
-        section.innerHTML=html;section.lastMarkup=html;
-        for(const el of (section.querySelectorAll?.('details')||[]))if(opened.includes(el.querySelector?.('summary')?.textContent))el.open=true;
+      for(const [key,html] of Object.entries(timelineSections(data,id))){
+        const section=$(key);
+        if(!section||section.lastMarkup===html)continue;
+        const hasOpenDetail=[...(section.querySelectorAll?.('.business-record-detail')||[])].some(el=>el.innerHTML&&el.innerHTML.trim());
+        if(!force&&hasOpenDetail)continue;
+        if(typeof patchPreservingState==='function'){
+          patchPreservingState(section,html,{preserveSelection:!force});
+        }else{
+          const opened=[...(section.querySelectorAll?.('details[open]')||[])].map(el=>el.querySelector?.('summary')?.textContent);
+          section.innerHTML=html;section.lastMarkup=html;
+          for(const el of (section.querySelectorAll?.('details')||[]))if(opened.includes(el.querySelector?.('summary')?.textContent))el.open=true;
+        }
       }
-    }
-  }finally{timelinePolling=false;}
+    }finally{timelinePolling=false;timelinePollPromise=null;}
+  })();
+  await timelinePollPromise;
+  if(timelineQueuedForce&&page==='timeline'&&activeRoute.id===id&&serial===workTimelineSerial){
+    timelineQueuedForce=false;
+    return refreshObservations(true);
+  }
 }
 
 async function showWorkTimeline(id,after=0){
-  const serial=++workReadSerial;
-  if(!after){
-    timelineActiveLens=['cockpit','topology','journal'].includes(activeRoute?.lens)?activeRoute.lens:'cockpit';
-    if(activeRoute?.focus==='diagnosis')timelineActiveLens='cockpit';
-    timelineSelectedStep='';timelineCockpitMetric='';timelineFocusedRound='';
-    $('timeline-title').textContent='任务详情';
-    if($('timeline-header-badges'))$('timeline-header-badges').innerHTML='';
-    if($('timeline-tags'))$('timeline-tags').innerHTML='';
-    if($('timeline-mode-switch')){$('timeline-mode-switch').innerHTML='';$('timeline-mode-switch').hidden=true;}
-    $('timeline-content').innerHTML='<p class="empty-inline">正在读取课题进度…</p>';
-  }
-  const data=await fetchMergedTimelineTopic(id,after);
-  if(!data||serial!==workReadSerial||page!=='timeline'||activeRoute.id!==id)return;
-  if(!after)currentTimelineTopicData=data;
-  $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
-  if(!after){
-    renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[]);
-    renderTimelineModeSwitch(data,id);
-    renderTimelineUnifiedChrome(data,id);
-  }
-  const entries=(data.entries||[]).map(e=>workEntryHTML(e,id,data)).join('');
-  if(!after){
-    const activeRunId=data.workspace_run?.id||data.timeline?.active_run_id||data.run_id||data.runs?.[0]?.id;
-    if(timelineActiveLens==='topology'&&data.source_kind!=='external_push'&&activeRunId&&typeof navigateTo==='function'){
+  const serial=++workTimelineSerial;
+  const root=$('timeline-content');
+  const sameTimeline=!after&&root?.dataset?.timelineId===id&&(typeof hasRenderedContent==='function'?hasRenderedContent(root):Boolean(root?.innerHTML?.trim()));
+  if(sameTimeline){
+    const nextLens=['cockpit','topology','journal'].includes(activeRoute?.lens)?activeRoute.lens:'cockpit';
+    timelineActiveLens=activeRoute?.focus==='diagnosis'?'cockpit':nextLens;
+    const activeRunId=currentTimelineTopicData?.workspace_run?.id||currentTimelineTopicData?.timeline?.active_run_id||currentTimelineTopicData?.run_id||currentTimelineTopicData?.runs?.[0]?.id;
+    if(timelineActiveLens==='topology'&&currentTimelineTopicData?.source_kind!=='external_push'&&activeRunId&&typeof navigateTo==='function'){
       await navigateTo({type:'run',id:activeRunId,lens:'topology'},{replace:true});
       return;
     }
-    const innerLayersHTML=renderExternalTopicPanelHTML(data,id);
-    const topicLayersHTML=`<div id="timeline-topic-layers"${innerLayersHTML?'':' hidden'}>${innerLayersHTML}</div>`;
-    const sections=timelineSections(data,id);
-    const sectionsHTML=Object.entries(sections).map(([key,html])=>`<div id="${key}">${html}</div>`).join('')+
-      `<details class="work-archive"><summary>全部工作记录</summary><div id="work-entries">${entries||'<p class="muted">还没有记录。</p>'}</div></details>`;
-    const foldContext=Boolean(innerLayersHTML);
-    const foldLabel=data.source_kind==='external_push'?'目标、限制与工作记录':'目标、限制、历史 Run 与全部工作记录';
-    $('timeline-content').innerHTML=topicLayersHTML+(foldContext
-      ?`<details class="topic-context-fold"><summary>${foldLabel}</summary><div class="topic-context-body">${sectionsHTML}</div></details>`
-      :sectionsHTML);
-    const layersEl=$('timeline-topic-layers');
-    if(layersEl){
-      layersEl.lastMarkup=innerLayersHTML;
-      if(innerLayersHTML){
-        if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.refreshLiveTimers==='function')RunCockpit.refreshLiveTimers(layersEl);
-        bindTimelineCockpit(layersEl,id);
-      }
-    }
-    for(const [key,html] of Object.entries(sections)){const el=$(key);if(el)el.lastMarkup=html;}
-    if($('work-entries'))$('work-entries').latestSequence=data.entries?.[0]?.sequence||0;
-    timelinePollAt=Date.now();
-    if(activeRoute.focus==='diagnosis'&&!$('timeline-page')?.hidden){
-      const target=$('topic-diagnosis');
-      if(target){target.classList.add('is-focus-target');target.scrollIntoView({block:'center',behavior:'smooth'});}
-    }
-  }else{
-    $('work-more')?.remove();
-    $('work-entries')?.insertAdjacentHTML('beforeend',entries);
+    const loadToken=typeof beginLoading==='function'?beginLoading(root):0;
+    try{await refreshObservations(true);}
+    finally{if(loadToken&&typeof endLoading==='function')endLoading(root,loadToken);}
+    return;
   }
-  if(data.has_more)$('work-entries')?.insertAdjacentHTML('beforeend',olderEntriesButton(data,id));
+  if(!after){
+    const nextLens=['cockpit','topology','journal'].includes(activeRoute?.lens)?activeRoute.lens:'cockpit';
+    timelineActiveLens=activeRoute?.focus==='diagnosis'?'cockpit':nextLens;
+    timelineSelectedStep='';timelineCockpitMetric='';timelineFocusedRound='';
+    currentTimelineTopicData=null;
+    if(root?.dataset)root.dataset.timelineId='';
+    $('timeline-title').textContent='任务详情';
+    if($('timeline-header-badges')){$('timeline-header-badges').innerHTML='';$('timeline-header-badges').lastMarkup='';}
+    if($('timeline-toolbar')){$('timeline-toolbar').innerHTML='';$('timeline-toolbar').lastMarkup='';}
+    if($('timeline-tags'))$('timeline-tags').innerHTML='';
+    if($('timeline-mode-switch')){$('timeline-mode-switch').innerHTML='';$('timeline-mode-switch').hidden=true;}
+    root.innerHTML='<p class="empty-inline">正在读取课题进度…</p>';
+    root.lastMarkup='';
+  }
+  try{
+    const data=await fetchMergedTimelineTopic(id,after);
+    if(!data||serial!==workTimelineSerial||page!=='timeline'||activeRoute.id!==id)return;
+    if(!after)currentTimelineTopicData=data;
+    $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
+    if(!after){
+      renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[]);
+      renderTimelineModeSwitch(data,id);
+      renderTimelineUnifiedChrome(data,id);
+    }
+    const entries=(data.entries||[]).map(e=>workEntryHTML(e,id,data)).join('');
+    if(!after){
+      const activeRunId=data.workspace_run?.id||data.timeline?.active_run_id||data.run_id||data.runs?.[0]?.id;
+      if(timelineActiveLens==='topology'&&data.source_kind!=='external_push'&&activeRunId&&typeof navigateTo==='function'){
+        await navigateTo({type:'run',id:activeRunId,lens:'topology'},{replace:true});
+        return;
+      }
+      const innerLayersHTML=renderExternalTopicPanelHTML(data,id);
+      const topicLayersHTML=`<div id="timeline-topic-layers"${innerLayersHTML?'':' hidden'}>${innerLayersHTML}</div>`;
+      const sections=timelineSections(data,id);
+      const sectionsHTML=Object.entries(sections).map(([key,html])=>`<div id="${key}">${html}</div>`).join('')+
+        `<details class="work-archive"><summary>全部工作记录</summary><div id="work-entries">${entries||'<p class="muted">还没有记录。</p>'}</div></details>`;
+      const foldContext=Boolean(innerLayersHTML);
+      const foldLabel=data.source_kind==='external_push'?'目标、限制与工作记录':'目标、限制、历史 Run 与全部工作记录';
+      root.innerHTML=topicLayersHTML+(foldContext
+        ?`<details class="topic-context-fold"><summary>${foldLabel}</summary><div class="topic-context-body">${sectionsHTML}</div></details>`
+        :sectionsHTML);
+      if(root.dataset)root.dataset.timelineId=id;
+      const layersEl=$('timeline-topic-layers');
+      if(layersEl){
+        layersEl.lastMarkup=innerLayersHTML;
+        if(innerLayersHTML){
+          if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.refreshLiveTimers==='function')RunCockpit.refreshLiveTimers(layersEl);
+          bindTimelineCockpit(layersEl,id);
+        }
+      }
+      for(const [key,html] of Object.entries(sections)){const el=$(key);if(el)el.lastMarkup=html;}
+      if($('work-entries'))$('work-entries').latestSequence=data.entries?.[0]?.sequence||0;
+      timelinePollAt=Date.now();
+    }else{
+      $('work-more')?.remove();
+      $('work-entries')?.insertAdjacentHTML('beforeend',entries);
+    }
+    if(data.has_more)$('work-entries')?.insertAdjacentHTML('beforeend',olderEntriesButton(data,id));
+  }catch(error){
+    if(serial===workTimelineSerial&&page==='timeline'&&activeRoute.id===id&&!after){
+      root.innerHTML=`<p class="notice" role="alert">读取课题失败 · ${esc(error.message)}</p>`;
+      root.lastMarkup='';
+    }else{
+      throw error;
+    }
+  }
 }
 
 document.addEventListener('click',event=>safely(async()=>{
@@ -1355,35 +1461,44 @@ document.addEventListener('click',event=>safely(async()=>{
   if(button.dataset.extConnectTab){renderExternalConnectTab(button.dataset.extConnectTab);return;}
   if(button.id==='external-connect-copy'){
     const text=$('external-connect-code')?.textContent||'';
-    const ok=await copyTextReliable(text);
-    toast(ok?'已复制到剪贴板':'复制失败，请手动选中代码复制');return;
+    if(typeof copyWithFeedback==='function')await copyWithFeedback(button,text,'已复制到剪贴板','复制失败，请手动选中代码复制');
+    return;
   }
   if(button.dataset.handoffTimeline){await openMigrationHandoffDialog(button.dataset.handoffTimeline);return;}
   if(button.id==='handoff-copy-btn'){
     const text=$('handoff-prompt-text')?.value||'';
-    const ok=await copyTextReliable(text);
-    toast(ok?'指令已复制到剪贴板':'复制失败，请手动全选复制');return;
+    if(typeof copyWithFeedback==='function')await copyWithFeedback(button,text,'指令已复制到剪贴板','复制失败，请手动全选复制');
+    return;
   }
   if(button.dataset.externalClose){await closeExternalTopic(button.dataset.externalClose,button);return;}
   if(button.dataset.topicSubscribe){await openTopicSubDialog(button.dataset.topicSubscribe);return;}
   if(button.id==='topic-sub-test-btn'){
-    const tid=$('topic-sub-id').value;
-    const statusEl=$('topic-sub-test-status');
-    statusEl.hidden=false;statusEl.className='topic-test-status';statusEl.textContent='正在发送测试通知…';
-    try{
-      const res=await api('topics/'+encodeURIComponent(tid)+'/notify-test',{route:$('topic-sub-outlet').value||'workspace'});
-      const delivered=Boolean(res.ok??res.delivered);
-      statusEl.className='topic-test-status '+(delivered?'is-ok':'is-err');
-      statusEl.textContent=delivered?`测试通知已送达（${res.delivery?.route||res.route||'默认'}）`:(res.error||res.delivery?.error||'发送失败');
-    }catch(err){
-      statusEl.className='topic-test-status is-err';statusEl.textContent='发送失败：'+err.message;
-    }
+    const runTest=async()=>{
+      const tid=$('topic-sub-id').value;
+      const statusEl=$('topic-sub-test-status');
+      statusEl.hidden=false;statusEl.className='topic-test-status';statusEl.textContent='正在发送测试通知…';
+      try{
+        const res=await api('topics/'+encodeURIComponent(tid)+'/notify-test',{route:$('topic-sub-outlet').value||'workspace'});
+        const delivered=Boolean(res.ok??res.delivered);
+        statusEl.className='topic-test-status '+(delivered?'is-ok':'is-err');
+        statusEl.textContent=delivered?`测试通知已送达（${res.delivery?.route||res.route||'默认'}）`:(res.error||res.delivery?.error||'发送失败');
+      }catch(err){
+        statusEl.className='topic-test-status is-err';statusEl.textContent='发送失败：'+err.message;
+      }
+    };
+    if(typeof withButtonBusy==='function')await withButtonBusy(button,runTest);
+    else await runTest();
     return;
   }
   if(button.dataset.refreshObservation){
-    await platformCall('control_run',{action:'submit_request',run_id:button.dataset.observationRun,request_id:randomKey(),
-      operation:'refresh_observation',arguments:{name:button.dataset.refreshObservation}});
-    await refreshObservations(true);return;
+    const runObs=async()=>{
+      await platformCall('control_run',{action:'submit_request',run_id:button.dataset.observationRun,request_id:randomKey(),
+        operation:'refresh_observation',arguments:{name:button.dataset.refreshObservation}});
+      await refreshObservations(true);
+    };
+    if(typeof withButtonBusy==='function')await withButtonBusy(button,runObs);
+    else await runObs();
+    return;
   }
   if(button.dataset.workResult){
     const data=await platformCall('read_timeline_data',{collection:'results',timeline_id:button.dataset.resultTimeline,id:button.dataset.workResult,revision:Number(button.dataset.resultRevision)});
@@ -1393,17 +1508,31 @@ document.addEventListener('click',event=>safely(async()=>{
     const data=await platformCall('read_timeline_data',{collection:'state',timeline_id:button.dataset.businessTimeline,type:button.dataset.businessType,id:button.dataset.businessId,...(button.dataset.businessRevision?{revision:Number(button.dataset.businessRevision)}:{})});
     button.parentElement.querySelector('.business-record-detail').innerHTML=resultView(data.records[0]?.value)+readerJSON('记录与来源',data.records[0]||{})+evidenceHTML(data.records[0]?.refs,button.dataset.businessTimeline);
   }
-  if(button.dataset.timelinePage!==undefined)await loadTimelineGroup(button.closest('[data-timeline-group]'),Number(button.dataset.timelinePage));
+  if(button.dataset.timelinePage!==undefined){
+    const group=button.closest('[data-timeline-group]');
+    await loadTimelineGroup(group,Number(button.dataset.timelinePage));
+    if(typeof scrollListTopIfAbove==='function')scrollListTopIfAbove(group);
+  }
   if(button.dataset.tlHistoryPage!==undefined){
     const tid=button.dataset.tlHistoryId||activeRoute.id;
     timelineHistoryPages.set(tid,Number(button.dataset.tlHistoryPage)||0);
-    await showWorkTimeline(tid);return;
+    const box=$('work-runs');
+    if(box&&currentTimelineTopicData){
+      const html=timelineSections(currentTimelineTopicData,tid)['work-runs'];
+      box.innerHTML=html;box.lastMarkup=html;
+      const det=box.querySelector?.('details.loop-run-history');
+      if(det)det.open=true;
+      if(typeof scrollListTopIfAbove==='function')scrollListTopIfAbove(box);
+    }else{
+      await refreshObservations(true);
+    }
+    return;
   }
   if(button.id==='timeline-import')openTimelineImport();
   if(button.id==='timeline-download')await downloadTimeline(button);
   if(button.id==='timeline-import-confirm')await importSelectedTimeline();
-  if(button.id==='timelines-refresh')await showWorkLibrary();
-  if(button.id==='timeline-refresh')await showWorkTimeline(activeRoute.id);
+  if(button.id==='timelines-refresh')await (typeof withButtonBusy==='function'?withButtonBusy(button,()=>showWorkLibrary(false)):showWorkLibrary(false));
+  if(button.id==='timeline-refresh')await (typeof withButtonBusy==='function'?withButtonBusy(button,()=>refreshObservations(true)):refreshObservations(true));
   if(button.id==='timeline-compare-go'&&selectedCompareTimelines.size){
     await navigateTo({type:'compare',timelines:[...selectedCompareTimelines].slice(0,12)});return;
   }
@@ -1452,7 +1581,7 @@ async function selectTimelineFile(file){
 document.addEventListener('input',event=>{
   if(event.target.id!=='timelines-query')return;
   clearTimeout(timelineQueryTimer);
-  timelineQueryTimer=setTimeout(()=>safely(()=>showWorkLibrary(false)),200);
+  timelineQueryTimer=setTimeout(()=>{if(page!=='timelines')return;safely(()=>showWorkLibrary(false));},200);
 });
 document.addEventListener('change',event=>{
   if(event.target.id==='timeline-file')selectTimelineFile(event.target.files[0]);
@@ -1465,6 +1594,7 @@ document.addEventListener('change',event=>{
 document.addEventListener('submit',event=>{
   if(event.target.id==='topic-sub-form'){
     event.preventDefault();
+    const submitBtn=event.target.querySelector('[type=submit]');
     const tid=$('topic-sub-id').value;
     const stallMin=Number($('topic-sub-stall').value);
     const payload={
@@ -1473,13 +1603,13 @@ document.addEventListener('submit',event=>{
       highlight:$('topic-sub-highlight').checked,
       ...(!$('topic-sub-stall').disabled&&Number.isFinite(stallMin)&&stallMin>0?{stall_minutes:stallMin}:{}),
     };
-    safely(async()=>{
+    const saveSub=async()=>{
       $('topic-sub-error').hidden=true;
       try{
         await api('topics/'+encodeURIComponent(tid)+'/subscribe',payload);
         $('topic-sub-dialog').close();
         resetWorkOverviewCache();
-        if(page==='timeline'&&activeRoute.id===tid)await showWorkTimeline(tid);
+        if(page==='timeline'&&activeRoute.id===tid)await refreshObservations(true);
         else if(page==='runs'&&typeof refreshRunWorkspace==='function')await refreshRunWorkspace();
         else if(page==='overview')await refreshWorkOverview(true);
         else if(page==='timelines')await showWorkLibrary(false);
@@ -1487,19 +1617,22 @@ document.addEventListener('submit',event=>{
       }catch(err){
         $('topic-sub-error').textContent=err.message;$('topic-sub-error').hidden=false;
       }
-    });
+    };
+    safely(()=>typeof withButtonBusy==='function'?withButtonBusy(submitBtn,saveSub):saveSub());
     return;
   }
   if(event.target.id!=='timeline-tags-form')return;
   event.preventDefault();
+  const submitBtn=event.target.querySelector('[type=submit]');
   const id=event.target.dataset.timelineId;
   const tags=event.target.elements.tags.value.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
-  safely(async()=>{
+  const saveTags=async()=>{
     const result=await platformCall('manage_timeline',{action:'set_tags',timeline_id:id,tags});
     renderTimelineTagsBar(id,result.timeline.tags||[],false);
     libraryMarkup='';
     toast('标签已更新');
-  });
+  };
+  safely(()=>typeof withButtonBusy==='function'?withButtonBusy(submitBtn,saveTags):saveTags());
 });
 async function importSelectedTimeline(){
   if(!selectedTimelineImport)return;

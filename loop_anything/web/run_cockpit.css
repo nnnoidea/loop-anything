@@ -852,7 +852,7 @@
 
 .cockpit-step-inspector {
   position: sticky;
-  top: 16px;
+  top: calc(var(--topbar-h, 46px) + 14px);
   padding: 16px 18px;
   border-radius: var(--r-lg);
   border: 1px solid var(--border);

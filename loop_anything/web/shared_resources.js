@@ -63,30 +63,19 @@ function resourceUsedByHTML(usedBy=[]){
     }).join('')}</ul></section>`;
 }
 
-function resourceCopyFallback(text,done){
-  let ok=false;
-  const ta=document.createElement('textarea');
-  ta.value=text;ta.style.cssText='position:fixed;left:-9999px;top:0;opacity:0';
-  document.body.appendChild(ta);
-  try{ta.focus();ta.select();ok=Boolean(document.execCommand?.('copy'));}catch{ok=false;}finally{ta.remove();}
-  if(ok){done();}else{window.prompt('请手动复制：',text);}
-}
-
-function resourceCopyId(text){
-  const done=()=>toast('已复制资源 ID');
-  if(navigator.clipboard&&navigator.clipboard.writeText){
-    navigator.clipboard.writeText(text).then(done,()=>resourceCopyFallback(text,done));
-  }else{
-    resourceCopyFallback(text,done);
-  }
-}
-
 async function openSharedResources(route,serial){
   const root=$('resources-content');
-  root.innerHTML='<p class="muted">正在读取资源…</p>';
+  const nextResId=route.id||'';
+  const sameScope=(root?.dataset?.resourceId??'')===nextResId;
+  const hasContent=typeof hasRenderedContent==='function'?hasRenderedContent(root):Boolean(root?.innerHTML?.trim());
+  let loadToken=0;
+  if(sameScope&&hasContent&&typeof beginLoading==='function')loadToken=beginLoading(root);
+  else if(sameScope&&hasContent&&typeof setLoadingState==='function')setLoadingState(root,true);
+  else root.innerHTML='<p class="muted">正在读取资源…</p>';
   try{
     const result=await api(route.id?'resources/'+encodeURIComponent(route.id):'resources');
     if(serial!==navigationSerial)return;
+    if(root?.dataset)root.dataset.resourceId=nextResId;
     if(!route.id){
       const usage=result.usage||{};
       root.innerHTML=result.resources.length?`<ul class="resource-list">${result.resources.map(item=>{
@@ -116,9 +105,16 @@ async function openSharedResources(route,serial){
         <div><dt>Skill 入口</dt><dd>${resourceLocation(item.skill,item.skill_kind,'打开 Skill')}</dd></div>
         <div><dt>资源 ID</dt><dd><code>${esc(item.id)}</code> <button type="button" id="resource-copy">复制 ID</button></dd></div>
       </dl></section></article>`;
-    $('resource-copy').addEventListener('click',()=>resourceCopyId(item.id));
+    const copyBtn=$('resource-copy');
+    copyBtn.addEventListener('click',()=>safely(()=>copyWithFeedback(copyBtn,item.id,'已复制资源 ID')));
   }catch(error){
     if(serial!==navigationSerial)return;
+    if(root?.dataset)root.dataset.resourceId='';
     root.innerHTML=`<p class="resource-panel" role="status">${esc(error.message)}</p>`;
+  }finally{
+    if(loadToken){
+      if(typeof endLoading==='function')endLoading(root,loadToken);
+      else if(serial===navigationSerial&&typeof setLoadingState==='function')setLoadingState(root,false);
+    }
   }
 }

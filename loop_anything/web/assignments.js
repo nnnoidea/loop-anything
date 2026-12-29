@@ -95,7 +95,7 @@ function renderGraduationHintsHTML(graduation){
         </div>
         <div class="evo-bar-track" style="margin:8px 0"><i class="evo-bar-fill is-grad" style="width:${pct}%"></i></div>
         <p class="small muted">跨 ${esc(c.run_count)} 次 Run，${c.trailing_consecutive>0?`连续 ${esc(c.trailing_consecutive)} 次`:`最高连续 ${esc(c.max_consecutive)} 次`}由 Agent 决策走向同一分支，建议在草稿中替换为确定性声明式路由。</p>
-        <details class="graduation-json"><summary>查看建议声明式 Route 片段</summary><pre>${esc(pretty(c.suggested_route))}</pre></details>
+        <details class="graduation-json" data-preserve-key="${esc(c.loop_id||'')}:${esc(c.source_node||'')}:${esc(c.event||'')}"><summary>查看建议声明式 Route 片段</summary><pre>${esc(pretty(c.suggested_route))}</pre></details>
       </article>`;
     }).join('')}</div>
   </section>`;
@@ -160,9 +160,16 @@ async function refreshAssignments(force=false){
   const revHtml=reviewMarkup(data.items||[]);
   const sig=evoHtml+'||'+revHtml;
   if(force||sig!==assignmentSignature){
-    if($('loop-evolution-content'))$('loop-evolution-content').innerHTML=evoHtml;
-    if($('review-items'))$('review-items').innerHTML=revHtml;
-    assignmentSignature=sig;
+    const evoEl=$('loop-evolution-content'),revEl=$('review-items');
+    if(evoEl){
+      if(typeof patchPreservingState==='function')patchPreservingState(evoEl,evoHtml,{preserveSelection:!force,force});
+      else{evoEl.innerHTML=evoHtml;evoEl.lastMarkup=evoHtml;}
+    }
+    if(revEl){
+      if(typeof patchPreservingState==='function')patchPreservingState(revEl,revHtml,{preserveSelection:!force,force});
+      else{revEl.innerHTML=revHtml;revEl.lastMarkup=revHtml;}
+    }
+    if((!evoEl||evoEl.lastMarkup===evoHtml)&&(!revEl||revEl.lastMarkup===revHtml))assignmentSignature=sig;
   }
 }
 

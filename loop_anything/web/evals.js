@@ -15,37 +15,6 @@ let evalRunReadSerial = 0;
 let evalBaselineReadSerial = 0;
 let evalBadgeSerial = 0;
 
-function evalCopyText(text, okMsg) {
-  const done = () => toast(okMsg || '已复制');
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done, () => evalCopyFallback(text, done));
-  } else {
-    evalCopyFallback(text, done);
-  }
-}
-
-function evalCopyFallback(text, done) {
-  let ok = false;
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
-  document.body.appendChild(ta);
-  try {
-    ta.focus();
-    ta.select();
-    ok = Boolean(document.execCommand?.('copy'));
-  } catch {
-    ok = false;
-  } finally {
-    ta.remove();
-  }
-  if (ok) {
-    if (done) done();
-  } else if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
-    window.prompt('请手动复制：', text);
-  }
-}
-
 function isPlainObj(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
@@ -591,7 +560,7 @@ function evalBaselinePickerHTML(result) {
 }
 
 function evalResultsHTML(result, loading = false) {
-  if (loading) {
+  if (loading && !result) {
     return '<section class="compare-section eval-results-section"><p class="empty-inline">正在读取该次评测对比详情…</p></section>';
   }
   if (!result) return '';
@@ -610,7 +579,7 @@ function evalResultsHTML(result, loading = false) {
   const kpiFailSub = isAB
     ? (s.regressed ? `${s.regressed} 处相对基线退化` : (s.failed ? '0 退化（原有失败）' : '0 退化 · 全部通过'))
     : (s.failed ? '请重点复核下方用例' : '全部通过');
-  return `<section class="compare-section eval-results-section">
+  return `<section class="compare-section eval-results-section${loading ? ' is-loading' : ''}"${loading ? ' aria-busy="true"' : ''}>
     <div class="compare-section-head">
       <div>
         <h3>评测对比详情</h3>
@@ -797,7 +766,11 @@ async function refreshLoopReviewStatus(force = false) {
   if (page !== 'editor' || activeRoute.tab !== 'review' || editor?.loop_definition?.id !== loopId) return;
   evalState.reviewItems = data.items || [];
   const box = $('loop-diag-content');
-  if (box) box.innerHTML = loopDiagnosticReviewHTML(loopId, evalState.reviewItems, canStartLoopReview(editor), editor.installedKey || '');
+  if (box) {
+    const nextHtml = loopDiagnosticReviewHTML(loopId, evalState.reviewItems, canStartLoopReview(editor), editor.installedKey || '');
+    if (typeof updateMarkup === 'function') updateMarkup(box, nextHtml, !force);
+    else if (box.lastMarkup !== nextHtml) { box.innerHTML = nextHtml; box.lastMarkup = nextHtml; }
+  }
 }
 
 async function ensureEvalBaselineLoaded(baselineId) {
@@ -852,7 +825,11 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
     evalState.loadingBaseline = false;
   }
   evalState.loadingRun = false;
-  root.innerHTML = '<p class="empty-inline">正在读取复盘报告与回归评测记录…</p>';
+  const hasContent = typeof hasRenderedContent === 'function' ? hasRenderedContent(root) : Boolean(root?.innerHTML?.trim());
+  let loadToken = 0;
+  if (!switchedLoop && hasContent && typeof beginLoading === 'function') loadToken = beginLoading(root);
+  else if (!switchedLoop && hasContent && typeof setLoadingState === 'function') setLoadingState(root, true);
+  else root.innerHTML = '<p class="empty-inline">正在读取复盘报告与回归评测记录…</p>';
   try {
     const [reviewsData, listed, runsData] = await Promise.all([
       api('assignments/review').catch(() => ({items: []})),
@@ -897,6 +874,11 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;
     root.innerHTML = `<p class="notice" role="alert">读取复盘与评测失败：${esc(error.message)}</p>`;
+  } finally {
+    if (loadToken) {
+      if (typeof endLoading === 'function') endLoading(root, loadToken);
+      else if (serial === evalLoadSerial && typeof setLoadingState === 'function') setLoadingState(root, false);
+    }
   }
 }
 
@@ -957,8 +939,8 @@ function renderEvalsView() {
 async function selectEvalRun(runId) {
   if (!runId) return;
   const serial = ++evalRunReadSerial;
+  const prevRunId = evalState.activeRunId;
   evalState.activeRunId = runId;
-  evalState.activeResult = null;
   evalState.loadingRun = true;
   renderEvalsView();
   try {
@@ -973,6 +955,7 @@ async function selectEvalRun(runId) {
     if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
   } catch (error) {
     if (serial !== evalRunReadSerial) return;
+    evalState.activeRunId = prevRunId;
     evalState.loadingRun = false;
     renderEvalsView();
     toast('读取评测记录失败：' + error.message);
@@ -984,7 +967,12 @@ async function showEvalsPage(route = activeRoute) {
   if (!root) return;
   const serial = ++evalLoadSerial;
   evalState.loadingRun = false;
-  root.innerHTML = '<p class="empty-inline">正在读取回归评测记录与用例集…</p>';
+  const sameScope = evalState.loopId === (route.loopId || '');
+  const hasContent = typeof hasRenderedContent === 'function' ? hasRenderedContent(root) : Boolean(root?.innerHTML?.trim());
+  let loadToken = 0;
+  if (sameScope && hasContent && typeof beginLoading === 'function') loadToken = beginLoading(root);
+  else if (sameScope && hasContent && typeof setLoadingState === 'function') setLoadingState(root, true);
+  else root.innerHTML = '<p class="empty-inline">正在读取回归评测记录与用例集…</p>';
   try {
     const [listed, loopsData, runsData] = await Promise.all([
       platformCall('check_loop', {
@@ -1029,6 +1017,11 @@ async function showEvalsPage(route = activeRoute) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;
     root.innerHTML = `<p class="notice" role="alert">读取回归评测失败：${esc(error.message)}</p>`;
+  } finally {
+    if (loadToken) {
+      if (typeof endLoading === 'function') endLoading(root, loadToken);
+      else if (serial === evalLoadSerial && typeof setLoadingState === 'function') setLoadingState(root, false);
+    }
   }
 }
 
@@ -1067,9 +1060,8 @@ document.addEventListener('submit', event => {
   const form = event.target;
   const submitBtn = form.querySelector('[type=submit]');
   const errEl = $('eval-capture-error');
-  if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
-  if (submitBtn) submitBtn.disabled = true;
-  (async () => {
+  const submitCapture = async () => {
+    if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
     try {
       const rawTags = $('eval-capture-tags').value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
       const locked = Boolean($('eval-capture-locked')?.checked);
@@ -1092,10 +1084,10 @@ document.addEventListener('submit', event => {
       } else {
         toast(error.message || '保存失败');
       }
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
     }
-  })();
+  };
+  if (typeof withButtonBusy === 'function') withButtonBusy(submitBtn, submitCapture);
+  else submitCapture();
 });
 
 document.addEventListener('click', event => {
@@ -1106,8 +1098,14 @@ document.addEventListener('click', event => {
     openCaptureEvalDialog(d.captureEvalRun, d.captureEvalTask, d.captureEvalLabel || '');
     return;
   }
-  if (btn.id === 'evals-refresh') { safely(() => showEvalsPage(activeRoute)); return; }
-  if (btn.id === 'loop-review-refresh' && editor) { safely(() => showLoopReviewPanel(editor, activeRoute)); return; }
+  if (btn.id === 'evals-refresh') {
+    safely(() => typeof withButtonBusy === 'function' ? withButtonBusy(btn, () => showEvalsPage(activeRoute)) : showEvalsPage(activeRoute));
+    return;
+  }
+  if (btn.id === 'loop-review-refresh' && editor) {
+    safely(() => typeof withButtonBusy === 'function' ? withButtonBusy(btn, () => showLoopReviewPanel(editor, activeRoute)) : showLoopReviewPanel(editor, activeRoute));
+    return;
+  }
   if (d.evalLoadMore !== undefined) {
     if (evalState.loadingMoreCases || !evalState.hasMoreCases) return;
     evalState.loadingMoreCases = true;
@@ -1142,7 +1140,7 @@ document.addEventListener('click', event => {
   if (btn.id === 'eval-copy-agent-hint') {
     const lid = (page === 'editor' && editor?.loop_definition?.id) || activeRoute.loopId;
     const loopPart = lid ? `针对 ${lid}` : '针对当前 Loop';
-    evalCopyText(`请先用 check_loop(mode="replay") ${loopPart}的当前已发布版本跑一次离线回归建立基线 A，再用 baseline_eval_run_id=A 对最新草稿跑一遍 B（附上改动说明 notes），总结每条用例的修复/退化与净差异。`, '已复制 Agent 示例指令');
+    safely(() => copyWithFeedback(btn, `请先用 check_loop(mode="replay") ${loopPart}的当前已发布版本跑一次离线回归建立基线 A，再用 baseline_eval_run_id=A 对最新草稿跑一遍 B（附上改动说明 notes），总结每条用例的修复/退化与净差异。`, '已复制 Agent 示例指令'));
     return;
   }
   if (d.evalSelectRun) {
@@ -1151,7 +1149,7 @@ document.addEventListener('click', event => {
   }
   if (d.evalCopyId) {
     const text = d.evalCopyName ? `${d.evalCopyId}（${d.evalCopyName}）` : d.evalCopyId;
-    evalCopyText(text, `已复制用例引用：${d.evalCopyId}`);
+    safely(() => copyWithFeedback(btn, text, `已复制用例引用：${d.evalCopyId}`));
     return;
   }
   if (d.evalInspectCase) {

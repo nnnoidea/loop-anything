@@ -158,6 +158,7 @@
   --control-h: 34px;
   --control-h-sm: 28px;
   --sidebar-w: 224px;
+  --topbar-h: 46px;
   --ease: cubic-bezier(.16, 1, .3, 1);
   --dur: .16s;
 
@@ -189,7 +190,13 @@
    Base
    ========================================================================== */
 *, *::before, *::after { box-sizing: border-box; }
+html { scrollbar-gutter: stable; }
+html:has(dialog[open]) { overflow: hidden; }
 body { margin: 0; display: flex; min-height: 100vh; background: var(--bg); }
+[id^="topic-"], [data-cockpit-round], .run-tabs, #task-detail, #run-process-controls, #editor-edges-list, #run-list, #work-runs, #work-runs h3, .run-person > summary, .timeline-group > summary {
+  scroll-margin-top: calc(var(--topbar-h) + 16px);
+}
+.is-loading { opacity: .62; transition: opacity .15s var(--ease); }
 ::selection { background: var(--blue-100); color: var(--blue-800); }
 a { color: var(--accent); text-underline-offset: 3px; }
 img, svg { max-width: 100%; }
@@ -259,6 +266,7 @@ button.danger-quiet:hover { background: var(--danger-soft); border-color: var(--
 .button:hover { background: var(--surface-2); border-color: var(--border-strong); }
 button.btn-ghost, .button.btn-ghost { border-color: transparent; background: transparent; color: var(--text-3); box-shadow: none; }
 button.btn-ghost:hover, .button.btn-ghost:hover { background: var(--surface-3); border-color: transparent; color: var(--text); }
+button.is-copied, button.is-copied:hover { border-color: var(--success-border); background: var(--success-soft); color: var(--success-text); }
 .close-dialog, .close-task-detail, .side-heading button, .tabs button, .segmented button,
 .monitor-tabs button, .compare-metric-pills button, .progress-link,
 .run-menu button, .run-item, .card-title, .compare-remove, .tag-edit-btn { box-shadow: none; }
@@ -393,7 +401,7 @@ main { margin-left: var(--sidebar-w); width: calc(100% - var(--sidebar-w)); max-
 .topbar {
   position: sticky; top: 0; z-index: 9;
   display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
-  min-height: 46px; padding: 0 var(--page-x);
+  min-height: var(--topbar-h); padding: 0 var(--page-x);
   border-bottom: 1px solid var(--border);
   background: rgb(255 255 255 / .86);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -496,7 +504,7 @@ tr.clickable:hover { background: var(--surface-hover); }
 .timeline-row time { color: var(--text-4); font-size: var(--fs-xs); white-space: nowrap; padding-top: 2px; }
 .timeline-row .event-type { color: var(--accent); font-size: var(--fs-xs); font-weight: 600; display: block; margin-bottom: 4px; }
 
-.settings-panel { position: sticky; top: 18px; }
+.settings-panel { position: sticky; top: calc(var(--topbar-h) + 14px); }
 .revision { font-size: var(--fs-xs); background: var(--surface-3); padding: 3px 7px; border-radius: var(--r-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .settings-panel .panel-heading { border-bottom: 1px solid var(--border); }
 .settings-body { padding: 6px 19px 20px; }
@@ -522,12 +530,13 @@ tr.clickable:hover { background: var(--surface-hover); }
   border-radius: var(--r-md); font-size: var(--fs-base); line-height: 1.6; overflow-wrap: anywhere;
 }
 #toast {
-  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 99;
+  position: fixed; inset: auto auto 24px 50%; margin: 0; border: 0; transform: translateX(-50%); z-index: 99;
   display: none; max-width: min(80vw, 560px);
   padding: 11px 18px; border-radius: var(--r-md);
   background: var(--gray-900); color: #fff;
   box-shadow: var(--shadow-lg); font-size: var(--fs-base); line-height: 1.5; overflow-wrap: anywhere;
 }
+#toast:popover-open { display: block; }
 
 /* ==========================================================================
    Dialogs
@@ -653,7 +662,7 @@ dialog::backdrop { background: rgb(15 23 42 / .36); backdrop-filter: blur(2px); 
   .task-time { min-width: 60px; }
 }
 @media (max-width: 650px) {
-  :root { --page-x: 16px; }
+  :root { --page-x: 16px; --topbar-h: 44px; }
   body { display: block; }
   .sidebar { position: relative; width: 100%; height: auto; padding: 14px 16px 0; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); }
   .section-label, .side-heading, #run-list, .side-bottom { display: none; }

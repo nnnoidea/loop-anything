@@ -133,7 +133,7 @@ function renderEditorTabs(){
     const badgeEl=$('loop-tab-review-count');
     if(badgeEl){badgeEl.textContent='';badgeEl.hidden=true;}
   }
-  if(inReview&&typeof showLoopReviewPanel==='function')safely(()=>showLoopReviewPanel(editor,activeRoute));
+  if(inReview&&typeof showLoopReviewPanel==='function')return showLoopReviewPanel(editor,activeRoute);
   else if(switchedLoop&&typeof loadLoopReviewBadge==='function')safely(()=>loadLoopReviewBadge(editor));
 }
 function renderReaderSummary(){
@@ -242,7 +242,7 @@ window.addEventListener('message',event=>{
 async function locateEditorIssue(path){
   const id=path[0]==='seed'?editor.loop_definition.entry:path[1];
   if(['nodes','implementations','seed'].includes(path[0])&&editor.loop_definition.nodes[id]){await navigateTo({type:'editor',id:editor.routeId,node:id});return;}
-  if(path[0]==='plans'){await navigateTo({type:'editor',id:editor.routeId});$('reader-technical').open=true;$('editor-edges-list').scrollIntoView({block:'center'});return;}
+  if(path[0]==='plans'){await navigateTo({type:'editor',id:editor.routeId});$('reader-technical').open=true;$('editor-edges-list').scrollIntoView({block:'center',behavior:typeof scrollBehavior==='function'?scrollBehavior():'auto'});return;}
   toast('完整定义中可查看此项，请将问题交给 Agent 修正。');
 }
 function renderReport(report){
@@ -261,8 +261,8 @@ document.addEventListener('click',event=>safely(async()=>{
     case 'reader-flow-zoom-in':setReaderFlowZoom(editor.overviewZoom+.25);break;
     case 'reader-flow-zoom-reset':setReaderFlowZoom(1);break;
     case 'reader-flow-fullscreen':setReaderFlowFullscreen(!readerFlowDialog.open);break;
-    case 'reader-refresh':{const id=editor.routeId,tab=editor.detailTab;editor=await loadReader(id);editor.detailTab=tab;editorSessions.set(id,{editor,selection:editSelection});if(editSelection?.node&&!editor.loop_definition.nodes[editSelection.node])editSelection=null;populateMeta();renderEditor();renderProperties();break;}
-    case 'reader-check':{const report=await api('packages/smoke',{key:editor.installedKey});preflightCache.set(editor.installedKey,report);readerCheckDialog.innerHTML='<div class="dialog-heading"><h2>环境检查 · 只读</h2><button class="close-dialog">×</button></div>'+checkHTML(report);readerCheckDialog.showModal();break;}
+    case 'reader-refresh':await withButtonBusy(el,async()=>{const id=editor.routeId,tab=editor.detailTab;editor=await loadReader(id);editor.detailTab=tab;editorSessions.set(id,{editor,selection:editSelection});if(editSelection?.node&&!editor.loop_definition.nodes[editSelection.node])editSelection=null;populateMeta();renderEditor();renderProperties();});break;
+    case 'reader-check':await withButtonBusy(el,async()=>{const report=await api('packages/smoke',{key:editor.installedKey});preflightCache.set(editor.installedKey,report);readerCheckDialog.innerHTML='<div class="dialog-heading"><h2>环境检查 · 只读</h2><button class="close-dialog">×</button></div>'+checkHTML(report);readerCheckDialog.showModal();});break;
     case 'editor-json':$('editor-json-value').value=pretty({loop_definition:editor.loop_definition,implementations:editor.implementations});jsonDialog.showModal();break;
     case 'editor-export':{const content=$('editor-json-value').value;const url=URL.createObjectURL(new Blob([content],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=(editor.loop_definition.id || 'loop_definition')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);break;}
   }

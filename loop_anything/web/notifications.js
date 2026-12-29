@@ -101,34 +101,36 @@ document.addEventListener('click',e=>safely(async()=>{
   if(el.id==='add-outlet')$('outlet-list').insertAdjacentHTML('beforeend',outletRow());
   if(el.hasAttribute('data-remove-outlet'))el.closest('.outlet-row').remove();
   if(el.id==='save-outlets'){
-    const channels={};
-    for(const row of $('outlet-list').children){
-      const get=k=>row.querySelector('[data-outlet-'+k+']').value;
-      const id=get('id').trim();
-      if(!id||Object.hasOwn(channels,id))throw new Error('出口 ID 不能为空或重复');
-      const mode=get('mode');
-      const base={
-        label:get('label').trim()||id,
-        channel:mode,
-        owner:get('owner').trim(),
-        is_group:Boolean(row.querySelector('[data-outlet-group]').checked),
-        timeout:Number(get('timeout'))||15,
-      };
-      if(mode==='webhook'){
-        const url=get('webhook').trim();
-        if(!url.startsWith('http://')&&!url.startsWith('https://'))throw new Error(`出口 ${id} 需要有效的 http(s) Webhook URL`);
-        base.webhook_url=url;
-        base.destination=url;
-      }else{
-        base.command=readArgv(get('command'));
+    await withButtonBusy(el,async()=>{
+      const channels={};
+      for(const row of $('outlet-list').children){
+        const get=k=>row.querySelector('[data-outlet-'+k+']').value;
+        const id=get('id').trim();
+        if(!id||Object.hasOwn(channels,id))throw new Error('出口 ID 不能为空或重复');
+        const mode=get('mode');
+        const base={
+          label:get('label').trim()||id,
+          channel:mode,
+          owner:get('owner').trim(),
+          is_group:Boolean(row.querySelector('[data-outlet-group]').checked),
+          timeout:Number(get('timeout'))||15,
+        };
+        if(mode==='webhook'){
+          const url=get('webhook').trim();
+          if(!url.startsWith('http://')&&!url.startsWith('https://'))throw new Error(`出口 ${id} 需要有效的 http(s) Webhook URL`);
+          base.webhook_url=url;
+          base.destination=url;
+        }else{
+          base.command=readArgv(get('command'));
+        }
+        channels[id]=base;
       }
-      channels[id]=base;
-    }
-    await platformCall('notifications_config',{action:'set_channels',revision:notificationChannels.revision,channels});
-    await loadNotificationChannels();
-    outletDialog.close();
-    if(page==='settings'&&activeRoute.tab==='notifications')await renderSettings('notifications');
-    toast('通知出口已保存');
+      await platformCall('notifications_config',{action:'set_channels',revision:notificationChannels.revision,channels});
+      await loadNotificationChannels();
+      outletDialog.close();
+      if(page==='settings'&&activeRoute.tab==='notifications')await renderSettings('notifications');
+      toast('通知出口已保存');
+    });
   }
 }));
 
@@ -149,14 +151,14 @@ document.addEventListener('click',e=>safely(async()=>{
   const el=e.target.closest('button');if(!el||!run)return;
   if(el.dataset.answerNotification||el.dataset.completeWait){
     const n=run.notifications.find(n=>n.id===el.dataset.answerNotification),task=run.tasks[el.dataset.completeWait],attempt=task&&run.executions.find(x=>x.id===task.execution_id),spec=n?.reply,tNode=task&&(attempt?attemptNode(attempt):taskNode(task)),output=tNode?.outputs||{},recs=attempt?attemptRecords(attempt):(task?.contract_id&&run.historical_contracts?.[task.contract_id]?.records)||run.loop_definition.records||{},schema=spec?.schema||{type:'object',properties:Object.fromEntries(Object.entries(output).map(([k,v])=>[k,recs[v.record_type]||{}])),required:Object.keys(output)};
-    noticeDialog.innerHTML=`<form id="reply-notice-form"><div class="dialog-heading"><h2>${n?'回复询问':'提交等待的事件'}</h2><button type="button" class="close-dialog">×</button></div><p>${esc(n?.message||taskLabel(task))}</p><div id="event-reply-value">${valueField({},schema,'回复内容')}</div><button class="primary">提交回复</button></form>`;
+    noticeDialog.innerHTML=`<form id="reply-notice-form"><div class="dialog-heading"><h2>${n?'回复询问':'提交等待的事件'}</h2><button type="button" class="close-dialog">×</button></div><p>${esc(n?.message||taskLabel(task))}</p><div id="event-reply-value">${valueField({},schema,'回复内容')}</div><button type="submit" class="primary">提交回复</button></form>`;
     noticeDialog.reply={run_id:run.id,event_id:randomKey(),name:spec?.event||attempt.implementation.event,key:spec?.key||attempt.wait.key,...(n?{notification_id:n.id}:{task_id:task.id})};
     if(noticeDialog.reply.key==null)delete noticeDialog.reply.key;
     noticeDialog.showModal();
   }
 }));
 
-document.addEventListener('submit',e=>{if(e.target.id!=='reply-notice-form')return;e.preventDefault();safely(async()=>{await platformCall('send_event',{...noticeDialog.reply,payload:readValue($('event-reply-value').firstElementChild)});noticeDialog.close();inspectSignature='';await refresh();});});
+document.addEventListener('submit',e=>{if(e.target.id!=='reply-notice-form')return;e.preventDefault();const btn=e.submitter||e.target.querySelector('button[type="submit"]');safely(()=>withButtonBusy(btn,async()=>{await platformCall('send_event',{...noticeDialog.reply,payload:readValue($('event-reply-value').firstElementChild)});noticeDialog.close();inspectSignature='';await refresh();}));});
 loadNotificationChannels().catch(()=>{});
 
 function outletLabel(id){
@@ -176,5 +178,6 @@ document.addEventListener('click',event=>{
 });
 document.addEventListener('submit',event=>{
   if(event.target.id!=='approval-reply-form')return;event.preventDefault();
-  safely(async()=>{const a=noticeDialog.approval;await api(`runs/${a.run_id}/submit`,{execution_id:a.execution_id,token:a.token,envelope:{outputs:readValue($('approval-value').firstElementChild)}});noticeDialog.close();await refresh();});
+  const btn=event.target.querySelector('[type=submit]');
+  safely(()=>withButtonBusy(btn,async()=>{const a=noticeDialog.approval;await api(`runs/${a.run_id}/submit`,{execution_id:a.execution_id,token:a.token,envelope:{outputs:readValue($('approval-value').firstElementChild)}});noticeDialog.close();await refresh();}));
 });

@@ -62,7 +62,7 @@
 <dialog id="compare-picker-dialog" class="timeline-transfer-dialog" aria-labelledby="compare-picker-title"><form id="compare-picker-form"><div class="dialog-heading"><h2 id="compare-picker-title">选择要对比的课题</h2><button type="button" class="close-dialog" aria-label="关闭">×</button></div><input id="compare-picker-search" type="search" placeholder="搜索标题、目标、Loop 或标签…"><div id="compare-picker-list" class="compare-picker-list"></div><div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary">开始对比</button></div></form></dialog>
 
 <section id="runs-page" class="work-page" hidden>
-  <div class="page-heading"><div><h2>执行记录 (Run)</h2><p class="muted">查看每次 Run 的状态机推进、节点执行轨迹、配置快照与子 Run，默认按发起人分组。</p></div><div class="toolbar"><a class="button" href="#work/timelines" data-route-link>← 返回课题列表</a></div></div>
+  <div class="page-heading"><div><h2>执行记录 (Run)</h2><p class="muted">查看每次 Run 的状态机推进、节点执行轨迹、配置快照与子 Run，默认按发起人分组。</p></div><div class="toolbar"><a class="button" href="#work/timelines" data-route-link data-back-link>← 返回课题列表</a></div></div>
   <div class="work-content">
     <div class="run-filters run-primary-filters"><label class="run-search-field"><span class="sr-only">搜索</span><input id="runs-query" type="search" placeholder="搜索名称、目标或 Run ID"></label><label><span class="sr-only">状态</span><select id="runs-status" aria-label="状态"><option value="">全部状态</option><option value="running">运行中</option><option value="paused">已暂停</option><option value="completed">已完成</option><option value="terminated">已终止</option><option value="continued">已接续</option></select></label><label><span class="sr-only">Loop</span><select id="runs-loop" aria-label="Loop"><option value="">全部 Loop</option></select></label><label><span class="sr-only">发起人</span><select id="runs-person" aria-label="发起人"><option value="*">全部人</option></select></label></div>
     <details class="run-filters"><summary>更多筛选</summary><div class="run-filter-fields"><label>展示<select id="runs-fold"><option value="timeline">按课题折叠</option><option value="flat">平铺全部</option></select></label><label>排序<select id="runs-sort"><option value="last_activity_at">最近活跃</option><option value="created_at">启动日期</option></select></label><label>顺序<select id="runs-order"><option value="desc">最新在前</option><option value="asc">最早在前</option></select></label><label>启动日期从<input id="runs-created-from" type="date"></label><label>启动日期至<input id="runs-created-to" type="date"></label><label>活跃日期从<input id="runs-active-from" type="date"></label><label>活跃日期至<input id="runs-active-to" type="date"></label><label>归档<select id="runs-archived"><option value="exclude">未归档</option><option value="only">已归档</option><option value="include">全部</option></select></label></div></details>
@@ -168,7 +168,7 @@
   <p class="timeline-transfer-intro">异常报错（fault）、心跳超时停滞（stall）与待确认（waiting_user）发生时，通过所选通用通知出口（Webhook / 命令适配器）即时推送，附带栈底日志与网页直达链接。</p>
   <input id="topic-sub-id" type="hidden">
   <label for="topic-sub-outlet">通知出口</label>
-  <div style="display:flex;gap:8px;align-items:center"><select id="topic-sub-outlet" style="flex:1"></select><a class="button" href="#settings/notifications" data-route-link onclick="document.getElementById('topic-sub-dialog').close()">管理出口</a></div>
+  <div style="display:flex;gap:8px;align-items:center"><select id="topic-sub-outlet" style="flex:1"></select><a class="button" href="#settings/notifications" data-route-link>管理出口</a></div>
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">
     <div><label for="topic-sub-preset">推送策略</label><select id="topic-sub-preset"><option value="core">异常 + 完成通知（推荐个人）</option><option value="stop_loss">仅重大异常止损（推荐团队群）</option></select></div>
     <div><label for="topic-sub-stall">心跳停滞阈值（分钟，外部上报生效）</label><input id="topic-sub-stall" type="number" min="1" max="1440" value="30"></div>
@@ -179,7 +179,7 @@
   <div class="timeline-transfer-actions"><button type="button" class="close-dialog">取消</button><button type="button" id="topic-sub-test-btn">发送测试通知</button><button type="submit" class="primary">保存订阅</button></div>
 </form></dialog>
 
-<div id="toast" role="status" aria-live="polite"></div>
+<div id="toast" popover="manual" role="status" aria-live="polite"></div>
 <script src="/app.js" defer></script>
 <script src="/assignments.js" defer></script>
 <script src="/lifecycle.js" defer></script>

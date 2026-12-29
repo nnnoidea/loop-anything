@@ -86,23 +86,41 @@ function renderNotificationsSettings(outlets){
 }
 
 async function renderSettings(tab){
-  const route=activeRoute,content=$('settings-content');
+  const route=activeRoute,content=$('settings-content'),body=$('settings-body');
   document.querySelectorAll('[data-settings-tab]').forEach(el=>{
     const current=el.dataset.settingsTab===tab;
     el.classList.toggle('active',current);
     if(current)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
   });
-  $('settings-general').hidden=tab!=='general';
-  content.replaceChildren();
-  if(tab==='general'){
-    const config=await readSpaces();
-    if(activeRoute===route)personalSettings(config);
-  }else if(tab==='executors'){
-    const data=await api('executors');
-    if(activeRoute===route)content.innerHTML=renderExecutorsSettings(data.executors||[]);
-  }else if(tab==='notifications'){
-    const outlets=await loadNotificationChannels();
-    if(activeRoute===route)content.innerHTML=renderNotificationsSettings(outlets);
+  const loadToken=typeof beginLoading==='function'?beginLoading(body):0;
+  try{
+    if(tab==='general'){
+      const config=await readSpaces();
+      if(activeRoute===route){
+        $('settings-general').hidden=false;
+        content.replaceChildren();
+        personalSettings(config);
+      }
+    }else if(tab==='executors'){
+      const data=await api('executors');
+      if(activeRoute===route){
+        $('settings-general').hidden=true;
+        content.innerHTML=renderExecutorsSettings(data.executors||[]);
+      }
+    }else if(tab==='notifications'){
+      const outlets=await loadNotificationChannels();
+      if(activeRoute===route){
+        $('settings-general').hidden=true;
+        content.innerHTML=renderNotificationsSettings(outlets);
+      }
+    }
+  }catch(error){
+    if(activeRoute===route){
+      $('settings-general').hidden=tab!=='general';
+      content.innerHTML=`<p class="notice" role="alert">读取设置失败 · ${esc(error.message)}</p>`;
+    }
+  }finally{
+    if(loadToken&&typeof endLoading==='function')endLoading(body,loadToken);
   }
 }
 window.addEventListener('DOMContentLoaded',()=>safely(readSpaces));

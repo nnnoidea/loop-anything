@@ -264,10 +264,10 @@ function compareCardsHTML(ordered) {
         ? `<ul class="compare-notes">${item.decisions.map(d => `<li><span class="note-kind">${esc(workEntryLabels[d.kind] || d.kind)}</span><p>${esc(d.text)}</p>${d.at ? `<time>${esc(runDate(d.at))}</time>` : ''}</li>`).join('')}</ul>`
         : '<p class="small muted">尚无记录的判断或结论。</p>';
       const highlights = (item.highlights || []).length
-        ? `<details class="compare-subfold" ${item.decisions?.length ? '' : 'open'}><summary>核心状态摘要（${item.highlights.length}）</summary><ul class="compare-state-list">${item.highlights.map(h => `<li><span class="state-type-pill">${esc(h.type)}</span><span>${esc(h.text)}</span>${h.run_id && h.task_id ? navLink({type: 'run', id: h.run_id, task: h.task_id}, '节点 ↗') : ''}</li>`).join('')}</ul></details>`
+        ? `<details class="compare-subfold" data-preserve-key="${esc(item.timeline_id)}:highlights" ${item.decisions?.length ? '' : 'open'}><summary>核心状态摘要（${item.highlights.length}）</summary><ul class="compare-state-list">${item.highlights.map(h => `<li><span class="state-type-pill">${esc(h.type)}</span><span>${esc(h.text)}</span>${h.run_id && h.task_id ? navLink({type: 'run', id: h.run_id, task: h.task_id}, '节点 ↗') : ''}</li>`).join('')}</ul></details>`
         : '';
       const artifacts = (item.artifacts || []).length
-        ? `<details class="compare-subfold"><summary>产出与引用（${item.artifacts.length}）</summary><ul class="compare-artifact-list">${item.artifacts.map(a => {
+        ? `<details class="compare-subfold" data-preserve-key="${esc(item.timeline_id)}:artifacts"><summary>产出与引用（${item.artifacts.length}）</summary><ul class="compare-artifact-list">${item.artifacts.map(a => {
             const isUrl = /^https?:\/\//i.test(a.ref);
             return `<li><strong>${esc(a.label)}</strong>${isUrl ? `<a href="${esc(a.ref)}" target="_blank" rel="noopener noreferrer">${esc(a.ref)} ↗</a>` : `<code>${esc(a.ref)}</code>`}${a.run_id && a.task_id ? ' ' + navLink({type: 'run', id: a.run_id, task: a.task_id}, '来源节点 ↗') : ''}</li>`;
           }).join('')}</ul></details>`
@@ -288,8 +288,8 @@ function compareCardsHTML(ordered) {
   </section>`;
 }
 
-function renderCompareView() {
-  if (!compareData) return;
+function renderCompareView({background = false} = {}) {
+  if (!compareData) return false;
   const data = compareData;
   const ordered = sortedCompareTimelines(data);
   const scope = data.scope || {};
@@ -308,8 +308,11 @@ function renderCompareView() {
     return acc;
   }, []).map(l => `<option value="${esc(l.id)}" ${scope.loop_id === l.id ? 'selected' : ''}>${esc(l.name)}</option>`).join('');
 
-  $('compare-scope-bar').innerHTML = `<div class="compare-tag-bar">${tagPills}</div>
+  const scopeHtml = `<div class="compare-tag-bar">${tagPills}</div>
     <label class="compare-loop-filter"><span class="sr-only">按 Loop 对比</span><select id="compare-loop-select">${loopOptions}</select></label>`;
+  const scopeEl = $('compare-scope-bar');
+  if (typeof patchPreservingState === 'function') patchPreservingState(scopeEl, scopeHtml, {preserveSelection: background});
+  else if (scopeEl) { scopeEl.innerHTML = scopeHtml; scopeEl.lastMarkup = scopeHtml; }
 
   const configDiffHTML = (() => {
     const diffs = data.config_diffs || [];
@@ -328,7 +331,15 @@ function renderCompareView() {
     </section>`;
   })();
 
-  $('compare-content').innerHTML = compareHeroHTML(data, ordered) + compareLeaderboardHTML(data, ordered) + configDiffHTML + compareOverlaySectionHTML(data, ordered) + compareCardsHTML(ordered);
+  const contentHtml = compareHeroHTML(data, ordered) + compareLeaderboardHTML(data, ordered) + configDiffHTML + compareOverlaySectionHTML(data, ordered) + compareCardsHTML(ordered);
+  const contentEl = $('compare-content');
+  if (typeof patchPreservingState === 'function') {
+    patchPreservingState(contentEl, contentHtml, {preserveSelection: background, scrollSelector: '.compare-table-wrap', force: !background});
+  } else if (contentEl) {
+    contentEl.innerHTML = contentHtml;
+    contentEl.lastMarkup = contentHtml;
+  }
+  return Boolean((!scopeEl || scopeEl.lastMarkup === scopeHtml) && (!contentEl || contentEl.lastMarkup === contentHtml));
 }
 
 async function showComparePage(route, background = false) {
@@ -342,20 +353,34 @@ async function showComparePage(route, background = false) {
     if (route.loopId) args.loop_id = route.loopId;
     args.limit = 8;
   }
-  if (!background) { compareSignature = ''; $('compare-content').innerHTML = '<p class="empty-inline">正在汇总任务指标与结论…</p>'; }
+  const root = $('compare-content');
+  let loadToken = 0;
+  if (!background) {
+    compareSignature = '';
+    const hasContent = typeof hasRenderedContent === 'function' ? hasRenderedContent(root) : Boolean(root?.innerHTML?.trim());
+    if (hasContent && typeof beginLoading === 'function') loadToken = beginLoading(root);
+    else if (hasContent && typeof setLoadingState === 'function') setLoadingState(root, true);
+    else if (root) { root.innerHTML = '<p class="empty-inline">正在汇总任务指标与结论…</p>'; root.lastMarkup = ''; }
+  }
   try {
     const data = await platformCall('compare_timelines', args);
     if (serial !== compareSerial || page !== 'compare') return;
     const sig = JSON.stringify(data);
     if (background && sig === compareSignature) return;
-    compareSignature = sig;
     compareData = data;
     if (compareSortMetric && !data.metric_keys.includes(compareSortMetric)) compareSortMetric = '';
     if (!compareSortMetric && data.metric_keys.length) compareSortMetric = data.metric_keys[0];
-    renderCompareView();
+    const synced = renderCompareView({background});
+    if (synced) compareSignature = sig;
   } catch (error) {
     if (serial === compareSerial && page === 'compare' && !background) {
-      $('compare-content').innerHTML = `<p class="notice">加载对比数据失败 · ${esc(error.message)}</p>`;
+      root.innerHTML = `<p class="notice">加载对比数据失败 · ${esc(error.message)}</p>`;
+      root.lastMarkup = '';
+    }
+  } finally {
+    if (loadToken) {
+      if (typeof endLoading === 'function') endLoading(root, loadToken);
+      else if (serial === compareSerial && typeof setLoadingState === 'function') setLoadingState(root, false);
     }
   }
 }
@@ -410,31 +435,17 @@ document.addEventListener('submit', event => {
   safely(() => navigateTo({type: 'compare', timelines: ids}));
 });
 
-function copyTextFallback(text) {
-  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  const ok = document.execCommand?.('copy');
-  ta.remove();
-  if (!ok) window.prompt('请手动复制对比链接：', text);
-  return Promise.resolve();
-}
-
 document.addEventListener('click', event => {
   const btn = event.target.closest('button');
   if (!btn) return;
   const d = btn.dataset;
   if (btn.id === 'compare-pick-btn') { safely(openComparePicker); return; }
-  if (btn.id === 'compare-refresh') { safely(() => showComparePage(activeRoute, false)); return; }
+  if (btn.id === 'compare-refresh') {
+    safely(() => typeof withButtonBusy === 'function' ? withButtonBusy(btn, () => showComparePage(activeRoute, false)) : showComparePage(activeRoute, false));
+    return;
+  }
   if (btn.id === 'compare-copy-link') {
-    safely(async () => {
-      await copyTextFallback(location.href);
-      toast('对比链接已复制，可直接分享给队友');
-    });
+    safely(() => copyWithFeedback(btn, location.href, '对比链接已复制，可直接分享给队友'));
     return;
   }
   if (d.compareFocus) { compareSortMetric = d.compareFocus; compareChartMetric = d.compareFocus; renderCompareView(); return; }
