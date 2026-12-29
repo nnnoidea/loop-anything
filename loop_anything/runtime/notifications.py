@@ -206,11 +206,11 @@ def available_outlets(store, _db=None):
     return {'outlets': outlets, 'owner_defaults': owner_defaults, 'revision': ch_doc.get('revision', 0)}
 
 
-def outlet_info(store, route, *, _db=None):
+def outlet_info(store, route, *, _db=None, _pool=None):
     clean = str(route or '').strip()
     if not clean or clean == 'workspace':
         return {'route': 'workspace', 'subscribed': False, 'is_group': False, 'label': '仅平台站内记录', 'kind': 'workspace'}
-    pool = available_outlets(store, _db=_db)
+    pool = _pool if _pool is not None else available_outlets(store, _db=_db)
     for item in pool['outlets']:
         if item['route'] == clean:
             return {
@@ -274,13 +274,15 @@ def upsert_named_outlet(store, body):
     return {'id': raw_id, 'route': raw_id, 'outlet': entry, 'revision': saved['revision'], **available_outlets(store)}
 
 
-def normalize_topic_subscription(store, raw=None, *, owner='', _db=None):
+def normalize_topic_subscription(store, raw=None, *, owner='', _db=None, _pool=None):
     raw = raw if isinstance(raw, dict) else {}
     route = str(raw.get('route') or '').strip()
+    pool = _pool
     if not route and owner:
-        pool = available_outlets(store, _db=_db)
+        if pool is None:
+            pool = available_outlets(store, _db=_db)
         route = pool['owner_defaults'].get(str(owner).strip().lower(), '')
-    info = outlet_info(store, route, _db=_db)
+    info = outlet_info(store, route, _db=_db, _pool=pool)
     preset = 'stop_loss' if (info['is_group'] or raw.get('preset') == 'stop_loss') else 'core'
     highlight = bool(raw.get('highlight', False))
     return {

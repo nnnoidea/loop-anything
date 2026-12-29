@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Loop Anything · 工作台</title><meta name="description" content="将复杂工作流拆解为可精准编辑的独立节点与确定性状态机，按需唤醒 Agent，基于执行轨迹做离线 A/B 回归优化。"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/assignments.css"><link rel="stylesheet" href="/graph.css"><link rel="stylesheet" href="/editor.css"><link rel="stylesheet" href="/library.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/run_cockpit.css"><link rel="stylesheet" href="/xterm.css"><link rel="stylesheet" href="/terminal.css"><link rel="stylesheet" href="/workbench.css"><link rel="stylesheet" href="/shared_resources.css"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Loop Anything · 工作台</title><meta name="description" content="将复杂工作流拆解为可精准编辑的独立节点与确定性状态机，按需唤醒 Agent，基于执行轨迹做离线 A/B 回归优化。"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/assignments.css"><link rel="stylesheet" href="/graph.css"><link rel="stylesheet" href="/editor.css"><link rel="stylesheet" href="/library.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/run_cockpit.css"><link rel="stylesheet" href="/terminal.css"><link rel="stylesheet" href="/workbench.css"><link rel="stylesheet" href="/shared_resources.css"></head>
 <body>
 <aside class="sidebar">
   <a class="brand" href="#work/overview" data-route-link aria-label="Loop Anything home"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 2.75v2.75h-2.75"/></svg></span> Loop Anything<span class="version"></span></a>
@@ -84,6 +84,7 @@
 
 <section id="catalog-page" hidden>
   <div class="page-heading"><div><h2>Loop 库</h2><p class="muted">将复杂工作流拆解为可精准编辑的独立节点与确定性状态机；点开任意 Loop 查看流程图、节点契约、多 CLI 模型配置与演进轨迹。</p></div><div class="toolbar"><label><input type="checkbox" id="show-archived-loops">显示已归档</label><a class="button" href="/api/skills" download="loop-anything-skills.zip">下载平台 Skill</a></div></div>
+  <div class="timeline-search-bar catalog-search-bar"><input id="catalog-query" type="search" placeholder="搜索 Loop 名称、ID、简介或别名…"></div>
   <div id="catalog-cards"></div>
   <div id="draft-cards"></div>
 </section>
@@ -189,8 +190,6 @@
 <script src="/navigation.js" defer></script>
 <script src="/task_history.js" defer></script>
 <script src="/forms.js" defer></script>
-<script src="/xterm.js" defer></script>
-<script src="/xterm-fit.js" defer></script>
 <script src="/terminal.js" defer></script>
 <script src="/run_cockpit.js" defer></script>
 <script src="/workspace.js" defer></script>

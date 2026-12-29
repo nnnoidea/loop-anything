@@ -147,6 +147,30 @@ def results(db,timeline_id):
     return result
 
 
+def results_meta(db,timeline_id,*,full_ids=None):
+    result={}
+    full_list=sorted({rid for rid in (full_ids or ()) if isinstance(rid,str) and rid})
+    if full_list:
+        rows=db.execute(
+            "SELECT id,revision,json_extract(document,'$.tasks') AS tasks,json_extract(document,'$.producer') AS producer,"
+            "CASE WHEN id IN (SELECT value FROM json_each(?)) THEN document END AS full_doc "
+            "FROM work_results WHERE timeline_id=? ORDER BY id,revision",
+            (json.dumps(full_list),timeline_id),
+        )
+    else:
+        rows=db.execute(
+            "SELECT id,revision,json_extract(document,'$.tasks') AS tasks,json_extract(document,'$.producer') AS producer,NULL AS full_doc "
+            "FROM work_results WHERE timeline_id=? ORDER BY id,revision",
+            (timeline_id,),
+        )
+    for row in rows:
+        item=json.loads(row['full_doc']) if row['full_doc'] is not None else {
+            'id':row['id'],'revision':row['revision'],'tasks':row['tasks'],'producer':row['producer'],
+        }
+        result.setdefault(row['id'],[]).append(item)
+    return result
+
+
 def read_result(store,timeline_id,id,revision=None):
     from loop_anything.runtime import timelines
     with store.connection() as db:

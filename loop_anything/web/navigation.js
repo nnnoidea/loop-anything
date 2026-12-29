@@ -271,7 +271,13 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
     let session;
     if(route.type==='editor'){
       session=editorSessions.get(route.id);
-      if(!session){session={editor:await loadReader(route.id),selection:null};editorSessions.set(route.id,session);}
+      const metaTask=typeof ensureEditorMeta==='function'?ensureEditorMeta().catch(()=>{}):null;
+      if(!session){
+        const [loaded]=await Promise.all([loadReader(route.id),metaTask]);
+        session={editor:loaded,selection:null};editorSessions.set(route.id,session);
+      }else if(metaTask){
+        await metaTask;
+      }
     }
     const nextRun=route.type==='run'?await openRun(route):null;
     if(serial!==navigationSerial)return false;
@@ -312,7 +318,9 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
         selectedTask=route.task || null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';
       }
       activeLens=route.lens?route.lens:(route.task?'topology':'cockpit');
-      selected=route.id;run=nextRun;filterNode=null;page='runs';renderRun();
+      selected=route.id;run=nextRun;filterNode=null;page='runs';
+      if(typeof lastRunWorkspacePollAt==='number')lastRunWorkspacePollAt=Date.now();
+      renderRun();
     }else{page='overview';await refreshWorkOverview(true);}
     if(serial!==navigationSerial)return false;
     showPage();

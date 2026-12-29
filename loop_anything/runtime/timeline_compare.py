@@ -242,10 +242,11 @@ def extract_metrics(db, timeline_id, definition=None):
 def _timeline_runs(db, timeline_id):
     rows = db.execute("""
         SELECT r.id, r.document,
-               json_extract(l.document,'$.id') AS loop_id,
-               coalesce(nullif(json_extract(l.document,'$.name'),''), json_extract(l.document,'$.id')) AS loop_name,
+               lm.loop_id AS loop_id,
+               coalesce(nullif(lm.loop_name,''), lm.loop_id) AS loop_name,
                json_extract(l.document,'$.state') AS state_def
         FROM runs r
+        LEFT JOIN loop_definition_meta lm ON lm.key=json_extract(r.document,'$.loop_key')
         LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
         WHERE json_extract(r.document,'$.timeline_id')=?
         ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(r.document,'$.created_at')) DESC, r.id
@@ -384,7 +385,7 @@ def _build_entry(db, timeline_id, *, compact=False):
     entry['external_ref'] = value.get('external_ref')
     cfg = {}
     if active_doc:
-        l_row = db.execute("SELECT json_extract(document,'$.version') FROM loop_definitions WHERE key=?", (active_doc.get('loop_key'),)).fetchone()
+        l_row = db.execute('SELECT version FROM loop_definition_meta WHERE key=?', (active_doc.get('loop_key'),)).fetchone()
         if l_row and l_row[0]:
             cfg['loop_version'] = f"v{l_row[0]}"
         for ik, iv in (active_doc.get('inputs') or {}).items():
@@ -436,7 +437,7 @@ _ACTIVE_RUN_JOIN = """
          ORDER BY coalesce(json_extract(r_last.document,'$.last_activity_at'), json_extract(r_last.document,'$.created_at')) DESC, r_last.id DESC
          LIMIT 1)
     )
-    LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
+    LEFT JOIN loop_definition_meta l ON l.key=json_extract(r.document,'$.loop_key')
 """
 
 
@@ -446,7 +447,7 @@ def _select_timeline_ids(db, tag=None, loop_id=None, limit=8):
         filters.append("EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(w.document,'$.tags'),'[]')) WHERE value=?)")
         args.append(tag)
     if loop_id is not None:
-        filters.append("coalesce(json_extract(l.document,'$.id'), json_extract(w.document,'$.loop_id'))=?")
+        filters.append("coalesce(l.loop_id, json_extract(w.document,'$.loop_id'))=?")
         args.append(loop_id)
     where = ' WHERE ' + ' AND '.join(filters) if filters else ''
     rows = db.execute(f"""
@@ -545,7 +546,7 @@ def search_timelines(store, query='', tag=None, loop_id=None, status=None, limit
         filters.append("EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(w.document,'$.tags'),'[]')) WHERE value=?)")
         args.append(tag_val)
     if loop_val is not None:
-        filters.append("coalesce(json_extract(l.document,'$.id'), json_extract(w.document,'$.loop_id'))=?")
+        filters.append("coalesce(l.loop_id, json_extract(w.document,'$.loop_id'))=?")
         args.append(loop_val)
     if status is not None:
         if status == 'continued':
@@ -559,7 +560,7 @@ def search_timelines(store, query='', tag=None, loop_id=None, status=None, limit
             instr(lower(coalesce(json_extract(w.document,'$.title'),'')), ?) > 0
             OR instr(lower(coalesce(json_extract(w.document,'$.objective'),'')), ?) > 0
             OR instr(lower(coalesce(json_extract(w.document,'$.constraints'),'')), ?) > 0
-            OR instr(lower(coalesce(json_extract(l.document,'$.name'), json_extract(w.document,'$.loop_name'), '')), ?) > 0
+            OR instr(lower(coalesce(l.loop_name, json_extract(w.document,'$.loop_name'), '')), ?) > 0
             OR EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(w.document,'$.tags'),'[]')) WHERE instr(lower(value), ?) > 0)
             OR EXISTS (SELECT 1 FROM work_entries e WHERE e.timeline_id=w.id AND instr(lower(coalesce(json_extract(e.document,'$.text'),'')), ?) > 0)
             OR EXISTS (SELECT 1 FROM work_state s WHERE s.timeline_id=w.id

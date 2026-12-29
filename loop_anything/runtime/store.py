@@ -9,6 +9,9 @@ from pathlib import Path
 from loop_anything.runtime.model import Conflict, Invalid, validate
 
 
+_UNSET = object()
+
+
 def uid(prefix):
     return prefix + '-' + uuid.uuid4().hex[:12]
 
@@ -16,6 +19,8 @@ def uid(prefix):
 class Store:
     def __init__(self, filename, journal_mode=None):
         self.filename = str(filename)
+        self._journal_mode = None
+        self._keep_awake_cache = _UNSET
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             existing=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_settings'").fetchone()
@@ -23,14 +28,51 @@ class Store:
             mode=journal_mode or (json.loads(saved[0]) if saved else 'WAL')
             if mode not in ('WAL','DELETE'):raise Invalid('Unsupported journal mode')
             db.execute('PRAGMA journal_mode='+mode)
+            self._journal_mode = mode
+            if mode == 'WAL':
+                db.execute('PRAGMA synchronous=NORMAL')
             db.executescript('''
             CREATE TABLE IF NOT EXISTS loop_definitions (key TEXT PRIMARY KEY, digest TEXT, document TEXT, implementations TEXT);
+            CREATE TABLE IF NOT EXISTS loop_definition_meta (
+              key TEXT PRIMARY KEY, loop_id TEXT, loop_name TEXT, version TEXT);
+            CREATE INDEX IF NOT EXISTS loop_definition_meta_loop_id ON loop_definition_meta(loop_id);
+            CREATE TRIGGER IF NOT EXISTS loop_definition_meta_ai AFTER INSERT ON loop_definitions BEGIN
+              INSERT OR REPLACE INTO loop_definition_meta(key, loop_id, loop_name, version)
+              VALUES (new.key, json_extract(new.document,'$.id'), json_extract(new.document,'$.name'), json_extract(new.document,'$.version'));
+            END;
+            CREATE TRIGGER IF NOT EXISTS loop_definition_meta_au AFTER UPDATE OF document ON loop_definitions BEGIN
+              INSERT OR REPLACE INTO loop_definition_meta(key, loop_id, loop_name, version)
+              VALUES (new.key, json_extract(new.document,'$.id'), json_extract(new.document,'$.name'), json_extract(new.document,'$.version'));
+            END;
+            CREATE TRIGGER IF NOT EXISTS loop_definition_meta_ad AFTER DELETE ON loop_definitions BEGIN
+              DELETE FROM loop_definition_meta WHERE key=old.key;
+            END;
             CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS platform_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS timeline_parts (
               run_id TEXT NOT NULL, section TEXT NOT NULL, item TEXT NOT NULL,
               position INTEGER NOT NULL, document TEXT NOT NULL,
               PRIMARY KEY(run_id, section, item));
+            CREATE INDEX IF NOT EXISTS timeline_parts_pos
+              ON timeline_parts(run_id, section, position);
+            CREATE INDEX IF NOT EXISTS timeline_parts_kind
+              ON timeline_parts(run_id, section, json_extract(document,'$.kind'), position);
+            CREATE INDEX IF NOT EXISTS timeline_parts_fail_trans
+              ON timeline_parts(run_id, json_extract(document,'$.execution'), json_extract(document,'$.at'))
+              WHERE section='history' AND json_extract(document,'$.kind')='transition'
+                AND (json_extract(document,'$.detail.to') IN ('fault','retry','agent')
+                     OR json_extract(document,'$.detail.accepted')=0);
+            CREATE INDEX IF NOT EXISTS timeline_parts_pending_notif
+              ON timeline_parts(run_id)
+              WHERE section='notifications' AND json_extract(document,'$.status')='pending';
+            CREATE INDEX IF NOT EXISTS runs_active_sched
+              ON runs(id)
+              WHERE json_extract(document,'$.status')='running'
+                 OR (json_extract(document,'$.status')='paused'
+                     AND coalesce(json_extract(document,'$.settings.termination_signal'),'')!='');
+            CREATE INDEX IF NOT EXISTS runs_visible_activity
+              ON runs(coalesce(json_extract(document,'$.last_activity_at'), json_extract(document,'$.created_at')) DESC, id)
+              WHERE json_extract(document,'$.archived_at') IS NULL;
             CREATE TABLE IF NOT EXISTS loop_drafts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, updated_at REAL NOT NULL, document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS loop_packages (key TEXT PRIMARY KEY, digest TEXT NOT NULL, root TEXT NOT NULL, document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS run_requests (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, fingerprint TEXT NOT NULL, receipt TEXT);
@@ -56,6 +98,10 @@ class Store:
             from loop_anything.packaging.packages import initialize_aliases
             initialize_aliases(db)
             db.execute('BEGIN IMMEDIATE')
+            db.execute("""INSERT OR IGNORE INTO loop_definition_meta(key, loop_id, loop_name, version)
+                SELECT key, json_extract(document,'$.id'), json_extract(document,'$.name'), json_extract(document,'$.version')
+                FROM loop_definitions""")
+            db.execute('DELETE FROM loop_definition_meta WHERE key NOT IN (SELECT key FROM loop_definitions)')
             db.execute(
                 "INSERT OR IGNORE INTO work_objects(kind, id, document) VALUES ('platform_meta', 'workspace_identity', ?)",
                 (json.dumps({'id': 'workspace_identity', 'workspace_id': 'workspace-' + uuid.uuid4().hex}, ensure_ascii=False),),
@@ -96,20 +142,31 @@ class Store:
     def connection(self):
         db = sqlite3.connect(self.filename, timeout=15)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=15000')
+        db.execute('PRAGMA temp_store=MEMORY')
+        db.execute('PRAGMA cache_size=-16000')
+        if getattr(self, '_journal_mode', None) == 'WAL':
+            db.execute('PRAGMA synchronous=NORMAL')
         try:
             yield db
         finally:
             db.close()
 
     def keep_awake(self, value=None, default=True):
+        if value is None and self._keep_awake_cache is not _UNSET:
+            return default if self._keep_awake_cache is None else self._keep_awake_cache
         with self.connection() as db:
             if value is not None:
                 if type(value) is not bool:
                     raise Invalid('keep_awake must be a boolean')
                 db.execute("INSERT INTO platform_settings VALUES ('keep_awake', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
                 db.commit()
+                self._keep_awake_cache = value
+                return value
             row = db.execute("SELECT value FROM platform_settings WHERE key='keep_awake'").fetchone()
-            return json.loads(row[0]) if row else default
+            stored = json.loads(row[0]) if row else None
+            self._keep_awake_cache = stored
+            return default if stored is None else stored
 
     def notification_channels(self, channels=None, revision=None):
         from loop_anything.runtime.notifications import validate_channels
@@ -131,7 +188,7 @@ class Store:
         from loop_anything.runtime.run_methods import published
         return published(self,install(self,make_archive({'loop_definition':loop_definition,'implementations':implementations})))
 
-    def catalog(self, include_archived=True, *, key=None):
+    def catalog(self, include_archived=True, *, key=None, summary=False):
         filters, args = [], []
         if key is not None:
             filters.append('d.key=?')
@@ -153,14 +210,57 @@ class Store:
                         'updated_at': ar['updated_at'],
                         'note': ar['note'] or '',
                     })
+            rows = db.execute(query+' ORDER BY d.key', args)
+            if summary:
+                from loop_anything.runtime.implementations import options as impl_options
+                result = []
+                for r in rows:
+                    bp = json.loads(r['document'])
+                    impls = json.loads(r['implementations'])
+                    nodes = bp.get('nodes') or {}
+                    guide = bp.get('guide') if isinstance(bp.get('guide'), dict) else {}
+                    result.append({
+                        'key': r['key'],
+                        'archived_at': r['archived_at'],
+                        'package_key': r['package_key'],
+                        'aliases': aliases_by_key.get(r['key'], []),
+                        'loop_definition': {
+                            'id': bp.get('id'),
+                            'name': bp.get('name'),
+                            'version': bp.get('version'),
+                            'description': bp.get('description', ''),
+                            'guide': {'purpose': guide.get('purpose', '')},
+                        },
+                        'node_count': len(nodes),
+                        'bound_node_count': sum(1 for nid in nodes if impl_options(impls.get(nid))),
+                    })
+                return result
             return [dict(key=r['key'],archived_at=r['archived_at'],loop_definition=json.loads(r['document']),
                          implementations=json.loads(r['implementations']),
                          aliases=aliases_by_key.get(r['key'], []),
                          **({'package_key':r['package_key']} if r['package_key'] else {}))
-                    for r in db.execute(query+' ORDER BY d.key',args)]
+                    for r in rows]
 
-    def drafts(self, include_archived=True):
+    def drafts(self, include_archived=True, *, summary=False):
         with self.connection() as db:
+            if summary:
+                rows = db.execute("""SELECT d.id, d.revision, d.updated_at, l.archived_at,
+                    json_extract(d.document,'$.loop_definition.id') AS loop_id,
+                    json_extract(d.document,'$.loop_definition.name') AS loop_name,
+                    json_extract(d.document,'$.loop_definition.version') AS loop_version
+                    FROM loop_drafts d LEFT JOIN loop_library l ON l.key=d.id
+                    ORDER BY d.updated_at DESC""")
+                return [{
+                    'id': r['id'],
+                    'revision': r['revision'],
+                    'updated_at': r['updated_at'],
+                    'archived_at': r['archived_at'],
+                    'loop_definition': {
+                        'id': r['loop_id'],
+                        'name': r['loop_name'],
+                        'version': r['loop_version'],
+                    },
+                } for r in rows if include_archived or not r['archived_at']]
             archived = dict(db.execute('SELECT key, archived_at FROM loop_library'))
             return [dict(id=r['id'], revision=r['revision'], updated_at=r['updated_at'], archived_at=archived.get(r['id']), **json.loads(r['document']))
                     for r in db.execute('SELECT * FROM loop_drafts ORDER BY updated_at DESC') if include_archived or not archived.get(r['id'])]
@@ -402,7 +502,7 @@ class Store:
         from loop_anything.runtime.flow_agent import materialize
         materialize(run, run.get('configuration', {}).get('package_root'))
 
-    def _load(self, db, run_id, *, include_history=True, include_arrangements=True):
+    def _load(self, db, run_id, *, include_history=True, include_arrangements=True, include_business_state=True, include_records=True):
         row = db.execute('SELECT document FROM runs WHERE id=?', (run_id,)).fetchone()
         if row is None:
             raise Invalid('Unknown Run')
@@ -430,8 +530,13 @@ class Store:
             timeline=timelines.get(db,run['timeline_id'])
             timelines.project(run,timeline)
             from loop_anything.runtime import business_state
-            run['business_state']=business_state.load(db,timeline)
-            run['records']=business_state.results(db,run['timeline_id'])
+            run['business_state']=business_state.load(db,timeline) if include_business_state else {'records': []}
+            if include_records is True:
+                run['records']=business_state.results(db,run['timeline_id'])
+            elif include_records == 'meta':
+                run['records']=business_state.results_meta(db,run['timeline_id'])
+            else:
+                run['records']={}
             if include_arrangements:
                 run['arrangements']=business_state.arrangements(db,run['timeline_id'],run['tasks'])
         return run
@@ -485,14 +590,19 @@ class Store:
         """No definition, record values or attempt archives needed for scheduling."""
         with self.connection() as db:
             db.execute('BEGIN')
-            result = []
-            for row in db.execute('SELECT document FROM runs'):
-                run = json.loads(row[0])
-                pending = any(json.loads(r[0])['status'] == 'pending' for r in db.execute(
-                    "SELECT document FROM timeline_parts WHERE run_id=? AND section='notifications'", (run['id'],)))
-                if run['status'] == 'running' or pending or (run['status'] == 'paused' and run.get('settings', {}).get('termination_signal')):
-                    result.append({'id': run['id'], 'status': run['status']})
-            return result
+            rows = db.execute("""
+                SELECT id, json_extract(document,'$.status') AS status FROM runs
+                WHERE json_extract(document,'$.status')='running'
+                   OR (json_extract(document,'$.status')='paused'
+                       AND coalesce(json_extract(document,'$.settings.termination_signal'),'')!='')
+                UNION
+                SELECT r.id, json_extract(r.document,'$.status') AS status FROM runs r
+                WHERE r.id IN (
+                    SELECT DISTINCT run_id FROM timeline_parts
+                    WHERE section='notifications' AND json_extract(document,'$.status')='pending'
+                )
+            """).fetchall()
+            return [{'id': row['id'], 'status': row['status']} for row in rows]
 
     @contextmanager
     def edit(self, run_id, _db=None):

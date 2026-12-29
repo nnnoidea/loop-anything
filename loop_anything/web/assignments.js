@@ -147,7 +147,7 @@ async function refreshAssignments(force=false){
     return;
   }
   if(page!=='rsi')return;
-  if(!force&&Date.now()-assignmentLastRead<3000)return;
+  if(!force&&Date.now()-assignmentLastRead<30000)return;
   assignmentLastRead=Date.now();
   const serial=++assignmentSerial;
   const loopFilter=activeRoute.loopId?'?loop_id='+encodeURIComponent(activeRoute.loopId):'';

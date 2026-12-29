@@ -76,7 +76,7 @@ jsonDialog.innerHTML=`<div class="dialog-heading"><h2>完整定义与节点实�
 document.body.append(jsonDialog);
 
 async function loadDraftCards(){
-  savedDrafts=await api('drafts?include_archived='+String(!!$('show-archived-loops')?.checked));
+  savedDrafts=await api('drafts?include_archived='+String(!!$('show-archived-loops')?.checked)+'&summary=true');
   $('draft-cards').innerHTML=savedDrafts.length?`<section class="panel draft-list"><h2>草稿</h2>${savedDrafts.map(d=>`<div class="draft-row"><div>${esc(d.loop_definition.name || d.loop_definition.id || '未命名Loop 定义')}<small>${d.archived_at?'已归档 · ':''}revision ${d.revision} · ${new Date(d.updated_at*1000).toLocaleString('zh-CN')}</small></div><button data-open-draft="${esc(d.id)}">查看 Loop →</button></div>`).join('')}</section>`:'';
 }
 async function platformCall(tool,values={},options){

@@ -831,6 +831,7 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
   else if (!switchedLoop && hasContent && typeof setLoadingState === 'function') setLoadingState(root, true);
   else root.innerHTML = '<p class="empty-inline">正在读取复盘报告与回归评测记录…</p>';
   try {
+    const needCat = !loopItem.installedKey && typeof ensureCatalogSummary === 'function' && (!Array.isArray(catalog) || !catalog.length);
     const [reviewsData, listed, runsData] = await Promise.all([
       api('assignments/review').catch(() => ({items: []})),
       platformCall('check_loop', {
@@ -838,6 +839,7 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
         ...(route.tag ? {tag: route.tag} : {}),
       }),
       platformCall('check_loop', {mode: 'eval_cases', operation: 'list_runs', loop_id: loopId}),
+      needCat ? ensureCatalogSummary().catch(() => null) : null,
     ]);
     if (serial !== evalLoadSerial || page !== 'editor' || activeRoute.tab !== 'review' || editor?.loop_definition?.id !== loopId) return;
     evalState.lastReviewFetch = Date.now();
@@ -861,15 +863,27 @@ async function showLoopReviewPanel(loopItem, route = activeRoute) {
     }
     evalState.loadingRun = !(evalState.activeResult && evalState.activeResult.eval_run_id === nextRunId);
     renderLoopReviewPanelView();
-    const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId});
+    const nextRunMeta = evalState.evalRuns.find(r => r.id === nextRunId);
+    const preBaseId = defaultBaselineForResult(nextRunMeta);
+    const fetchBase = preBaseId !== 'historical' && !evalState.baselineRunCache[preBaseId];
+    const [{eval_run}, baseRes] = await Promise.all([
+      platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId}),
+      fetchBase ? platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: preBaseId}).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (baseRes?.eval_run?.id) evalState.baselineRunCache[baseRes.eval_run.id] = baseRes.eval_run;
     if (serial !== evalLoadSerial || page !== 'editor' || activeRoute.tab !== 'review' || evalState.activeRunId !== nextRunId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
     evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
     const defBase = defaultBaselineForResult(eval_run);
     evalState.compareBaselineId = defBase;
-    renderLoopReviewPanelView();
-    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
+    if (defBase === 'historical' || evalState.baselineRunCache[defBase]) {
+      evalState.loadingBaseline = false;
+      renderLoopReviewPanelView();
+    } else {
+      renderLoopReviewPanelView();
+      await ensureEvalBaselineLoaded(defBase);
+    }
   } catch (error) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;
@@ -944,15 +958,27 @@ async function selectEvalRun(runId) {
   evalState.loadingRun = true;
   renderEvalsView();
   try {
-    const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: runId});
+    const meta = evalState.evalRuns.find(r => r.id === runId);
+    const preBaseId = defaultBaselineForResult(meta);
+    const fetchBase = preBaseId !== 'historical' && !evalState.baselineRunCache[preBaseId];
+    const [{eval_run}, baseRes] = await Promise.all([
+      platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: runId}),
+      fetchBase ? platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: preBaseId}).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (baseRes?.eval_run?.id) evalState.baselineRunCache[baseRes.eval_run.id] = baseRes.eval_run;
     if (serial !== evalRunReadSerial || (page !== 'evals' && !(page === 'editor' && activeRoute.tab === 'review')) || evalState.activeRunId !== runId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
     evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
     const defBase = defaultBaselineForResult(eval_run);
     evalState.compareBaselineId = defBase;
-    renderEvalsView();
-    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
+    if (defBase === 'historical' || evalState.baselineRunCache[defBase]) {
+      evalState.loadingBaseline = false;
+      renderEvalsView();
+    } else {
+      renderEvalsView();
+      await ensureEvalBaselineLoaded(defBase);
+    }
   } catch (error) {
     if (serial !== evalRunReadSerial) return;
     evalState.activeRunId = prevRunId;
@@ -1004,15 +1030,27 @@ async function showEvalsPage(route = activeRoute) {
     }
     evalState.loadingRun = !(evalState.activeResult && evalState.activeResult.eval_run_id === nextRunId);
     renderEvalsView();
-    const {eval_run} = await platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId});
+    const nextRunMeta = evalState.evalRuns.find(r => r.id === nextRunId);
+    const preBaseId = defaultBaselineForResult(nextRunMeta);
+    const fetchBase = preBaseId !== 'historical' && !evalState.baselineRunCache[preBaseId];
+    const [{eval_run}, baseRes] = await Promise.all([
+      platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: nextRunId}),
+      fetchBase ? platformCall('check_loop', {mode: 'eval_cases', operation: 'read_run', eval_run_id: preBaseId}).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (baseRes?.eval_run?.id) evalState.baselineRunCache[baseRes.eval_run.id] = baseRes.eval_run;
     if (serial !== evalLoadSerial || page !== 'evals' || evalState.activeRunId !== nextRunId) return;
     evalState.activeResult = {...eval_run, eval_run_id: eval_run.id};
     evalState.baselineRunCache[eval_run.id] = eval_run;
     evalState.loadingRun = false;
     const defBase = defaultBaselineForResult(eval_run);
     evalState.compareBaselineId = defBase;
-    renderEvalsView();
-    if (defBase !== 'historical') await ensureEvalBaselineLoaded(defBase);
+    if (defBase === 'historical' || evalState.baselineRunCache[defBase]) {
+      evalState.loadingBaseline = false;
+      renderEvalsView();
+    } else {
+      renderEvalsView();
+      await ensureEvalBaselineLoaded(defBase);
+    }
   } catch (error) {
     if (serial !== evalLoadSerial) return;
     evalState.loadingRun = false;

@@ -80,7 +80,7 @@ def _external_charts(db, timeline_id, title):
     return charts
 
 
-def read_unified_topic(store, target_id, *, engine=None):
+def read_unified_topic(store, target_id, *, engine=None, include_detail=False):
     """Return a single normalized read model for any Timeline (native Run or external Push)."""
     with store.connection() as db:
         db.execute('BEGIN')
@@ -92,8 +92,11 @@ def read_unified_topic(store, target_id, *, engine=None):
             if row:
                 run_doc = json.loads(row[0])
 
+        outlets_pool = notifications.available_outlets(store, _db=db)
         ext = tl.get('external') if isinstance(tl.get('external'), dict) else None
-        sub = notifications.normalize_topic_subscription(store, tl.get('subscription'), owner=tl.get('owner', ''), _db=db)
+        sub = notifications.normalize_topic_subscription(
+            store, tl.get('subscription'), owner=tl.get('owner', ''), _db=db, _pool=outlets_pool,
+        )
 
         if ext is not None and run_doc is None:
             st = ext.get('status') or 'running'
@@ -112,7 +115,7 @@ def read_unified_topic(store, target_id, *, engine=None):
                 headline = inc_sum or extract_error_root_cause(headline)
             resolved_steps = external_reports.resolve_steps(ext)
             step_progress = external_reports.summarize_steps(resolved_steps)
-            return {
+            topic = {
                 'topic_id': tl_id,
                 'timeline_id': tl_id,
                 'run_id': None,
@@ -150,56 +153,83 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'last_activity_at': float(ext.get('last_report_at') or tl.get('created_at') or 0.0),
                 'can_migrate_to_loop': True,
                 'handoff_url': f'/api/topics/{tl_id}/handoff',
-                'outlets': notifications.available_outlets(store, _db=db),
+                'outlets': outlets_pool,
+            }
+        else:
+            # Native Loop Timeline (or migrated Timeline now owned by active_run_id)
+            st = (run_doc or {}).get('status') or 'completed'
+            if (run_doc or {}).get('superseded_by'):
+                st = 'continued'
+            from loop_anything.runtime.monitoring import run_charts
+            charts = run_charts(db, {'id': run_doc['id'], 'title': run_doc.get('title', ''), 'timeline_id': tl_id}) if run_doc else []
+            if ext:
+                ext_charts = _external_charts(db, tl_id, tl.get('title') or (run_doc or {}).get('title') or tl_id)
+                seen_names = {c.get('name') for c in charts}
+                charts = charts + [c for c in ext_charts if c.get('name') not in seen_names]
+            sparkline = _extract_sparkline(charts) or (ext.get('sparkline') if ext else None)
+            primary_metric = {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None
+            ext_steps = external_reports.resolve_steps(ext) if ext else []
+            ext_step_progress = external_reports.summarize_steps(ext_steps) if ext_steps else None
+            topic = {
+                'topic_id': tl_id,
+                'timeline_id': tl_id,
+                'run_id': (run_doc or {}).get('id'),
+                'source_kind': 'native_run',
+                'external_key': tl.get('external_key') or '',
+                'title': tl.get('title') or (run_doc or {}).get('title') or tl_id,
+                'owner': tl.get('owner') or (run_doc or {}).get('created_by') or '',
+                'tags': list(tl.get('tags') or []),
+                'external_ref': tl.get('external_ref'),
+                'status': st,
+                'status_label': STATUS_LABELS.get(st, st),
+                'stage': '',
+                'steps': ext_steps,
+                'step_progress': ext_step_progress,
+                'headline': (run_doc or {}).get('attention_error') or tl.get('objective') or '',
+                'primary_metric': primary_metric,
+                'sparkline': sparkline,
+                'rounds': external_reports.list_external_rounds(db, tl_id, limit=50) if ext else [],
+                'config': dict((ext or {}).get('config') or {}),
+                'incidents': [],
+                'artifacts': list((ext or {}).get('artifacts') or []),
+                'source_hint': (ext or {}).get('source_hint'),
+                'failure_count': 0,
+                'heartbeat_ttl_seconds': None,
+                'dormant': False,
+                'charts': charts,
+                'subscription': sub,
+                'last_activity_at': float((run_doc or {}).get('last_activity_at') or (run_doc or {}).get('created_at') or tl.get('created_at') or 0.0),
+                'can_migrate_to_loop': False,
+                'handoff_url': None,
+                'outlets': outlets_pool,
             }
 
-        # Native Loop Timeline (or migrated Timeline now owned by active_run_id)
-        st = (run_doc or {}).get('status') or 'completed'
-        if (run_doc or {}).get('superseded_by'):
-            st = 'continued'
-        from loop_anything.runtime.monitoring import run_charts
-        charts = run_charts(db, {'id': run_doc['id'], 'title': run_doc.get('title', ''), 'timeline_id': tl_id}) if run_doc else []
-        if ext:
-            ext_charts = _external_charts(db, tl_id, tl.get('title') or (run_doc or {}).get('title') or tl_id)
-            seen_names = {c.get('name') for c in charts}
-            charts = charts + [c for c in ext_charts if c.get('name') not in seen_names]
-        sparkline = _extract_sparkline(charts) or (ext.get('sparkline') if ext else None)
-        primary_metric = {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None
-        ext_steps = external_reports.resolve_steps(ext) if ext else []
-        ext_step_progress = external_reports.summarize_steps(ext_steps) if ext_steps else None
-        return {
-            'topic_id': tl_id,
-            'timeline_id': tl_id,
-            'run_id': (run_doc or {}).get('id'),
-            'source_kind': 'native_run',
-            'external_key': tl.get('external_key') or '',
-            'title': tl.get('title') or (run_doc or {}).get('title') or tl_id,
-            'owner': tl.get('owner') or (run_doc or {}).get('created_by') or '',
-            'tags': list(tl.get('tags') or []),
-            'external_ref': tl.get('external_ref'),
-            'status': st,
-            'status_label': STATUS_LABELS.get(st, st),
-            'stage': '',
-            'steps': ext_steps,
-            'step_progress': ext_step_progress,
-            'headline': (run_doc or {}).get('attention_error') or tl.get('objective') or '',
-            'primary_metric': primary_metric,
-            'sparkline': sparkline,
-            'rounds': external_reports.list_external_rounds(db, tl_id, limit=50) if ext else [],
-            'config': dict((ext or {}).get('config') or {}),
-            'incidents': [],
-            'artifacts': list((ext or {}).get('artifacts') or []),
-            'source_hint': (ext or {}).get('source_hint'),
-            'failure_count': 0,
-            'heartbeat_ttl_seconds': None,
-            'dormant': False,
-            'charts': charts,
-            'subscription': sub,
-            'last_activity_at': float((run_doc or {}).get('last_activity_at') or (run_doc or {}).get('created_at') or tl.get('created_at') or 0.0),
-            'can_migrate_to_loop': False,
-            'handoff_url': None,
-            'outlets': notifications.available_outlets(store, _db=db),
-        }
+        if not include_detail:
+            return topic
+
+        tl_detail = timelines._read_in_db(
+            store, db, tl_id, after=0, limit=15, newest_first=True,
+            outlets_pool=outlets_pool, timeline_doc=tl, run_header=run_doc,
+        )
+        merged = dict(tl_detail, **topic)
+        if tl.get('import_source') is not None:
+            merged['import_source'] = tl['import_source']
+        if merged['source_kind'] != 'external_push':
+            active_run_id = (
+                (merged.get('timeline') or {}).get('active_run_id')
+                or merged.get('run_id')
+                or (merged['runs'][0]['id'] if merged.get('runs') else None)
+            )
+            if active_run_id and engine is not None:
+                from loop_anything.interfaces.run_workspace import read_workspace
+                try:
+                    merged['workspace_run'] = read_workspace(
+                        store, engine.timeline_runtime, active_run_id, {'tab': 'task-history'},
+                        _db=db, _outlets_pool=outlets_pool,
+                    )
+                except Invalid:
+                    pass
+        return merged
 
 
 def subscribe_unified_topic(store, target_id, body, *, engine=None, base_url=''):

@@ -236,25 +236,58 @@ $('platform-power-switch').onchange=()=>safely(async()=>{
 let promptDefaults={};
 let activeLens = 'cockpit', cockpitMetric = '', cockpitFocusedRound = '', listSignature = '', inspectSignature = '';
 const cockpitPolarityOverrides = new Map();
+let cockpitPrefRev = 0, lastCockpitRunRef = null, lastCockpitStateKey = '', runDomDeferred = false;
 let runViewRequest=null, runViewFailure=null;
 const runViewTimeout=25000;
+const PLATFORM_POLL_MS = 30000, TERMINAL_RUN_POLL_MS = 30000;
+let lastPlatformReadAt = 0, lastRunWorkspacePollAt = 0, platformOffline = false;
+const API_ETAG_MAX = 64;
+const apiEtagCache = new Map();
+const API_ETAG_SKIP = new Set(['spaces']);
+function apiEtagEligible(url, data, noCache) {
+  if (data !== undefined || noCache) return false;
+  const base = String(url || '').split('?')[0];
+  return !API_ETAG_SKIP.has(base);
+}
+function apiEtagStore(key, etag, value) {
+  if (apiEtagCache.has(key)) apiEtagCache.delete(key);
+  apiEtagCache.set(key, {etag, data: value});
+  if (apiEtagCache.size > API_ETAG_MAX) {
+    const oldest = apiEtagCache.keys().next().value;
+    apiEtagCache.delete(oldest);
+  }
+}
+function clearApiEtagCache() { apiEtagCache.clear(); }
 const time = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12:false});
 const nodeLabel = id => run?.loop_definition.nodes[id]?.label || id;
 const taskNode = (t, r=run) => (t?.contract_id && r?.historical_contracts?.[t.contract_id]) || r?.loop_definition?.nodes?.[t?.spec?.node] || null;
 const attemptNode = (a, r=run) => (a?.contract_id && r?.historical_contracts?.[a.contract_id]) || r?.loop_definition?.nodes?.[a?.node] || null;
 const attemptRecords = (a, r=run) => (a?.contract_id && r?.historical_contracts?.[a.contract_id]?.records) || r?.loop_definition?.records || {};
-async function api(url, data, {signal, timeout} = {}) {
+async function api(url, data, {signal, timeout, noCache} = {}) {
   const timer = timeout && typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeout) : null;
   const effective = signal && timer && typeof AbortSignal?.any === 'function' ? AbortSignal.any([signal, timer]) : (signal || timer || undefined);
-  const request = data === undefined ? {signal: effective} : {signal: effective,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)};
+  const useEtag = apiEtagEligible(url, data, noCache);
+  const cacheKey = useEtag ? String(url || '') : '';
+  const cached = useEtag ? apiEtagCache.get(cacheKey) : null;
+  const request = data === undefined
+    ? {signal: effective, ...(cached?.etag ? {headers: {'If-None-Match': cached.etag}} : {})}
+    : {signal: effective, method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)};
   const response = await fetch('/api/' + url, request);
+  if (response.status === 304 && cached) {
+    apiEtagStore(cacheKey, response.headers?.get?.('etag') || cached.etag, cached.data);
+    return cached.data;
+  }
   if (!response.ok){
+    if (useEtag && response.status === 404) apiEtagCache.delete(cacheKey);
     const result=await response.json().catch(()=>null);
     const error=new Error(result?.error?.message || result?.error || `请求失败（HTTP ${response.status}）`);
     error.status=response.status;
     throw error;
   }
-  return response.json();
+  const parsed = await response.json();
+  const etag = response.headers?.get?.('etag');
+  if (useEtag && etag) apiEtagStore(cacheKey, etag, parsed);
+  return parsed;
 }
 function dismissToast(message){
   if(toast.current!==message)return;
@@ -307,14 +340,23 @@ function refreshRunWorkspace(){
   const controller=new AbortController();
   const request={path,serial,controller};
   const current=()=>runViewRequest===request&&serial===navigationSerial&&page==='runs'&&selected===id&&path===runWorkspacePath(id,visibleRunView());
+  const prevRun=run;
   request.promise=fetchRunView(path,controller).then(value=>{
     if(!current())return;
+    lastRunWorkspacePollAt=Date.now();
+    const hadError=Boolean(runViewFailure);
     runViewFailure=null;
+    if(value===prevRun&&!hadError&&!runDomDeferred){
+      if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.refreshLiveTimers==='function'){
+        RunCockpit.refreshLiveTimers($('workspace'));
+      }
+      return;
+    }
     run=value;renderRun({preserveSelection:true});
   }).catch(async error=>{
     if(!current()||controller.signal.aborted&&error.name!=='TimeoutError')return;
     if(error.status===404){
-      run=null;selected=null;await navigateTo({type:'run-list'});return;
+      run=null;selected=null;lastCockpitRunRef=null;runDomDeferred=false;await navigateTo({type:'run-list'});return;
     }
     runViewFailure={path,serial,message:error.message};
     renderInspect({preserveSelection:true});
@@ -361,30 +403,43 @@ function showPage() {
   $('loop_definitions-nav').classList.toggle('active', ['catalog','editor','rsi','evals','resources'].includes(page));
   if(typeof updateNavigationUI==='function')updateNavigationUI();
 }
-async function refresh({initialBoot=false}={}) {
+async function refresh({initialBoot=false,background=false,forcePlatform=false}={}) {
   if(!initialBoot){
-    if(page==='rsi')safely(()=>refreshAssignments());
-    if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(false));
-    if(page==='timeline')safely(refreshObservations);
-    if(page==='timelines')safely(()=>showWorkLibrary(true));
-    if(page==='compare')safely(()=>showComparePage(activeRoute,true));
-    if(page==='overview')refreshWorkOverview();
+    if(page==='rsi')safely(()=>refreshAssignments(!background));
+    if(page==='editor'&&activeRoute.tab==='review'&&typeof refreshLoopReviewStatus==='function')safely(()=>refreshLoopReviewStatus(!background));
+    if(page==='timeline')safely(()=>refreshObservations(!background));
+    if(page==='timelines')safely(()=>showWorkLibrary(background));
+    if(page==='compare')safely(()=>showComparePage(activeRoute,background));
+    if(page==='overview')refreshWorkOverview(!background);
   }
   if (loading) return;
   loading = true;
   try {
-    if(!initialBoot&&page==='run-list')await refreshRunLibrary({preserveSelection:true});
+    if(!initialBoot&&page==='run-list')await refreshRunLibrary({preserveSelection:true,background});
+    if(!initialBoot&&selected&&page==='runs'){
+      const isTerminalRun=Boolean(run&&(run.superseded_by||['completed','terminated','continued'].includes(run.status)));
+      if(!background||!isTerminalRun||Date.now()-lastRunWorkspacePollAt>=TERMINAL_RUN_POLL_MS){
+        await refreshRunWorkspace();
+      }
+    }
+    const needPlatform=initialBoot||forcePlatform||!background||platformOffline
+      ||(page==='settings'&&(activeRoute.tab||'general')==='general')
+      ||(Date.now()-lastPlatformReadAt>=PLATFORM_POLL_MS);
+    if(needPlatform){
+      const platform=await api('platform'),power=platform.keep_awake;
+      lastPlatformReadAt=Date.now();
+      platformOffline=false;
+      if(platform.space&&$('space-current'))$('space-current').textContent=platform.space==='team'?'团队平台':'本地平台';
+      if(!$('platform-version'))document.querySelector('.topbar').insertAdjacentHTML('beforeend','<small id="platform-version" class="muted"></small>');
+      document.querySelector('.brand .version').textContent=platform.service?platform.service.version:'';
+      const verEl = $('platform-version');
+      verEl.textContent = platform.service ? `${formatVersion(platform.service.version)}${platform.service.restart_required ? ' · 需重启' : ''}` : '';
+      verEl.title = platform.service ? `${formatVersion(platform.service.version)} · build ${platform.service.build}${platform.service.restart_required ? '（源码已更新，服务需重启）' : ''}` : '';
+      renderPower(power);
+    }
     $('engine-status').textContent = '服务在线';
-    if(!initialBoot&&selected&&page==='runs')await refreshRunWorkspace();
-    const platform=await api('platform'),power=platform.keep_awake;
-    if(!$('platform-version'))document.querySelector('.topbar').insertAdjacentHTML('beforeend','<small id="platform-version" class="muted"></small>');
-    document.querySelector('.brand .version').textContent=platform.service?platform.service.version:'';
-    const verEl = $('platform-version');
-    verEl.textContent = platform.service ? `${formatVersion(platform.service.version)}${platform.service.restart_required ? ' · 需重启' : ''}` : '';
-    verEl.title = platform.service ? `${formatVersion(platform.service.version)} · build ${platform.service.build}${platform.service.restart_required ? '（源码已更新，服务需重启）' : ''}` : '';
-    renderPower(power);
-    showPage();
-  } catch (error) { $('engine-status').textContent = '连接断开，重连中…';$('platform-power').className='platform-power unprotected';$('platform-power-status').textContent='暂时连不上后台服务，正在重连…';$('platform-power-switch').disabled=true; }
+    if(!initialBoot)showPage();
+  } catch (error) { platformOffline = true; $('engine-status').textContent = '连接断开，重连中…';$('platform-power').className='platform-power unprotected';$('platform-power-status').textContent='暂时连不上后台服务，正在重连…';$('platform-power-switch').disabled=true; }
   finally { loading = false; }
 }
 async function selectRun(id) {
@@ -441,24 +496,36 @@ function syncRunWorkspaceLayout(){
 
 function renderRunCockpit(preserveSelection=false){
   const barEl=$('run-cockpit-bar'), viewEl=$('run-cockpit-view');
-  if(!barEl||!viewEl||!run||typeof RunCockpit==='undefined')return;
+  if(!barEl||!viewEl||!run||typeof RunCockpit==='undefined')return false;
+  const utilityTabActive=activeTab!=='task-history';
+  const stateKey=`${activeLens}|${selectedTask||''}|${cockpitFocusedRound}|${cockpitMetric}|${utilityTabActive}|${cockpitPrefRev}`;
+  if(run===lastCockpitRunRef&&stateKey===lastCockpitStateKey){
+    if(typeof RunCockpit.refreshLiveTimers==='function')RunCockpit.refreshLiveTimers($('workspace'));
+    syncRunWorkspaceLayout();
+    return false;
+  }
   const model=RunCockpit.adaptRunToCockpit(run,{
     selectedMetric:cockpitMetric,
     polarityOverrides:cockpitPolarityOverrides,
   });
-  const utilityTabActive=activeTab!=='task-history';
   const state={lens:activeLens,selectedTask,focusedRound:cockpitFocusedRound,showSubscription:true,utilityTabActive};
   const barHtml=RunCockpit.renderCockpitBar(model,state);
   const viewHtml=RunCockpit.renderCockpitView(model,state);
   RunCockpit.patchDOM(barEl,barHtml,{preserveSelection});
   if(!utilityTabActive)RunCockpit.patchDOM(viewEl,viewHtml,{preserveSelection});
+  const deferred=barEl.lastMarkup!==barHtml||(!utilityTabActive&&viewEl.lastMarkup!==viewHtml);
+  if(!deferred){
+    lastCockpitRunRef=run;
+    lastCockpitStateKey=stateKey;
+  }
   RunCockpit.bindCockpit($('workspace'),{
     getRunId:()=>run?.id||'',
     onLensChange:lens=>setRunLens(lens),
-    onMetricChange:key=>{cockpitMetric=key;renderRunCockpit(false);},
+    onMetricChange:key=>{cockpitMetric=key;cockpitPrefRev++;renderRunCockpit(false);},
     onFlipPolarity:(key,curLower,scopeId)=>{
       const sKey=scopeId?`${scopeId}::${key}`:key;
       cockpitPolarityOverrides.set(sKey,!curLower);
+      cockpitPrefRev++;
       renderRunCockpit(false);
     },
     onFocusTask:taskId=>{
@@ -468,6 +535,7 @@ function renderRunCockpit(preserveSelection=false){
     },
     onFocusRound:roundKey=>{
       cockpitFocusedRound=roundKey;
+      cockpitPrefRev++;
       renderRunCockpit(false);
       requestAnimationFrame(()=>{
         const target=viewEl.querySelector(`[data-cockpit-round="${CSS.escape(roundKey)}"]`);
@@ -480,6 +548,7 @@ function renderRunCockpit(preserveSelection=false){
     onMutated:()=>refresh(),
   });
   syncRunWorkspaceLayout();
+  return deferred;
 }
 
 function renderRun({preserveSelection=false}={}) {
@@ -490,12 +559,18 @@ function renderRun({preserveSelection=false}={}) {
     'run-key':formatVersion(run.loop_definition.version),
     'run-id':run.id+' · '+(run.created_by||'未署名')+(run.archived_at?' · 已归档':''),
   };
+  let deferred=false;
   for(const [id,text] of Object.entries(metadata)){
     const field=$(id);
-    if(field.textContent!==text&&(!preserveSelection||!hasTextSelection(field)))field.textContent=text;
+    if(field&&field.textContent!==text){
+      if(preserveSelection&&hasTextSelection(field))deferred=true;
+      else field.textContent=text;
+    }
   }
   $('run-key').title=loopName;
-  updateMarkup($('run-status'),badge(run.status),preserveSelection);
+  const statusEl=$('run-status'),statusHtml=badge(run.status);
+  updateMarkup(statusEl,statusHtml,preserveSelection);
+  if(statusEl&&statusEl.lastMarkup!==statusHtml)deferred=true;
   if($('archive-run'))$('archive-run').textContent=run.archived_at?'取消归档':'归档';
   const simulation = run.simulation ?? Object.values(run.implementations).some(entry => Object.values(implementationOptions(entry)).some(b => b.kind === 'mock' || b.simulation));
   $('simulation-label').hidden = !simulation;
@@ -503,10 +578,17 @@ function renderRun({preserveSelection=false}={}) {
   $('pause-run').textContent = run.status === 'paused' ? '▷ 恢复' : 'Ⅱ 暂停';
   $('pause-run').hidden = $('stop-run').hidden = Boolean(run.superseded_by);
   $('pause-run').disabled = $('stop-run').disabled = ended;
-  renderRunCockpit(preserveSelection);
-  renderTimelineSettings(preserveSelection);
-  if (!['TEXTAREA','INPUT','SELECT'].includes(document.activeElement?.tagName) || !document.activeElement.closest('#inspect')) renderInspect({preserveSelection});
-  loadSettings(preserveSelection);
+  if(renderRunCockpit(preserveSelection))deferred=true;
+  if(renderTimelineSettings(preserveSelection))deferred=true;
+  const inspectInputFocused=['TEXTAREA','INPUT','SELECT'].includes(document.activeElement?.tagName)&&Boolean(document.activeElement.closest?.('#inspect'));
+  if(inspectInputFocused){
+    if(preserveSelection)deferred=true;
+  }else if(renderInspect({preserveSelection})===false){
+    deferred=true;
+  }
+  if(loadSettings(preserveSelection))deferred=true;
+  runDomDeferred=deferred;
+  return !deferred;
 }
 function loadSettings(preserveSelection){
   const markup=`${['running','paused'].includes(run.status)&&!run.superseded_by?'<label><input type="checkbox" id="follow-loop-updates" '+(run.follow_loop_updates?'checked':'')+'> 自动应用此 Loop 的新版本</label>':''}<p>目标和约束保存在所属 Timeline 中，可在对话中让 Agent 调整。</p>${run.timeline_id?'<button data-work-timeline="'+esc(run.timeline_id)+'">查看所属 Timeline</button>':''}${run.settings.objective?`<h3>目标</h3><p>${esc(run.settings.objective)}</p>`:''}${run.settings.constraints?`<h3>约束</h3><p>${esc(run.settings.constraints)}</p>`:''}`;
@@ -518,7 +600,9 @@ function loadSettings(preserveSelection){
     ${!policy.guardian?.active||!policy.guardian?.agent?'<p class="small recovery-warning">独立监护未在线或未配置 Agent，不能保证自动处理。</p>':''}
     <label>故障通知 <select id="run-view-notify"><option value="existing">沿用现有订阅</option><option value="immediate" ${policy.notify==='immediate'?'selected':''}>立即通知</option><option value="unverified" ${policy.mode==='off'?'disabled':''} ${policy.notify==='unverified'?'selected':''}>未恢复或需人工时通知</option></select></label>
     ${policy.latest?`<p>最近事件：${esc(policy.latest.name)} · ${esc(policy.latest.detail)}</p>`:''}</fieldset>`:'';
-  updateMarkup($('run-settings-readonly'),markup+repair,preserveSelection);
+  const settingsEl=$('run-settings-readonly'),fullMarkup=markup+repair;
+  updateMarkup(settingsEl,fullMarkup,preserveSelection);
+  return Boolean(settingsEl&&settingsEl.lastMarkup!==fullMarkup);
 }
 function runViewErrorHTML(message){
   return `<div class="notice run-view-error" role="alert"><span>${esc(message)}</span><button data-retry-run-view>重试</button></div>`;
@@ -527,7 +611,7 @@ function renderInspect({preserveSelection=false}={}) {
   const wanted=visibleRunView();
   const path=runWorkspacePath(run.id,wanted);
   if(runViewRequest&&(runViewRequest.path!==path||runViewRequest.serial!==navigationSerial))runViewRequest.controller.abort();
-  if(preserveSelection&&hasTextSelection($('inspect')))return;
+  if(preserveSelection&&hasTextSelection($('inspect')))return false;
   const error=runViewFailure?.path===path&&runViewFailure.serial===navigationSerial?runViewFailure.message:'';
   const ready=!run.workspace_view||Object.keys(wanted).every(key=>run.workspace_view[key]===wanted[key]);
   const issues=runAttentionItems(run);
@@ -547,7 +631,12 @@ function renderInspect({preserveSelection=false}={}) {
     inspectSignature='';
     return;
   }
-  const signature = pretty([run.id,filterNode,wanted,ready,error,run.executions,run.changed_tasks,run.settings.revision,run.tasks,run.agent_sessions,run.task_dependencies,run.agent_tasks,run.task_dispositions,run.notifications,run.events,run.hook_firings,run.controls_available,run.history,run.history_total]);
+  if(activeTab==='hooks'&&typeof ensureNotificationChannelsLoaded==='function'&&typeof notificationChannelsLoaded!=='undefined'&&!notificationChannelsLoaded){
+    ensureNotificationChannelsLoaded().then(()=>{
+      if(page==='runs'&&activeTab==='hooks'){inspectSignature='';renderInspect({preserveSelection:true});}
+    }).catch(()=>{});
+  }
+  const signature = JSON.stringify([run.id,filterNode,wanted,ready,error,run.executions,run.changed_tasks,run.settings.revision,run.tasks,run.agent_sessions,run.task_dependencies,run.agent_tasks,run.task_dispositions,run.notifications,run.events,run.hook_firings,run.controls_available,run.history,run.history_total]);
   if(inspectSignature===signature)return;inspectSignature=signature;
   const detailError=!ready&&wanted.task?error:'';
   const nextViewKey=`${run.id}::${activeTab}`;
@@ -632,18 +721,56 @@ document.addEventListener('keydown',event=>{
 });
 
 let catalogLoadedWithEvals=false,catalogLoadSerial=0,catalogEvalStats=new Map();
+let editorMetaLoaded=false,editorMetaPromise=null,catalogSummaryPromise=null;
+async function ensureEditorMeta(){
+  if(editorMetaLoaded)return;
+  if(editorMetaPromise)return editorMetaPromise;
+  editorMetaPromise=Promise.all([api('agent-prompts'),api('lifecycles')]).then(([prompts,lifecycles])=>{
+    promptDefaults=prompts;
+    lifecycleTemplates=lifecycles;
+    editorMetaLoaded=true;
+  }).catch(error=>{
+    editorMetaPromise=null;
+    throw error;
+  });
+  return editorMetaPromise;
+}
+async function ensureCatalogSummary(){
+  if(catalog.length)return catalog;
+  if(catalogSummaryPromise)return catalogSummaryPromise;
+  catalogSummaryPromise=api('catalog?include_archived=false&summary=true').then(cat=>{
+    if(!catalog.length)catalog=cat;
+    return catalog;
+  }).finally(()=>{catalogSummaryPromise=null;});
+  return catalogSummaryPromise;
+}
+let lastCatalogQuery='';
+function renderCatalogCards({preserveSelection=false}={}){
+  const box=$('catalog-cards');
+  if(!box)return;
+  const query=$('catalog-query')?.value||'';
+  const html=typeof renderCatalogCardsHTML==='function'
+    ?renderCatalogCardsHTML(catalog,catalogEvalStats,query)
+    :(catalog.map(item=>libraryCard(item,catalogEvalStats.get(item.loop_definition.id))).join('') || '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>');
+  const queryChanged=query!==lastCatalogQuery;
+  lastCatalogQuery=query;
+  if(queryChanged){
+    box.innerHTML=html;box.lastMarkup=html;
+  }else{
+    patchPreservingState(box,html,{preserveSelection});
+  }
+}
 async function loadCatalog({includeEvals=true}={}){
   const withEvals=includeEvals!==false,serial=++catalogLoadSerial;
-  const [cat,prompts,lifecycles,evalCases,evalRuns]=await Promise.all([
-    api('catalog?include_archived='+String(!!$('show-archived-loops')?.checked)),
-    api('agent-prompts'),
-    api('lifecycles'),
+  const includeArchived=String(!!$('show-archived-loops')?.checked);
+  const [cat,evalCases,evalRuns]=await Promise.all([
+    api('catalog?include_archived='+includeArchived+'&summary=true'),
     withEvals&&typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list',limit:200}).catch(()=>null):null,
     withEvals&&typeof platformCall==='function'?platformCall('check_loop',{mode:'eval_cases',operation:'list_runs',limit:50}).catch(()=>null):null,
     typeof loadDraftCards==='function'?loadDraftCards():null,
   ]);
   if(serial<catalogLoadSerial&&catalogLoadedWithEvals&&!withEvals)return;
-  catalog=cat;promptDefaults=prompts;lifecycleTemplates=lifecycles;
+  catalog=cat;
   if(withEvals){
     const statsByLoop=new Map();
     for(const c of (evalCases?.cases||[])){
@@ -658,21 +785,19 @@ async function loadCatalog({includeEvals=true}={}){
     catalogEvalStats=statsByLoop;
     catalogLoadedWithEvals=true;
   }
-  $('catalog-cards').innerHTML=catalog.map(item=>libraryCard(item,catalogEvalStats.get(item.loop_definition.id))).join('') || '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>';
+  renderCatalogCards();
 }
+document.addEventListener('input',event=>{
+  if(event.target.id==='catalog-query')renderCatalogCards();
+});
 window.addEventListener('DOMContentLoaded',()=>safely(async()=>{
   const initialRoute=parseRoute(location.hash);
-  if(['catalog','loop','editor','evals','rsi'].includes(initialRoute.type)){
-    await loadCatalog({includeEvals:true});
-    await navigateTo(initialRoute,{replace:true,initial:true,skipCatalogReload:true});
-  }else{
-    const navDone=navigateTo(initialRoute,{replace:true,initial:true});
-    loadCatalog({includeEvals:false}).catch(()=>{});
-    await navDone;
-  }
-  await refresh({initialBoot:true});
-  setInterval(()=>{if(!document.hidden)refresh();},2500);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+  await Promise.all([
+    navigateTo(initialRoute,{replace:true,initial:true}),
+    refresh({initialBoot:true,forcePlatform:true}),
+  ]);
+  setInterval(()=>{if(!document.hidden)refresh({background:true});},2500);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh({background:true});});
 }));
 
 document.addEventListener('change',event=>{

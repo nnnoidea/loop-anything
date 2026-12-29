@@ -363,7 +363,11 @@ async function showComparePage(route, background = false) {
     else if (root) { root.innerHTML = '<p class="empty-inline">正在汇总任务指标与结论…</p>'; root.lastMarkup = ''; }
   }
   try {
-    const data = await platformCall('compare_timelines', args);
+    const needCat = typeof ensureCatalogSummary === 'function' && (!Array.isArray(catalog) || !catalog.length);
+    const [data] = await Promise.all([
+      platformCall('compare_timelines', args),
+      needCat ? ensureCatalogSummary().catch(() => null) : null,
+    ]);
     if (serial !== compareSerial || page !== 'compare') return;
     const sig = JSON.stringify(data);
     if (background && sig === compareSignature) return;

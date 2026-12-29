@@ -196,6 +196,18 @@ def drain_topic_notices(store, *, engine=None, base_url='', runner=None, now=Non
     """Atomically claim and deliver pending/retry-due topic notices outside callers' transactions."""
     now = time.time() if now is None else float(now)
     stale_lease_before = now - 120.0
+    with store.connection() as db:
+        has_due = db.execute(
+            """SELECT 1 FROM work_objects WHERE kind='topic_notice' AND (
+                (json_extract(document,'$.status') IN ('pending','retry')
+                 AND coalesce(json_extract(document,'$.next_retry_at'), 0) <= ?)
+                OR (json_extract(document,'$.status')='sending'
+                    AND coalesce(json_extract(document,'$.claimed_at'), 0) <= ?)
+            ) LIMIT 1""",
+            (now, stale_lease_before),
+        ).fetchone()
+    if not has_due:
+        return []
     due = []
     with work.transaction(store) as db:
         for row in work.rows(db, 'topic_notice'):

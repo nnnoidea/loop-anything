@@ -19,10 +19,9 @@ WORKBENCH_EXTRA = """,coalesce(json_extract(runs.document,'$.created_by'),'') AS
     coalesce(json_extract(runs.document,'$.attention_error'),'') AS attention_error,
     coalesce(json_extract(runs.document,'$.agent_failures'),0) AS agent_failures,
     coalesce(json_extract(runs.document,'$.settings.notification_route'),'') AS notification_route,
-    (SELECT coalesce(nullif(json_extract(document,'$.name'),''),json_extract(document,'$.id'))
-     FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS loop_name,
-    (SELECT json_extract(document,'$.state')
-     FROM loop_definitions WHERE key=json_extract(runs.document,'$.loop_key')) AS state_def"""
+    json_extract(runs.document,'$.loop_key') AS loop_key,
+    (SELECT coalesce(nullif(loop_name,''),loop_id)
+     FROM loop_definition_meta WHERE key=json_extract(runs.document,'$.loop_key')) AS loop_name"""
 
 
 def run_charts(db, run):
@@ -41,6 +40,31 @@ def run_charts(db, run):
             charts.append(dict(run_id=run['id'], run_title=run['title'], timeline_id=run['timeline_id'],
                                name=chart['name'], at=chart['at'], summary=chart['summary'], series=series))
     return charts
+
+
+def run_charts_batch(db, run_rows):
+    by_run = {r['id']: r for r in run_rows}
+    result = {rid: [] for rid in by_run}
+    if not by_run:
+        return result
+    for chart in db.execute("""
+            SELECT v.run_id, v.name, json_extract(v.document,'$.at') AS at,
+                   json_extract(v.document,'$.view.summary') AS summary,
+                   json_extract(v.document,'$.view.series') AS series
+            FROM observation_views v
+            WHERE v.run_id IN (SELECT value FROM json_each(?))
+              AND EXISTS (SELECT 1 FROM json_each(v.document,'$.view.series') l
+                          WHERE json_array_length(l.value,'$.points')>0)
+            ORDER BY v.run_id, v.name
+            """, (json.dumps(sorted(by_run)),)):
+        series = [line for line in json.loads(chart['series']) if line['points']]
+        if series:
+            run = by_run[chart['run_id']]
+            result[chart['run_id']].append(dict(
+                run_id=run['id'], run_title=run['title'], timeline_id=run['timeline_id'],
+                name=chart['name'], at=chart['at'], summary=chart['summary'], series=series,
+            ))
+    return result
 
 
 def _primary_project_tag(tags, owner=''):
@@ -66,7 +90,7 @@ def _extract_sparkline_from_charts(charts):
     return None
 
 
-def _external_timeline_triage_item(store, db, tl_doc):
+def _external_timeline_triage_item(store, db, tl_doc, *, outlets_pool=None):
     from loop_anything.runtime import external_reports
     from loop_anything.runtime.notifications import outlet_info
     ext = tl_doc.get('external') or {}
@@ -85,7 +109,7 @@ def _external_timeline_triage_item(store, db, tl_doc):
     ptag = _primary_project_tag(tags, owner=owner)
 
     raw_sub = tl_doc.get('subscription') if isinstance(tl_doc.get('subscription'), dict) else {}
-    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db, _pool=outlets_pool)
     subscribed = bool(o_info.get('subscribed'))
     sub_obj = {
         'route': o_info['route'],
@@ -137,7 +161,7 @@ def _external_timeline_triage_item(store, db, tl_doc):
     }
 
 
-def _native_run_item(store, db, row, tl_doc, charts=None, run_count=1):
+def _native_run_item(store, db, row, tl_doc, charts=None, run_count=1, *, outlets_pool=None):
     """Project a native Run using its exact deterministic state machine status."""
     from loop_anything.runtime.notifications import outlet_info
     tl_doc = tl_doc or {}
@@ -149,7 +173,7 @@ def _native_run_item(store, db, row, tl_doc, charts=None, run_count=1):
     if not isinstance(raw_sub, dict):
         n_rt = row.get('notification_route') or ''
         raw_sub = {'route': n_rt if n_rt not in ('user', 'default') else '', 'preset': 'core', 'highlight': False}
-    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db)
+    o_info = outlet_info(store, raw_sub.get('route', ''), _db=db, _pool=outlets_pool)
     subscribed = bool(o_info.get('subscribed'))
     sub_obj = {
         'route': o_info['route'],
@@ -273,10 +297,14 @@ def workbench_runs(store):
     finished = VISIBLE_RUNS + " AND (" + RUN_STATUS + ") IN " + RUN_GROUPS['finished'] + " AND json_extract(runs.document,'$.superseded_by') IS NULL"
     with store.connection() as db:
         db.execute('BEGIN')
+        outlets_pool = notifications.available_outlets(store, _db=db)
         header = RUN_HEADER + ',' + ATTENTION_COUNT + WORKBENCH_EXTRA
         total = db.execute("SELECT count(*)" + active).fetchone()[0]
         all_active = [dict(r) for r in db.execute(header + active + " ORDER BY last_activity_at DESC,id LIMIT 30")]
-        attention = [dict(r) for r in db.execute(header + active + " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 8")]
+        if total <= 30:
+            attention = [dict(r) for r in all_active if int(r.get('attention_count') or 0) > 0][:8]
+        else:
+            attention = [dict(r) for r in db.execute(header + active + " AND attention_count>0 ORDER BY last_activity_at DESC,id LIMIT 8")]
         all_recent = [dict(r) for r in db.execute(
             "WITH ranked_recent AS (" + RUN_HEADER + ",0 AS attention_count" + WORKBENCH_EXTRA
             + ", row_number() OVER (PARTITION BY coalesce(NULLIF(json_extract(runs.document,'$.timeline_id'),''), runs.id) "
@@ -305,25 +333,41 @@ def workbench_runs(store):
                 if crow[0]:
                     tl_run_counts[crow[0]] = int(crow[1])
 
-        charts_by_run = {}
-        for row in all_active + all_recent:
-            state_def = row.pop('state_def', None)
-            if row.get('timeline_id'):
-                definition = json.loads(state_def) if isinstance(state_def, str) and state_def else None
-                progress = timelines.latest_progress(db, row['timeline_id'], definition)
-                if progress and progress.get('text') is not None:
-                    row['latest_progress'] = str(progress.get('text') or '')[:300]
-            charts_by_run[row['id']] = run_charts(db, row)
+        active_and_recent = all_active + all_recent
+        loop_keys = sorted({r.get('loop_key') for r in active_and_recent if r.get('loop_key')})
+        state_defs_by_key = {}
+        if loop_keys:
+            for lrow in db.execute(
+                "SELECT key, json_extract(document,'$.state') FROM loop_definitions "
+                "WHERE key IN (SELECT value FROM json_each(?)) AND json_type(document,'$.state')='object'",
+                (json.dumps(loop_keys),),
+            ):
+                state_defs_by_key[lrow[0]] = json.loads(lrow[1])
+
+        defs_by_tl = {
+            r['timeline_id']: state_defs_by_key.get(r.get('loop_key'))
+            for r in reversed(active_and_recent) if r.get('timeline_id')
+        }
+        progress_by_tl = timelines.latest_progress_batch(db, defs_by_tl.keys(), defs_by_tl)
+        charts_by_run = run_charts_batch(db, active_and_recent + attention)
+
+        for row in active_and_recent:
+            row.pop('loop_key', None)
+            tl_id = row.get('timeline_id')
+            progress = progress_by_tl.get(tl_id) if tl_id else None
+            if progress and progress.get('text') is not None:
+                row['latest_progress'] = str(progress.get('text') or '')[:300]
         for row in attention:
-            row.pop('state_def', None)
+            row.pop('loop_key', None)
 
         # Native Runs always take precedence over external push state on migrated Timelines
         triage_items = []
         seen_tl = set()
-        for row in all_active + all_recent:
+        for row in active_and_recent:
             tl_id = row.get('timeline_id')
             item = _native_run_item(store, db, row, tl_docs.get(tl_id), charts=charts_by_run.get(row['id']),
-                                    run_count=tl_run_counts.get(tl_id, 1) if tl_id else 1)
+                                    run_count=tl_run_counts.get(tl_id, 1) if tl_id else 1,
+                                    outlets_pool=outlets_pool)
             dedup_key = tl_id or row['id']
             if dedup_key not in seen_tl:
                 seen_tl.add(dedup_key)
@@ -341,13 +385,14 @@ def workbench_runs(store):
             doc = json.loads(erow[0])
             if doc['id'] not in seen_tl:
                 seen_tl.add(doc['id'])
-                triage_items.append(_external_timeline_triage_item(store, db, doc))
+                triage_items.append(_external_timeline_triage_item(store, db, doc, outlets_pool=outlets_pool))
 
         for row in attention:
-            _native_run_item(store, db, row, tl_docs.get(row.get('timeline_id')), charts=charts_by_run.get(row['id']))
+            _native_run_item(store, db, row, tl_docs.get(row.get('timeline_id')), charts=charts_by_run.get(row['id']),
+                             outlets_pool=outlets_pool)
             for k in ('notification_route', 'agent_failures'):
                 row.pop(k, None)
-        for row in all_active + all_recent:
+        for row in active_and_recent:
             for k in ('notification_route', 'agent_failures'):
                 row.pop(k, None)
 
@@ -373,5 +418,5 @@ def workbench_runs(store):
             active_charts=active_charts,
             tag_groups=build_tag_groups(triage_items),
             topics_triage=triage_items,
-            outlets=notifications.available_outlets(store, _db=db),
+            outlets=outlets_pool,
         )

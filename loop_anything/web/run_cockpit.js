@@ -178,9 +178,7 @@
     return edges;
   }
 
-  function computeBlastRadius(run, taskId){
-    const empty = {taskId: taskId || '', upstream: [], downstream: [], upstreamSet: new Set(), downstreamSet: new Set(), edges: []};
-    if(!run || !taskId || !run.tasks?.[taskId])return empty;
+  function buildEdgeAdjacency(run){
     const allEdges = collectRunEdges(run);
     const outAdj = new Map(), inAdj = new Map();
     for(const edge of allEdges){
@@ -189,6 +187,13 @@
       if(!inAdj.has(edge.to))inAdj.set(edge.to, []);
       inAdj.get(edge.to).push(edge);
     }
+    return {outAdj, inAdj};
+  }
+
+  function computeBlastRadius(run, taskId, precomputed = null){
+    const empty = {taskId: taskId || '', upstream: [], downstream: [], upstreamSet: new Set(), downstreamSet: new Set(), edges: []};
+    if(!run || !taskId || !run.tasks?.[taskId])return empty;
+    const {outAdj, inAdj} = precomputed || buildEdgeAdjacency(run);
     const bfs = (start, adj, dirField) => {
       const visited = new Set([start]);
       const order = [];
@@ -574,6 +579,12 @@
 
     if(!ended){
       const seenAttentionTasks = new Set();
+      let edgeAdjacency = null;
+      const blastFor = tid => {
+        if(!tid)return null;
+        if(!edgeAdjacency)edgeAdjacency = buildEdgeAdjacency(run);
+        return computeBlastRadius(run, tid, edgeAdjacency);
+      };
       if(run.attention_error){
         hardFaults.push({
           id: 'run:attention_error',
@@ -600,7 +611,7 @@
         const isFaultLike = FAULT_STATUSES.has(task.status) || obsErr;
         if(isFaultLike){
           seenAttentionTasks.add(task.id);
-          const blast = computeBlastRadius(run, task.id);
+          const blast = blastFor(task.id);
           const disp = run.task_dispositions?.[task.id]?.reason || '';
           const summary = disp
             || (obsErr ? '监控采集失败，外部任务状态待确认。' : '')
@@ -639,7 +650,7 @@
             wakeAt: attempt.wake_at ?? null,
             etaText: formatCountdown(attempt.wake_at, nowSec),
             summary: attempt.check_error_summary || '外部状态轮询瞬时失败，平台正按退避策略自动重试。',
-            blastRadius: computeBlastRadius(run, task.id),
+            blastRadius: blastFor(task.id),
           });
         }else if(task.status === 'decision' && !attempt?.worker_active){
           seenAttentionTasks.add(task.id);
@@ -652,7 +663,7 @@
             summary: '等待 Agent 接入并执行决策。',
             excerpt: '',
             hasErrorTail: false,
-            blastRadius: computeBlastRadius(run, task.id),
+            blastRadius: blastFor(task.id),
             canRetry: false,
             retryLabel: '',
             isApproval: false,
@@ -684,7 +695,7 @@
           seconds: firing.seconds ?? null,
           isPaused: Boolean(firing.paused_at || run.status === 'paused'),
           etaText: action !== 'soft_gate' ? '人工确认门禁（无自动放行）' : ((firing.paused_at || run.status === 'paused') ? '倒计时已暂停' : formatCountdown(firing.expires_at, nowSec)),
-          blastRadius: tid ? computeBlastRadius(run, tid) : null,
+          blastRadius: blastFor(tid),
         });
       }
 
@@ -710,7 +721,7 @@
           summary,
           excerpt: '',
           hasErrorTail: false,
-          blastRadius: tid ? computeBlastRadius(run, tid) : null,
+          blastRadius: blastFor(tid),
           canRetry: false,
           retryLabel: '',
           isApproval: false,

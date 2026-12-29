@@ -1,7 +1,11 @@
 'use strict';
 // Record-driven workspace. No domain-specific approval or event handling.
 Object.assign(labels,{waiting_user:'等你处理',planned:'已安排',held:'等待人工放行',stale:'状态待确认',delivered:'已送达',sending:'发送中',pending:'待发送'});
-function renderTimelineSettings(preserveSelection){updateMarkup($('attention'),runIdleHint(run),preserveSelection);}
+function renderTimelineSettings(preserveSelection){
+  const el=$('attention'),html=runIdleHint(run);
+  updateMarkup(el,html,preserveSelection);
+  return Boolean(el&&el.lastMarkup!==html);
+}
 function runIdleHint(value){
   const tasks=Object.values(value.tasks||{});
   if(value.status!=='running'||!tasks.length||value.settings.completion_rule!=null||value.settings.termination_signal||(value.agent_sessions||[]).length||(value.has_diagnostics||(value.diagnostics||[]).length)||(value.agent_tasks?.items||[]).length||!tasks.every(t=>['completed','skipped','cancelled'].includes(t.status)))return '';

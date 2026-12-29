@@ -279,7 +279,7 @@ async function openTopicSubDialog(topicId){
   $('topic-sub-test-status').hidden=true;
   if(!dlg.open)dlg.showModal();
   try{
-    const topic=await api('topics/'+encodeURIComponent(topicId));
+    const topic=await api('topics/'+encodeURIComponent(topicId)+'?meta_only=1');
     const rawOutlets=Array.isArray(topic.outlets)?topic.outlets:(topic.outlets?.outlets||[]);
     const outlets=rawOutlets.filter(o=>o&&o.route&&o.route!=='workspace');
     const sel=$('topic-sub-outlet');
@@ -553,31 +553,39 @@ function overviewChartsHTML(charts){
   </section>`;
 }
 
+const OVERVIEW_TAG_VISIBLE_LIMIT=10,OVERVIEW_COMPLETED_VISIBLE_LIMIT=12;
+function tagPulseCardHTML(g){
+  const ext=g.external_refs?.[0];
+  return `<article class="tag-pulse-card ${g.attention_count?'has-attention':''}">
+    <div class="tag-pulse-head">
+      <a href="${esc(routeHash({type:'timelines',tag:g.tag}))}" data-route-link><strong>${esc(g.display_name||g.tag)}</strong></a>
+      <span class="tag-pulse-counts">
+        ${g.attention_count?`<span class="tp-dot is-attn">🔴 ${g.attention_count}</span>`:''}
+        ${g.active_count?`<span class="tp-dot is-act">🟢 ${g.active_count}</span>`:''}
+        ${g.completed_count?`<span class="tp-dot is-done">✅ ${g.completed_count}</span>`:''}
+      </span>
+    </div>
+    <p class="small muted tag-pulse-sub">${esc(g.latest_title||'')} ${g.latest_progress?'· '+esc(g.latest_progress):''}</p>
+    <div class="tag-pulse-foot">
+      <small class="muted">托管 ${g.native_count} · 外部上报 ${g.external_count??g.l0_count??0}</small>
+      <div style="display:flex;gap:6px;align-items:center">
+        ${ext?.url?`<a class="small" href="${esc(ext.url)}" target="_blank" rel="noopener noreferrer">↗ 外部 Issue</a>`:''}
+        <a class="small" href="${esc(routeHash({type:'compare',tag:g.tag}))}" data-route-link>横向对比 →</a>
+      </div>
+    </div>
+  </article>`;
+}
 function tagGroupsPulseHTML(groups){
   if(!groups||!groups.length)return '';
+  const visible=groups.slice(0,OVERVIEW_TAG_VISIBLE_LIMIT);
+  const rest=groups.slice(OVERVIEW_TAG_VISIBLE_LIMIT);
+  const moreHTML=rest.length
+    ?`<details class="overview-more-fold" data-preserve-key="overview:more-tags"><summary>展开其余 ${rest.length} 个专题</summary><div class="tag-pulse-grid">${rest.map(tagPulseCardHTML).join('')}</div></details>`
+    :'';
   return `<section class="overview-panel tag-pulse-panel" aria-label="按专题自动聚合">
     <header><h2>专题 / 团队全局态势（零录入自动聚合）</h2><span class="small muted">按 Timeline 标签自动归组，无需维护手工项目管理表</span></header>
-    <div class="tag-pulse-grid">${groups.map(g=>{
-      const ext=g.external_refs?.[0];
-      return `<article class="tag-pulse-card ${g.attention_count?'has-attention':''}">
-        <div class="tag-pulse-head">
-          <a href="${esc(routeHash({type:'timelines',tag:g.tag}))}" data-route-link><strong>${esc(g.display_name||g.tag)}</strong></a>
-          <span class="tag-pulse-counts">
-            ${g.attention_count?`<span class="tp-dot is-attn">🔴 ${g.attention_count}</span>`:''}
-            ${g.active_count?`<span class="tp-dot is-act">🟢 ${g.active_count}</span>`:''}
-            ${g.completed_count?`<span class="tp-dot is-done">✅ ${g.completed_count}</span>`:''}
-          </span>
-        </div>
-        <p class="small muted tag-pulse-sub">${esc(g.latest_title||'')} ${g.latest_progress?'· '+esc(g.latest_progress):''}</p>
-        <div class="tag-pulse-foot">
-          <small class="muted">托管 ${g.native_count} · 外部上报 ${g.external_count??g.l0_count??0}</small>
-          <div style="display:flex;gap:6px;align-items:center">
-            ${ext?.url?`<a class="small" href="${esc(ext.url)}" target="_blank" rel="noopener noreferrer">↗ 外部 Issue</a>`:''}
-            <a class="small" href="${esc(routeHash({type:'compare',tag:g.tag}))}" data-route-link>横向对比 →</a>
-          </div>
-        </div>
-      </article>`;
-    }).join('')}</div>
+    <div class="tag-pulse-grid">${visible.map(tagPulseCardHTML).join('')}</div>
+    ${moreHTML}
   </section>`;
 }
 
@@ -617,14 +625,21 @@ function workOverviewHTML(runs){
       </section>`
     :'';
 
-  const hasCompleted=triage.completedGroups.length>0||triage.standaloneCompleted.length>0;
+  const completedItems=[
+    ...triage.completedGroups.map(renderTriageCompletedGroupHTML),
+    ...triage.standaloneCompleted.map(it=>renderTriageItemHTML(it,false)),
+  ];
+  const hasCompleted=completedItems.length>0;
+  const completedMore=completedItems.length>OVERVIEW_COMPLETED_VISIBLE_LIMIT
+    ?`<details class="overview-more-fold" data-preserve-key="overview:more-completed"><summary>展开其余 ${completedItems.length-OVERVIEW_COMPLETED_VISIBLE_LIMIT} 项近期完成</summary><ul class="triage-list">${completedItems.slice(OVERVIEW_COMPLETED_VISIBLE_LIMIT).join('')}</ul></details>`
+    :'';
   const bucket3HTML=(!onlyAttention&&hasCompleted)
     ?`<section class="overview-panel triage-bucket is-bucket-completed" aria-label="近期完成">
         <header><h2>✅ 近期完成 <span>${triage.totalCompleted}</span></h2>${navLink({type:'compare'},'跨实验对比 →')}</header>
         <ul class="triage-list">
-          ${triage.completedGroups.map(renderTriageCompletedGroupHTML).join('')}
-          ${triage.standaloneCompleted.map(it=>renderTriageItemHTML(it,false)).join('')}
+          ${completedItems.slice(0,OVERVIEW_COMPLETED_VISIBLE_LIMIT).join('')}
         </ul>
+        ${completedMore}
       </section>`
     :'';
 
@@ -736,13 +751,22 @@ function timelineCards(items){
 
 async function workbenchPage(args){
   const data=await platformCall('list_timelines',args);
-  const ids=data.timelines?.map(t=>t.active_run_id).filter(Boolean)||[];
-  if(ids.length){
-    const {runs}=await platformCall('list_runs',{run_ids:ids,archived:'include',limit:ids.length});
+  const list=Array.isArray(data?.timelines)?data.timelines:[];
+  const missingIds=[];
+  for(const item of list){
+    if(item.active_run){
+      if(!item.user_action&&item.active_run.user_action)item.user_action=item.active_run.user_action;
+    }else if(item.active_run_id){
+      missingIds.push(item.active_run_id);
+    }
+  }
+  if(missingIds.length){
+    const {runs}=await platformCall('list_runs',{run_ids:missingIds,archived:'include',limit:missingIds.length});
     const byId=new Map(runs.map(r=>[r.id,r]));
-    for(const item of data.timelines){
+    for(const item of list){
+      if(item.active_run||!item.active_run_id)continue;
       const run=byId.get(item.active_run_id);
-      item.user_action=run?.user_action;
+      if(!item.user_action&&run?.user_action)item.user_action=run.user_action;
       item.active_run=run;
     }
   }
@@ -1242,11 +1266,13 @@ function renderTimelineUnifiedChrome(data,id){
   const hasRun=Boolean(data.runs?.length||data.timeline?.active_run_id);
   const owner=data.owner||data.timeline?.owner||'';
   const extRef=data.external_ref||data.timeline?.external_ref;
+  let deferred=false;
   if(badgesEl){
     const extBadge=extRef?.url&&/^https?:\/\//i.test(String(extRef.url).trim())?`<a class="tag-chip tag-chip-sm" href="${esc(String(extRef.url).trim())}" target="_blank" rel="noopener noreferrer">↗ ${esc(extRef.label||extRef.system||'外部链接')}</a>`:'';
     const badgesHtml=`<span class="topic-source-badge ${isExt?'is-readonly':(hasRun?'is-managed':'is-pending')}">${isExt?'外部上报':(hasRun?'托管 Loop':'课题')}</span>${owner?`<span class="topic-owner-chip">👤 ${esc(owner)}</span>`:''}${extBadge}`;
     if(typeof updateMarkup==='function')updateMarkup(badgesEl,badgesHtml,true);
     else if(badgesEl.lastMarkup!==badgesHtml){badgesEl.innerHTML=badgesHtml;badgesEl.lastMarkup=badgesHtml;}
+    if(badgesEl.lastMarkup!==badgesHtml)deferred=true;
   }
   if(barEl){
     const active=(data.runs||[]).find(r=>r.id===data.timeline?.active_run_id)||data.runs?.[0];
@@ -1261,7 +1287,23 @@ function renderTimelineUnifiedChrome(data,id){
       <button id="timeline-download" class="btn-ghost">下载 Timeline</button>`;
     if(typeof updateMarkup==='function')updateMarkup(barEl,barHtml,true);
     else if(barEl.lastMarkup!==barHtml){barEl.innerHTML=barHtml;barEl.lastMarkup=barHtml;}
+    if(barEl.lastMarkup!==barHtml)deferred=true;
   }
+  return deferred;
+}
+
+function hydrateTopicWorkspaceRun(merged,rawWorkspace){
+  if(!rawWorkspace)return null;
+  let workspaceRun={...rawWorkspace};
+  // Merge non-colliding pre-migration external charts & artifacts read-only onto migrated native Runs
+  const runCharts=Array.isArray(workspaceRun.charts)?workspaceRun.charts:[];
+  const seenChartNames=new Set(runCharts.map(c=>c?.name));
+  const extraCharts=(merged.charts||[]).filter(c=>c&&!seenChartNames.has(c.name));
+  if(extraCharts.length)workspaceRun={...workspaceRun,charts:[...runCharts,...extraCharts]};
+  if(Array.isArray(merged.artifacts)&&merged.artifacts.length){
+    workspaceRun={...workspaceRun,_migrated_artifacts:merged.artifacts};
+  }
+  return workspaceRun;
 }
 
 async function fetchMergedTimelineTopic(id,after=0){
@@ -1269,14 +1311,23 @@ async function fetchMergedTimelineTopic(id,after=0){
   if(!after&&typeof api==='function'){
     topicData=await api('topics/'+encodeURIComponent(id)).catch(()=>null);
   }
-  if(!topicData||after>0||!Array.isArray(topicData.entries)){
-    if(typeof platformCall==='function'){
-      tlData=await platformCall('read_timeline',{timeline_id:id,after,newest_first:true,limit:15}).catch(err=>{
-        if(topicData)return null;
-        throw err;
-      });
-    }
-  }
+  const needTimeline=!topicData||after>0||!Array.isArray(topicData.entries);
+  const embeddedWorkspace=!after&&topicData&&topicData.source_kind!=='external_push'&&topicData.workspace_run?topicData.workspace_run:null;
+  const knownRunId=!after&&!embeddedWorkspace&&topicData&&topicData.source_kind!=='external_push'
+    ?(topicData.timeline?.active_run_id||topicData.run_id||topicData.runs?.[0]?.id||''):'';
+
+  const timelinePromise=(needTimeline&&typeof platformCall==='function')
+    ?platformCall('read_timeline',{timeline_id:id,after,newest_first:true,limit:15}).catch(err=>{
+      if(topicData)return null;
+      throw err;
+    })
+    :Promise.resolve(null);
+  const workspacePromise=(knownRunId&&typeof api==='function')
+    ?api('runs/'+encodeURIComponent(knownRunId)+'?view=workspace&tab=task-history').catch(()=>null)
+    :Promise.resolve(null);
+
+  [tlData,workspaceRun]=await Promise.all([timelinePromise,workspacePromise]);
+
   const merged=(topicData&&tlData)?{
     ...tlData,
     ...topicData,
@@ -1285,26 +1336,32 @@ async function fetchMergedTimelineTopic(id,after=0){
     entries:tlData.entries||topicData.entries||[],
     has_more:tlData.has_more??topicData.has_more??false,
     cursor:tlData.cursor??topicData.cursor,
-  }:(topicData||tlData);
-  const activeRunId=!after&&(merged?.timeline?.active_run_id||merged?.run_id||merged?.runs?.[0]?.id);
-  if(merged&&merged.source_kind!=='external_push'&&activeRunId&&typeof api==='function'){
-    workspaceRun=await api('runs/'+encodeURIComponent(activeRunId)+'?view=workspace&tab=task-history').catch(()=>null);
+  }:(topicData?{...topicData}:(tlData?{...tlData}:null));
+
+  if(!merged)return null;
+  merged._rawTopicRef=topicData||null;
+  if(!after&&merged.source_kind!=='external_push'){
+    const resolvedRunId=merged.timeline?.active_run_id||merged.run_id||merged.runs?.[0]?.id||'';
+    if(embeddedWorkspace){
+      workspaceRun=embeddedWorkspace;
+    }else if(!workspaceRun&&resolvedRunId&&resolvedRunId!==knownRunId&&typeof api==='function'){
+      workspaceRun=await api('runs/'+encodeURIComponent(resolvedRunId)+'?view=workspace&tab=task-history').catch(()=>null);
+    }
     if(workspaceRun){
-      // Merge non-colliding pre-migration external charts & artifacts read-only onto migrated native Runs
-      const runCharts=Array.isArray(workspaceRun.charts)?workspaceRun.charts:[];
-      const seenChartNames=new Set(runCharts.map(c=>c?.name));
-      const extraCharts=(merged.charts||[]).filter(c=>c&&!seenChartNames.has(c.name));
-      if(extraCharts.length)workspaceRun={...workspaceRun,charts:[...runCharts,...extraCharts]};
-      if(Array.isArray(merged.artifacts)&&merged.artifacts.length){
-        workspaceRun={...workspaceRun,_migrated_artifacts:merged.artifacts};
-      }
-      merged.workspace_run=workspaceRun;
+      merged.workspace_run=hydrateTopicWorkspaceRun(merged,workspaceRun);
     }
   }
   return merged;
 }
 
-let timelinePollAt=0,timelinePolling=false,timelinePollPromise=null,timelineQueuedForce=false;
+const TERMINAL_TOPIC_POLL_MS=30000;
+let timelinePollAt=0,timelinePolling=false,timelinePollPromise=null,timelineQueuedForce=false,lastRenderedTopicRef=null,topicDomDeferred=false;
+function isTerminalTopicData(data){
+  if(!data)return false;
+  const st=data.status||data.workspace_run?.status||'';
+  if(['completed','terminated','continued'].includes(st))return true;
+  return Boolean(data.source_kind!=='external_push'&&data.workspace_run?.superseded_by);
+}
 async function refreshObservations(force=false){
   const id=activeRoute.id,root=$('timeline-content'),serial=workTimelineSerial;
   if(!root||page!=='timeline'||!id)return;
@@ -1315,17 +1372,26 @@ async function refreshObservations(force=false){
     if(page!=='timeline'||activeRoute.id!==id||serial!==workTimelineSerial)return;
     return timelinePolling?timelinePollPromise:refreshObservations(true);
   }
-  if(!force&&Date.now()-timelinePollAt<5000)return;
+  const pollInterval=isTerminalTopicData(currentTimelineTopicData)?TERMINAL_TOPIC_POLL_MS:5000;
+  if(!force&&Date.now()-timelinePollAt<pollInterval)return;
   timelinePolling=true;timelinePollAt=Date.now();
   timelinePollPromise=(async()=>{
     try{
       const data=await fetchMergedTimelineTopic(id,0);
       if(!data||page!=='timeline'||activeRoute.id!==id||serial!==workTimelineSerial)return;
+      if(!force&&!topicDomDeferred&&data._rawTopicRef&&data._rawTopicRef===lastRenderedTopicRef&&(data.source_kind==='external_push'||data._rawTopicRef.workspace_run)){
+        const layersEl=$('timeline-topic-layers');
+        if(layersEl&&typeof RunCockpit!=='undefined'&&typeof RunCockpit.refreshLiveTimers==='function'){
+          RunCockpit.refreshLiveTimers(layersEl);
+        }
+        return;
+      }
       currentTimelineTopicData=data;
+      let deferred=false;
       $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
       if(!$('timeline-tags-form'))renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[],false);
       renderTimelineModeSwitch(data,id);
-      renderTimelineUnifiedChrome(data,id);
+      if(renderTimelineUnifiedChrome(data,id))deferred=true;
       const layersEl=$('timeline-topic-layers');
       if(layersEl){
         const nextLayers=renderExternalTopicPanelHTML(data,id);
@@ -1335,6 +1401,7 @@ async function refreshObservations(force=false){
         }else if(layersEl.lastMarkup!==nextLayers){
           layersEl.innerHTML=nextLayers;layersEl.lastMarkup=nextLayers;
         }
+        if(layersEl.lastMarkup!==nextLayers)deferred=true;
         if(nextLayers)bindTimelineCockpit(layersEl,id);
       }
       const archive=$('work-entries');
@@ -1352,15 +1419,18 @@ async function refreshObservations(force=false){
         const section=$(key);
         if(!section||section.lastMarkup===html)continue;
         const hasOpenDetail=[...(section.querySelectorAll?.('.business-record-detail')||[])].some(el=>el.innerHTML&&el.innerHTML.trim());
-        if(!force&&hasOpenDetail)continue;
+        if(!force&&hasOpenDetail){deferred=true;continue;}
         if(typeof patchPreservingState==='function'){
           patchPreservingState(section,html,{preserveSelection:!force});
+          if(section.lastMarkup!==html)deferred=true;
         }else{
           const opened=[...(section.querySelectorAll?.('details[open]')||[])].map(el=>el.querySelector?.('summary')?.textContent);
           section.innerHTML=html;section.lastMarkup=html;
           for(const el of (section.querySelectorAll?.('details')||[]))if(opened.includes(el.querySelector?.('summary')?.textContent))el.open=true;
         }
       }
+      topicDomDeferred=deferred;
+      lastRenderedTopicRef=deferred?null:(data._rawTopicRef||null);
     }finally{timelinePolling=false;timelinePollPromise=null;}
   })();
   await timelinePollPromise;
@@ -1391,7 +1461,7 @@ async function showWorkTimeline(id,after=0){
     const nextLens=['cockpit','topology','journal'].includes(activeRoute?.lens)?activeRoute.lens:'cockpit';
     timelineActiveLens=activeRoute?.focus==='diagnosis'?'cockpit':nextLens;
     timelineSelectedStep='';timelineCockpitMetric='';timelineFocusedRound='';
-    currentTimelineTopicData=null;
+    currentTimelineTopicData=null;lastRenderedTopicRef=null;topicDomDeferred=false;
     if(root?.dataset)root.dataset.timelineId='';
     $('timeline-title').textContent='任务详情';
     if($('timeline-header-badges')){$('timeline-header-badges').innerHTML='';$('timeline-header-badges').lastMarkup='';}
@@ -1404,7 +1474,7 @@ async function showWorkTimeline(id,after=0){
   try{
     const data=await fetchMergedTimelineTopic(id,after);
     if(!data||serial!==workTimelineSerial||page!=='timeline'||activeRoute.id!==id)return;
-    if(!after)currentTimelineTopicData=data;
+    if(!after){currentTimelineTopicData=data;lastRenderedTopicRef=data._rawTopicRef||null;topicDomDeferred=false;}
     $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
     if(!after){
       renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[]);

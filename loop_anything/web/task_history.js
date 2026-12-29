@@ -56,7 +56,7 @@
     const visible=items.filter(i=>!source(i.tasks.id)),ids=new Set(visible.map(i=>i.tasks.id));
     const resolve=id=>{const seen=new Set();while(source(id)&&!seen.has(id)){seen.add(id);id=source(id);}return id;};
     const seen=new Set(),mapped=[];
-    for(const edge of links(run,rows(run))){
+    for(const edge of links(run,items)){
       const from=resolve(edge.from),to=resolve(edge.to),key=JSON.stringify([from,to,edge.kind]);
       if(from!==to&&ids.has(from)&&ids.has(to)&&!seen.has(key)){seen.add(key);mapped.push({...edge,from,to});}
     }

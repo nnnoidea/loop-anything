@@ -224,13 +224,13 @@ def _version_sort_key(version):
 
 def _resolve_target_runs(db, run_ids=None, *, loop_id=None):
     sql = (
-        "SELECT r.id AS run_id, json_extract(l.document,'$.id') AS loop_id,"
-        " coalesce(json_extract(l.document,'$.name'), json_extract(l.document,'$.id')) AS loop_name,"
-        " json_extract(l.document,'$.version') AS version,"
+        "SELECT r.id AS run_id, l.loop_id AS loop_id,"
+        " coalesce(l.loop_name, l.loop_id) AS loop_name,"
+        " l.version AS version,"
         " " + RUN_STATUS + " AS status,"
         " json_extract(r.document,'$.created_at') AS created_at,"
         " json_extract(r.document,'$.timeline_id') AS timeline_id"
-        " FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')"
+        " FROM runs r JOIN loop_definition_meta l ON l.key=json_extract(r.document,'$.loop_key')"
     )
     where = []
     params = {}
@@ -245,7 +245,7 @@ def _resolve_target_runs(db, run_ids=None, *, loop_id=None):
     if loop_id is not None:
         if not isinstance(loop_id, str) or not loop_id.strip():
             raise Invalid('loop_id must be a non-empty string')
-        where.append("json_extract(l.document,'$.id')=:loop_id")
+        where.append('l.loop_id=:loop_id')
         params['loop_id'] = loop_id.strip()
     if where:
         sql += ' WHERE ' + ' AND '.join(where)
@@ -290,15 +290,22 @@ def _version_efficiency_in_db(db, run_rows):
     cancelled_attempt_tasks = defaultdict(set)
     intervals_by_run = defaultdict(list)
     attempt_sql = (
-        'WITH ' + TIMES.rstrip(', ') + ' '
+        "WITH failed_times AS ("
+        " SELECT run_id, json_extract(document,'$.execution') AS execution_id,"
+        " min(json_extract(document,'$.at')) AS failed_at"
+        " FROM timeline_parts WHERE section='history' AND run_id IN (SELECT value FROM json_each(:ids))"
+        " AND json_extract(document,'$.kind')='transition'"
+        " AND (json_extract(document,'$.detail.to') IN ('fault','retry','agent')"
+        " OR json_extract(document,'$.detail.accepted')=0)"
+        " GROUP BY run_id, execution_id) "
         "SELECT p.run_id, p.item AS execution_id,"
         " json_extract(p.document,'$.task_id') AS task_id,"
         " json_extract(p.document,'$.status') AS status,"
         " json_extract(p.document,'$.attempt') AS attempt,"
         " json_extract(p.document,'$.started_at') AS started_at,"
-        " coalesce(json_extract(p.document,'$.completed_at'), times.failed_at) AS finished_at"
+        " coalesce(json_extract(p.document,'$.completed_at'), failed_times.failed_at) AS finished_at"
         " FROM timeline_parts p"
-        " LEFT JOIN times ON times.run_id=p.run_id AND times.execution_id=p.item"
+        " LEFT JOIN failed_times ON failed_times.run_id=p.run_id AND failed_times.execution_id=p.item"
         " WHERE p.section='attempts' AND p.run_id IN (SELECT value FROM json_each(:ids))"
         " AND json_type(p.document,'$.continuation_record_refs') IS NULL"
     )
@@ -431,27 +438,57 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
 
     ids_json = json.dumps(list(run_meta))
     tasks_by_run = defaultdict(dict)
+    flow_tasks = []
+    children_by_exec = defaultdict(list)
+    children_by_parent = defaultdict(list)
     for row in db.execute(
         "SELECT run_id, document FROM timeline_parts WHERE section='tasks' AND run_id IN (SELECT value FROM json_each(:ids)) ORDER BY position ASC",
         {'ids': ids_json},
     ):
+        rid = row['run_id']
         tdoc = json.loads(row['document'])
-        if tdoc.get('id'):
-            tasks_by_run[row['run_id']][tdoc['id']] = tdoc
+        tid = tdoc.get('id')
+        if not tid:
+            continue
+        tasks_by_run[rid][tid] = tdoc
+        origin = tdoc.get('origin') or {}
+        spec = tdoc.get('spec') or {}
+        is_flow = isinstance(origin.get('flow_agent'), dict) or spec.get('node') == '$flow_agent'
+        if is_flow:
+            flow_tasks.append((rid, tdoc))
+        if tdoc.get('status') != 'cancelled' and spec.get('node') != '$flow_agent':
+            agent_exec = origin.get('agent')
+            orig_exec = origin.get('execution')
+            if agent_exec:
+                children_by_exec[(rid, agent_exec)].append(tdoc)
+            if orig_exec and orig_exec != agent_exec:
+                children_by_exec[(rid, orig_exec)].append(tdoc)
+            if not agent_exec and not orig_exec:
+                parent_val = tdoc.get('parent_id') or spec.get('parent_id')
+                if parent_val:
+                    children_by_parent[(rid, parent_val)].append(tdoc)
 
     attempts_by_run_id = defaultdict(dict)
     attempts_by_run_task = defaultdict(lambda: defaultdict(list))
-    for row in db.execute(
-        "SELECT run_id, document FROM timeline_parts WHERE section='attempts' AND run_id IN (SELECT value FROM json_each(:ids)) ORDER BY position ASC",
-        {'ids': ids_json},
-    ):
-        adoc = json.loads(row['document'])
-        aid = adoc.get('id')
-        if aid:
-            attempts_by_run_id[row['run_id']][aid] = adoc
-        tid = adoc.get('task_id')
-        if tid:
-            attempts_by_run_task[row['run_id']][tid].append(adoc)
+    if flow_tasks:
+        flow_run_ids = sorted({rid for rid, _ in flow_tasks})
+        flow_exec_ids = sorted({t['execution_id'] for _, t in flow_tasks if t.get('execution_id')})
+        flow_task_ids = sorted({t['id'] for _, t in flow_tasks})
+        for row in db.execute(
+            "SELECT run_id, document FROM timeline_parts WHERE section='attempts'"
+            " AND run_id IN (SELECT value FROM json_each(:fids))"
+            " AND (item IN (SELECT value FROM json_each(:eids))"
+            "      OR json_extract(document,'$.task_id') IN (SELECT value FROM json_each(:tids)))"
+            " ORDER BY position ASC",
+            {'fids': json.dumps(flow_run_ids), 'eids': json.dumps(flow_exec_ids), 'tids': json.dumps(flow_task_ids)},
+        ):
+            adoc = json.loads(row['document'])
+            aid = adoc.get('id')
+            if aid:
+                attempts_by_run_id[row['run_id']][aid] = adoc
+            tid = adoc.get('task_id')
+            if tid:
+                attempts_by_run_task[row['run_id']][tid].append(adoc)
 
     plan_by_task = {}
     route_receipt_stats = {}
@@ -503,14 +540,31 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
             if kind == 'route_fired' and is_flow:
                 history_flow_receipts.append((rid, hdoc, src_node))
 
-    # Optional fallback lookup for decision records committed to work_results
-    timeline_ids = sorted({tid for tid in timeline_by_run.values() if tid})
+    # Optional fallback lookup for decision records committed to work_results (only when needed)
+    needed_result_tids = set()
+    needed_result_ids = set()
+    for rid, task in flow_tasks:
+        tl_id = timeline_by_run.get(rid, '')
+        if not tl_id:
+            continue
+        exec_id = task.get('execution_id')
+        attempt = attempts_by_run_id[rid].get(exec_id) if exec_id else None
+        if attempt is None:
+            task_attempts = attempts_by_run_task[rid].get(task['id']) or []
+            completed_attempts = [a for a in task_attempts if a.get('status') == 'completed']
+            attempt = completed_attempts[-1] if completed_attempts else (task_attempts[-1] if task_attempts else None)
+        if ((attempt or {}).get('outputs') or {}).get('decision') is None:
+            rec_id = (((task.get('spec') or {}).get('outputs') or {}).get('decision') or {}).get('id')
+            if rec_id:
+                needed_result_tids.add(tl_id)
+                needed_result_ids.add(rec_id)
     results_by_tl_record = {}
-    if timeline_ids:
+    if needed_result_tids:
         for row in db.execute(
             "SELECT timeline_id, id, document FROM work_results"
-            " WHERE timeline_id IN (SELECT value FROM json_each(:tids)) ORDER BY revision ASC",
-            {'tids': json.dumps(timeline_ids)},
+            " WHERE timeline_id IN (SELECT value FROM json_each(:tids))"
+            " AND id IN (SELECT value FROM json_each(:rids)) ORDER BY revision ASC",
+            {'tids': json.dumps(sorted(needed_result_tids)), 'rids': json.dumps(sorted(needed_result_ids))},
         ):
             rdoc = json.loads(row['document'])
             results_by_tl_record[(row['timeline_id'], row['id'])] = rdoc.get('value')
@@ -518,111 +572,107 @@ def _route_graduation_hints_in_db(db, run_rows, *, min_consistent=3, min_consist
     observations_by_key = defaultdict(list)
     seen_flow_task_ids = set()
 
-    for rid, tasks_map in tasks_by_run.items():
+    for rid, task in flow_tasks:
+        tasks_map = tasks_by_run[rid]
         meta = run_meta[rid]
         tl_id = timeline_by_run.get(rid, '')
-        for task in tasks_map.values():
-            origin = task.get('origin') or {}
-            trigger = origin.get('flow_agent') if isinstance(origin.get('flow_agent'), dict) else None
-            spec = task.get('spec') or {}
-            if trigger is None and spec.get('node') != '$flow_agent':
-                continue
-            if trigger is None:
-                trigger = (spec.get('inputs') or {}).get('trigger', {}).get('literal')
-                if not isinstance(trigger, dict):
-                    trigger = {}
-            task_id = task['id']
-            seen_flow_task_ids.add((rid, task_id))
-            exec_id = task.get('execution_id')
-            attempt = attempts_by_run_id[rid].get(exec_id) if exec_id else None
-            if attempt is None:
-                task_attempts = attempts_by_run_task[rid].get(task_id) or []
-                completed_attempts = [a for a in task_attempts if a.get('status') == 'completed']
-                attempt = completed_attempts[-1] if completed_attempts else (task_attempts[-1] if task_attempts else None)
-                if attempt and not exec_id:
-                    exec_id = attempt.get('id')
-            if task.get('status') != 'completed' and not (attempt and attempt.get('status') == 'completed'):
-                continue
+        origin = task.get('origin') or {}
+        trigger = origin.get('flow_agent') if isinstance(origin.get('flow_agent'), dict) else None
+        spec = task.get('spec') or {}
+        if trigger is None:
+            trigger = (spec.get('inputs') or {}).get('trigger', {}).get('literal')
+            if not isinstance(trigger, dict):
+                trigger = {}
+        task_id = task['id']
+        seen_flow_task_ids.add((rid, task_id))
+        exec_id = task.get('execution_id')
+        attempt = attempts_by_run_id[rid].get(exec_id) if exec_id else None
+        if attempt is None:
+            task_attempts = attempts_by_run_task[rid].get(task_id) or []
+            completed_attempts = [a for a in task_attempts if a.get('status') == 'completed']
+            attempt = completed_attempts[-1] if completed_attempts else (task_attempts[-1] if task_attempts else None)
+            if attempt and not exec_id:
+                exec_id = attempt.get('id')
+        if task.get('status') != 'completed' and not (attempt and attempt.get('status') == 'completed'):
+            continue
 
-            src_node_raw = trigger.get('node_id')
-            if not src_node_raw and trigger.get('task_id') in tasks_map:
-                src_node_raw = (tasks_map[trigger['task_id']].get('spec') or {}).get('node')
-            src_node = src_node_raw or ''
-            event = trigger.get('event') or 'completed'
-            route_id = trigger.get('route_id') or origin.get('route_id') or ''
+        src_node_raw = trigger.get('node_id')
+        if not src_node_raw and trigger.get('task_id') in tasks_map:
+            src_node_raw = (tasks_map[trigger['task_id']].get('spec') or {}).get('node')
+        src_node = src_node_raw or ''
+        event = trigger.get('event') or 'completed'
+        route_id = trigger.get('route_id') or origin.get('route_id') or ''
 
-            # Collect downstream tasks planned by this decision
-            planned = []
-            for cand in tasks_map.values():
-                if cand['id'] == task_id or cand.get('status') == 'cancelled':
-                    continue
-                cspec = cand.get('spec') or {}
-                if cspec.get('node') == '$flow_agent':
-                    continue
-                corigin = cand.get('origin') or {}
-                by_exec = bool(exec_id and (corigin.get('agent') == exec_id or corigin.get('execution') == exec_id))
-                parent_val = cand.get('parent_id') or cspec.get('parent_id')
-                by_parent = bool(parent_val == task_id and not corigin.get('agent') and not corigin.get('execution'))
-                if by_exec or by_parent:
+        # Collect downstream tasks planned by this decision in O(children)
+        planned = []
+        seen_planned = {task_id}
+        if exec_id:
+            for cand in children_by_exec.get((rid, exec_id), ()):
+                if cand['id'] not in seen_planned:
+                    seen_planned.add(cand['id'])
                     planned.append(cand)
+        for cand in children_by_parent.get((rid, task_id), ()):
+            if cand['id'] not in seen_planned:
+                seen_planned.add(cand['id'])
+                planned.append(cand)
 
-            planned_plans = sorted({
-                p for p in (
-                    plan_by_task.get((rid, t['id'])) or (t.get('origin') or {}).get('plan')
-                    for t in planned
-                )
-                if isinstance(p, str) and p
-            })
-            planned_nodes = sorted({
-                (t.get('spec') or {}).get('node')
+        planned_plans = sorted({
+            p for p in (
+                plan_by_task.get((rid, t['id'])) or (t.get('origin') or {}).get('plan')
                 for t in planned
-                if (t.get('spec') or {}).get('node')
-            })
-            decision_val = ((attempt or {}).get('outputs') or {}).get('decision')
-            if decision_val is None and tl_id:
-                rec_id = ((spec.get('outputs') or {}).get('decision') or {}).get('id')
-                if rec_id:
-                    decision_val = results_by_tl_record.get((tl_id, rec_id))
-            branch_hint = _extract_decision_branch(decision_val)
-
-            if planned_plans:
-                action_kind = 'plan'
-                action_key = ('plan', tuple(planned_plans), tuple(planned_nodes))
-                next_action = planned_plans[0] if len(planned_plans) == 1 else '+'.join(planned_plans)
-            elif planned_nodes:
-                action_kind = 'nodes'
-                action_key = ('nodes', tuple(planned_nodes))
-                next_action = planned_nodes[0] if len(planned_nodes) == 1 else '+'.join(planned_nodes)
-            elif branch_hint:
-                action_kind = 'decision'
-                action_key = ('decision', branch_hint.casefold())
-                next_action = branch_hint
-            else:
-                action_kind = 'noop'
-                action_key = ('noop',)
-                next_action = 'stop'
-
-            at = (
-                (attempt or {}).get('completed_at')
-                or (attempt or {}).get('started_at')
-                or task.get('created_at')
-                or meta.get('created_at')
-                or 0
             )
-            observations_by_key[(meta['loop_id'], src_node, event, route_id)].append({
-                'run_id': rid,
-                'loop_name': meta['loop_name'],
-                'source_task_id': trigger.get('task_id'),
-                'decision_task_id': task_id,
-                'execution_id': exec_id,
-                'at': at,
-                'run_created_at': meta.get('created_at') or 0,
-                'action_kind': action_kind,
-                'action_key': action_key,
-                'next_action': next_action,
-                'planned_plans': planned_plans,
-                'planned_nodes': planned_nodes,
-            })
+            if isinstance(p, str) and p
+        })
+        planned_nodes = sorted({
+            (t.get('spec') or {}).get('node')
+            for t in planned
+            if (t.get('spec') or {}).get('node')
+        })
+        decision_val = ((attempt or {}).get('outputs') or {}).get('decision')
+        if decision_val is None and tl_id:
+            rec_id = ((spec.get('outputs') or {}).get('decision') or {}).get('id')
+            if rec_id:
+                decision_val = results_by_tl_record.get((tl_id, rec_id))
+        branch_hint = _extract_decision_branch(decision_val)
+
+        if planned_plans:
+            action_kind = 'plan'
+            action_key = ('plan', tuple(planned_plans), tuple(planned_nodes))
+            next_action = planned_plans[0] if len(planned_plans) == 1 else '+'.join(planned_plans)
+        elif planned_nodes:
+            action_kind = 'nodes'
+            action_key = ('nodes', tuple(planned_nodes))
+            next_action = planned_nodes[0] if len(planned_nodes) == 1 else '+'.join(planned_nodes)
+        elif branch_hint:
+            action_kind = 'decision'
+            action_key = ('decision', branch_hint.casefold())
+            next_action = branch_hint
+        else:
+            action_kind = 'noop'
+            action_key = ('noop',)
+            next_action = 'stop'
+
+        at = (
+            (attempt or {}).get('completed_at')
+            or (attempt or {}).get('started_at')
+            or task.get('created_at')
+            or meta.get('created_at')
+            or 0
+        )
+        observations_by_key[(meta['loop_id'], src_node, event, route_id)].append({
+            'run_id': rid,
+            'loop_name': meta['loop_name'],
+            'source_task_id': trigger.get('task_id'),
+            'decision_task_id': task_id,
+            'execution_id': exec_id,
+            'at': at,
+            'run_created_at': meta.get('created_at') or 0,
+            'action_kind': action_kind,
+            'action_key': action_key,
+            'next_action': next_action,
+            'planned_plans': planned_plans,
+            'planned_nodes': planned_nodes,
+        })
 
     # Also support standalone flow_agent route_fired receipts that embed a next_action/decision without a task row
     for rid, hdoc, src_node in history_flow_receipts:

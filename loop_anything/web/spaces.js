@@ -3,8 +3,8 @@ const settingsLabels={general:'常规与空间',executors:'执行端 (Executors)
 
 async function readSpaces(){
   const spaceSettings=await api('spaces');
-  $('space-current').textContent=spaceSettings.space==='team'?'团队平台':'本地平台';
-  return spaceSettings.configuration;
+  if($('space-current'))$('space-current').textContent=spaceSettings.space==='team'?'团队平台':'本地平台';
+  return spaceSettings.configuration?{...spaceSettings.configuration}:null;
 }
 
 function personalSettings(config){
@@ -123,4 +123,3 @@ async function renderSettings(tab){
     if(loadToken&&typeof endLoading==='function')endLoading(body,loadToken);
   }
 }
-window.addEventListener('DOMContentLoaded',()=>safely(readSpaces));

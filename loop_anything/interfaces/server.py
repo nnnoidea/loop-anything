@@ -12,7 +12,6 @@ from socketserver import TCPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, quote
 from loop_anything.runtime.model import Conflict, Invalid
-from loop_anything.paths import platform_skill_directory
 
 
 def accepts_gzip(value):
@@ -69,7 +68,6 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
     from loop_anything.runtime.tool_client import module
     personal_spaces=module('spaces')
     root = Path(__file__).resolve().parents[1] / 'web'
-    timeline_guide = (platform_skill_directory() / 'references/run.md').read_text(encoding='utf-8')
     static_cache = {}
 
     def _etag_matches(header_value, current_etag):
@@ -95,27 +93,56 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
     from loop_anything.runtime.store import Store
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        timeout = 15
+
+        def setup(self):
+            if self.timeout is not None and not hasattr(self.request, 'settimeout'):
+                self.timeout = None
+            super().setup()
+
         def log_message(self, *_):
             pass
 
         def send(self, data, status=200, compressible=True):
             content = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
+            etag = None
+            if getattr(self, 'command', '') == 'GET' and status == 200:
+                etag = 'W/"' + hashlib.sha256(content).hexdigest()[:16] + '"'
+                if _etag_matches(self.headers.get('If-None-Match', ''), etag):
+                    self.send_response(304)
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', 'no-store')
+                    if compressible:
+                        self.send_header('Vary', 'Accept-Encoding')
+                    self.send_header('Content-Length', '0')
+                    if getattr(self, 'close_connection', False):
+                        self.send_header('Connection', 'close')
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        self.close_connection = True
+                    return
             encoded = compressible and len(content) >= 2_048 and accepts_gzip(self.headers.get('Accept-Encoding', ''))
             if encoded:
                 content = gzip.compress(content, compresslevel=1, mtime=0)
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
+            if etag is not None:
+                self.send_header('ETag', etag)
             if compressible:
                 self.send_header('Vary', 'Accept-Encoding')
             if encoded:
                 self.send_header('Content-Encoding', 'gzip')
             self.send_header('Content-Length', str(len(content)))
+            if getattr(self, 'close_connection', False):
+                self.send_header('Connection', 'close')
             try:
                 self.end_headers()
                 self.wfile.write(content)
             except (BrokenPipeError, ConnectionResetError):
-                pass  # The browser left the view before the response finished.
+                self.close_connection = True  # The browser left the view before the response finished.
 
         def personal_settings_allowed(self):
             return space=='local' and host in ('127.0.0.1','localhost','::1') and self.client_address[0] in ('127.0.0.1','::1') and self.headers.get('Host') in tuple(name+':'+str(server.server_port) for name in ('127.0.0.1','localhost','[::1]'))
@@ -155,7 +182,12 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             query = {k:v[-1] for k,v in parse_qs(parsed.query,keep_blank_values=True).items()}
             if len(parts) == 3 and parts[:2] == ['api', 'topics']:
                 from loop_anything.runtime import topic_view
-                self.send(topic_view.read_unified_topic(store, parts[2], engine=engine), compressible=True)
+                meta_only = query.get('meta_only', '')
+                include_detail = meta_only in ('', '0', 'false')
+                self.send(
+                    topic_view.read_unified_topic(store, parts[2], engine=engine, include_detail=include_detail),
+                    compressible=True,
+                )
                 return
             if len(parts) == 4 and parts[:2] == ['api', 'topics'] and parts[3] == 'handoff':
                 from loop_anything.runtime import external_reports
@@ -291,11 +323,11 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('Referrer-Policy', 'no-referrer')
                 self.send_header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
-                self.end_headers()
                 try:
+                    self.end_headers()
                     self.wfile.write(html)
                 except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    self.close_connection = True
                 return
             if len(parts)==3 and parts[:2]==['api','assignments']:
                 from loop_anything.runtime.web_assignments import overview
@@ -311,9 +343,15 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
             elif len(parts) == 3 and parts[:2] == ['api', 'resources']:
                 self.send(platform_tools.call('resources', {'resource_id': parts[2]}))
             elif parts == ['api', 'catalog']:
-                self.send([dict(item, timeline_guide=timeline_guide) for item in store.catalog(query.get('include_archived')=='true')])
+                self.send(store.catalog(
+                    query.get('include_archived') == 'true',
+                    summary=query.get('summary') == 'true',
+                ))
             elif parts == ['api', 'drafts']:
-                self.send(store.drafts(query.get('include_archived')=='true'))
+                self.send(store.drafts(
+                    query.get('include_archived') == 'true',
+                    summary=query.get('summary') == 'true',
+                ))
             elif parts == ['api', 'runs']:
                 for k in ('limit','offset'):
                     if k in query:
@@ -346,6 +384,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 current['status']=public_status(current)
                 self.send(current, compressible=True)
             elif len(parts) == 4 and parts[:2] == ['api', 'runs'] and parts[3] == 'artifact':
+                source = None
                 try:
                     query = parse_qs(urlsplit(self.path).query)
                     run = store.get(parts[2])
@@ -355,17 +394,36 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     inline = mime in ('image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf')
                     if mime.startswith('text/') or target.suffix in ('.md', '.json', '.log', '.csv'):
                         mime, inline = 'text/plain; charset=utf-8', True
+                    source = target.open('rb')
+                    size = os.fstat(source.fileno()).st_size
+                except (KeyError, ValueError, TypeError, IndexError, OSError, StopIteration) as exc:
+                    if source is not None:
+                        try:
+                            source.close()
+                        except OSError:
+                            pass
+                    raise Invalid('Cannot open artifact: ' + str(exc)) from exc
+                with source:
                     self.send_response(200)
                     self.send_header('Content-Type', mime)
-                    self.send_header('Content-Length', str(target.stat().st_size))
+                    self.send_header('Content-Length', str(size))
                     self.send_header('Content-Disposition', ('inline' if inline else 'attachment') + "; filename*=UTF-8''" + quote(target.name))
                     self.send_header('X-Content-Type-Options', 'nosniff')
-                    self.end_headers()
-                    with target.open('rb') as source:
-                        while chunk := source.read(65536):
+                    if getattr(self, 'close_connection', False):
+                        self.send_header('Connection', 'close')
+                    try:
+                        self.end_headers()
+                        remaining = size
+                        while remaining > 0:
+                            chunk = source.read(min(65536, remaining))
+                            if not chunk:
+                                self.close_connection = True
+                                return
                             self.wfile.write(chunk)
-                except (KeyError, ValueError, TypeError, IndexError, OSError, StopIteration) as exc:
-                    raise Invalid('Cannot open artifact: ' + str(exc)) from exc
+                            remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        self.close_connection = True
+                        return
             elif len(parts) == 4 and parts[:2] == ['api', 'runs'] and parts[3] == 'tasks':
                 from loop_anything.interfaces.agent_tasks import task_list
                 self.send(task_list(store.get(parts[2]), engine.timeline_runtime))
@@ -421,7 +479,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     try:
                         self.end_headers()
                     except (BrokenPipeError, ConnectionResetError):
-                        pass
+                        self.close_connection = True
                     return
                 use_gzip = gzip_bytes is not None and accepts_gzip(self.headers.get('Accept-Encoding', ''))
                 body = gzip_bytes if use_gzip else raw_bytes
@@ -438,9 +496,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     self.end_headers()
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    self.close_connection = True
 
         def do_POST(self):
+            body_consumed = False
             try:
                 # Block cross-origin browser mutations while supporting HTTP/HTTPS proxies, tunnels, and IPv6.
                 origin = self.headers.get('Origin')
@@ -456,8 +515,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     if not 0 < length <= MAX_BYTES:
                         raise Invalid('Timeline 文件大小须在 20 MiB 以内')
                     request_id = self.headers.get('X-Request-Id', '')
+                    raw_import = self.rfile.read(length)
+                    body_consumed = True
                     result = platform_tools.call('manage_timeline', {
-                        'action': 'import', 'document': json.loads(self.rfile.read(length)), 'request_id': request_id})
+                        'action': 'import', 'document': json.loads(raw_import), 'request_id': request_id})
                     self.send({'timeline_id': result['timeline']['id']})
                     return
                 parts = urlsplit(self.path).path.strip('/').split('/')
@@ -466,16 +527,23 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                     if not self._external_report_authorized():
                         if 0 < length <= 512 * 1024:
                             self.rfile.read(length)
+                            body_consumed = True
+                        else:
+                            self.close_connection = True
                         self.send({'ok': False, 'error': 'Unauthorized: invalid or missing Bearer token'}, 401)
                         return
                     if not 0 < length <= MAX_HTTP_REPORT_BYTES:
                         if 0 < length <= 1024 * 1024:
                             self.rfile.read(length)
+                            body_consumed = True
+                        else:
+                            self.close_connection = True
                         self.send({'ok': False, 'error': f'External report payload must be <= {MAX_HTTP_REPORT_BYTES} bytes'}, 413)
                         return
                 if not 0 < length <= 35_000_000:
                     raise Invalid('JSON body exceeds request limit')
                 raw_bytes = self.rfile.read(length)
+                body_consumed = True
                 body = json.loads(raw_bytes)
                 if not isinstance(body, dict):
                     raise Invalid('JSON object required')
@@ -493,10 +561,16 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         return
                 self.post(parts, body)
             except Conflict as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.send({'error': str(exc)}, 409)
             except (Invalid, KeyError, TypeError, ValueError) as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.send({'error': str(exc)}, 400)
             except Exception:
+                if not body_consumed:
+                    self.close_connection = True
                 traceback.print_exc()
                 self.send({'error': 'Internal error; inspect engine console'}, 500)
 
@@ -681,6 +755,8 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 raise Invalid('Unknown route')
 
     class LocalHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+
         def service_actions(self):
             # Windows execution-state assertions belong to their calling thread.
             if protection:

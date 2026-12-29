@@ -1,5 +1,6 @@
 'use strict';
-let runOffset=0,runNext=null,runTotal=0,runQuerySerial=0;
+let runOffset=0,runNext=null,runTotal=0,runQuerySerial=0,runLibraryLastRead=0;
+const RUN_LIBRARY_POLL_MS=8000;
 const knownPeople=new Set(), knownRunLoops=new Map(), selectedCompareRuns=new Map();
 function syncRunCompareBar(){
   const bar=typeof $==='function'?$('run-compare-bar'):null;
@@ -44,7 +45,9 @@ function groupedRunsHTML(rows,groups=[]){
   const people=new Map();for(const row of rows){const name=row.created_by||'';if(!people.has(name))people.set(name,[]);people.get(name).push(row);}
   return [...people].map(([name,items])=>`<details class="run-person" data-run-person="${esc(name)}" open><summary>${esc(name||'未署名')} <span>本页 ${items.length} / 共 ${groups.find(g=>g.created_by===name)?.count??items.length}</span></summary>${items.map(r=>runSummaryHTML(r)).join('')}</details>`).join('')||'<p class="small muted">没有符合条件的 Run。</p>';
 }
-async function refreshRunLibrary({preserveSelection=false,scrollAfter=false}={}){
+async function refreshRunLibrary({preserveSelection=false,scrollAfter=false,background=false}={}){
+  if(background&&Date.now()-runLibraryLastRead<RUN_LIBRARY_POLL_MS)return;
+  runLibraryLastRead=Date.now();
   const serial=++runQuerySerial,args=runFilters(),key=JSON.stringify(args);
   const result=await api('runs?'+new URLSearchParams(args));
   if(serial!==runQuerySerial||key!==JSON.stringify(runFilters()))return;
@@ -58,6 +61,7 @@ async function refreshRunLibrary({preserveSelection=false,scrollAfter=false}={})
   for(const item of catalog)knownRunLoops.set(item.loop_definition.id,item.loop_definition.name||item.loop_definition.id);
   for(const item of result.loops||[])if(item.loop_id)knownRunLoops.set(item.loop_id,item.name||item.loop_id);
   const selector=$('runs-loop'),loop=selector.value;
+  if(loop&&!knownRunLoops.has(loop))knownRunLoops.set(loop,loop);
   const loopHTML='<option value="">全部 Loop</option>'+[...knownRunLoops].map(([id,name])=>`<option value="${esc(id)}">${esc(name)}</option>`).join('');
   if(selector.innerHTML!==loopHTML&&activeEl!==selector){selector.innerHTML=loopHTML;selector.value=loop;}
   const html=groupedRunsHTML(runs,result.groups);

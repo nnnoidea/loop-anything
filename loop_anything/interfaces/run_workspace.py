@@ -1,14 +1,15 @@
 """Read the Run page and only the detail panels requested by its browser."""
 
+from contextlib import nullcontext
 import json
 import re
 
 from loop_anything.interfaces.agent_tasks import task_list
 from loop_anything.interfaces.run_results import display_results
-from loop_anything.runtime import monitoring, node_details, notifications, timelines, topic_view
-from loop_anything.runtime.model import Invalid
+from loop_anything.runtime import business_state, monitoring, node_details, notifications, timelines, topic_view
+from loop_anything.runtime.model import Invalid, record_refs
 from loop_anything.runtime.timeline_plan import task_dependencies
-from loop_anything.runtime.timeline_runtime import declared_readings
+from loop_anything.runtime.timeline_runtime import PENDING, declared_readings
 from loop_anything.runtime.timelines import public_status
 from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS
 
@@ -330,7 +331,7 @@ def notification_view(view, run):
     view['hook_firings'] = held_hook_firings(run)
 
 
-def read_workspace(store, runtime, run_id, query):
+def read_workspace(store, runtime, run_id, query, *, _db=None, _outlets_pool=None):
     tab = query.get('tab', 'task-history')
     if tab not in TABS:
         raise Invalid('Unknown Run view')
@@ -341,24 +342,99 @@ def read_workspace(store, runtime, run_id, query):
         raise Invalid('Invalid history offset') from exc
     if offset < 0:
         raise Invalid('Invalid history offset')
-    with store.connection() as db:
-        db.execute('BEGIN')
-        run = store._load(db, run_id, include_history=False, include_arrangements=False)
+    with (store.connection() if _db is None else nullcontext(_db)) as db:
+        if _db is None:
+            db.execute('BEGIN')
+        run = store._load(
+            db, run_id,
+            include_history=False,
+            include_arrangements=False,
+            include_business_state=False,
+            include_records=False,
+        )
+        if run.get('timeline_id'):
+            if (run.get('settings') or {}).get('completion_rule') is not None:
+                run['records'] = business_state.results(db, run['timeline_id'])
+            else:
+                needed_record_ids = set()
+                if run['status'] not in ('completed', 'terminated'):
+                    for t in run['tasks'].values():
+                        if t['status'] not in PENDING:
+                            continue
+                        for src in (t.get('spec') or {}).get('inputs', {}).values():
+                            if isinstance(src, dict) and ('record' in src or 'records' in src):
+                                try:
+                                    for rid, _rev in record_refs(src):
+                                        if rid:
+                                            needed_record_ids.add(rid)
+                                except Invalid:
+                                    pass
+                if needed_record_ids or any(not t.get('execution_id') for t in run['tasks'].values()):
+                    run['records'] = business_state.results_meta(
+                        db, run['timeline_id'], full_ids=needed_record_ids or None,
+                    )
         from loop_anything.runtime import recovery, recovery_guardian
         repair_policy = recovery.policy(db, run_id)
         repair_event = db.execute('''SELECT name,state,detail,detected FROM view_repairs WHERE run_id=?
             UNION ALL SELECT task_id,state,detail,detected FROM task_reviews WHERE run_id=? ORDER BY detected DESC LIMIT 1''',
             (run_id, run_id)).fetchone()
-        reasons = cancellation_reasons(db, run) if tab == 'task-history' else {}
         history, total = activity_page(db, run_id, offset) if tab == 'activity' else ([], 0)
-        changed = [row[0] for row in db.execute("""SELECT DISTINCT json_extract(document, '$.detail.tasks')
-                      FROM timeline_parts WHERE run_id=? AND section='history'
-                      AND json_type(document, '$.detail.tasks')='text'
-                      AND json_type(document, '$.detail.before') NOT IN ('null', 'false')""", (run_id,))] if tab == 'task-history' else []
-        fired_routes = [row[0] for row in db.execute("""SELECT DISTINCT json_extract(document, '$.detail.route_id')
-                      FROM timeline_parts WHERE run_id=? AND section='history'
-                      AND json_extract(document, '$.kind')='route_fired'
-                      AND json_type(document, '$.detail.route_id')='text'""", (run_id,))] if tab == 'task-history' else []
+
+        # Single indexed scan over timeline_parts_kind for cancellation_reasons, changed, fired_routes & hot_updates
+        wanted_kinds = (
+            "('agent_action_change','monitor_retry','route_fired','method_updated')"
+            if tab == 'task-history' else "('method_updated')"
+        )
+        hist_rows = db.execute(
+            f"SELECT json_extract(document,'$.kind') AS kind, document FROM timeline_parts "
+            f"WHERE run_id=? AND section='history' AND json_extract(document,'$.kind') IN {wanted_kinds} "
+            f"ORDER BY position ASC",
+            (run_id,),
+        ).fetchall()
+        cancel_events = []
+        changed_set = set()
+        changed = []
+        fired_set = set()
+        fired_routes = []
+        hrows = []
+        for hrow in hist_rows:
+            kind = hrow['kind']
+            hdoc = json.loads(hrow['document'])
+            if kind == 'method_updated':
+                hrows.append(hdoc)
+            elif tab == 'task-history':
+                det = hdoc.get('detail') if isinstance(hdoc.get('detail'), dict) else {}
+                if kind in ('agent_action_change', 'monitor_retry'):
+                    cancel_events.append((hdoc, det))
+                if kind == 'agent_action_change':
+                    tref = det.get('tasks')
+                    before = det.get('before')
+                    if isinstance(tref, str) and before is not None and before is not False and tref not in changed_set:
+                        changed_set.add(tref)
+                        changed.append(tref)
+                elif kind == 'route_fired':
+                    rid_val = det.get('route_id')
+                    if isinstance(rid_val, str) and rid_val not in fired_set:
+                        fired_set.add(rid_val)
+                        fired_routes.append(rid_val)
+
+        reasons = {}
+        if tab == 'task-history':
+            pending_cancel = {t['id'] for t in run['tasks'].values() if t['status'] == 'cancelled'}
+            if pending_cancel and cancel_events:
+                executions = {e['id']: e['task_id'] for e in run['executions']}
+                for hdoc, det in reversed(cancel_events):
+                    ctid = det.get('tasks') or det.get('task_id') or executions.get(hdoc.get('execution'))
+                    if not isinstance(ctid, str) or ctid not in pending_cancel:
+                        continue
+                    pending_cancel.remove(ctid)
+                    msg = hdoc.get('message')
+                    note = msg.strip() if det.get('operation') == 'cancel' and isinstance(msg, str) else ''
+                    if note and note not in ('取消任务', '取消等待'):
+                        reasons[ctid] = note if len(note) <= 600 else note[:599] + '…'
+                    if not pending_cancel:
+                        break
+
         configs = node_details.specifications(db, run) if tab == 'task-history' else {}
         task = run['tasks'].get(task_id)
         attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if task else None
@@ -366,10 +442,6 @@ def read_workspace(store, runtime, run_id, query):
         details = node_details.project(db, run_id, attempt, config) if (attempt and config) else None
         charts = monitoring.run_charts(db, {'id': run['id'], 'title': run.get('title', ''), 'timeline_id': run.get('timeline_id')})
         hot_updates = []
-        hrows = [json.loads(r[0]) for r in db.execute(
-            """SELECT document FROM timeline_parts
-               WHERE run_id=? AND section='history' AND json_extract(document, '$.kind')='method_updated'
-               ORDER BY position ASC""", (run_id,))]
         if hrows:
             ver_by_key = {run.get('loop_key', ''): (run.get('loop_definition') or {}).get('version', '')}
             for entry in (run.get('historical_contracts') or {}).values():
@@ -382,7 +454,7 @@ def read_workspace(store, runtime, run_id, query):
             }
             if missing_keys:
                 for krow in db.execute(
-                    "SELECT key, json_extract(document, '$.version') FROM loop_definitions WHERE key IN (SELECT value FROM json_each(?))",
+                    'SELECT key, version FROM loop_definition_meta WHERE key IN (SELECT value FROM json_each(?))',
                     (json.dumps(sorted(missing_keys)),),
                 ):
                     if krow[1]:
@@ -404,7 +476,7 @@ def read_workspace(store, runtime, run_id, query):
             n_rt = (run.get('settings') or {}).get('notification_route') or ''
             raw_sub = {'route': n_rt if n_rt not in ('user', 'default') else '', 'preset': 'core', 'highlight': False}
         tl_owner = str(tl_raw.get('owner') or run.get('created_by') or '').strip()
-        tl_sub = notifications.normalize_topic_subscription(store, raw_sub, owner=tl_owner, _db=db)
+        tl_sub = notifications.normalize_topic_subscription(store, raw_sub, owner=tl_owner, _db=db, _pool=_outlets_pool)
 
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
                 'created_at', 'attention_error', 'archived_at', 'last_activity_at', 'superseded_by',

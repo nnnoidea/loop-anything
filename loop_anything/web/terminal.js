@@ -3,8 +3,57 @@
 const terminalDialog=document.createElement('dialog');terminalDialog.id='terminal-dialog';
 terminalDialog.innerHTML='<div class="dialog-heading"><h2 id="terminal-title">执行终端</h2><button id="terminal-close" aria-label="关闭终端">×</button></div><div class="terminal-toolbar"><label>执行会话<select id="terminal-session"></select></label><span id="terminal-status" role="status"></span><button id="terminal-recover" hidden>已确认旧进程停止</button><button id="terminal-interrupt" disabled>发送 Ctrl+C</button></div><p id="terminal-help" class="small muted">关闭面板后任务继续运行。任务结果以平台提交记录为准。</p><div id="terminal-screen"></div><p id="terminal-error" role="alert"></p>';
 document.body.append(terminalDialog);
-let terminalView=null;
-function closeTerminal(){const view=terminalView;terminalView=null;if(view){clearTimeout(view.timer);view.observer.disconnect();view.term.dispose();}terminalDialog.close();}
+let terminalView=null,terminalOpenToken=0,xtermLoadPromise=null;
+const terminalAssetVersion=(()=>{
+  if(typeof document==='undefined')return '';
+  const src=document.currentScript?.getAttribute?.('src')
+    ||document.querySelector?.('script[src*="/terminal.js"]')?.getAttribute?.('src')
+    ||document.querySelector?.('script[src*="/app.js"]')?.getAttribute?.('src')||'';
+  const idx=src.indexOf('?');
+  return idx>=0?src.slice(idx):'';
+})();
+function ensureTerminalStylesheet(href){
+  if(typeof document==='undefined'||!document.head)return;
+  const escAttr=typeof CSS!=='undefined'&&CSS.escape?CSS.escape(href):href.replace(/"/g,'\\"');
+  if(document.querySelector(`link[data-lazy-href="${escAttr}"]`))return;
+  const link=document.createElement('link');
+  link.rel='stylesheet';link.href=href;link.dataset.lazyHref=href;
+  document.head.append(link);
+}
+function loadTerminalScript(src){
+  return new Promise((resolve,reject)=>{
+    if(typeof document==='undefined'||!document.head){reject(new Error('无法加载终端组件'));return;}
+    const escAttr=typeof CSS!=='undefined'&&CSS.escape?CSS.escape(src):src.replace(/"/g,'\\"');
+    const existing=document.querySelector(`script[data-lazy-src="${escAttr}"]`);
+    if(existing&&existing.dataset.loaded==='true'){resolve();return;}
+    if(existing)existing.remove();
+    const script=document.createElement('script');
+    script.src=src;script.async=false;script.dataset.lazySrc=src;
+    script.onload=()=>{script.dataset.loaded='true';resolve();};
+    script.onerror=()=>{script.remove();reject(new Error('无法加载终端组件：'+src));};
+    document.head.append(script);
+  });
+}
+function ensureXtermLoaded(){
+  if(typeof Terminal==='function'&&typeof FitAddon!=='undefined'&&typeof FitAddon?.FitAddon==='function'){
+    return Promise.resolve();
+  }
+  if(xtermLoadPromise)return xtermLoadPromise;
+  const v=terminalAssetVersion;
+  ensureTerminalStylesheet('/xterm.css'+v);
+  xtermLoadPromise=(async()=>{
+    await loadTerminalScript('/xterm.js'+v);
+    await loadTerminalScript('/xterm-fit.js'+v);
+    if(typeof Terminal!=='function'||typeof FitAddon==='undefined'||typeof FitAddon?.FitAddon!=='function'){
+      throw new Error('终端组件初始化失败');
+    }
+  })().catch(error=>{
+    xtermLoadPromise=null;
+    throw error;
+  });
+  return xtermLoadPromise;
+}
+function closeTerminal(){terminalOpenToken++;const view=terminalView;terminalView=null;if(view){clearTimeout(view.timer);view.observer.disconnect();view.term.dispose();}terminalDialog.close();}
 $('terminal-close').onclick=closeTerminal;terminalDialog.addEventListener('cancel',event=>{event.preventDefault();closeTerminal();});
 function terminalSend(view,body){
   if(terminalView!==view||!view.canInput)return;
@@ -35,6 +84,20 @@ async function openTerminal(executionId,sessionId=null,runId=null){
   $('terminal-title').textContent=attempt?`${titleNode} · 第 ${attempt.attempt} 次执行`:`执行终端 · ${executionId}`;
   $('terminal-status').textContent='连接中…';$('terminal-error').textContent='';$('terminal-screen').replaceChildren();$('terminal-session').replaceChildren();$('terminal-interrupt').disabled=true;$('terminal-recover').hidden=true;
   terminalDialog.showModal();
+  const openToken=++terminalOpenToken;
+  if(typeof Terminal!=='function'||typeof FitAddon==='undefined'||typeof FitAddon?.FitAddon!=='function'){
+    $('terminal-status').textContent='正在加载终端组件…';
+    try{await ensureXtermLoaded();}
+    catch(error){
+      if(openToken===terminalOpenToken&&terminalDialog.open){
+        $('terminal-status').textContent='加载失败';
+        $('terminal-error').textContent=error.message||'终端组件加载失败，请重试';
+      }
+      return;
+    }
+    if(openToken!==terminalOpenToken||!terminalDialog.open)return;
+    $('terminal-status').textContent='连接中…';
+  }
   const term=new Terminal({convertEol:!(attempt?.implementation?.terminal),disableStdin:true,cursorBlink:true,fontSize:13,scrollback:10000,theme:{background:'#151923',foreground:'#e4e8ef'},linkHandler:{activate:()=>{}}});
   for(const prefix of ['', '?', '>'])for(const final of ['n','c'])term.parser.registerCsiHandler({prefix,final},()=>true);
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open($('terminal-screen'));fit.fit();

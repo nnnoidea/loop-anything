@@ -18,7 +18,11 @@ function fallbackSummary(item,node,bindings={}){
   return `<strong>异常交给：${esc(item.loop_definition.nodes[node]?.label||node)}${id?' · '+esc(config?.label||id):''}</strong><p>${!config?'尚未选择实现，无法自动唤醒。':config.kind!=='agent'?'所选实现不是 Agent，请修正。':!config.command?.length?'未配置 Agent 命令；只能等待外部 Agent 接管，不能自动唤醒。':esc(executionLabel(config))+'，遵守已有执行身份与失败次数限制。'}</p>${config?.command?.length?`<p>工作目录：<code>${esc(cwd)}</code></p><details><summary>查看实际命令</summary><pre>${esc(pretty(config.command))}</pre></details><p class="small muted">Agent 的目录信任、登录和模型权限需自行确认；平台不会切换目录或修改信任配置。</p>`:''}${checks.filter(c=>c.status==='fail').map(c=>`<p class="task-error">启动配置需修正：${esc(checkNames[c.kind]||c.kind)} · ${esc(c.target)}</p>`).join('')}`;
 }
 function implementationSummary(item){
-  const names=Object.keys(item.loop_definition.nodes),bound=names.filter(n=>Object.keys(implementationOptions(item.implementations[n])).length);
+  if(typeof item?.node_count==='number'&&typeof item?.bound_node_count==='number'){
+    const total=item.node_count,bound=item.bound_node_count;
+    return {missing:[],text:!bound?'仅定义流程，尚未绑定执行方式':bound===total?'已就绪（全部节点已绑定）':`部分实现 · ${bound}/${total} 节点已绑定`};
+  }
+  const names=Object.keys(item.loop_definition?.nodes||{}),bound=names.filter(n=>Object.keys(implementationOptions(item.implementations?.[n])).length);
   return {missing:names.filter(n=>!chosenImplementation(item,n)),text:!bound.length?'仅定义流程，尚未绑定执行方式':bound.length===names.length?'已就绪（全部节点已绑定）':`部分实现 · ${bound.length}/${names.length} 节点已绑定`};
 }
 function executionLabel(implementation){
@@ -29,15 +33,81 @@ function executionLabel(implementation){
   if(implementation.kind==='agent')return label+' · 等待外部提交，未配置自动命令';
   return label;
 }
-function libraryCard(item,stats){
-  const bp=item.loop_definition,guide=guideOf(bp),summary=implementationSummary(item);
-  const aliases=Array.isArray(item.aliases)?item.aliases:[];
-  const aliasBadges=aliases.map(a=>{
+function parseCatalogVersion(ver){
+  const raw=String(ver??'').trim().replace(/^v/i,'').split('+',1)[0];
+  const dash=raw.indexOf('-');
+  const coreStr=dash>=0?raw.slice(0,dash):raw;
+  const preStr=dash>=0?raw.slice(dash+1):'';
+  const parseTokens=str=>str?str.split(/[._-]+/).filter(Boolean).map(p=>/^\d+$/.test(p)?Number(p):p.toLowerCase()):[];
+  return {core:parseTokens(coreStr),pre:parseTokens(preStr)};
+}
+function compareCatalogVersions(a,b){
+  const archDiff=Number(Boolean(a?.archived_at))-Number(Boolean(b?.archived_at));
+  if(archDiff!==0)return archDiff;
+  const pa=parseCatalogVersion(a?.loop_definition?.version),pb=parseCatalogVersion(b?.loop_definition?.version);
+  const coreLen=Math.max(pa.core.length,pb.core.length);
+  for(let i=0;i<coreLen;i++){
+    const va=pa.core[i]??0,vb=pb.core[i]??0;
+    if(va===vb)continue;
+    if(typeof va==='number'&&typeof vb==='number')return vb-va;
+    if(typeof va==='number')return -1;
+    if(typeof vb==='number')return 1;
+    return String(vb).localeCompare(String(va));
+  }
+  if(Boolean(pa.pre.length)!==Boolean(pb.pre.length))return pa.pre.length?1:-1;
+  const preLen=Math.max(pa.pre.length,pb.pre.length);
+  for(let i=0;i<preLen;i++){
+    if(i>=pa.pre.length)return 1;
+    if(i>=pb.pre.length)return -1;
+    const va=pa.pre[i],vb=pb.pre[i];
+    if(va===vb)continue;
+    if(typeof va==='number'&&typeof vb==='number')return vb-va;
+    if(typeof va==='number')return 1;
+    if(typeof vb==='number')return -1;
+    return String(vb).localeCompare(String(va));
+  }
+  const aliasDiff=(Array.isArray(b?.aliases)?b.aliases.length:0)-(Array.isArray(a?.aliases)?a.aliases.length:0);
+  return aliasDiff;
+}
+function aliasBadgesHTML(aliases){
+  return (Array.isArray(aliases)?aliases:[]).map(a=>{
     const name=typeof a==='string'?a:a?.alias;
     if(!name)return '';
     const tip=typeof a==='object'&&a?[a.note,a.previous_key?'上一版本：'+a.previous_key:''].filter(Boolean).join(' · '):'';
     return `<span class="badge completed" title="${esc(tip||'发布别名')}">@${esc(name)}</span>`;
   }).join('');
+}
+function formatCatalogVer(ver){
+  const raw=String(ver??'').trim();
+  return raw?(/^v/i.test(raw)?raw:'v'+raw):'';
+}
+function catalogOlderVersionsHTML(loopId,olderVersions,{autoOpen=false}={}){
+  if(!olderVersions?.length)return '';
+  const rows=olderVersions.map(old=>{
+    const bp=old.loop_definition||{};
+    const verLabel=formatCatalogVer(bp.version)||old.key;
+    const aliases=Array.isArray(old.aliases)?old.aliases:[];
+    const reviewHref=`#edit/${encodeURIComponent(old.key)}/review`;
+    return `<li class="catalog-version-row">
+      <div class="catalog-version-meta">
+        <span class="badge">${esc(verLabel)}${old.archived_at?' · 已归档':''}</span>
+        ${aliasBadgesHTML(aliases)}
+      </div>
+      <div class="catalog-version-actions">
+        <button type="button" data-loop="${esc(old.key)}">查看</button>
+        <a class="button btn-ghost" href="${esc(reviewHref)}" data-route-link>复盘</a>
+        <button type="button" data-loop-aliases="${esc(old.key)}">别名${aliases.length?` (${aliases.length})`:''}</button>
+        <button type="button" data-loop-archive="${esc(old.key)}" data-archived="${!!old.archived_at}">${old.archived_at?'取消归档':'归档'}</button>
+        <button type="button" data-loop-delete="${esc(old.key)}">删除</button>
+      </div>
+    </li>`;
+  }).join('');
+  return `<details class="catalog-older-versions" data-preserve-key="loop-versions:${esc(loopId)}"${autoOpen?' open':''}><summary>历史版本（${olderVersions.length}）</summary><ul class="catalog-version-list">${rows}</ul></details>`;
+}
+function libraryCard(item,stats,olderVersions=[],opts={}){
+  const bp=item.loop_definition,guide=guideOf(bp),summary=implementationSummary(item);
+  const aliases=Array.isArray(item.aliases)?item.aliases:[];
+  const aliasBadges=aliasBadgesHTML(aliases);
   const metaParts=[];
   if(stats?.caseCount)metaParts.push(`${stats.caseCount} 条回归用例`);
   if(stats?.lastRun){
@@ -46,9 +116,47 @@ function libraryCard(item,stats){
   }
   const reviewHref=`#edit/${encodeURIComponent(item.key)}/review`;
   const evalMeta=metaParts.length?`<div class="loop-card-eval-meta"><a href="${esc(reviewHref)}" data-route-link>${esc(metaParts.join(' · '))}</a></div>`:'';
-  const bpVer=String(bp.version??'').trim();
-  const verLabel=bpVer?(/^v/i.test(bpVer)?bpVer:'v'+bpVer):'';
-  return `<article class="panel catalog-card"><div class="library-card-top"><span class="loop-mark">↻</span><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end">${aliasBadges}<span class="badge">${esc(verLabel)}${item.archived_at?' · 已归档':''}</span></div></div><h2><button class="card-title" data-loop="${esc(item.key)}">${esc(bp.name || bp.id)}</button></h2><p class="muted card-description">${esc(guide.purpose || bp.description || '')}</p><p class="implementation-level">${esc(summary.text)}</p>${evalMeta}<div class="card-actions"><button data-loop="${esc(item.key)}">查看详情 →</button><a class="button btn-ghost" href="${esc(reviewHref)}" data-route-link>复盘与评测</a><button type="button" data-loop-aliases="${esc(item.key)}">别名${aliases.length?` (${aliases.length})`:''}</button><button data-loop-archive="${esc(item.key)}" data-archived="${!!item.archived_at}">${item.archived_at?'取消归档':'归档'}</button><button data-loop-delete="${esc(item.key)}">删除版本</button></div></article>`;
+  const verLabel=formatCatalogVer(bp.version);
+  const olderHTML=catalogOlderVersionsHTML(bp.id||item.key,olderVersions,opts);
+  return `<article class="panel catalog-card"><div class="library-card-top"><span class="loop-mark">↻</span><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:flex-end">${aliasBadges}<span class="badge">${esc(verLabel)}${item.archived_at?' · 已归档':''}</span></div></div><h2><button class="card-title" data-loop="${esc(item.key)}">${esc(bp.name || bp.id)}</button></h2><p class="muted card-description">${esc(guide.purpose || bp.description || '')}</p><p class="implementation-level">${esc(summary.text)}</p>${evalMeta}<div class="card-actions"><button data-loop="${esc(item.key)}">查看详情 →</button><a class="button btn-ghost" href="${esc(reviewHref)}" data-route-link>复盘与评测</a><button type="button" data-loop-aliases="${esc(item.key)}">别名${aliases.length?` (${aliases.length})`:''}</button><button data-loop-archive="${esc(item.key)}" data-archived="${!!item.archived_at}">${item.archived_at?'取消归档':'归档'}</button><button data-loop-delete="${esc(item.key)}">删除版本</button></div>${olderHTML}</article>`;
+}
+function catalogItemSearchText(item){
+  const bp=item?.loop_definition||{};
+  const aliases=(Array.isArray(item?.aliases)?item.aliases:[]).map(a=>typeof a==='string'?a:a?.alias||'');
+  return [bp.name,bp.id,bp.version,bp.description,guideOf(bp).purpose,item?.key,...aliases].filter(Boolean).join(' ').toLowerCase();
+}
+function groupCatalogByLoop(items){
+  const groups=new Map();
+  for(const item of (items||[])){
+    const loopId=item?.loop_definition?.id||item?.key||'';
+    if(!groups.has(loopId))groups.set(loopId,[]);
+    groups.get(loopId).push(item);
+  }
+  const result=[];
+  for(const [loopId,versions] of groups){
+    const sorted=[...versions].sort(compareCatalogVersions);
+    result.push({loopId,latest:sorted[0],older:sorted.slice(1)});
+  }
+  return result;
+}
+function renderCatalogCardsHTML(items,evalStats,query=''){
+  if(!items||!items.length){
+    return '<p class="empty-inline">还没有安装任何 Loop。可以导入 .loop.zip 包，或直接在对话中让 Agent 为你创建。</p>';
+  }
+  const q=String(query||'').trim().toLowerCase();
+  const groups=groupCatalogByLoop(items);
+  const cards=[];
+  for(const group of groups){
+    const latestMatch=!q||catalogItemSearchText(group.latest).includes(q);
+    const matchingOlder=q?group.older.filter(v=>catalogItemSearchText(v).includes(q)):group.older;
+    if(!latestMatch&&!matchingOlder.length)continue;
+    const stats=evalStats instanceof Map?evalStats.get(group.loopId):evalStats?.[group.loopId];
+    cards.push(libraryCard(group.latest,stats,q&&!latestMatch?matchingOlder:group.older,{autoOpen:Boolean(q&&!latestMatch&&matchingOlder.length)}));
+  }
+  if(!cards.length){
+    return '<p class="empty-inline">没有匹配的 Loop，试试其他关键词。</p>';
+  }
+  return cards.join('');
 }
 function prose(title,text){return `<section class="guide-block"><h3>${esc(title)}</h3><p class="${text?'':'muted'}">${esc(text || '作者尚未提供，请向作者确认。')}</p></section>`;}
 function docView(title,doc){

@@ -904,63 +904,65 @@ def tick_watchdog(store, *, engine=None, base_url='', runner=None, now=None, for
 
     stalled_count = 0
     queued = 0
-    with work.transaction(store) as db:
-        rows = db.execute(
-            """SELECT id, document FROM work_timelines
-               WHERE json_extract(document,'$.active_run_id') IS NULL
-                 AND json_extract(document,'$.external.status')='running'
-                 AND coalesce(json_extract(document,'$.external.dormant'),0)=0
-                 AND json_type(document,'$.external.stall_deadline_at') IN ('integer','real')
-                 AND json_extract(document,'$.external.stall_deadline_at') <= ?""",
-            (now,),
-        ).fetchall()
-        for _tid, raw in rows:
-            tl = json.loads(raw)
-            ext = dict(tl.get('external') or {})
-            ttl = float(ext.get('heartbeat_ttl_seconds') or DEFAULT_HEARTBEAT_TTL)
-            silent_min = max(1, int(round((now - float(ext.get('last_report_at') or now)) / 60.0)))
-            summary = f'已超过 {silent_min} 分钟未收到外部上报（心跳阈值 {int(round(ttl / 60.0))}m），进程可能已异常中断或卡死。'
-            ext['status'] = 'stalled'
-            ext['headline'] = summary
-            ext['stall_deadline_at'] = None
-            _sync_persisted_steps(ext)
-            modes = list(ext.get('observed_failure_modes') or [])
-            if 'heartbeat_timeout' not in modes:
-                modes.append(f'心跳超时停滞 (>{int(round(ttl / 60.0))}m)')
-            ext['observed_failure_modes'] = modes[-10:]
+    stall_where = """
+        WHERE json_extract(document,'$.active_run_id') IS NULL
+          AND json_extract(document,'$.external.status')='running'
+          AND coalesce(json_extract(document,'$.external.dormant'),0)=0
+          AND json_type(document,'$.external.stall_deadline_at') IN ('integer','real')
+          AND json_extract(document,'$.external.stall_deadline_at') <= ?"""
+    with store.connection() as db:
+        has_stalled = db.execute('SELECT 1 FROM work_timelines' + stall_where + ' LIMIT 1', (now,)).fetchone()
+    rows = []
+    if has_stalled:
+        with work.transaction(store) as db:
+            rows = db.execute('SELECT id, document FROM work_timelines' + stall_where, (now,)).fetchall()
+            for _tid, raw in rows:
+                tl = json.loads(raw)
+                ext = dict(tl.get('external') or {})
+                ttl = float(ext.get('heartbeat_ttl_seconds') or DEFAULT_HEARTBEAT_TTL)
+                silent_min = max(1, int(round((now - float(ext.get('last_report_at') or now)) / 60.0)))
+                summary = f'已超过 {silent_min} 分钟未收到外部上报（心跳阈值 {int(round(ttl / 60.0))}m），进程可能已异常中断或卡死。'
+                ext['status'] = 'stalled'
+                ext['headline'] = summary
+                ext['stall_deadline_at'] = None
+                _sync_persisted_steps(ext)
+                modes = list(ext.get('observed_failure_modes') or [])
+                if 'heartbeat_timeout' not in modes:
+                    modes.append(f'心跳超时停滞 (>{int(round(ttl / 60.0))}m)')
+                ext['observed_failure_modes'] = modes[-10:]
 
-            watch_view = {
-                'id': tl['id'], 'timeline_id': tl['id'],
-                'title': tl.get('title') or tl['id'], 'owner': tl.get('owner') or '',
-                'subscription': tl.get('subscription') or {},
-                'debounce_seconds': 0.0,
-                'dormant': False, 'status': 'paused' if ext.get('alerts_paused') else 'stalled',
-                'active_incidents': ext.get('active_incidents') or {},
-                'sent_events': ext.get('sent_events') or {},
-                'recent_notice_times': ext.get('recent_notice_times') or [],
-                'last_overall_status': 'running',
-            }
-            snap_view = {
-                'overall_status': 'stalled', 'headline': summary, 'last_activity_at': now,
-                'incidents': [{'key': 'heartbeat-timeout', 'kind': 'stall', 'summary': summary, 'excerpt': ''}],
-            }
-            deep_link = work.topic_deep_link(store, tl['id'], focus='diagnosis', engine=engine, request_base=base_url, shareable_only=True)
-            updated, notices = step_incidents_and_notices(watch_view, snap_view, now=now, deep_link=deep_link)
-            ext.update({
-                'active_incidents': updated['active_incidents'],
-                'sent_events': updated['sent_events'],
-                'recent_notice_times': updated['recent_notice_times'],
-                'last_overall_status': updated['last_overall_status'],
-            })
-            tl['external'] = ext
-            timelines.save(db, tl)
-            timelines.append(db, tl['id'], f'ext:stall:{int(now * 1000)}', summary, 'note', actor='platform')
-            stalled_count += 1
-            if notices:
-                meta = {'timeline_id': tl['id'], 'title': tl.get('title') or tl['id'], 'owner': tl.get('owner') or '', 'subscription': tl.get('subscription') or {}}
-                for spec in notices:
-                    enqueue_topic_notice(db, tl['id'], meta, spec, now=now)
-                    queued += 1
+                watch_view = {
+                    'id': tl['id'], 'timeline_id': tl['id'],
+                    'title': tl.get('title') or tl['id'], 'owner': tl.get('owner') or '',
+                    'subscription': tl.get('subscription') or {},
+                    'debounce_seconds': 0.0,
+                    'dormant': False, 'status': 'paused' if ext.get('alerts_paused') else 'stalled',
+                    'active_incidents': ext.get('active_incidents') or {},
+                    'sent_events': ext.get('sent_events') or {},
+                    'recent_notice_times': ext.get('recent_notice_times') or [],
+                    'last_overall_status': 'running',
+                }
+                snap_view = {
+                    'overall_status': 'stalled', 'headline': summary, 'last_activity_at': now,
+                    'incidents': [{'key': 'heartbeat-timeout', 'kind': 'stall', 'summary': summary, 'excerpt': ''}],
+                }
+                deep_link = work.topic_deep_link(store, tl['id'], focus='diagnosis', engine=engine, request_base=base_url, shareable_only=True)
+                updated, notices = step_incidents_and_notices(watch_view, snap_view, now=now, deep_link=deep_link)
+                ext.update({
+                    'active_incidents': updated['active_incidents'],
+                    'sent_events': updated['sent_events'],
+                    'recent_notice_times': updated['recent_notice_times'],
+                    'last_overall_status': updated['last_overall_status'],
+                })
+                tl['external'] = ext
+                timelines.save(db, tl)
+                timelines.append(db, tl['id'], f'ext:stall:{int(now * 1000)}', summary, 'note', actor='platform')
+                stalled_count += 1
+                if notices:
+                    meta = {'timeline_id': tl['id'], 'title': tl.get('title') or tl['id'], 'owner': tl.get('owner') or '', 'subscription': tl.get('subscription') or {}}
+                    for spec in notices:
+                        enqueue_topic_notice(db, tl['id'], meta, spec, now=now)
+                        queued += 1
 
     drained = drain_topic_notices(store, engine=engine, base_url=base_url, runner=runner, now=now)
     return {'checked': len(rows), 'stalled': stalled_count, 'queued': queued, 'drained': len(drained)}

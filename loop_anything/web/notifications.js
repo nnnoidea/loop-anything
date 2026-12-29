@@ -47,10 +47,22 @@ function outletOptions(selected='default',withDefault=true,portable=false){
   return Object.entries(values).map(([id,label])=>`<option value="${esc(id)}" ${id===selected?'selected':''}>${esc(label)}</option>`).join('');
 }
 
+let notificationChannelsLoaded=false,notificationChannelsPromise=null;
 async function loadNotificationChannels(){
-  notificationChannels=await api('notification-channels');
-  document.querySelectorAll('[data-outlet-select]').forEach(el=>el.innerHTML=outletOptions(el.value||'workspace',el.dataset.outletSelect!=='run'));
-  return notificationChannels;
+  const promise=api('notification-channels').then(data=>{
+    notificationChannels=data;
+    notificationChannelsLoaded=true;
+    document.querySelectorAll('[data-outlet-select]').forEach(el=>el.innerHTML=outletOptions(el.value||'workspace',el.dataset.outletSelect!=='run'));
+    return notificationChannels;
+  });
+  notificationChannelsPromise=promise;
+  try{return await promise;}
+  finally{if(notificationChannelsPromise===promise)notificationChannelsPromise=null;}
+}
+async function ensureNotificationChannelsLoaded(){
+  if(notificationChannelsLoaded)return notificationChannels;
+  if(notificationChannelsPromise)return notificationChannelsPromise;
+  return loadNotificationChannels();
 }
 
 const outletDialog=document.createElement('dialog');
@@ -159,7 +171,6 @@ document.addEventListener('click',e=>safely(async()=>{
 }));
 
 document.addEventListener('submit',e=>{if(e.target.id!=='reply-notice-form')return;e.preventDefault();const btn=e.submitter||e.target.querySelector('button[type="submit"]');safely(()=>withButtonBusy(btn,async()=>{await platformCall('send_event',{...noticeDialog.reply,payload:readValue($('event-reply-value').firstElementChild)});noticeDialog.close();inspectSignature='';await refresh();}));});
-loadNotificationChannels().catch(()=>{});
 
 function outletLabel(id){
   if(!id||id==='workspace')return '仅平台站内记录';

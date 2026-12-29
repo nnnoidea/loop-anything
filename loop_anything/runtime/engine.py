@@ -137,7 +137,6 @@ class Engine:
 
     def tick(self, run_id):
         self.executors.advance()
-        self.current(run_id)
         return self.timeline_runtime.tick(run_id)
 
     def change_settings(self, run_id, revision, change, operator_token=None):

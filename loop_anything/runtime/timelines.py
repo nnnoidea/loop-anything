@@ -15,6 +15,7 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS work_entries(timeline_id TEXT NOT NULL, key TEXT NOT NULL,
             sequence INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(timeline_id,key));
         CREATE INDEX IF NOT EXISTS work_entry_at ON work_entries(timeline_id,json_extract(document,'$.at') DESC);
+        CREATE INDEX IF NOT EXISTS work_entries_seq ON work_entries(timeline_id,sequence DESC);
         CREATE INDEX IF NOT EXISTS work_review_at ON work_entries(json_extract(document,'$.review.loop_id'),json_extract(document,'$.at') DESC)
             WHERE json_type(document,'$.review.loop_id')='text';
         CREATE TABLE IF NOT EXISTS work_review_html(timeline_id TEXT NOT NULL, key TEXT NOT NULL,
@@ -23,6 +24,16 @@ def initialize(db):
         CREATE UNIQUE INDEX IF NOT EXISTS work_timeline_external_key
             ON work_timelines(json_extract(document,'$.external_key'))
             WHERE json_type(document,'$.external_key')='text';
+        CREATE INDEX IF NOT EXISTS work_timelines_title ON work_timelines(json_extract(document,'$.title'));
+        CREATE INDEX IF NOT EXISTS work_timelines_external_active
+            ON work_timelines(coalesce(json_extract(document,'$.external.last_report_at'),json_extract(document,'$.created_at')) DESC)
+            WHERE json_extract(document,'$.active_run_id') IS NULL AND json_type(document,'$.external')='object';
+        CREATE INDEX IF NOT EXISTS work_timelines_stall_deadline
+            ON work_timelines(json_extract(document,'$.external.stall_deadline_at'))
+            WHERE json_extract(document,'$.active_run_id') IS NULL
+              AND json_extract(document,'$.external.status')='running'
+              AND coalesce(json_extract(document,'$.external.dormant'),0)=0
+              AND json_type(document,'$.external.stall_deadline_at') IN ('integer','real');
     ''')
 
 
@@ -221,7 +232,7 @@ def _extract_external_anomaly(ext):
     return ''
 
 
-def _enrich_topic_metadata(store, db, doc, *, run_header=None):
+def _enrich_topic_metadata(store, db, doc, *, run_header=None, outlets_pool=None):
     from loop_anything.runtime.notifications import outlet_info
     ext = doc.get('external') if isinstance(doc.get('external'), dict) else None
     owner = str(doc.get('owner') or (run_header or {}).get('created_by') or '').strip()
@@ -232,7 +243,7 @@ def _enrich_topic_metadata(store, db, doc, *, run_header=None):
             raw_sub = {'route': r_route, 'preset': 'core', 'highlight': False}
     raw_sub = raw_sub if isinstance(raw_sub, dict) else {}
     route = str(raw_sub.get('route') or '').strip()
-    info = outlet_info(store, route, _db=db)
+    info = outlet_info(store, route, _db=db, _pool=outlets_pool)
     preset = 'stop_loss' if info['is_group'] else ('stop_loss' if raw_sub.get('preset') == 'stop_loss' else 'core')
     subscription = {
         'route': info['route'],
@@ -285,6 +296,28 @@ def latest_progress(db, ident, definition=None):
     return progress
 
 
+def latest_progress_batch(db, timeline_ids, definitions_by_tl=None):
+    ids = sorted({tid for tid in timeline_ids if tid})
+    if not ids:
+        return {}
+    definitions_by_tl = definitions_by_tl or {}
+    sql = (
+        "WITH targets(id) AS (SELECT value FROM json_each(?)), "
+        "progress AS (" + _PROGRESS + "), "
+        "latest AS (SELECT *, row_number() OVER(PARTITION BY timeline_id ORDER BY " + _PROGRESS_ORDER + ") AS pos FROM progress) "
+        "SELECT timeline_id, at, source, ref FROM latest WHERE pos=1"
+    )
+    winners = db.execute(sql, (json.dumps(ids),)).fetchall()
+    out = {}
+    for row in winners:
+        tid = row['timeline_id']
+        preview = progress_preview(db, row['source'], row['ref'], definitions_by_tl.get(tid))
+        if preview:
+            preview['at'] = row['at']
+            out[tid] = preview
+    return out
+
+
 def mark_duplicate_titles(db, items):
     titles = {item['title'] for item in items if item.get('title')}
     if not titles:
@@ -311,12 +344,13 @@ def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit
     needle = query.strip().lower()
     catalog = """WITH classified AS (
         SELECT w.id,w.document,json_extract(w.document,'$.created_at') AS created_at,
-            coalesce(json_extract(l.document,'$.id'),json_extract(w.document,'$.loop_id')) AS loop_id,
-            coalesce(nullif(json_extract(l.document,'$.name'),''),json_extract(l.document,'$.id'),
-                     json_extract(w.document,'$.loop_name')) AS loop_name,
-            coalesce(json_extract(l.document,'$.state'),json_extract(w.document,'$.state_definition')) AS state_definition
+            r.document AS run_document,
+            json_extract(r.document,'$.loop_key') AS run_loop_key,
+            coalesce(lm.loop_id,json_extract(w.document,'$.loop_id')) AS loop_id,
+            coalesce(nullif(lm.loop_name,''),lm.loop_id,
+                     json_extract(w.document,'$.loop_name')) AS loop_name
         FROM work_timelines w LEFT JOIN runs r ON r.id=json_extract(w.document,'$.active_run_id')
-        LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
+        LEFT JOIN loop_definition_meta lm ON lm.key=json_extract(r.document,'$.loop_key')
     ) """
     filters, args = [], []
     if unbound:
@@ -337,10 +371,15 @@ def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit
     where = ' WHERE ' + ' AND '.join(filters) if filters else ''
     with store.connection() as db:
         db.execute('BEGIN')
-        groups=[dict(r) for r in db.execute(catalog+"""SELECT loop_id,
-            (SELECT loop_name FROM classified n WHERE n.loop_id IS c.loop_id
-                ORDER BY created_at DESC,id DESC LIMIT 1) AS name,count(*) AS count
-            FROM classified c GROUP BY loop_id ORDER BY loop_id IS NULL,name,loop_id""")]
+        from loop_anything.runtime import notifications as _notifications
+        outlets_pool = _notifications.available_outlets(store, _db=db)
+        groups=[dict(r) for r in db.execute(catalog+""", ranked_groups AS (
+            SELECT loop_id, loop_name,
+                count(*) OVER (PARTITION BY loop_id) AS count,
+                row_number() OVER (PARTITION BY loop_id ORDER BY created_at DESC, id DESC) AS rn
+            FROM classified)
+            SELECT loop_id, loop_name AS name, count FROM ranked_groups WHERE rn=1
+            ORDER BY loop_id IS NULL, name, loop_id""")]
         for group in groups:
             if group['loop_id'] is None:group['name']='临时工作'
         tag_counts=[dict(r) for r in db.execute("""SELECT t.value AS tag,count(DISTINCT w.id) AS count
@@ -354,14 +393,69 @@ def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit
             SELECT c.*,p.at,p.source,p.ref FROM classified c LEFT JOIN latest p ON p.timeline_id=c.id AND p.pos=1"""
         rows=db.execute(ranked+where+' ORDER BY coalesce(p.at,c.created_at) DESC,c.id DESC LIMIT ? OFFSET ?',
                         args+args+[limit,offset]).fetchall()
-        items=[]
+
+        state_loop_keys = sorted({r['run_loop_key'] for r in rows if r['source'] == 'state' and r['run_loop_key']})
+        state_defs_by_key = {}
+        if state_loop_keys:
+            for lrow in db.execute(
+                "SELECT key, json_extract(document,'$.state') FROM loop_definitions WHERE key IN (SELECT value FROM json_each(?))",
+                (json.dumps(state_loop_keys),),
+            ):
+                if lrow[1]:
+                    state_defs_by_key[lrow[0]] = json.loads(lrow[1])
+
+        parsed_rows = []
+        active_run_ids = []
+        actionable_run_ids = []
         for row in rows:
             doc = json.loads(row['document'])
             doc.setdefault('tags', [])
-            run_row = db.execute('SELECT document FROM runs WHERE id=?', (doc.get('active_run_id'),)).fetchone() if doc.get('active_run_id') else None
-            run_header = json.loads(run_row[0]) if run_row else None
-            _enrich_topic_metadata(store, db, doc, run_header=run_header)
-            preview=progress_preview(db,row['source'],row['ref'],json.loads(row['state_definition'] or '{}'))
+            run_header = json.loads(row['run_document']) if row['run_document'] else None
+            parsed_rows.append((row, doc, run_header))
+            if run_header:
+                active_run_ids.append(run_header['id'])
+                if public_status(run_header) in ('running', 'paused'):
+                    actionable_run_ids.append(run_header['id'])
+
+        attention_by_run = {}
+        if active_run_ids:
+            for arow in db.execute(
+                """SELECT run_id, count(*) FROM timeline_parts
+                   WHERE run_id IN (SELECT value FROM json_each(?)) AND section='tasks'
+                     AND json_extract(document,'$.status') IN ('fault','stale','waiting_user')
+                   GROUP BY run_id""",
+                (json.dumps(sorted(set(active_run_ids))),),
+            ):
+                attention_by_run[arow[0]] = int(arow[1])
+
+        user_action_by_run = {}
+        if actionable_run_ids:
+            for urow in db.execute(
+                """WITH issues AS (
+                       SELECT t.run_id, t.item AS task_id,
+                           coalesce(json_extract(r.document,'$.task_dispositions.'||json_quote(t.item)||'.reason'),
+                                    CASE WHEN json_extract(t.document,'$.contract_id') IS NOT NULL
+                                         THEN coalesce(json_extract(r.document,'$.historical_contracts.'||json_quote(json_extract(t.document,'$.contract_id'))||'.node.label'),
+                                                       json_extract(t.document,'$.spec.node'))
+                                         ELSE coalesce(json_extract(l.document,'$.nodes.'||json_quote(json_extract(t.document,'$.spec.node'))||'.label'),
+                                                       json_extract(t.document,'$.spec.node'))
+                                    END) AS label,
+                           row_number() OVER (PARTITION BY t.run_id ORDER BY t.position ASC) AS rn
+                       FROM timeline_parts t JOIN runs r ON r.id=t.run_id
+                       LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
+                       WHERE t.run_id IN (SELECT value FROM json_each(?)) AND t.section='tasks'
+                         AND json_extract(t.document,'$.status') IN ('waiting_user','approval')
+                   )
+                   SELECT run_id, task_id, label FROM issues WHERE rn=1""",
+                (json.dumps(sorted(set(actionable_run_ids))),),
+            ):
+                user_action_by_run[urow['run_id']] = {'task_id': urow['task_id'], 'label': urow['label']}
+
+        items=[]
+        for row, doc, run_header in parsed_rows:
+            _enrich_topic_metadata(store, db, doc, run_header=run_header, outlets_pool=outlets_pool)
+            state_def = state_defs_by_key.get(row['run_loop_key']) or doc.get('state_definition') or {}
+            preview=progress_preview(db,row['source'],row['ref'],state_def)
             ext = doc.get('external') if isinstance(doc.get('external'), dict) else None
             if ext and not run_header:
                 headline = doc.get('top_anomaly') or ext.get('headline') or ''
@@ -373,50 +467,68 @@ def list_timelines(store, loop_id=None, unbound=False, tag=None, query='', limit
                 preview.pop('evidence',None)
                 preview['text']=str(preview.get('text') or '')[:300]
             source_kind = 'native_run' if (row['loop_id'] or doc.get('active_run_id')) else ('external_push' if ext else 'timeline')
-            items.append(dict(doc,loop_id=row['loop_id'],loop_name=row['loop_name'],source_kind=source_kind,progress=preview))
+            item = dict(doc,loop_id=row['loop_id'],loop_name=row['loop_name'],source_kind=source_kind,progress=preview)
+            if run_header:
+                rid = run_header['id']
+                item['active_run'] = {
+                    'id': rid,
+                    'title': run_header.get('title') or '',
+                    'status': public_status(run_header),
+                    'created_by': run_header.get('created_by') or '',
+                    'last_activity_at': run_header.get('last_activity_at') or run_header.get('created_at'),
+                    'attention_count': attention_by_run.get(rid, 0),
+                }
+                if rid in user_action_by_run:
+                    item['user_action'] = user_action_by_run[rid]
+            items.append(item)
         mark_duplicate_titles(db,items)
         return dict(timelines=items,groups=groups,tags=tag_counts,total=total,offset=offset,limit=limit,
                     next_offset=offset+len(items) if offset+len(items)<total else None)
+
+
+def _read_in_db(store, db, ident, after=0, limit=100, newest_first=False, *, outlets_pool=None, timeline_doc=None, run_header=None):
+    value = copy.deepcopy(timeline_doc) if timeline_doc is not None else get(db, ident)
+    value.setdefault('tags', [])
+    if run_header is None and value.get('active_run_id'):
+        run_row = db.execute('SELECT document FROM runs WHERE id=?', (value.get('active_run_id'),)).fetchone()
+        run_header = json.loads(run_row[0]) if run_row else None
+    _enrich_topic_metadata(store, db, value, run_header=run_header, outlets_pool=outlets_pool)
+    condition = ('AND sequence < ?' if after else '') if newest_first else 'AND sequence > ?'
+    direction = 'DESC' if newest_first else 'ASC'
+    rows=db.execute(f'SELECT document FROM work_entries WHERE timeline_id=? {condition} ORDER BY sequence {direction} LIMIT ?',
+                    (ident,after,limit+1) if condition else (ident,limit+1)).fetchall()
+    entries=[json.loads(r[0]) for r in rows[:limit]]
+    recent_entries=[json.loads(r[0]) for r in db.execute(
+        'SELECT document FROM work_entries WHERE timeline_id=?'+_ENTRY_FILTER+' ORDER BY sequence DESC LIMIT 5',(ident,))]
+
+    runs=[]
+    for row in db.execute("""SELECT r.document, lm.loop_id AS loop_id,
+                lm.loop_name AS loop_name, lm.version AS loop_version
+            FROM runs r LEFT JOIN loop_definition_meta lm ON lm.key=json_extract(r.document,'$.loop_key')
+            WHERE json_extract(r.document,'$.timeline_id')=? ORDER BY json_extract(r.document,'$.created_at') DESC,r.id""",(ident,)):
+        run=json.loads(row[0])
+        item={k:run.get(k) for k in ('id','title','continued_from','superseded_by','created_at','last_activity_at')}
+        runs.append(dict(item,status=public_status(run),loop_id=row[1] or run.get('loop_key'),
+                         loop_name=row[2] or row[1],loop_version=row[3] or ''))
+    from loop_anything.runtime import business_state
+    current=db.execute("SELECT json_extract(l.document,'$.state') FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key') WHERE r.id=?",(value.get('active_run_id'),)).fetchone()
+    definition=(json.loads(current[0]) if current and current[0] else None) or value.get('state_definition')
+    progress=latest_progress(db,ident,definition)
+    result_rows=db.execute("""SELECT id,revision,json_extract(document,'$.type') AS type,
+            json_extract(document,'$.summary') AS summary,json_extract(document,'$.source_run_id') AS source_run_id,json_extract(document,'$.tasks') AS task_id,json_extract(document,'$.at') AS at
+            FROM work_results WHERE timeline_id=? ORDER BY rowid DESC LIMIT 51""",(ident,)).fetchall()
+    from loop_anything.runtime.observations import overview as view_overview
+    return dict(timeline=value,progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
+                results={'records':[dict(r) for r in result_rows[:50]],
+                         'complete':len(result_rows)<=50},
+                cursor=entries[-1]['sequence'] if entries else after,has_more=len(rows)>limit)
 
 
 def read(store, ident, after=0, limit=100, newest_first=False):
     if type(after) is not int or after<0 or type(limit) is not int or not 1<=limit<=200:raise Invalid('Invalid entry page')
     with store.connection() as db:
         db.execute('BEGIN')
-        value=get(db,ident)
-        value.setdefault('tags',[])
-        run_row = db.execute('SELECT document FROM runs WHERE id=?', (value.get('active_run_id'),)).fetchone() if value.get('active_run_id') else None
-        _enrich_topic_metadata(store, db, value, run_header=json.loads(run_row[0]) if run_row else None)
-        condition = ('AND sequence < ?' if after else '') if newest_first else 'AND sequence > ?'
-        direction = 'DESC' if newest_first else 'ASC'
-        rows=db.execute(f'SELECT document FROM work_entries WHERE timeline_id=? {condition} ORDER BY sequence {direction} LIMIT ?',
-                        (ident,after,limit+1) if condition else (ident,limit+1)).fetchall()
-        entries=[json.loads(r[0]) for r in rows[:limit]]
-        recent_entries=[json.loads(r[0]) for r in db.execute(
-            'SELECT document FROM work_entries WHERE timeline_id=?'+_ENTRY_FILTER+' ORDER BY sequence DESC LIMIT 5',(ident,))]
-
-        runs=[]
-        for row in db.execute("""SELECT r.document, json_extract(l.document,'$.id') AS loop_id,
-                    json_extract(l.document,'$.name') AS loop_name,
-                    json_extract(l.document,'$.version') AS loop_version
-                FROM runs r LEFT JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
-                WHERE json_extract(r.document,'$.timeline_id')=? ORDER BY json_extract(r.document,'$.created_at') DESC,r.id""",(ident,)):
-            run=json.loads(row[0])
-            item={k:run.get(k) for k in ('id','title','continued_from','superseded_by','created_at','last_activity_at')}
-            runs.append(dict(item,status=public_status(run),loop_id=row[1] or run.get('loop_key'),
-                             loop_name=row[2] or row[1],loop_version=row[3] or ''))
-        from loop_anything.runtime import business_state
-        current=db.execute("SELECT l.document FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key') WHERE r.id=?",(value.get('active_run_id'),)).fetchone()
-        definition=(json.loads(current[0]).get('state') if current else None) or value.get('state_definition')
-        progress=latest_progress(db,ident,definition)
-        result_rows=db.execute("""SELECT id,revision,json_extract(document,'$.type') AS type,
-                json_extract(document,'$.summary') AS summary,json_extract(document,'$.source_run_id') AS source_run_id,json_extract(document,'$.tasks') AS task_id,json_extract(document,'$.at') AS at
-                FROM work_results WHERE timeline_id=? ORDER BY rowid DESC LIMIT 51""",(ident,)).fetchall()
-        from loop_anything.runtime.observations import overview as view_overview
-        return dict(timeline=value,progress=progress,recent_entries=recent_entries,observations=view_overview(db,ident),entries=entries,runs=runs,business_state=business_state.timeline_overview(db,ident,definition),
-                    results={'records':[dict(r) for r in result_rows[:50]],
-                             'complete':len(result_rows)<=50},
-                    cursor=entries[-1]['sequence'] if entries else after,has_more=len(rows)>limit)
+        return _read_in_db(store, db, ident, after=after, limit=limit, newest_first=newest_first)
 
 
 def attach(db, run, ident=None):

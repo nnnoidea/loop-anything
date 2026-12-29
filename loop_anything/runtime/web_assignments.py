@@ -61,7 +61,7 @@ def overview(store, kind='review'):
         for report in latest_reports(db):
             lid = report['loop_id']
             loop = db.execute(
-                "SELECT json_extract(document,'$.name') FROM loop_definitions WHERE json_extract(document,'$.id')=? LIMIT 1",
+                'SELECT loop_name FROM loop_definition_meta WHERE loop_id=? LIMIT 1',
                 (lid,),
             ).fetchone()
             items.append(dict(
@@ -115,21 +115,20 @@ def build_review_handoff(store, *, loop_id=None, mode='review', source_node=None
         db.execute('BEGIN')
         if loop_id:
             lrow = db.execute(
-                """SELECT d.key, d.document FROM loop_definitions d
+                """SELECT d.key, d.loop_name FROM loop_definition_meta d
                    LEFT JOIN loop_library l ON l.key=d.key
-                   WHERE json_extract(d.document,'$.id')=? AND l.archived_at IS NULL
+                   WHERE d.loop_id=? AND l.archived_at IS NULL
                    ORDER BY d.rowid DESC LIMIT 1""",
                 (loop_id,),
             ).fetchone()
             if lrow:
                 installed_key = lrow[0]
-                ldoc = json.loads(lrow[1])
-                loop_name = ldoc.get('name') or loop_id
+                loop_name = lrow[1] or loop_id
             for rrow in db.execute(
                 """SELECT r.id, json_extract(r.document,'$.title') AS title, json_extract(r.document,'$.status') AS status,
-                          json_extract(l.document,'$.version') AS version
-                   FROM runs r JOIN loop_definitions l ON l.key=json_extract(r.document,'$.loop_key')
-                   WHERE json_extract(l.document,'$.id')=?
+                          l.version AS version
+                   FROM runs r JOIN loop_definition_meta l ON l.key=json_extract(r.document,'$.loop_key')
+                   WHERE l.loop_id=?
                    ORDER BY coalesce(json_extract(r.document,'$.last_activity_at'), json_extract(r.document,'$.created_at')) DESC
                    LIMIT 10""",
                 (loop_id,),

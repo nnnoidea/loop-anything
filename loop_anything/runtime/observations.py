@@ -26,6 +26,7 @@ def initialize(db):
             run_id TEXT NOT NULL, name TEXT NOT NULL, timeline_id TEXT NOT NULL,
             job_id INTEGER NOT NULL, document TEXT NOT NULL, PRIMARY KEY(run_id,name));
         CREATE INDEX IF NOT EXISTS observation_views_timeline ON observation_views(timeline_id,name,job_id DESC);
+        CREATE INDEX IF NOT EXISTS observation_views_tl_at ON observation_views(timeline_id,json_extract(document,'$.at') DESC);
         CREATE TRIGGER IF NOT EXISTS remove_observation_jobs AFTER DELETE ON observations BEGIN
             DELETE FROM observation_jobs WHERE run_id=old.run_id AND name=old.name;
         END;
@@ -168,7 +169,10 @@ def sync(db, run):
 
 def dispatch(db, now, generation=None):
     high = events.position(db)
-    query = 'SELECT * FROM observations WHERE (cursor<? OR due<=?)'
+    query = """SELECT * FROM observations WHERE (
+        (cursor<? AND coalesce(json_type(config,'$.on'), 'object') != 'null')
+        OR due<=?
+    )"""
     args = [high, now]
     if generation is not None:
         query += ' AND generation=?'
@@ -181,6 +185,7 @@ def dispatch(db, now, generation=None):
         header = db.execute("SELECT json_extract(document,'$.status') FROM runs WHERE id=?", (sub['run_id'],)).fetchone()
         active = timeline.get('active_run_id') == sub['run_id'] and header and header[0] not in ('completed', 'terminated')
         last_match = None
+        config_dirty = False
         if match:
             for event in db.execute("""SELECT * FROM platform_events WHERE (timeline_id=? OR
                     (kind='monitor' AND subject=?)) AND sequence>? AND sequence<=? ORDER BY sequence""",
@@ -195,8 +200,13 @@ def dispatch(db, now, generation=None):
                 if ((fact['kind'] == 'run' and fact['run_id'] == sub['run_id'] and fact.get('status') in ('completed', 'terminated'))
                         or (fact['kind'] == 'current_run' and fact['run_id'] != sub['run_id'])):
                     config['on'] = None
-                    db.execute('UPDATE observations SET config=? WHERE generation=?', (encode(config), sub['generation']))
+                    config_dirty = True
                     break
+            if not active and not config_dirty:
+                config['on'] = None
+                config_dirty = True
+        if config_dirty:
+            db.execute('UPDATE observations SET config=? WHERE generation=?', (encode(config), sub['generation']))
         if last_match is not None:
             queue(db, sub, 'event', last_match)
         if due is not None and due <= now and active:
@@ -269,6 +279,29 @@ def release_receipts(engine):
 
 def collect(store):
     from loop_anything.runtime.work import transaction
+    now = time.time()
+    with store.connection() as db:
+        high = events.position(db)
+        needs_work = bool(
+            db.execute(
+                "SELECT 1 FROM observations WHERE "
+                "(cursor<? AND coalesce(json_type(config,'$.on'), 'object') != 'null') OR due<=? LIMIT 1",
+                (high, now),
+            ).fetchone()
+            or db.execute("SELECT 1 FROM observation_jobs WHERE status='pending' LIMIT 1").fetchone()
+            or db.execute(
+                "SELECT 1 FROM observation_jobs j WHERE j.status='remote' AND EXISTS("
+                "SELECT 1 FROM executor_calls c WHERE c.id=j.remote_call "
+                "AND json_extract(c.document,'$.state') IN ('completed','failed','unknown')) LIMIT 1"
+            ).fetchone()
+        )
+        if not needs_work:
+            cursor = db.execute(
+                "SELECT min(cursor) FROM observations WHERE coalesce(json_type(config,'$.on'), 'object') != 'null'"
+            ).fetchone()[0]
+            cutoff = high if cursor is None else cursor
+            if not db.execute('SELECT 1 FROM platform_events WHERE sequence<=? LIMIT 1', (cutoff,)).fetchone():
+                return []
     with transaction(store) as db:
         dispatch(db, time.time())
         db.execute("""UPDATE observation_jobs SET status='pending',error=NULL WHERE status='remote' AND EXISTS(
@@ -280,7 +313,9 @@ def collect(store):
             AND p.status IN ('pending','claimed','preparing','running','remote')) ORDER BY j.id""").fetchall()
         for job in jobs:
             db.execute("UPDATE observation_jobs SET status='claimed' WHERE id=?", (job['id'],))
-        cursor = db.execute('SELECT min(cursor) FROM observations').fetchone()[0]
+        cursor = db.execute(
+            "SELECT min(cursor) FROM observations WHERE coalesce(json_type(config,'$.on'), 'object') != 'null'"
+        ).fetchone()[0]
         db.execute('DELETE FROM platform_events WHERE sequence<=?', (events.position(db) if cursor is None else cursor,))
     return jobs
 

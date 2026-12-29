@@ -198,6 +198,7 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   const [headHtml, bodyHtml] = indexText.split('</head>');
   assert.ok(headHtml && bodyHtml, 'Expected </head> boundary in index.html');
   assert.equal(/<link\s+rel="stylesheet"/i.test(bodyHtml), false, 'Expected all <link rel="stylesheet"> tags to reside inside <head>');
+  assert.equal(/\/xterm(?:-fit)?\.(?:js|css)/i.test(indexText), false, 'Expected xterm assets to be lazy-loaded, not eagerly linked in index.html');
   const versionedScriptMatch = indexText.match(/src="(\/app\.js\?v=[\w.-]+)"/);
   assert.ok(versionedScriptMatch, 'Expected versioned /app.js?v=<build> in index.html');
   const cockpitJsMatch = indexText.match(/src="(\/run_cockpit\.js\?v=[\w.-]+)"/);
@@ -226,10 +227,24 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await unversionedScript.text();
 
   // =========================================================================
-  // ① #work/overview: 3-bucket urgency triage console & jump via Bucket ①
+  // ① #work/overview: route-scoped slim boot, 3-bucket urgency triage & jump
   // =========================================================================
+  const overviewBootReqs = [];
+  const onBootReq = req => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.startsWith('/api/') || pathname.includes('xterm')) overviewBootReqs.push(pathname);
+  };
+  page.on('request', onBootReq);
   await page.goto(url + '/#work/overview');
   await page.locator('.triage-console-bar').waitFor();
+  await page.waitForTimeout(150);
+  page.off('request', onBootReq);
+  assert.ok(overviewBootReqs.includes('/api/workbench'), 'Expected #work/overview to fetch /api/workbench');
+  assert.ok(overviewBootReqs.includes('/api/platform'), 'Expected #work/overview to fetch /api/platform');
+  for (const forbidden of ['/api/catalog', '/api/drafts', '/api/agent-prompts', '/api/lifecycles', '/api/notification-channels', '/api/spaces']) {
+    assert.equal(overviewBootReqs.includes(forbidden), false, `Expected #work/overview boot NOT to eagerly request ${forbidden}, saw ${overviewBootReqs.join(', ')}`);
+  }
+  assert.equal(overviewBootReqs.some(p => p.includes('xterm')), false, 'Expected xterm NOT to load on #work/overview');
   const bucket1 = page.locator('.is-bucket-attention');
   await bucket1.getByText('外部蒸馏课题 1M').waitFor();
   await page.locator('.is-bucket-active').getByText('原生重排多轮实验').waitFor();
@@ -344,6 +359,10 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await page.goto(`${url}/#loop_definitions`);
   await page.locator('.catalog-card').first().waitFor();
   assert.equal(await page.getByRole('button', {name: '启动', exact: true}).count(), 0);
+  const catalogQuery = page.locator('#catalog-query');
+  await catalogQuery.fill('阅读与运行');
+  assert.equal(await page.locator('.catalog-card').count(), 1, 'Instant catalog search should filter to matching Loop');
+  await catalogQuery.fill('');
   await page.locator(`[data-loop="${key}"]`).first().click();
   await page.locator('#reader-title').filter({hasText: '阅读与运行'}).waitFor();
   const flow = page.frameLocator('.authored-flow');

@@ -446,25 +446,53 @@ def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50, offset=
         db.execute('BEGIN')
         total = db.execute('SELECT count(*) FROM loop_eval_cases' + where, args).fetchone()[0]
         rows = db.execute(
-            'SELECT document FROM loop_eval_cases' + where + ' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?',
+            """SELECT id, loop_id, node_id, created_at, updated_at,
+                      json_extract(document,'$.loop_name') AS loop_name,
+                      json_extract(document,'$.node_label') AS node_label,
+                      json_extract(document,'$.name') AS name,
+                      json_extract(document,'$.notes') AS notes,
+                      json_extract(document,'$.tags') AS tags,
+                      json_extract(document,'$.locked') AS locked,
+                      json_extract(document,'$.source') AS source,
+                      coalesce(json_array_length(document,'$.assertions'), 0) AS assertion_count,
+                      json_extract(document,'$.baseline.status') AS base_status,
+                      json_extract(document,'$.baseline.loop_version') AS base_loop_version,
+                      (SELECT json_group_array(key) FROM json_each(coalesce(json_extract(document,'$.baseline.outputs'),'{}'))) AS base_output_keys,
+                      coalesce(json_array_length(document,'$.baseline.state_updates'), 0) AS base_state_count,
+                      coalesce(json_array_length(document,'$.baseline.planned_tasks'), 0) AS base_planned_count,
+                      json_type(document,'$.baseline.file_changes') AS base_fc_type,
+                      coalesce(json_array_length(document,'$.baseline.file_changes'), 0) AS base_fc_count,
+                      json_type(document,'$.snapshot.files') AS snap_files_type,
+                      json_extract(document,'$.snapshot.files.source') AS snap_files_source,
+                      json_extract(document,'$.snapshot.files.summary.root_count') AS snap_root_count,
+                      coalesce(json_array_length(document,'$.snapshot.files.roots'), 0) AS snap_roots_len,
+                      coalesce(json_extract(document,'$.snapshot.files.summary.file_count'), 0) AS snap_file_count
+               FROM loop_eval_cases""" + where + ' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?',
             [*args, limit, offset],
         ).fetchall()
         latest_by_case = {}
         run_rows = db.execute(
-            'SELECT document FROM loop_eval_runs' + (' WHERE loop_id=?' if loop_id else '') + ' ORDER BY created_at DESC LIMIT 30',
+            """SELECT id, created_at,
+                      json_extract(document,'$.target') AS target,
+                      (SELECT json_group_array(json_object(
+                          'case_id', json_extract(value,'$.case_id'),
+                          'passed', json_extract(value,'$.passed'),
+                          'changed', json_extract(value,'$.diff.changed')
+                      )) FROM json_each(coalesce(json_extract(document,'$.results'),'[]'))) AS compact_results
+               FROM loop_eval_runs""" + (' WHERE loop_id=?' if loop_id else '') + ' ORDER BY created_at DESC LIMIT 30',
             ([loop_id] if loop_id else []),
         ).fetchall()
         for rr in run_rows:
-            rdoc = json.loads(rr['document'])
-            for item in rdoc.get('results', []):
+            target_obj = json.loads(rr['target']) if rr['target'] is not None else None
+            for item in json.loads(rr['compact_results'] or '[]'):
                 cid = item.get('case_id')
                 if cid and cid not in latest_by_case:
                     latest_by_case[cid] = {
-                        'eval_run_id': rdoc['id'],
-                        'at': rdoc['created_at'],
-                        'target': rdoc.get('target'),
-                        'passed': item.get('passed'),
-                        'changed': item.get('diff', {}).get('changed'),
+                        'eval_run_id': rr['id'],
+                        'at': rr['created_at'],
+                        'target': target_obj,
+                        'passed': bool(item['passed']) if item.get('passed') is not None else None,
+                        'changed': bool(item['changed']) if item.get('changed') is not None else None,
                     }
         tags_rows = db.execute(
             "SELECT t.value AS tag, count(DISTINCT c.id) AS count FROM loop_eval_cases c, json_each(coalesce(json_extract(c.document,'$.tags'),'[]')) t"
@@ -472,13 +500,49 @@ def list_cases(store, *, loop_id=None, node_id=None, tag=None, limit=50, offset=
             + " GROUP BY t.value ORDER BY count DESC, t.value",
             ([loop_id] if loop_id else []),
         ).fetchall()
-        docs = [json.loads(r['document']) for r in rows]
+    cases = []
+    for r in rows:
+        base_summary = {
+            'status': r['base_status'],
+            'loop_version': r['base_loop_version'],
+            'output_keys': sorted(json.loads(r['base_output_keys'] or '[]')),
+            'state_update_count': int(r['base_state_count'] or 0),
+            'planned_task_count': int(r['base_planned_count'] or 0),
+        }
+        if r['base_fc_type'] is not None:
+            base_summary['file_change_count'] = int(r['base_fc_count'] or 0)
+        entry = {
+            'id': r['id'],
+            'loop_id': r['loop_id'],
+            'loop_name': r['loop_name'] or r['loop_id'],
+            'node_id': r['node_id'],
+            'node_label': r['node_label'] or r['node_id'],
+            'name': r['name'],
+            'notes': r['notes'] if r['notes'] is not None else '',
+            'tags': json.loads(r['tags']) if r['tags'] is not None else [],
+            'locked': bool(r['locked']),
+            'source': json.loads(r['source']) if r['source'] is not None else {},
+            'assertion_count': int(r['assertion_count'] or 0),
+            'baseline_summary': base_summary,
+            'created_at': r['created_at'],
+            'updated_at': r['updated_at'],
+        }
+        if r['snap_files_type'] == 'object':
+            entry['file_snapshot'] = {
+                'source': r['snap_files_source'],
+                'root_count': int(r['snap_root_count']) if r['snap_root_count'] is not None else int(r['snap_roots_len'] or 0),
+                'file_count': int(r['snap_file_count'] or 0),
+            }
+        last_eval = latest_by_case.get(r['id'])
+        if last_eval:
+            entry['last_eval'] = last_eval
+        cases.append(entry)
     return {
-        'cases': [_case_summary(d, latest_by_case.get(d['id'])) for d in docs],
+        'cases': cases,
         'total': total,
         'offset': offset,
         'limit': limit,
-        'has_more': offset + len(docs) < total,
+        'has_more': offset + len(cases) < total,
         'tags': [dict(r) for r in tags_rows],
     }
 
@@ -563,15 +627,26 @@ def list_eval_runs(store, *, loop_id=None, limit=20):
     where = ' WHERE loop_id=?' if loop_id else ''
     args = [loop_id] if loop_id else []
     with store.connection() as db:
-        rows = db.execute('SELECT document FROM loop_eval_runs' + where + ' ORDER BY created_at DESC, id DESC LIMIT ?', [*args, limit]).fetchall()
+        rows = db.execute(
+            """SELECT id, loop_id, created_at,
+                      json_extract(document,'$.target') AS target,
+                      json_extract(document,'$.notes') AS notes,
+                      json_extract(document,'$.summary') AS summary,
+                      json_extract(document,'$.baseline_run') AS baseline_run
+               FROM loop_eval_runs""" + where + ' ORDER BY created_at DESC, id DESC LIMIT ?',
+            [*args, limit],
+        ).fetchall()
     items = []
     for r in rows:
-        doc = json.loads(r['document'])
+        baseline_run = json.loads(r['baseline_run']) if r['baseline_run'] is not None else None
         items.append({
-            'id': doc['id'], 'loop_id': doc['loop_id'], 'target': doc.get('target'),
-            'notes': doc.get('notes', ''),
-            'summary': doc.get('summary'), 'created_at': doc['created_at'],
-            **({'baseline_run': doc['baseline_run']} if doc.get('baseline_run') else {}),
+            'id': r['id'],
+            'loop_id': r['loop_id'],
+            'target': json.loads(r['target']) if r['target'] is not None else None,
+            'notes': r['notes'] if r['notes'] is not None else '',
+            'summary': json.loads(r['summary']) if r['summary'] is not None else None,
+            'created_at': r['created_at'],
+            **({'baseline_run': baseline_run} if baseline_run else {}),
         })
     return {'eval_runs': items, 'total': len(items)}
 
