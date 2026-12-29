@@ -357,7 +357,10 @@ def call(store, name, a, *, engine=None, base_url=''):
                     old = source['tasks'][ref['task_id']]
                     attempt = next((e for e in source['executions'] if e['id'] == old.get('execution_id')), {})
                     if sub['operation'] == 'retry_monitor':
-                        if not attempt.get('observation_error'):
+                        if not (
+                            attempt.get('observation_error')
+                            or (attempt.get('check_error_count') and attempt.get('status') == 'waiting' and attempt.get('external_id'))
+                        ):
                             raise Invalid('Original observer has no retryable check error')
                         change_task_in_run(source, {'task_id': old['id'], 'operation': 'retry', 'reason': sub['reason']})
                     elif sub['operation'] == 'cancel':

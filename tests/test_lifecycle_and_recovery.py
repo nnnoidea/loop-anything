@@ -15,12 +15,16 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from loop_anything.interfaces.agent_tasks import RunTools, acquire, agent_calls, change_task_in_run, recover_owner
+from loop_anything.interfaces.platform_tools import PlatformTools
+from loop_anything.interfaces.run_workspace import read_workspace
 from loop_anything.runtime.engine import Engine
 from loop_anything.runtime.host_runtime import CommandNotStopped, run_command
 from loop_anything.runtime.lifecycle import materialize, revoke_execution_token, template, validate
 from loop_anything.runtime.model import Conflict, Invalid
+from loop_anything.runtime.run_facts import read_attempt
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.timeline_runtime import end_condition
+from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS
 from tests.runtime_fixture import (
     RuntimeFixture,
     agent_loop_definition,
@@ -162,38 +166,326 @@ class LifecycleTests(unittest.TestCase):
 
     def test_monitor_observation_error_stale_terminal_reports_and_handoff(self):
         calls = []
+        mode = {'check': 'blip'}
 
         def handler(command, request, *args, **kw):
             context = json.loads(request)
             calls.append(command[0])
             if command[0] == 'submit':
-                self.call(context, 'submitted', 'submit', external_id='remote-42', poll_after=.01)
-            elif len(calls) == 2:
+                self.call(context, 'submitted', 'submit', external_id='remote-42', poll_after=20)
+            elif mode['check'] == 'blip':
+                raise Invalid('Transient blip')
+            elif mode['check'] == 'progress':
+                self.call(context, 'progress', 'prog-ok', detail={'step': 1})
+            elif mode['check'] == 'down':
                 raise Invalid('Network unavailable')
             else:
                 self.assertEqual(context['external_id'], 'remote-42')
                 self.call(context, 'completed', 'result', envelope={'outputs': {'text': 'done'}})
             return subprocess.CompletedProcess(command, 0, 'ordinary logs', '')
 
+        def force_due(attempt_id):
+            with self.store.edit(self.base.id) as saved:
+                next(x for x in saved['executions'] if x['id'] == attempt_id)['wake_at'] = 0
+
         attempt = self.external(handler)
-        time.sleep(.02)
+        # 1. Transient check_error backs off without latching observation_error, then auto-recovers
+        force_due(attempt['id'])
+        before_blip = time.time()
         with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
             self.engine.tick(self.base.id)
             self.settle()
         run = self.base.read()
         e = next(x for x in run['executions'] if x['id'] == attempt['id'])
         self.assertEqual(e['lifecycle_state'], 'waiting')
-        self.assertIn('Network unavailable', e['observation_error'])
-        old_token = e['token']
-        with self.store.edit(self.base.id) as saved:
-            change_task_in_run(saved, {'task_id': 'job', 'operation': 'retry', 'reason': 'Connection restored'})
-        stale = RunTools(self.store, self.base.id, old_token).call('report_task', dict(task_id='job', execution_id=e['id'], event='progress', report_id='stale'))
-        self.assertTrue(stale['stale'])
+        self.assertEqual(e['status'], 'waiting')
+        self.assertNotIn('observation_error', e)
+        self.assertEqual(e['check_error_count'], 1)
+        self.assertIn('Transient blip', e['last_check_error'])
+        self.assertEqual(e['poll_after'], 20)
+        self.assertGreaterEqual(e['wake_at'], before_blip + CHECK_ERROR_BACKOFF_SECONDS[0] - 1)
+        self.assertFalse(any(d['kind'] == 'observation_error' for d in run['diagnostics']))
+
+        # Read views expose check_error_count/last_check_error; workspace hides raw error text
+        task_view = RunTools(self.store, self.base.id).call('read_task', {'task_id': 'job'})
+        self.assertEqual(task_view['execution_state']['check_error_count'], 1)
+        self.assertIn('Transient blip', task_view['execution_state']['last_check_error'])
+        attempt_view = read_attempt(self.store, self.base.id, attempt['id'])
+        self.assertEqual(attempt_view['check_error_count'], 1)
+        self.assertIn('Transient blip', attempt_view['last_check_error'])
+        ws = read_workspace(self.store, self.engine.timeline_runtime, self.base.id, {})
+        ws_attempt = next(x for x in ws['executions'] if x['id'] == attempt['id'])
+        self.assertEqual(ws_attempt['check_error_count'], 1)
+        self.assertIn('wake_at', ws_attempt)
+        self.assertNotIn('last_check_error', ws_attempt)
+        self.assertNotIn('observation_error', ws_attempt)
+
+        # Auto-recovery on next progress clears transient check_error fields and preserves poll_after=20
+        mode['check'] = 'progress'
+        force_due(attempt['id'])
         with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
             self.engine.tick(self.base.id)
             self.settle()
-        self.assertEqual(calls, ['submit', 'check', 'check'])
+        e = next(x for x in self.base.read()['executions'] if x['id'] == attempt['id'])
+        self.assertNotIn('check_error_count', e)
+        self.assertNotIn('last_check_error', e)
+        self.assertNotIn('observation_error', e)
+        self.assertEqual(e['poll_after'], 20)
+
+        # 2. Consecutive failures exhaust backoff budget and latch observation_error on the 6th failure
+        mode['check'] = 'down'
+        for count in range(1, len(CHECK_ERROR_BACKOFF_SECONDS) + 2):
+            force_due(attempt['id'])
+            with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+                self.engine.tick(self.base.id)
+                self.settle()
+            run = self.base.read()
+            e = next(x for x in run['executions'] if x['id'] == attempt['id'])
+            self.assertEqual(e['check_error_count'], count)
+            last_tr = [h for h in run['history'] if h['kind'] == 'transition' and h['execution'] == attempt['id']][-1]
+            self.assertEqual(last_tr['detail']['check_error_count'], count)
+            if count <= len(CHECK_ERROR_BACKOFF_SECONDS):
+                self.assertNotIn('observation_error', e)
+                self.assertIn('Network unavailable', e['last_check_error'])
+                self.assertFalse(last_tr['detail']['observation_paused'])
+            else:
+                self.assertIn('Network unavailable', e['observation_error'])
+                self.assertNotIn('last_check_error', e)
+                self.assertTrue(last_tr['detail']['observation_paused'])
+
+        # Once latched, polling stays paused even when wake_at is due
+        calls_before = len(calls)
+        force_due(attempt['id'])
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        self.assertEqual(len(calls), calls_before)
+
+        # 3. Manual retry rotates token, clears latched error & count, retires old token, and completes
+        old_token = e['token']
+        with self.store.edit(self.base.id) as saved:
+            change_task_in_run(saved, {'task_id': 'job', 'operation': 'retry', 'reason': 'Connection restored'})
+        retried = next(x for x in self.base.read()['executions'] if x['id'] == attempt['id'])
+        self.assertNotIn('observation_error', retried)
+        self.assertNotIn('check_error_count', retried)
+        self.assertNotIn('last_check_error', retried)
+        stale = RunTools(self.store, self.base.id, old_token).call('report_task', dict(task_id='job', execution_id=e['id'], event='progress', report_id='stale'))
+        self.assertTrue(stale['stale'])
+        mode['check'] = 'complete'
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        self.assertEqual(calls[0], 'submit')
+        self.assertEqual(calls.count('check'), 1 + 1 + len(CHECK_ERROR_BACKOFF_SECONDS) + 1 + 1)
         self.assertEqual(self.base.read()['records']['out'][0]['value'], 'done')
+
+    def test_monitor_transient_retry_edge_cases_and_deadline(self):
+        mode = {'step': 'submit'}
+
+        def handler(command, request, *args, **kw):
+            context = json.loads(request)
+            if command[0] == 'submit':
+                self.call(context, 'submitted', 'submit', external_id='remote-99', poll_after=25)
+                return subprocess.CompletedProcess(command, 0, '', '')
+            step = mode['step']
+            if step == 'first_progress':
+                self.call(context, 'progress', 'stable-prog', detail={'pct': 10})
+                return subprocess.CompletedProcess(command, 0, '', '')
+            if step == 'blip':
+                return subprocess.CompletedProcess(command, 1, '', 'transient network error')
+            if step == 'dup_stdout_progress':
+                return subprocess.CompletedProcess(command, 0, json.dumps({'event': 'progress', 'report_id': 'stable-prog', 'detail': {'pct': 10}}), '')
+            if step == 'dup_http_progress_nonzero':
+                self.call(context, 'progress', 'stable-prog', detail={'pct': 10})
+                return subprocess.CompletedProcess(command, 1, '', 'cleanup stderr after duplicate progress')
+            if step == 'explicit_check_error_nonzero':
+                self.call(context, 'check_error', 'explicit-err', detail={'message': '429 rate limited'}, poll_after=90)
+                return subprocess.CompletedProcess(command, 1, '', 'wrapper exited 1')
+            if step == 'command_not_stopped':
+                self.call(context, 'progress', 'prog-before-hang', detail={'pct': 20})
+                raise CommandNotStopped('Monitor process refused SIGKILL')
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        def force_due(attempt_id):
+            with self.store.edit(self.base.id) as saved:
+                next(x for x in saved['executions'] if x['id'] == attempt_id)['wake_at'] = 0
+
+        attempt = self.external(handler)
+        aid = attempt['id']
+
+        # 1. Duplicate stdout progress clears check_error_count and returns cleanly to waiting
+        for step in ('first_progress', 'blip', 'dup_stdout_progress'):
+            mode['step'] = step
+            force_due(aid)
+            with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+                self.engine.tick(self.base.id)
+                self.settle()
+        e = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertEqual((e['status'], self.base.read()['tasks']['job']['status']), ('waiting', 'waiting'))
+        self.assertNotIn('check_error_count', e)
+        self.assertNotIn('last_check_error', e)
+        self.assertEqual(e['poll_after'], 25)
+
+        # 2. Duplicate HTTP progress followed by non-zero cleanup exit does NOT deadlock or emit check_error;
+        # duplicate submitted replay must NOT clear check_error_count
+        mode['step'] = 'blip'
+        force_due(aid)
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        cur_before_sub_dup = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertEqual(cur_before_sub_dup['check_error_count'], 1)
+        dup_sub = RunTools(self.store, self.base.id, cur_before_sub_dup['token']).call(
+            'report_task', dict(task_id='job', execution_id=aid, event='submitted', report_id='submit', external_id='remote-99', poll_after=25))
+        self.assertTrue(dup_sub['duplicate'])
+        self.assertEqual(next(x for x in self.base.read()['executions'] if x['id'] == aid)['check_error_count'], 1)
+
+        mode['step'] = 'dup_http_progress_nonzero'
+        force_due(aid)
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        run = self.base.read()
+        e = next(x for x in run['executions'] if x['id'] == aid)
+        self.assertEqual((e['status'], run['tasks']['job']['status']), ('waiting', 'waiting'))
+        self.assertNotIn('worker_active', e)
+        self.assertNotIn('check_error_count', e)
+        self.assertNotIn('observation_error', e)
+
+        # 3. Explicit HTTP check_error + non-zero exit does NOT double-count and preserves normal poll_after
+        mode['step'] = 'explicit_check_error_nonzero'
+        force_due(aid)
+        before_explicit = time.time()
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        e = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertEqual(e['check_error_count'], 1)
+        self.assertEqual(e['last_check_error'], '429 rate limited')
+        self.assertNotIn('observation_error', e)
+        self.assertEqual(e['poll_after'], 25)
+        self.assertGreaterEqual(e['wake_at'], before_explicit + 89)
+        self.assertNotIn('worker_active', e)
+
+        # 4. Manual monitor retry during transient backoff works via change_task
+        old_token = e['token']
+        with self.store.edit(self.base.id) as saved:
+            change_task_in_run(saved, {'task_id': 'job', 'operation': 'retry', 'reason': 'Retry monitor immediately'})
+        e = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertNotIn('check_error_count', e)
+        self.assertNotIn('last_check_error', e)
+        self.assertNotEqual(e['token'], old_token)
+
+        # 5. CommandNotStopped immediately latches observation_error even on 1st failure after HTTP progress;
+        # post-latch duplicate progress replay must NOT clear check_error_count or observation_error
+        mode['step'] = 'command_not_stopped'
+        force_due(aid)
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        e = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertIn('Monitor process refused SIGKILL', e['observation_error'])
+        self.assertEqual(e['check_error_count'], 1)
+        self.assertNotIn('last_check_error', e)
+        self.assertTrue(e.get('worker_active'))
+        dup_post_latch = RunTools(self.store, self.base.id, e['token']).call(
+            'report_task', dict(task_id='job', execution_id=aid, event='progress', report_id='stable-prog', detail={'pct': 10}))
+        self.assertTrue(dup_post_latch['duplicate'])
+        e_post = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertEqual(e_post['check_error_count'], 1)
+        self.assertIn('Monitor process refused SIGKILL', e_post['observation_error'])
+
+        # 6. resolve_continuation(retry_monitor) works during transient backoff without observation_error
+        with self.store.edit(self.base.id) as saved:
+            cur = next(x for x in saved['executions'] if x['id'] == aid)
+            cur.pop('worker_active', None)
+            cur.pop('observation_error', None)
+            cur.pop('check_error_count', None)
+        mode['step'] = 'blip'
+        force_due(aid)
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        self.assertEqual(next(x for x in self.base.read()['executions'] if x['id'] == aid)['check_error_count'], 1)
+        self.engine.command(self.base.id, 'pause')
+        cont = PlatformTools(self.store).call('start_run', {
+            'key': self.base.read()['loop_key'], 'title': 'Continued', 'request_id': 'cont-retry-mon',
+            'continue_run_id': self.base.id,
+        })
+        PlatformTools(self.store).call('control_run', {
+            'action': 'resolve_continuation', 'run_id': cont['run_id'], 'task_id': 'job',
+            'operation': 'retry_monitor', 'reason': 'Retry source monitor during backoff',
+        })
+        src_attempt = next(x for x in self.base.read()['executions'] if x['id'] == aid)
+        self.assertNotIn('check_error_count', src_attempt)
+        self.assertNotIn('last_check_error', src_attempt)
+
+        # 7. wait_deadline fires timeout during transient check_error backoff
+        self.base.bp['version'] = 'deadline-backoff'
+        self.base.implementations['produce'] = {'options': {'default': {
+            'kind': 'external', 'command': ['submit'], 'observe': ['check'], 'wait_timeout': 10,
+        }}, 'default': 'default'}
+
+        def dl_handler(command, request, *args, **kw):
+            context = json.loads(request)
+            if command[0] == 'submit':
+                self.call(context, 'submitted', 'sub-dl', external_id='ext-dl', poll_after=1)
+                return subprocess.CompletedProcess(command, 0, '', '')
+            return subprocess.CompletedProcess(command, 1, '', 'transient check fail')
+
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=dl_handler):
+            self.base.initialize([task_spec('job', 'produce', {'source': {'record': 'a'}}, {'text': 'out'})])
+            self.settle()
+        dl_attempt = next(x for x in self.base.read()['executions'] if x['task_id'] == 'job')
+        force_due(dl_attempt['id'])
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=dl_handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        e = next(x for x in self.base.read()['executions'] if x['id'] == dl_attempt['id'])
+        self.assertEqual(e['check_error_count'], 1)
+        self.assertNotIn('observation_error', e)
+        self.assertGreater(e['wake_at'], time.time() + 5)
+        with self.store.edit(self.base.id) as saved:
+            next(x for x in saved['executions'] if x['id'] == dl_attempt['id'])['wait_deadline'] = time.time() - 1
+        self.engine.tick(self.base.id)
+        run = self.base.read()
+        e = next(x for x in run['executions'] if x['id'] == dl_attempt['id'])
+        self.assertEqual((run['tasks']['job']['status'], e['status']), ('fault', 'fault'))
+        self.assertIn('deadline', e['error'].lower())
+
+        # 8. Author lifecycle `when` condition on check_error_count >= 2 -> agent
+        self.base.bp['version'] = 'check-count-rule'
+        matrix = template('external')
+        matrix['transitions'] = [r for r in matrix['transitions'] if r['event'] != 'check_error']
+        matrix['transitions'] += [
+            {'from': 'waiting', 'event': 'check_error', 'to': 'waiting',
+             'when': {'op': 'le', 'args': [{'path': 'check_error_count'}, 1]}},
+            {'from': 'waiting', 'event': 'check_error', 'to': 'agent',
+             'when': {'op': 'ge', 'args': [{'path': 'check_error_count'}, 2]}},
+        ]
+        validate(matrix)
+        self.base.implementations['produce'] = {'options': {'default': {
+            'kind': 'external', 'command': ['submit'], 'observe': ['check'], 'lifecycle': matrix,
+        }}, 'default': 'default'}
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=dl_handler):
+            self.base.initialize([task_spec('job', 'produce', {'source': {'record': 'a'}}, {'text': 'out'})])
+            self.settle()
+        cc_att = next(x for x in self.base.read()['executions'] if x['task_id'] == 'job')
+        force_due(cc_att['id'])
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=dl_handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        e1 = next(x for x in self.base.read()['executions'] if x['id'] == cc_att['id'])
+        self.assertEqual((e1['lifecycle_state'], e1['status'], e1['check_error_count']), ('waiting', 'waiting', 1))
+        self.assertNotIn('observation_error', e1)
+        force_due(cc_att['id'])
+        with patch('loop_anything.runtime.timeline_runtime.run_command', side_effect=dl_handler):
+            self.engine.tick(self.base.id)
+            self.settle()
+        e2 = next(x for x in self.base.read()['executions'] if x['id'] == cc_att['id'])
+        self.assertEqual((e2['lifecycle_state'], e2['status'], e2['check_error_count']), ('agent', 'fault', 2))
+        self.assertIn('observation_error', e2)
+        self.assertNotIn('last_check_error', e2)
 
     def test_monitor_handoff_stops_polling_and_resumes_prior_state(self):
         self.base.bp['nodes']['recover'] = node()

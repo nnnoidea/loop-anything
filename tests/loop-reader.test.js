@@ -250,7 +250,8 @@ test('lifecycle diagram and transition matrix render conditions, side effects, g
   });
   assert.equal((toneHtml.match(/data-lifecycle-to="waiting"/g) || []).length, 1);
   assert.doesNotMatch(toneHtml.split('data-rule-index="1"')[1].split('data-rule-index="2"')[0], /停止检查/);
-  assert.match(toneHtml.split('data-rule-index="2"')[1].split('data-rule-index="3"')[0], /停止检查/);
+  assert.match(toneHtml.split('data-rule-index="2"')[1].split('data-rule-index="3"')[0], /退避重试检查，连续失败超限后停止检查并等待恢复监控/);
+  assert.match(ctx.transitionTaskAction({kind: 'loop'}, {from: 'waiting', event: 'check_error', to: 'waiting'}), /^停止检查，等待恢复监控/);
   for (const text of ['tone-normal', 'tone-failure', 'tone-other', 'tone-retry', 'tone-agent']) assert.ok(toneHtml.includes(text), text);
 
   // Role triplets & grouped retry endpoints

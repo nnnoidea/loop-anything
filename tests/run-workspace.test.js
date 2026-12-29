@@ -237,6 +237,76 @@ test('Run workspace usability hints surface true idle state, active node links, 
   const runSummary = ctx.runningNodesHTML({id: 'r', status: 'running', tasks, executions, loop_definition: {nodes}});
   assert.deepEqual([...runSummary.matchAll(/href="#run\/r\/task\/([^"]+)"/g)].map(m => m[1]), ['local', 'live-agent', 'prediction', 'child']);
   assert.equal(ctx.runningNodesHTML({id: 'r', status: 'completed', tasks, executions, loop_definition: {nodes}}), '');
+
+  // Transient monitor check_error summary, immediate retry button, and openTaskEdit monitorRetry flag
+  const fields = new Map();
+  const field = id => {
+    if (!fields.has(id)) fields.set(id, {id, innerHTML: '', textContent: '', value: ''});
+    return fields.get(id);
+  };
+  let modalOpened = 0;
+  const wsCtx = vm.createContext({
+    esc,
+    $: field,
+    TaskHistory: history,
+    labels: {waiting: '等待中', fault: '失败'},
+    routeHash: r => `#run/${r.id}`,
+    randomKey: () => 'k1',
+    toast() {},
+    taskNode: t => ({label: t.spec.node}),
+    attemptNode: a => ({label: a.node}),
+    taskLabel: t => t.spec.node,
+    taskBadge: () => '',
+    nodePurposeHTML: () => '',
+    waitDetails: () => '',
+    waitSummary: () => '',
+    runViewErrorHTML: () => '',
+    document: {
+      createElement: () => ({id: '', innerHTML: '', showModal() { modalOpened++; }}),
+      body: {append() {}},
+      addEventListener() {},
+    },
+    window: {addEventListener() {}, matchMedia: () => ({matches: false})},
+    run: {
+      id: 'run-obs',
+      status: 'running',
+      tasks: {
+        transient: {id: 'transient', status: 'waiting', execution_id: 'e-trans', spec: {node: 'train'}},
+        latched: {id: 'latched', status: 'waiting', execution_id: 'e-latch', spec: {node: 'train'}},
+        failed: {id: 'failed', status: 'fault', execution_id: 'e-fail', spec: {node: 'train'}},
+      },
+      executions: [
+        {id: 'e-trans', task_id: 'transient', node: 'train', status: 'waiting', check_error_count: 2, wake_at: 1030, implementation: {kind: 'external'}},
+        {id: 'e-latch', task_id: 'latched', node: 'train', status: 'waiting', observation_error: true, implementation: {kind: 'external'}},
+        {id: 'e-fail', task_id: 'failed', node: 'train', status: 'fault', implementation: {kind: 'external'}},
+      ],
+      task_dispositions: {},
+      agent_sessions: [],
+    },
+  });
+  const wsSrc = fs.readFileSync('loop_anything/web/workspace.js', 'utf8');
+  vm.runInContext(
+    wsSrc.slice(wsSrc.indexOf('function taskReadout('), wsSrc.indexOf('function renderRunLiveGraph('))
+    + '\n' + wsSrc.slice(wsSrc.indexOf('function taskError('), wsSrc.indexOf('function renderTaskHistory('))
+    + '\n' + wsSrc.slice(wsSrc.indexOf('const editDialog='), wsSrc.indexOf('function collectTaskEdit(')),
+    wsCtx,
+  );
+  const transItem = {tasks: wsCtx.run.tasks.transient, attempts: [wsCtx.run.executions[0]]};
+  const latchItem = {tasks: wsCtx.run.tasks.latched, attempts: [wsCtx.run.executions[1]]};
+  assert.equal(wsCtx.taskSummary(transItem), '监控检查重试中（已失败 2 次）');
+  assert.equal(wsCtx.taskSummary(latchItem), '监控采集失败，外部任务可能仍在运行');
+  assert.match(wsCtx.taskDetails(transItem, false, null), /data-task-retry="transient">立即重试监控<\/button>/);
+  assert.match(wsCtx.taskDetails(latchItem, false, null), /data-task-retry="latched">恢复监控<\/button>/);
+
+  wsCtx.openTaskEdit('retry', 'transient');
+  assert.equal(wsCtx.taskEdit.monitorRetry, true);
+  assert.match(field('task-edit-fields').innerHTML, /将继续跟踪原来的外部任务，不会重复提交/);
+  wsCtx.openTaskEdit('retry', 'latched');
+  assert.equal(wsCtx.taskEdit.monitorRetry, true);
+  wsCtx.openTaskEdit('retry', 'failed');
+  assert.equal(wsCtx.taskEdit.monitorRetry, false);
+  assert.match(field('task-edit-fields').innerHTML, /按当前配置和参数重新执行一次/);
+  assert.equal(modalOpened, 3);
 });
 
 test('computeDecisionDiffs detects output, multi-revision state, file_changes, and semantic planned_tasks diffs without Run-ID or ordering noise', () => {

@@ -263,10 +263,18 @@ def change_task_in_run(run, arguments, actor=None):
         raise Conflict('Wait for the executing process to stop before changing its task')
     if op == 'retry' and any(process_active(e) for e in run['executions'] if e['task_id'] == tasks['id']):
         raise Conflict('Wait for all previous Task processes to stop before retrying')
-    if op == 'retry' and current and current.get('observation_error'):
+    monitor_retryable = bool(
+        current and (
+            current.get('observation_error')
+            or (current.get('check_error_count') and current.get('status') == 'waiting' and current.get('external_id'))
+        )
+    )
+    if op == 'retry' and monitor_retryable:
         if any(k in arguments for k in ('inputs', 'parameters', 'implementation', 'after')):
             raise Conflict('Retry monitoring only after the checker exits, without changing the external job')
         current.pop('observation_error', None)
+        current.pop('check_error_count', None)
+        current.pop('last_check_error', None)
         current.pop('error', None)
         if current.get('lifecycle_state') in TERMINAL:
             last_check = next(h for h in reversed(run['history']) if h.get('execution') == current['id'] and h['kind'] == 'transition' and h.get('detail', {}).get('event') == 'check_error')
@@ -811,7 +819,7 @@ class RunTools:
                                 if contract_doc.get('implementation') else {})
             else:
                 impl_options = options(run['implementations'].get(tasks['spec']['node']))
-            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'wait_deadline', 'activity_progress', 'activity_progress_at', 'last_progress_at', 'observation_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
+            execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'wait_deadline', 'activity_progress', 'activity_progress_at', 'last_progress_at', 'observation_error', 'check_error_count', 'last_check_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
                     'route_receipts': route_receipts(run, tasks['id']),

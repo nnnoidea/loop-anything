@@ -5,6 +5,9 @@ against its contracts before applying effects in the existing transaction.
 """
 import copy
 
+CHECK_ERROR_BACKOFF_SECONDS = (15, 30, 60, 120, 300)
+
+
 def select_transition(rules, state, event, context=None):
     """Select one rule; usable without a Loop, Timeline, storage or platform service."""
     candidates = [r for r in rules if r['from'] == state and r['event'] == event]
@@ -41,7 +44,8 @@ def decide_transition(lifecycle, state, event, context, parameters):
             'notices': notices, 'notice_issue': notice_issue}
 
 
-def transition_effects(decision, report, kind, external_id, delay, now, issue=None):
+def transition_effects(decision, report, kind, external_id, delay, now, issue=None, *,
+                       check_errors=0, check_error_backoff=()):
     """Return state changes after the writer has validated all proposed actions.
 
     `now` is supplied by the caller. An accepted completion still requires the
@@ -53,24 +57,43 @@ def transition_effects(decision, report, kind, external_id, delay, now, issue=No
     target = rule['to'] if accepted else decision['state']
     execution, task, remove = {}, {}, []
     detail = report.get('detail', {})
+    transient_check_error = False
     if event == 'check_error':
-        execution['observation_error'] = str(detail.get('message') or 'Observation failed; external state is unknown')
-    if accepted:
-        if event != 'check_error':
-            remove.append('observation_error')
-        if target in ('fault', 'retry', 'agent'):
-            execution.update(status='fault', error=str(detail.get('message') or event))
-            task['status'] = 'retrying' if target == 'retry' else 'fault'
-            if target == 'retry':
-                execution['retry'] = {'status': 'pending', 'report_id': report['report_id'],
-                                      'parameters': copy.deepcopy(decision['parameters'])}
-                task['wait_reasons'] = [{'reason': 'retry_pending', 'detail': 'Waiting for process exit and operation scope before retry'}]
-        elif target != 'completed' and kind in ('external','loop') and external_id:
-            execution.update(external_id=external_id, poll_after=delay, wake_at=now + delay, status='waiting')
+        next_errors = check_errors + 1
+        message = str(detail.get('message') or 'Observation failed; external state is unknown')
+        stays_waiting = (
+            accepted and target not in ('completed', 'fault', 'retry', 'agent')
+            and kind in ('external', 'loop') and bool(external_id)
+        )
+        execution['check_error_count'] = next_errors
+        if stays_waiting and next_errors <= len(check_error_backoff):
+            transient_check_error = True
+            execution['last_check_error'] = message
+            backoff = check_error_backoff[next_errors - 1]
+            retry_delay = max(backoff, report['poll_after']) if 'poll_after' in report else backoff
+            execution.update(external_id=external_id, poll_after=delay, wake_at=now + retry_delay, status='waiting')
             task['status'] = 'waiting'
-        execution['lifecycle_state'] = target
-    else:
-        execution.update(status='fault', error=issue or 'Transition did not match')
-        task['status'] = 'fault'
+            execution['lifecycle_state'] = target
+        else:
+            execution['observation_error'] = message
+            remove.append('last_check_error')
+    if not transient_check_error:
+        if accepted:
+            if event != 'check_error':
+                remove.extend(['observation_error', 'check_error_count', 'last_check_error'])
+            if target in ('fault', 'retry', 'agent'):
+                execution.update(status='fault', error=str(detail.get('message') or event))
+                task['status'] = 'retrying' if target == 'retry' else 'fault'
+                if target == 'retry':
+                    execution['retry'] = {'status': 'pending', 'report_id': report['report_id'],
+                                          'parameters': copy.deepcopy(decision['parameters'])}
+                    task['wait_reasons'] = [{'reason': 'retry_pending', 'detail': 'Waiting for process exit and operation scope before retry'}]
+            elif target != 'completed' and kind in ('external', 'loop') and external_id:
+                execution.update(external_id=external_id, poll_after=delay, wake_at=now + delay, status='waiting')
+                task['status'] = 'waiting'
+            execution['lifecycle_state'] = target
+        else:
+            execution.update(status='fault', error=issue or 'Transition did not match')
+            task['status'] = 'fault'
     return {'accepted': accepted, 'target': target, 'execution': execution, 'task': task,
             'remove_execution': remove, 'complete': accepted and target == 'completed'}

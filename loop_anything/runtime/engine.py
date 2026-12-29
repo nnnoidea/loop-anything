@@ -163,6 +163,8 @@ class Engine:
         self.wake(run_id)
 
     def recover(self):
+        from loop_anything.runtime import recovery_guardian
+        recovery_guardian.run_guarded(recovery_guardian.reconcile_receipts, self.store, drain=True)
         claims = [j for j in self.executors.pending() if j['metadata'].get('kind') in ('task', 'resume')]
         self.remote_claims = {j['id']: j for j in claims}
         pending = [j for j in claims if j['state'] != 'unknown']
@@ -172,7 +174,7 @@ class Engine:
             with self.store.edit(summary['id']) as run:
                 self.timeline_runtime.recover(run)
         for job in pending:
-            self.futures.add(self.pool.submit(self.resume_remote, job))
+            self.spawn(self.executors.complete, job)
 
     def resume_remote(self, job):
         metadata = job['metadata']

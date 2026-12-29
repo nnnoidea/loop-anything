@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import secrets
+import sqlite3
 import subprocess
 import time
 import traceback
@@ -199,12 +200,23 @@ class Executors:
                 self.refresh(job,session)
                 if job['state'] in FINAL and job['metadata'].get('kind') in ('task', 'resume'):
                     self.completing.add(ident);self.waiting.pop(ident,None)
-                    self.engine.spawn(self.complete, job)
+                    self.engine.spawn(self.complete, job, session)
 
-    def complete(self, job):
-        try:self.engine.resume_remote(job)
+    def complete(self, job, session=None):
+        requeue = False
+        try:
+            self.engine.resume_remote(job)
+        except sqlite3.OperationalError as exc:
+            from loop_anything.runtime import recovery, recovery_guardian
+            if not recovery.sqlite_busy(exc):
+                raise
+            recovery_guardian.run_guarded(recovery_guardian.record, self.store.filename, 'sqlite_writer_busy')
+            requeue = True
         finally:
-            with self.lock:self.completing.discard(job['id'])
+            with self.lock:
+                if requeue and self.engine and not self.engine.stopping.is_set():
+                    self.waiting[job['id']] = session
+                self.completing.discard(job['id'])
 
     def refresh(self, job, session):
         ident=job['id'];remote=job.get('session') or {}
@@ -258,6 +270,8 @@ class Executors:
 
     def run(self, config, command, prompt, timeout, cwd, stop, session, ident, metadata):
         executor=core.address(config['executor'])
+        persisted=False
+        job=None
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE');row=db.execute('SELECT document FROM executor_calls WHERE id=?',(ident,)).fetchone()
             if not row:
@@ -289,14 +303,19 @@ class Executors:
                     'state':'queued','created_at':time.time(),'metadata':metadata}
                 if len(json.dumps(job,ensure_ascii=False).encode())>core.MAX_BYTES:raise Invalid('Execution context exceeds 32 MiB; use artifact references')
                 self.save(db,job);db.commit()
-            elif json.loads(row[0])['executor']!=executor or json.loads(row[0])['metadata']!=metadata:
-                raise Conflict('Execution ID already belongs to another task or executor')
-        if session:
-            session.doc['executor_id']=executor;session.save()
-            session.remote_control=lambda **kw:self.control(ident,**kw)
-            with session.manager.lock:session.manager.live[session.doc['id']]=session
+                persisted=True
+            else:
+                job=json.loads(row[0])
+                if job['executor']!=executor or job['metadata']!=metadata:
+                    raise Conflict('Execution ID already belongs to another task or executor')
+                persisted=True
         deferred=False
         try:
+            if session:
+                session.doc['executor_id']=executor
+                session.remote_control=lambda **kw:self.control(ident,**kw)
+                with session.manager.lock:session.manager.live[session.doc['id']]=session
+                session.save()
             with self.lock:
                 job=self.get(ident);self.refresh(job,session)
                 if job['state'] not in FINAL:
@@ -308,13 +327,27 @@ class Executors:
             if job['state']=='unknown':raise CommandNotStopped(job.get('error','Remote process state is unknown'))
             if job['state']=='failed':raise Invalid(job.get('error','Remote process failed'))
             result=self.result(job);return subprocess.CompletedProcess(command,result['returncode'],result.get('stdout',''),result.get('stderr',''))
+        except sqlite3.OperationalError as exc:
+            from loop_anything.runtime import recovery, recovery_guardian
+            if persisted and recovery.sqlite_busy(exc) and job is not None and job.get('state') not in FINAL:
+                recovery_guardian.run_guarded(recovery_guardian.record, self.store.filename, 'sqlite_writer_busy')
+                with self.lock:
+                    self.waiting[ident]=session
+                deferred=True
+                raise RemotePending(ident) from exc
+            raise
         finally:
             if not deferred:
                 with self.lock:self.waiting.pop(ident,None)
             if session and not deferred:
                 with session.manager.lock:session.manager.live.pop(session.doc['id'],None)
-                if self.get(ident)['state'] in FINAL:
-                    session.doc['ended_at']=time.time();session.finish_recording();session.save()
+                try:
+                    if self.get(ident)['state'] in FINAL:
+                        session.doc['ended_at']=time.time();session.finish_recording();session.save()
+                except sqlite3.OperationalError as busy:
+                    from loop_anything.runtime import recovery
+                    if not (job is not None and job.get('state') == 'unknown' and recovery.sqlite_busy(busy)):
+                        raise
 
 
 def service(store):
@@ -347,6 +380,11 @@ def reattach_resume(engine, job):
         spec=job['payload'];config=dict(spec,executor=job['executor'])
         service(engine.store).run(config,spec['command'],spec['prompt'],spec.get('timeout'),spec.get('cwd'),engine.stopping,session,job['id'],metadata)
     except (CommandNotStopped,RemotePending):uncertain=True
+    except sqlite3.OperationalError as exc:
+        from loop_anything.runtime import recovery
+        if recovery.sqlite_busy(exc):
+            uncertain=True
+        raise
     finally:
         if not uncertain:
             with engine.store.edit(run_id) as latest:

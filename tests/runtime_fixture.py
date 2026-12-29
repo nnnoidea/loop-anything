@@ -76,7 +76,7 @@ def task_spec(id, node_id, inputs=None, outputs=None, **extra):
 
 class RuntimeFixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt')) if sys.version_info >= (3, 10) else tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / 'runs.db')
         self.engine = engine.Engine(self.store)
         self.bp = {'schema_version': 2, 'id': 'neutral', 'version': '1', 'entry': 'init',
@@ -141,7 +141,7 @@ class RuntimeFixture(unittest.TestCase):
 
 class WorkContextFixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt')) if sys.version_info >= (3, 10) else tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         if os.name == 'nt':
             self.addCleanup(gc.collect)

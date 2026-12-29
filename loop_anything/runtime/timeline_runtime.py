@@ -5,9 +5,11 @@ The module contains no application names, simulated outcomes or domain policies.
 import copy
 from loop_anything.runtime.agent_prompt import task_context, mask_prompt
 import json
+import sqlite3
 import time
 import math
 from loop_anything.paths import platform_skill_directory
+from loop_anything.runtime import recovery, recovery_guardian
 from loop_anything.runtime.lifecycle import (TERMINAL, definition as lifecycle_definition,
                                            is_passive_external, monitor_ended,
                                            revoke_execution_token, wait_values)
@@ -852,7 +854,7 @@ class TimelineRuntime:
         Store.log(run, 'committed', tasks['id'] + ': shared records committed', e['id'], refs)
         self.apply_hooks(run, tasks, 'after')
 
-    def report_in_run(self, run, e, report, source, stale=False):
+    def report_in_run(self, run, e, report, source, stale=False, retry_check_error=True):
         """Ownership is checked by the caller; validate before changing shared records."""
         if not isinstance(report, dict) or set(report) - {'event', 'report_id', 'envelope', 'detail', 'external_id', 'poll_after'}:
             raise Invalid('Unsupported report fields')
@@ -868,8 +870,12 @@ class TimelineRuntime:
         if previous:
             if previous['fingerprint'] != fingerprint:
                 raise Conflict('report_id already used for different contents')
-            if e.get('worker_active') and not stale and not (source == 'monitor' and monitor_ended(run, e)):
-                e['call_reported'] = True
+            if not stale and not (source == 'monitor' and monitor_ended(run, e)):
+                if e.get('worker_active'):
+                    e['call_reported'] = True
+                if report['event'] == 'progress' and source == 'monitor' and previous['receipt'].get('accepted') and not e.get('observation_error'):
+                    e.pop('check_error_count', None)
+                    e.pop('last_check_error', None)
             return dict(previous['receipt'], duplicate=True)
         if source == 'monitor' and (stale or monitor_ended(run, e)):
             receipt = {'accepted': False, 'stale': True, 'reason': 'stale_monitor_report', 'task_id': e['task_id'],
@@ -882,25 +888,31 @@ class TimelineRuntime:
             raise Conflict('Execution has ended; cannot report another transition')
         kind = e['implementation']['kind']
         external_id = report.get('external_id', e.get('external_id'))
-        delay = report.get('poll_after', 10)
+        if 'poll_after' in report:
+            requested_delay = report['poll_after']
+            if type(requested_delay) not in (int, float) or not math.isfinite(requested_delay) or requested_delay <= 0:
+                raise Invalid('poll_after must be positive and finite')
+        event = report['event']
+        delay = e.get('poll_after', 10) if event == 'check_error' else report.get('poll_after', e.get('poll_after', 10))
         if type(delay) not in (int, float) or not math.isfinite(delay) or delay <= 0:
             raise Invalid('poll_after must be positive and finite')
         if 'external_id' in report and (kind not in ('external','loop') or not isinstance(external_id, str) or not external_id):
             raise Invalid('external_id requires an external implementation and a nonempty ID')
         if e.get('external_id') and external_id != e['external_id']:
             raise Conflict('A monitor cannot replace the external task identity')
-        event = report['event']
         if event == 'check_error' and (kind not in ('external','loop') or not external_id):
             raise Invalid('check_error requires an external task already submitted')
         if event == 'submitted' and (kind not in ('external','loop') or not external_id):
             raise Invalid('submitted needs the external task ID')
         if 'envelope' in report and event != 'completed':
             raise Invalid('Only completed reports may commit outputs or arrange tasks')
-        from loop_anything.runtime.transitions import decide_transition, transition_effects
+        from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS, decide_transition, transition_effects
         lifecycle = lifecycle_definition(e['implementation'])
         state = e.get('lifecycle_state', lifecycle['initial'])
+        check_errors = e.get('check_error_count', 0)
         context = {'inputs': e['inputs'], 'parameters': e['parameters'], 'settings': run['settings'],
                    'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
+                   'check_error_count': check_errors + (1 if event == 'check_error' else 0),
                    'detail': report.get('detail', {}), 'outputs': report.get('envelope', {}).get('outputs', {})}
         task = run['tasks'][e['task_id']]
         decision = decide_transition(lifecycle, state, event, context, task['spec'].get('parameters', {}))
@@ -942,8 +954,12 @@ class TimelineRuntime:
         # Decide and apply within the same Store.edit transaction: no stale decision
         # queue or second state store. Result validation/commit remains the writer's job.
         now = time.time()
+        check_error_backoff = (CHECK_ERROR_BACKOFF_SECONDS
+                               if (retry_check_error and kind == 'external' and e['implementation'].get('observe'))
+                               else ())
         effects = transition_effects(decision, report, kind, external_id, delay,
-                                     now, issue=issue)
+                                     now, issue=issue, check_errors=check_errors,
+                                     check_error_backoff=check_error_backoff)
         matched, target = effects['accepted'], effects['target']
         for field in effects['remove_execution']:
             e.pop(field, None)
@@ -1004,6 +1020,9 @@ class TimelineRuntime:
                   'matching_rules': copy.deepcopy(matches)}
         if external_id:
             detail['external_id'] = external_id
+        if event == 'check_error':
+            detail['check_error_count'] = e.get('check_error_count', 0)
+            detail['observation_paused'] = bool(e.get('observation_error'))
         Store.log(run, 'transition', event if matched else e['error'], e['id'], detail)
         if matched and event == 'progress':
             e['last_progress_at'] = now
@@ -1068,6 +1087,226 @@ class TimelineRuntime:
             self.report_in_run(run, e, {'event': 'completed', 'report_id': 'submit:' + digest(envelope), 'envelope': envelope}, 'submission')
         self.wake(run_id)
 
+    def _capture_after_snapshot(self, run_id, e, implementation, observe, reconnect, before_file_snap, exit_error):
+        if implementation['kind'] != 'agent' or observe or isinstance(exit_error, CommandNotStopped):
+            return
+        try:
+            from loop_anything.packaging import file_snapshots
+            if reconnect and file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'after') is not None:
+                return
+            prior_snap = before_file_snap
+            if prior_snap is None and reconnect:
+                prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
+            if prior_snap is not None:
+                latest_run = self.store.get(run_id)
+                latest_attempt = self.engine.execution(latest_run, e['id'])
+                file_snapshots.capture_execution_snapshot(
+                    self.store, latest_run, latest_attempt, 'after',
+                    config=implementation, prior_snapshot=prior_snap,
+                )
+        except Exception:
+            pass
+
+    def _apply_result_in_run(self, run, e, implementation, observe, invocation, result):
+        current = self.engine.execution(run, e['id'])
+        if observe and (current.get('token') != e['token'] or monitor_ended(run, current)):
+            self.report_in_run(
+                run, current,
+                {'event': 'monitor_return', 'report_id': invocation + ':return',
+                 'detail': {'returncode': result.returncode, 'stdout': result.stdout[-1500:], 'stderr': result.stderr[-1500:]}},
+                'monitor', stale=True,
+            )
+            return
+        if implementation['kind'] == 'agent':
+            if owner_for(run, e['token']):
+                raise Invalid('Agent exited without calling finish')
+            return  # Tool writes already committed; stdout is not a business result.
+        # Direct tool reporting is authoritative; command stdout is its documented JSON result transport.
+        if current.get('token') != e['token'] or current['status'] in END | {'fault'}:
+            return
+        self.check_owner(run, current, e['token'])
+        reported = current.get('call_reported', False)
+        envelope = None
+        passive_external = is_passive_external(implementation)
+        if not reported and result.stdout.strip():
+            if passive_external:
+                try:
+                    envelope = json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    envelope = None
+            else:
+                envelope = json.loads(result.stdout)
+        if envelope is not None:
+            if not isinstance(envelope, dict):
+                raise Invalid('Script response must be an object')
+            report = dict(envelope, report_id=envelope.get('report_id', invocation))
+            self.report_in_run(run, current, report, 'monitor' if observe else 'script')
+        elif not reported and not passive_external:
+            raise Invalid('Program exited without reporting a result')
+        if observe and current['status'] == 'executing' and current.get('call_reported'):
+            # A replay acknowledges a prior report; checking is over but its business state stays unchanged.
+            current.update(status='waiting', wake_at=time.time() + current.get('poll_after', 10))
+            run['tasks'][e['task_id']]['status'] = 'waiting'
+        if implementation['kind'] == 'command' and current['status'] not in END | {'fault'}:
+            raise Invalid('Program exited before completing its task')
+        if passive_external and current['status'] not in END | {'fault'} and current.get('lifecycle_state') not in TERMINAL:
+            self._enter_passive_waiting(run, current, run['tasks'][e['task_id']])
+        elif implementation['kind'] == 'external' and not current.get('external_id') and current['status'] not in END | {'fault'}:
+            raise Invalid('Submitter exited without an external task ID or result')
+
+    def _handle_error_in_run(self, run, e, implementation, observe, invocation, exc):
+        current = self.engine.execution(run, e['id'])
+        if observe and not isinstance(exc, CommandNotStopped) and (current.get('token') != e['token'] or monitor_ended(run, current)):
+            self.report_in_run(run, current, {'event': 'check_error', 'report_id': invocation + ':error', 'detail': {'message': str(exc)}}, 'monitor', stale=True)
+            return
+        if isinstance(exc, CommandNotStopped):
+            self.block_retry(run, current, 'Process stop is unconfirmed; inspect before retry: ' + str(exc))
+        if isinstance(exc, CommandStartError) or implementation['kind'] == 'agent':
+            current['failure_kind'] = 'command_start' if isinstance(exc, CommandStartError) else 'agent_command'
+            Store.log(run, current['failure_kind'], str(exc), e['id'], {'cwd': implementation.get('cwd'), 'command': implementation.get('command')})
+        if implementation['kind'] == 'agent' and not owner_for(run, e['token']):
+            Store.log(run, 'agent_exit_error', str(exc), e['id'])
+            return
+        if current.get('token') == e['token'] and current['status'] not in ('cancelled', 'stale') and run['status'] not in ('completed', 'terminated'):
+            if observe and current.get('call_reported') and not isinstance(exc, CommandNotStopped):
+                if current['status'] == 'executing':
+                    current.update(status='waiting', wake_at=time.time() + current.get('poll_after', 10))
+                    run['tasks'][e['task_id']]['status'] = 'waiting'
+            elif current['status'] not in ('completed', 'fault') and not (current.get('external_id') and not observe):
+                self.report_in_run(
+                    run, current,
+                    {'event': 'check_error' if observe else 'process_error',
+                     'report_id': invocation + ':error', 'detail': {'message': str(exc)}},
+                    'engine',
+                    retry_check_error=not isinstance(exc, CommandNotStopped),
+                )
+            if isinstance(exc, CommandNotStopped):
+                self.block_retry(run, current, 'Process stop is unconfirmed; inspect before retry: ' + str(exc))
+            Store.log(run, 'process_error', str(exc), e['id'], {'observing': observe, 'result_preserved': current['status'] == 'completed'})
+            if implementation['kind'] == 'agent':
+                owner = owner_for(run, e['token'])
+                if owner:
+                    if isinstance(exc, CommandNotStopped):
+                        owner['recovery_required'] = True
+                    if owner.get('scope_task') is None:
+                        run['attention_error'] = str(exc)
+
+    def _finalize_in_run(self, run, e, snapshot, invocation, exit_error):
+        current = self.engine.execution(run, e['id'])
+        if current.get('worker_active') == invocation and not isinstance(exit_error, CommandNotStopped):
+            current.pop('worker_active', None)
+            current.pop('call_reported', None)
+        if e['implementation']['kind'] == 'agent':
+            owner = owner_for(run, e['token'])
+            if owner and not owner.get('recovery_required') and not isinstance(exit_error, CommandNotStopped):
+                release_in_run(run, e['token'])
+            if not owner_for(run, e['token']):
+                previous = owner_for(snapshot, e['token'])
+                if previous and not self.engine.stopping.is_set():
+                    agent_exited(run, self, exit_error, previous.get('scope_task'))
+
+    def _record_lost_execution(self, run_id, e, snapshot, implementation, observe, invocation, exit_error):
+        previous = owner_for(snapshot, e['token']) if implementation['kind'] == 'agent' and e.get('token') else None
+        meta = {
+            'execution_id': e['id'],
+            'observe': bool(observe),
+            'token_digest': digest(e['token']) if e.get('token') else '',
+            'stopped': not isinstance(exit_error, CommandNotStopped),
+            'had_owner': previous is not None,
+            'scope_task': previous.get('scope_task') if previous else None,
+            'had_error': exit_error is not None,
+        }
+        recovery_guardian.record(
+            self.store.filename,
+            'sqlite_writer_busy',
+            receipt=('execution', run_id, invocation, json.dumps(meta, sort_keys=True, separators=(',', ':'))),
+        )
+
+    def reconcile_execution_in_run(self, run, *, execution_id, invocation, observe, token_digest, stopped,
+                                   had_owner, scope_task, had_error, now):
+        current = next((item for item in run.get('executions', []) if item['id'] == execution_id), None)
+        if current is None:
+            return
+        active = current.get('worker_active')
+        if active and active != invocation:
+            return
+        was_active = active == invocation
+        token_matches = bool(token_digest and current.get('token') and digest(current['token']) == token_digest)
+        owner = next(
+            (o for o in run.get('agent_sessions', []) if token_digest and o.get('token') and digest(o['token']) == token_digest),
+            None,
+        )
+        had_live_owner = owner is not None
+        if observe:
+            if stopped:
+                if was_active:
+                    current.pop('worker_active', None)
+                    current.pop('call_reported', None)
+                if (
+                    current['status'] == 'executing'
+                    and token_matches
+                    and not monitor_ended(run, current)
+                    and current.get('external_id')
+                    and current['implementation'].get('observe')
+                    and not current.get('observation_error')
+                ):
+                    current.update(status='waiting', wake_at=now)
+                    run['tasks'][current['task_id']]['status'] = 'waiting'
+                    Store.log(
+                        run, 'observation_deferred',
+                        'Observation deferred after local SQLite write lock timeout; retrying check',
+                        current['id'],
+                        {'external_id': current.get('external_id'), 'invocation_id': invocation},
+                    )
+                return
+            msg = 'Monitor process stop is unconfirmed after local SQLite write lock timeout; inspect before retry'
+            self.block_retry(run, current, msg)
+            if current['status'] not in ('completed', 'fault') and token_matches and not monitor_ended(run, current):
+                self.report_in_run(
+                    run, current,
+                    {'event': 'check_error', 'report_id': invocation + ':sqlite-busy', 'detail': {'message': msg}},
+                    'engine', retry_check_error=False,
+                )
+            return
+        if stopped:
+            if was_active:
+                current.pop('worker_active', None)
+                current.pop('call_reported', None)
+            msg = 'Local SQLite write lock timeout; execution outcome was not saved and was not replayed'
+            if current['status'] == 'executing' and token_matches and run['status'] not in ('completed', 'terminated'):
+                self.report_in_run(
+                    run, current,
+                    {'event': 'process_error', 'report_id': invocation + ':sqlite-busy', 'detail': {'message': msg}},
+                    'engine',
+                )
+                self.block_retry(run, current, msg)
+                if owner and not owner.get('recovery_required'):
+                    release_in_run(run, owner['token'])
+                    owner = None
+                revoke_execution_token(current)
+                if had_owner and not (owner and owner.get('recovery_required')):
+                    agent_exited(run, self, msg, scope_task)
+            else:
+                if owner and not owner.get('recovery_required'):
+                    release_in_run(run, owner['token'])
+                    owner = None
+                if had_owner and (was_active or had_live_owner) and not (owner and owner.get('recovery_required')):
+                    agent_exited(run, self, msg if had_error else None, scope_task)
+            return
+        msg = 'Process stop is unconfirmed after local SQLite write lock timeout; inspect before retry'
+        self.block_retry(run, current, msg)
+        if current['status'] == 'executing' and token_matches and run['status'] not in ('completed', 'terminated'):
+            self.report_in_run(
+                run, current,
+                {'event': 'process_error', 'report_id': invocation + ':sqlite-busy', 'detail': {'message': msg}},
+                'engine',
+            )
+            self.block_retry(run, current, msg)
+        if owner:
+            owner['recovery_required'] = True
+            if owner.get('scope_task') is None:
+                run['attention_error'] = msg
+
     def execute(self, run_id, e, snapshot, observe=False, invocation=None, reconnect=False):
         from loop_anything.runtime.executors import RemotePending
         from loop_anything.runtime.agent_prompt import DEFAULTS, process_prompt
@@ -1075,7 +1314,11 @@ class TimelineRuntime:
         if observe and not implementation.get('observe'):
             return
         exit_error = None
-        deferred=False
+        deferred = False
+        requeue_remote = False
+        cleaned_up = False
+        lost_receipt_recorded = False
+        after_snapshot_captured = False
         before_file_snap = None
         invocation = invocation or uid('call')
         try:
@@ -1113,6 +1356,7 @@ class TimelineRuntime:
                     current = self.engine.execution(current_run, e['id'])
                     if observe and (current.get('token') != e['token'] or monitor_ended(current_run, current) or current.get('observation_error')):
                         Store.log(current_run, 'monitor_skipped', 'Queued monitor no longer applies', e['id'])
+                        deferred = True
                         return
                     self.check_owner(current_run, current, e['token'])
                     current['worker_active'] = invocation
@@ -1163,124 +1407,79 @@ class TimelineRuntime:
                                      implementation.get('timeout', None if implementation['kind'] == 'agent' else 60), implementation.get('cwd'),
                                      stop=self.engine.stopping if implementation['kind'] == 'agent' else None, context=implementation.get('_prompt_context'), **({'session': session} if session else {}))
             if e.get('assistance_resume') and session.doc.get('native_session_error'):raise Invalid(session.doc['native_session_error'])
-            if observe:
-                with self.store.edit(run_id) as run:
-                    current = self.engine.execution(run, e['id'])
-                    if current.get('token') != e['token'] or monitor_ended(run, current):
-                        self.report_in_run(run, current, {'event': 'monitor_return', 'report_id': invocation + ':return',
-                            'detail': {'returncode': result.returncode, 'stdout': result.stdout[-1500:], 'stderr': result.stderr[-1500:]}}, 'monitor', stale=True)
-                        return
             if result.returncode:
                 raise Invalid('Handler failed: ' + (result.stdout if implementation.get('terminal') else result.stderr)[-1500:])
-            envelope = None
-            passive_external = is_passive_external(implementation)
+            if not after_snapshot_captured:
+                self._capture_after_snapshot(run_id, e, implementation, observe, reconnect, before_file_snap, None)
+                after_snapshot_captured = True
             with self.store.edit(run_id) as run:
-                current = self.engine.execution(run, e['id'])
-                if implementation['kind'] == 'agent':
-                    if owner_for(run, e['token']):
-                        raise Invalid('Agent exited without calling finish')
-                    return  # Tool writes already committed; stdout is not a business result.
-                # Direct tool reporting is authoritative; command stdout is its documented JSON result transport.
-                if current.get('token') != e['token'] or current['status'] in END | {'fault'}:
-                    return
-                self.check_owner(run, current, e['token'])
-                reported = current.get('call_reported', False)
-                if not reported and result.stdout.strip():
-                    if passive_external:
-                        try:
-                            envelope = json.loads(result.stdout)
-                        except json.JSONDecodeError:
-                            envelope = None
-                    else:
-                        envelope = json.loads(result.stdout)
-                if envelope is not None:
-                    if not isinstance(envelope, dict):
-                        raise Invalid('Script response must be an object')
-                    report = dict(envelope, report_id=envelope.get('report_id', invocation))
-                    self.report_in_run(run, current, report, 'monitor' if observe else 'script')
-                elif not reported and not passive_external:
-                    raise Invalid('Program exited without reporting a result')
-                if observe and current['status'] == 'executing' and reported:
-                    # A replay acknowledges a prior report; checking is over but its business state stays unchanged.
-                    current.update(status='waiting', wake_at=time.time() + current.get('poll_after', 10))
-                    run['tasks'][e['task_id']]['status'] = 'waiting'
-                if implementation['kind'] == 'command' and current['status'] not in END | {'fault'}:
-                    raise Invalid('Program exited before completing its task')
-                if passive_external and current['status'] not in END | {'fault'} and current.get('lifecycle_state') not in TERMINAL:
-                    self._enter_passive_waiting(run, current, run['tasks'][e['task_id']])
-                elif implementation['kind'] == 'external' and not current.get('external_id') and current['status'] not in END | {'fault'}:
-                    raise Invalid('Submitter exited without an external task ID or result')
+                self._apply_result_in_run(run, e, implementation, observe, invocation, result)
+                self._finalize_in_run(run, e, snapshot, invocation, None)
+            cleaned_up = True
         except RemotePending:
-            deferred=True
+            deferred = True
         except Exception as exc:
+            if recovery.sqlite_busy(exc):
+                if reconnect and not cleaned_up:
+                    requeue_remote = True
+                    raise
+                self._record_lost_execution(run_id, e, snapshot, implementation, observe, invocation, exit_error)
+                lost_receipt_recorded = True
+                return
             exit_error = exc
-            if implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exc,CommandNotStopped):
+            if implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exc, CommandNotStopped):
+                deferred = True
                 return  # The same durable remote call is reattached after service restart.
-            with self.store.edit(run_id) as run:
-                current = self.engine.execution(run, e['id'])
-                if observe and not isinstance(exc, CommandNotStopped) and (current.get('token') != e['token'] or monitor_ended(run, current)):
-                    self.report_in_run(run, current, {'event': 'check_error', 'report_id': invocation + ':error', 'detail': {'message': str(exc)}}, 'monitor', stale=True)
-                    return
-                if isinstance(exc, CommandNotStopped):
-                    self.block_retry(run, current, 'Process stop is unconfirmed; inspect before retry: ' + str(exc))
-                if isinstance(exc, CommandStartError) or implementation['kind'] == 'agent':
-                    current['failure_kind'] = 'command_start' if isinstance(exc, CommandStartError) else 'agent_command'
-                    Store.log(run, current['failure_kind'], str(exc), e['id'], {'cwd': implementation.get('cwd'), 'command': implementation.get('command')})
-                if implementation['kind'] == 'agent' and not owner_for(run, e['token']):
-                    Store.log(run, 'agent_exit_error', str(exc), e['id'])
-                    return
-                if current.get('token') == e['token'] and current['status'] not in ('cancelled', 'stale'):
-                    if current['status'] not in ('completed', 'fault') and not (current.get('external_id') and not observe):
-                        self.report_in_run(run, current, {'event': 'check_error' if observe else 'process_error',
-                            'report_id': invocation + ':error', 'detail': {'message': str(exc)}}, 'engine')
-                    if isinstance(exc, CommandNotStopped):
-                        self.block_retry(run, current, 'Process stop is unconfirmed; inspect before retry: ' + str(exc))
-                    Store.log(run, 'process_error', str(exc), e['id'], {'observing': observe, 'result_preserved': current['status'] == 'completed'})
-                    if implementation['kind'] == 'agent':
-                        if isinstance(exc, CommandNotStopped):
-                            owner_for(run, e['token'])['recovery_required'] = True
-                        if owner_for(run, e['token']).get('scope_task') is None:
-                            run['attention_error'] = str(exc)
-        finally:
-            if not deferred:
-                if (
-                    implementation['kind'] == 'agent'
-                    and not observe
-                    and not (implementation.get('executor') and self.engine.stopping.is_set() and isinstance(exit_error, CommandNotStopped))
-                ):
-                    try:
-                        from loop_anything.packaging import file_snapshots
-                        prior_snap = before_file_snap
-                        if prior_snap is None and reconnect:
-                            prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
-                        if prior_snap is not None:
-                            latest_run = self.store.get(run_id)
-                            latest_attempt = self.engine.execution(latest_run, e['id'])
-                            file_snapshots.capture_execution_snapshot(
-                                self.store, latest_run, latest_attempt, 'after',
-                                config=implementation, prior_snapshot=prior_snap,
-                            )
-                    except Exception:
-                        pass
+            if not after_snapshot_captured:
+                self._capture_after_snapshot(run_id, e, implementation, observe, reconnect, before_file_snap, exit_error)
+                after_snapshot_captured = True
+            try:
                 with self.store.edit(run_id) as run:
-                    current = self.engine.execution(run, e['id'])
-                    if current.get('worker_active') == invocation and not isinstance(exit_error, CommandNotStopped):
-                        current.pop('worker_active', None)
-                        current.pop('call_reported', None)
-                if e['implementation']['kind'] == 'agent':
-                    with self.store.edit(run_id) as run:
-                        owner = owner_for(run, e['token'])
-                        if owner and not owner.get('recovery_required') and not (implementation.get('executor') and isinstance(exit_error,CommandNotStopped)):
-                            release_in_run(run, e['token'])
-                        if not owner_for(run, e['token']):
-                            previous = owner_for(snapshot, e['token'])
-                            if previous and not self.engine.stopping.is_set():
-                                agent_exited(run, self, exit_error, previous.get('scope_task'))
-
-                if implementation.get('executor'):
-                    try:self.engine.executors.applied(invocation)
-                    except Invalid:pass
-                if not self.engine.stopping.is_set():
+                    self._handle_error_in_run(run, e, implementation, observe, invocation, exc)
+                    self._finalize_in_run(run, e, snapshot, invocation, exit_error)
+                cleaned_up = True
+            except sqlite3.OperationalError as busy:
+                if not recovery.sqlite_busy(busy):
+                    raise
+                if reconnect and not cleaned_up:
+                    requeue_remote = True
+                    raise
+                self._record_lost_execution(run_id, e, snapshot, implementation, observe, invocation, exit_error)
+                lost_receipt_recorded = True
+                return
+        finally:
+            if not deferred and not requeue_remote:
+                if not cleaned_up and not lost_receipt_recorded:
+                    if not after_snapshot_captured:
+                        self._capture_after_snapshot(run_id, e, implementation, observe, reconnect, before_file_snap, exit_error)
+                        after_snapshot_captured = True
+                    try:
+                        with self.store.edit(run_id) as run:
+                            self._finalize_in_run(run, e, snapshot, invocation, exit_error)
+                        cleaned_up = True
+                    except sqlite3.OperationalError as busy:
+                        if not recovery.sqlite_busy(busy):
+                            raise
+                        if reconnect and not cleaned_up:
+                            requeue_remote = True
+                            raise
+                        self._record_lost_execution(run_id, e, snapshot, implementation, observe, invocation, exit_error)
+                        lost_receipt_recorded = True
+                if implementation.get('executor') and not requeue_remote and not lost_receipt_recorded:
+                    try:
+                        self.engine.executors.applied(invocation)
+                    except Invalid:
+                        pass
+                    except sqlite3.OperationalError as busy:
+                        if not recovery.sqlite_busy(busy):
+                            raise
+                        recovery_guardian.record(
+                            self.store.filename,
+                            'sqlite_writer_busy',
+                            receipt=('executor_ack', run_id, invocation, ''),
+                        )
+                        lost_receipt_recorded = True
+                if not self.engine.stopping.is_set() and not requeue_remote and (cleaned_up or not lost_receipt_recorded):
                     self.wake(run_id)
 
     def deliver(self, run_id, notification, snapshot):

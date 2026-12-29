@@ -45,6 +45,7 @@ function taskSummary(item){
   const request=run.task_dispositions?.[t.id]?.reason;
   if(request)return request;
   if(e?.observation_error)return '监控采集失败，外部任务可能仍在运行';
+  if(!e?.observation_error&&e?.check_error_count&&t.status==='waiting')return `监控检查重试中（已失败 ${e.check_error_count} 次）`;
   if(['fault','stale'].includes(t.status))return taskFailureText(t,e);
   const facts=taskReadout(item);
   if(facts[0]?.source==='outputs')return readingText(facts[0]);
@@ -712,13 +713,14 @@ function taskDetails(item,pending,detailError){
   const request=run.task_dispositions?.[t.id]?.reason;
   const pendingReply=pending&&needsReplyData(attempt);
   const cancellable=!cancelled&&(editable||attempt?.status==='waiting'&&['timer','event','loop'].includes(attempt.implementation.kind));
-  const canRetry=['fault','stale','cancelled','waiting_user','retrying'].includes(t.status)||attempt?.observation_error;
+  const retryingMonitor=Boolean(!attempt?.observation_error&&attempt?.check_error_count&&t.status==='waiting');
+  const canRetry=['fault','stale','cancelled','waiting_user','retrying'].includes(t.status)||attempt?.observation_error||retryingMonitor;
   const node=taskNode(t);
   const result=resultAttempt(item.attempts,attempt),progress=TaskHistory.readings((attempt?attemptNode(attempt):node)?.readout,attempt?.activity_progress);
   const agent=attempt?.implementation.kind==='agent';
   const actions=[
     !ended&&cancellable?`<button data-task-cancel="${esc(t.id)}">${editable?'取消任务':'取消等待'}</button>`:'',
-    !ended&&canRetry?`<button data-task-retry="${esc(t.id)}">${attempt?.observation_error?'恢复监控':'重试任务'}</button>`:'',
+    !ended&&canRetry?`<button data-task-retry="${esc(t.id)}">${attempt?.observation_error?'恢复监控':retryingMonitor?'立即重试监控':'重试任务'}</button>`:'',
     agent&&attempt.implementation.terminal?`<button data-open-terminal="${esc(attempt.id)}">打开交互终端</button>`:'',
     agent&&!ended?`<button data-agent-session="${esc(attempt.id)}">${attempt.worker_active?'打开会话':'接续 / 恢复会话'}</button>`:'',
     agent&&attempt?`<button data-capture-eval-run="${esc(run.id)}" data-capture-eval-task="${esc(t.id)}" data-capture-eval-label="${esc(taskLabel(t))}">存为回归用例</button>`:''
@@ -788,7 +790,7 @@ function renderTaskHistory(detailError){
 const editDialog=document.createElement('dialog');editDialog.id='task-edit-dialog';editDialog.innerHTML='<div class="dialog-heading"><h2 id="task-edit-title"></h2><button class="close-dialog" aria-label="关闭">×</button></div><div id="task-edit-error" role="alert"></div><form id="task-edit-form"><div id="task-edit-fields"></div><div class="dialog-tasks"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary" id="task-edit-submit">确认操作</button></div></form>';document.body.append(editDialog);
 function openTaskEdit(kind,id=null){
   if(['completed','terminated','continued'].includes(run.status)){toast('这个 Run 已结束，无法修改任务');return;}
-  const monitorRetry=kind==='retry'&&run.executions.some(e=>e.id===run.tasks[id]?.execution_id&&e.observation_error);
+  const monitorRetry=kind==='retry'&&run.executions.some(e=>e.id===run.tasks[id]?.execution_id&&(e.observation_error||(e.check_error_count&&run.tasks[id]?.status==='waiting')));
   taskEdit={monitorRetry,kind,id,runId:run.id,key:randomKey()};$('task-edit-error').textContent=(run.agent_sessions||[]).length?'提示：Agent 当前正在推进此 Run，提交时会自动防冲突。':'';
   $('task-edit-title').textContent=kind==='cancel'?'取消任务':monitorRetry?'恢复监控':'重试任务';
   $('task-edit-submit').textContent='确认操作';

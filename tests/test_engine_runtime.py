@@ -19,7 +19,7 @@ from loop_anything.runtime.model import Conflict, Invalid
 from loop_anything.runtime.native_sessions import confirm_stopped
 from loop_anything.runtime.store import Store
 from loop_anything.runtime.timeline_plan import add_task, build_plan
-from loop_anything.runtime.transitions import decide_transition, transition_effects
+from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS, decide_transition, transition_effects
 from tests.runtime_fixture import (
     RuntimeFixture,
     agent_loop_definition,
@@ -412,14 +412,18 @@ class PlanSchedulingTests(unittest.TestCase):
 
 class TransitionCalculationTests(unittest.TestCase):
     def calculate(self, lifecycle, state, event, *, kind='external', external_id='job-1',
-                  context=None, parameters=None, issue=None):
+                  context=None, parameters=None, issue=None, report_extra=None,
+                  check_errors=0, check_error_backoff=()):
         context = context or {'inputs': {}, 'parameters': {}, 'settings': {}, 'detail': {},
                               'outputs': {}, 'attempt': 1, 'task_revision': 1}
         parameters = parameters or {'batch': 4}
-        report = {'event': event, 'report_id': 'report-1', 'detail': context['detail']}
+        report = {'event': event, 'report_id': 'report-1', 'detail': context['detail'], **(report_extra or {})}
         before = copy.deepcopy((lifecycle, context, parameters, report))
         decision = decide_transition(lifecycle, state, event, context, parameters)
-        effects = transition_effects(decision, report, kind, external_id, 60, 1000, issue=issue)
+        effects = transition_effects(
+            decision, report, kind, external_id, 60, 1000, issue=issue,
+            check_errors=check_errors, check_error_backoff=check_error_backoff,
+        )
         self.assertEqual((lifecycle, context, parameters, report), before)
         return decision, effects
 
@@ -431,12 +435,78 @@ class TransitionCalculationTests(unittest.TestCase):
             self.assertEqual(effects['task']['status'], 'waiting')
             if event == 'check_error':
                 self.assertIn('observation_error', effects['execution'])
+                self.assertEqual(effects['execution']['check_error_count'], 1)
+                self.assertEqual(effects['remove_execution'], ['last_check_error'])
             else:
-                self.assertEqual(effects['remove_execution'], ['observation_error'])
+                self.assertEqual(effects['remove_execution'], ['observation_error', 'check_error_count', 'last_check_error'])
+
+        # Bounded check_error backoff retries before latching observation_error
+        self.assertEqual(CHECK_ERROR_BACKOFF_SECONDS, (15, 30, 60, 120, 300))
+        for idx, expected_backoff in enumerate(CHECK_ERROR_BACKOFF_SECONDS):
+            _, transient = self.calculate(
+                template('external'), 'waiting', 'check_error',
+                context={'inputs': {}, 'parameters': {}, 'settings': {}, 'detail': {'message': f'blip-{idx}'},
+                         'outputs': {}, 'attempt': 1, 'task_revision': 1},
+                check_errors=idx, check_error_backoff=CHECK_ERROR_BACKOFF_SECONDS,
+            )
+            self.assertTrue(transient['accepted'])
+            self.assertNotIn('observation_error', transient['execution'])
+            self.assertEqual(transient['execution']['check_error_count'], idx + 1)
+            self.assertEqual(transient['execution']['last_check_error'], f'blip-{idx}')
+            self.assertEqual(transient['execution']['poll_after'], 60)
+            self.assertEqual(transient['execution']['wake_at'], 1000 + expected_backoff)
+            self.assertEqual(transient['execution']['status'], 'waiting')
+            self.assertEqual(transient['task']['status'], 'waiting')
+            self.assertEqual(transient['remove_execution'], [])
+
+        # Retry-After (report['poll_after']) extends wake_at without clobbering normal poll_after
+        _, retry_after = self.calculate(
+            template('external'), 'waiting', 'check_error',
+            report_extra={'poll_after': 120},
+            check_errors=0, check_error_backoff=CHECK_ERROR_BACKOFF_SECONDS,
+        )
+        self.assertEqual(retry_after['execution']['wake_at'], 1120)
+        self.assertEqual(retry_after['execution']['poll_after'], 60)
+        _, short_retry_after = self.calculate(
+            template('external'), 'waiting', 'check_error',
+            report_extra={'poll_after': 5},
+            check_errors=0, check_error_backoff=CHECK_ERROR_BACKOFF_SECONDS,
+        )
+        self.assertEqual(short_retry_after['execution']['wake_at'], 1015)
+        self.assertEqual(short_retry_after['execution']['poll_after'], 60)
+
+        # 6th consecutive check_error latches observation_error and removes transient last_check_error
+        _, latched = self.calculate(
+            template('external'), 'waiting', 'check_error',
+            context={'inputs': {}, 'parameters': {}, 'settings': {}, 'detail': {'message': 'still down'},
+                     'outputs': {}, 'attempt': 1, 'task_revision': 1},
+            check_errors=len(CHECK_ERROR_BACKOFF_SECONDS),
+            check_error_backoff=CHECK_ERROR_BACKOFF_SECONDS,
+        )
+        self.assertEqual(latched['execution']['check_error_count'], 6)
+        self.assertEqual(latched['execution']['observation_error'], 'still down')
+        self.assertNotIn('last_check_error', latched['execution'])
+        self.assertEqual(latched['remove_execution'], ['last_check_error'])
+        self.assertEqual(latched['execution']['wake_at'], 1060)
+
+        # Explicit check_error -> agent latches observation_error immediately even with backoff enabled
+        agent_matrix = template('external')
+        next(r for r in agent_matrix['transitions'] if r['event'] == 'check_error')['to'] = 'agent'
+        _, check_agent = self.calculate(
+            agent_matrix, 'waiting', 'check_error',
+            check_errors=0, check_error_backoff=CHECK_ERROR_BACKOFF_SECONDS,
+        )
+        self.assertTrue(check_agent['accepted'])
+        self.assertEqual(check_agent['execution']['lifecycle_state'], 'agent')
+        self.assertEqual(check_agent['execution']['status'], 'fault')
+        self.assertEqual(check_agent['task']['status'], 'fault')
+        self.assertIn('observation_error', check_agent['execution'])
+        self.assertEqual(check_agent['remove_execution'], ['last_check_error'])
 
         _, done = self.calculate(template('command'), 'executing', 'completed', kind='command', external_id=None)
         self.assertTrue(done['complete'])
         self.assertEqual(done['task'], {})
+        self.assertEqual(done['remove_execution'], ['observation_error', 'check_error_count', 'last_check_error'])
 
         matrix = {'initial': 'waiting', 'transitions': [
             {'from': 'waiting', 'event': 'failed', 'to': 'retry',

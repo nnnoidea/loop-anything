@@ -154,6 +154,10 @@ def attempt_summary(attempt, node, records, allow_approval=False, include_conten
         result['wait'] = pick(attempt['wait'], 'key', 'until', 'deadline')
     if attempt.get('observation_error'):
         result['observation_error'] = True
+    elif attempt.get('check_error_count'):
+        result['check_error_count'] = attempt['check_error_count']
+        if attempt.get('wake_at') is not None:
+            result['wake_at'] = attempt['wake_at']
     summary = failure_summary(attempt)
     if summary:
         result['failure_summary'] = summary

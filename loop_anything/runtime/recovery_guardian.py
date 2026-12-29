@@ -42,7 +42,7 @@ def status(filename):
 
 def record(filename, problem, *, probe=False, receipt=None):
     now = time.time()
-    with closing(sqlite3.connect(journal(filename), timeout=1)) as db:
+    with closing(sqlite3.connect(journal(filename), timeout=5)) as db:
         db.executescript("""CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY,at REAL,agent INTEGER);
             CREATE TABLE IF NOT EXISTS platform_incidents(id INTEGER PRIMARY KEY,kind TEXT,first_seen REAL,last_seen REAL,
                 samples INTEGER,resolved REAL);
@@ -77,29 +77,79 @@ def persist_outcome(store, kind, resource, call, generation=''):
         record(store.filename, 'sqlite_writer_busy', receipt=(kind, resource, str(call), generation))
 
 
-def reconcile_receipts(store):
-    from loop_anything.runtime import work
+def reconcile_receipts(store, *, drain=False):
+    from types import SimpleNamespace
+    from loop_anything.runtime import executors, work
+    from loop_anything.runtime.engine import Engine, wake_engines
+    from loop_anything.runtime.model import Invalid
+    from loop_anything.runtime.timeline_runtime import TimelineRuntime
+
     path = journal(store.filename)
     if not path.exists():
         return
-    with closing(sqlite3.connect(path, timeout=1)) as ledger:
+    with closing(sqlite3.connect(path, timeout=5)) as ledger:
         if not ledger.execute("SELECT 1 FROM sqlite_master WHERE name='lost_receipts'").fetchone():
             return
-        pending = ledger.execute('SELECT kind,resource,call,generation FROM lost_receipts LIMIT 32').fetchall()
-        for kind, resource, call, generation in pending:
-            message = '本机 SQLite 写锁超时，原结果未保存；未重放业务动作'
-            if kind == 'observation':
+        runtime = None
+        while True:
+            pending = ledger.execute('SELECT kind,resource,call,generation FROM lost_receipts LIMIT 32').fetchall()
+            if not pending:
+                return
+            for kind, resource, call, generation in pending:
+                message = '本机 SQLite 写锁超时，原结果未保存；未重放业务动作'
+                should_wake = False
                 try:
-                    job_id = int(call)
-                except (TypeError, ValueError):
-                    job_id = call
-                with work.transaction(store) as db:
-                    db.execute("""UPDATE observation_jobs SET status='failed',error=? WHERE run_id=? AND id=?
-                        AND generation=? AND status IN ('running','claimed','preparing')""",
-                        (message, resource, job_id, generation))
-            ledger.execute('DELETE FROM lost_receipts WHERE kind=? AND resource=? AND call=? AND generation=?',
-                           (kind, resource, call, generation))
-            ledger.commit()
+                    if kind == 'observation':
+                        try:
+                            job_id = int(call)
+                        except (TypeError, ValueError):
+                            job_id = call
+                        with work.transaction(store) as db:
+                            db.execute("""UPDATE observation_jobs SET status='failed',error=? WHERE run_id=? AND id=?
+                                AND generation=? AND status IN ('running','claimed','preparing')""",
+                                (message, resource, job_id, generation))
+                    elif kind == 'executor_ack':
+                        try:
+                            executors.service(store).applied(call)
+                        except Invalid:
+                            pass
+                    elif kind == 'execution':
+                        meta = json.loads(generation)
+                        if not isinstance(meta, dict):
+                            raise ValueError('Execution receipt metadata must be an object')
+                        execution_id = meta['execution_id']
+                        if not isinstance(execution_id, str) or not execution_id:
+                            raise ValueError('Execution receipt requires execution_id string')
+                        if runtime is None:
+                            runtime = TimelineRuntime(SimpleNamespace(store=store, execution=Engine.execution))
+                        now = time.time()
+                        with store.edit(resource) as run:
+                            runtime.reconcile_execution_in_run(
+                                run,
+                                execution_id=execution_id,
+                                invocation=call,
+                                observe=meta.get('observe') is True,
+                                token_digest=meta.get('token_digest') if isinstance(meta.get('token_digest'), str) else '',
+                                stopped=meta.get('stopped') is True,
+                                had_owner=meta.get('had_owner') is True,
+                                scope_task=meta.get('scope_task') if isinstance(meta.get('scope_task'), str) else None,
+                                had_error=meta.get('had_error') is True,
+                                now=now,
+                            )
+                        should_wake = True
+                except sqlite3.OperationalError as exc:
+                    if recovery.sqlite_busy(exc):
+                        return
+                    raise
+                except (Invalid, ValueError, KeyError, TypeError, OverflowError):
+                    pass
+                ledger.execute('DELETE FROM lost_receipts WHERE kind=? AND resource=? AND call=? AND generation=?',
+                               (kind, resource, call, generation))
+                ledger.commit()
+                if should_wake:
+                    wake_engines(store, resource)
+            if not drain or len(pending) < 32:
+                return
 
 
 def check(store):
@@ -142,9 +192,9 @@ def deliver_alarm(filename):
         db.commit()
 
 
-def run_guarded(function, *arguments):
+def run_guarded(function, *arguments, **kwargs):
     try:
-        function(*arguments)
+        function(*arguments, **kwargs)
     except Exception:
         traceback.print_exc()
 

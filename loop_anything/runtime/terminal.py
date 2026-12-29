@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import queue
 import select
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -246,7 +247,7 @@ class Session:
             finally:
                 events.put((stream, decoder.decode(b'', final=True)))
                 events.put((stream, None))
-        error, slave = None, None
+        error, slave, unconfirmed_stop = None, None, False
         try:
             if stop is not None and stop.is_set():
                 raise Invalid('Platform stopped before command started')
@@ -352,7 +353,8 @@ class Session:
                     stop_command(self.process, drain=False)
                 except (OSError, subprocess.SubprocessError, CommandNotStopped) as failure:
                     error = CommandNotStopped('Unable to confirm Agent stopped: ' + str(failure))
-            self.doc.update(state='interrupted' if isinstance(error, CommandNotStopped) else 'error', error=str(error))
+            unconfirmed_stop = isinstance(error, CommandNotStopped)
+            self.doc.update(state='interrupted' if unconfirmed_stop else 'error', error=str(error))
             raise error
         finally:
             with self.manager.lock:
@@ -366,7 +368,11 @@ class Session:
             while readers and (any(t.is_alive() for t in readers) or not events.empty()) and time.monotonic() < until:
                 try:
                     stream, value = events.get(timeout=.05)
-                    self.append(stream, value or '', final=value is None)
+                    try:
+                        self.append(stream, value or '', final=value is None)
+                    except sqlite3.Error:
+                        if not unconfirmed_stop:
+                            raise
                 except queue.Empty:
                     pass
             if self.process is not None:
@@ -374,5 +380,9 @@ class Session:
                     if stream:
                         stream.close()
             self.doc['ended_at'] = time.time()
-            self.finish_recording()
-            self.save()
+            try:
+                self.finish_recording()
+                self.save()
+            except sqlite3.Error:
+                if not unconfirmed_stop:
+                    raise

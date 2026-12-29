@@ -29,8 +29,14 @@ def sqlite_busy(error):
     if not isinstance(error, sqlite3.OperationalError):
         return False
     code = getattr(error, 'sqlite_errorcode', None)
-    return ((code & 255) in (5, 6) if code is not None else
-            str(error).lower() in ('database is locked', 'database table is locked', 'database is busy'))
+    if code is not None:
+        return (code & 255) in (5, 6)
+    text = str(error).lower()
+    return (
+        text in ('database is locked', 'database is busy')
+        or text.startswith('database table is locked')
+        or text.startswith('database schema is locked')
+    )
 
 
 def initialize(db):

@@ -68,7 +68,7 @@ function transitionConditionHTML(rule){
 }
 function transitionTaskAction(config,rule,context={}){
   const task=context.taskLabel?'“'+context.taskLabel+'”任务':'当前任务';
-  if(rule.event==='check_error'&&rule.to===rule.from)return '停止检查，等待恢复监控；保留'+task+'，外部工作的结果尚未确认。';
+  if(rule.event==='check_error'&&rule.to===rule.from)return (config?.kind==='external'?'退避重试检查，连续失败超限后停止检查并等待恢复监控；保留':'停止检查，等待恢复监控；保留')+task+'，外部工作的结果尚未确认。';
   if(rule.to==='retry')return '等待旧进程与执行身份释放后，重试'+task+'（同一 Task 的下一次执行），从“'+lifecycleName(lifecycleOf(config).initial)+'”重新开始。';
   if(rule.to==='agent'){
     const recipient=Object.hasOwn(context,'fallback')?(context.fallback?'由兜底节点“'+context.fallback+'”处理；本次运行需启用兜底且实现可执行。':'当前未配置兜底 Agent，等待用户处理。'):'由本次运行配置的兜底 Agent 处理；未配置时等待用户处理。';
