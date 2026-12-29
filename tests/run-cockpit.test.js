@@ -546,3 +546,41 @@ test('Regression: subscribed=false authoritative, Run-scoped polarity, primary_m
   assert.match(labeledHtml, /最新读数（Latest）<\/span><span>夜间批次 #1228<\/span>/);
 });
 
+test('Regression: Lens C round ordering keeps unexecuted cancelled tasks from shifting later rounds ahead of R1', () => {
+  const run = {
+    id: 'run-round-order',
+    title: 'Round Chronology Check',
+    status: 'completed',
+    loop_definition: {id: 'opt', name: 'Opt', version: '1', nodes: {eval: {label: '评测'}}},
+    charts: [{
+      name: 'Primary',
+      series: [{label: 'score', points: [[1, 0.70], [2, 0.78], [3, 0.81], [4, 0.92], [5, 0.88]]}],
+    }],
+    tasks: {
+      t1: {id: 't1', status: 'completed', created_at: 100, execution_id: 'e1', spec: {node: 'eval', round: 'R1'}},
+      t2: {id: 't2', status: 'completed', created_at: 200, execution_id: 'e2', spec: {node: 'eval', round: 'R2'}},
+      t3: {id: 't3', status: 'completed', created_at: 300, execution_id: 'e3', spec: {node: 'eval', round: 'R3'}},
+      t4: {id: 't4', status: 'completed', created_at: 400, execution_id: 'e4', spec: {node: 'eval', round: 'R4'}},
+      t5_cancel: {id: 't5_cancel', status: 'cancelled', execution_id: null, cancellation_reason: 'superseded before launch', spec: {node: 'eval', round: 'R5'}},
+      t5: {id: 't5', status: 'completed', created_at: 500, execution_id: 'e5', spec: {node: 'eval', round: 'R5'}},
+    },
+    executions: [
+      {id: 'e1', task_id: 't1', node: 'eval', status: 'completed', started_at: 101, completed_at: 110, implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.70}]},
+      {id: 'e2', task_id: 't2', node: 'eval', status: 'completed', started_at: 201, completed_at: 210, implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.78}]},
+      {id: 'e3', task_id: 't3', node: 'eval', status: 'completed', started_at: 301, completed_at: 310, implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.81}]},
+      {id: 'e4', task_id: 't4', node: 'eval', status: 'completed', started_at: 401, completed_at: 410, implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.92}]},
+      {id: 'e5', task_id: 't5', node: 'eval', status: 'completed', started_at: 501, completed_at: 510, implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.88}]},
+    ],
+    hook_firings: [],
+  };
+
+  const model = RunCockpit.adaptRunToCockpit(run);
+  assert.deepEqual(model.rounds.map(r => r.label), ['R1', 'R2', 'R3', 'R4', 'R5']);
+  assert.deepEqual(model.rounds.map(r => r.index), [1, 2, 3, 4, 5]);
+  assert.equal(model.rounds[4].startedAt, 501);
+  assert.equal(model.rounds[4].cancellations.length, 1);
+  assert.equal(model.northStar.baseline.label, 'R1');
+  assert.equal(model.northStar.champion.label, 'R4');
+  assert.equal(model.northStar.latest.label, 'R5');
+});
+

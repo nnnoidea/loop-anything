@@ -855,7 +855,11 @@
         const att = byExec.get(t.execution_id) || (attemptsByTask.get(t.id) || []).at(-1);
         return {task: t, attempt: att, startedAt: att?.started_at || att?.created_at || t.created_at || 0};
       })
-      .sort((a, b) => a.startedAt - b.startedAt);
+      .sort((a, b) => {
+        const ta = a.startedAt || Infinity;
+        const tb = b.startedAt || Infinity;
+        return ta === tb ? 0 : (ta - tb);
+      });
 
     for(const entry of businessTasks){
       const key = entry.task.spec?.round || `task:${entry.task.id}`;
@@ -870,6 +874,9 @@
         });
       }
       const bucket = roundBuckets.get(key);
+      if(entry.startedAt > 0 && (!bucket.startedAt || entry.startedAt < bucket.startedAt)){
+        bucket.startedAt = entry.startedAt;
+      }
       bucket.tasks.push(entry);
       const t = entry.task, att = entry.attempt;
       if(t.status !== 'cancelled')bucket.allCancelled = false;
@@ -895,8 +902,26 @@
       if(ts > bucket.at)bucket.at = ts;
     }
 
-    // Attach $flow_agent decisions to their matching round (or latest prior round)
+    // Sort rounds chronologically (placing unexecuted rounds after started ones)
+    // before attaching fallback decisions or aligning chart point labels
+    const naturalRoundNum = lbl => {
+      const m = /^R(\d+)$/i.exec(String(lbl || '').trim());
+      return m ? Number(m[1]) : null;
+    };
     const roundList = [...roundBuckets.values()];
+    const originalRoundOrder = new Map(roundList.map((r, i) => [r, i]));
+    roundList.sort((a, b) => {
+      const ta = a.startedAt || a.at || Infinity;
+      const tb = b.startedAt || b.at || Infinity;
+      if(ta !== tb)return ta - tb;
+      const na = naturalRoundNum(a.label);
+      const nb = naturalRoundNum(b.label);
+      if(na !== null && nb !== null && na !== nb)return na - nb;
+      return (originalRoundOrder.get(a) ?? 0) - (originalRoundOrder.get(b) ?? 0);
+    });
+    roundList.forEach((r, i) => { r.index = i + 1; });
+
+    // Attach $flow_agent decisions to their matching round (or latest prior round)
     for(const dec of flowDecisions){
       const match = roundList.find(r => dec.round && r.label === dec.round)
         || roundList.find(r => dec.sourceTaskId && r.tasks.some(x => x.task.id === dec.sourceTaskId))
