@@ -109,6 +109,36 @@ test('work overview 30s urgency triage console surfaces external anomalies, step
   assert.match(html, /href="#work\/compare\?tag=rerank-ab"/);
   assert.match(html, /\+ 接入外部工作流/);
   assert.doesNotMatch(html, /尚无定时任务|Timeline →/);
+
+  // Visual polish regression: native attention item never renders green dot for 待处理;
+  // external overview card suppresses bare metric=val duplication when primary_metric pill already renders it
+  const polishHtml = vm.runInContext(`workOverviewHTML({
+    topics_triage: [
+      {
+        id:'tl-native-attn', timeline_id:'tl-native-attn', active_run_id:'r-attn', title:'原生待处理 Run',
+        owner:'alice', source_kind:'native_run', overall_status:'running', status:'running',
+        urgency_bucket:'attention', state_label:'待处理', top_anomaly:'1 个节点待处理或排障', last_activity_at:20
+      },
+      {
+        id:'tl-ext-dup', timeline_id:'tl-ext-dup', title:'外部重复指标卡', owner:'bob',
+        source_kind:'external_push', overall_status:'running', status:'running',
+        urgency_bucket:'active', primary_metric:{name:'val_score', value:0.836},
+        progress_text:'val_score=0.836', last_activity_at:19
+      },
+      {
+        id:'tl-ext-info', timeline_id:'tl-ext-info', title:'外部信息摘要卡', owner:'bob',
+        source_kind:'external_push', overall_status:'running', status:'running',
+        urgency_bucket:'active', primary_metric:{name:'val_score', value:0.836},
+        progress_text:'第 3 轮验证达标 0.836', last_activity_at:18
+      }
+    ],
+    active:[], attention:[], recent:[], active_charts:[], tag_groups:[]
+  })`, ctx);
+  const attnSection = polishHtml.split('is-bucket-active')[0];
+  assert.doesNotMatch(attnSection, /is-healthy|🟢 待处理/);
+  assert.match(attnSection, /five-state-pill is-slow">🟡 待处理/);
+  assert.doesNotMatch(polishHtml, /<p class="triage-summary-line">val_score=0\.836<\/p>/);
+  assert.match(polishHtml, /<p class="triage-summary-line">第 3 轮验证达标 0\.836<\/p>/);
 });
 
 test('Timeline library groups by Loop and temporary work, paginates expanded groups, sanitizes card KV summaries, and drops stale reads', async () => {
@@ -215,7 +245,8 @@ test('Unified topic detail renders unified Cockpit for both native Run timelines
   assert.match(nativeEnv.field('timeline-content').innerHTML, /id="timeline-topic-layers"/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /cockpit-topic-shell/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /最新读数/);
-  assert.match(nativeEnv.field('timeline-content').innerHTML, /目标、限制、历史 Run 与全部工作记录 ▾/);
+  assert.match(nativeEnv.field('timeline-content').innerHTML, /目标、限制、历史 Run 与全部工作记录<\/summary>/);
+  assert.doesNotMatch(nativeEnv.field('timeline-content').innerHTML, /目标、限制、历史 Run 与全部工作记录 ▾/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /href="#run\/run1" data-route-link/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /My &lt;progress&gt;/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /\[FileNotFoundError\] Missing base weights/);
@@ -281,10 +312,11 @@ test('Unified topic detail renders unified Cockpit for both native Run timelines
     /FileNotFoundError: teacher\.safetensors/,
     /2e-5/,
     /当前最优（Champion）/,
-    /目标、限制与工作记录 ▾/,
+    /目标、限制与工作记录<\/summary>/,
   ]) {
     assert.match(extHtml, needle);
   }
+  assert.doesNotMatch(extHtml, /目标、限制与工作记录 ▾/);
   assert.doesNotMatch(extHtml, /本平台暂无关联 Run|mode · training_dir/);
 });
 

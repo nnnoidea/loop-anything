@@ -508,5 +508,41 @@ test('Regression: subscribed=false authoritative, Run-scoped polarity, primary_m
   assert.equal(innerWrites, 1);
   assert.equal(timerEl.textContent, '剩余 45s');
   assert.equal(foldEl.open, true);
+
+  // 6. Visual polish regressions: no vv5 double-v version; no bare integer point labels on Champion/Latest cards
+  assert.equal(RunCockpit.formatVersion('v5'), 'v5');
+  assert.equal(RunCockpit.formatVersion('5'), 'v5');
+  assert.equal(RunCockpit.formatPointLabel('3'), '#3');
+  assert.equal(RunCockpit.formatPointLabel('夜间批次 #1228'), '夜间批次 #1228');
+
+  const v5Run = RunCockpit.adaptRunToCockpit({
+    id: 'run-v5',
+    title: 'v5 Check',
+    status: 'completed',
+    hot_updates: [{at: 50, from_key: 'k4', to_key: 'k5', from_version: 'v4', to_version: 'v5'}],
+    loop_definition: {id: 'opt', name: 'Opt', version: 'v5', nodes: {}},
+    charts: [{name: 'M', series: [{label: 'val_score', points: [[1, 0.78], [2, 0.86], [3, 0.836]]}]}],
+    tasks: {}, executions: [], hook_firings: [],
+  });
+  const v5Bar = RunCockpit.renderCockpitBar(v5Run, {lens: 'cockpit'});
+  assert.match(v5Bar, /v4 → v5/);
+  assert.doesNotMatch(v5Bar, /vv[45]/);
+  const v5Html = RunCockpit.renderCockpitView(v5Run, {lens: 'cockpit'});
+  assert.match(v5Html, /当前最优（Champion）<\/span><span>#2<\/span>/);
+  assert.match(v5Html, /最新读数（Latest）<\/span><span>#3<\/span>/);
+  assert.doesNotMatch(v5Html, /<\/span><span>3<\/span>/);
+
+  // External chart respects point_labels & matching round labels when present
+  const labeledExt = RunCockpit.adaptRunToCockpit({
+    source_kind: 'external_push',
+    timeline_id: 'tl-lbl',
+    title: 'Labeled',
+    status: 'running',
+    charts: [{name: 'M', series: [{label: 'val_score', points: [[1, 0.78], [2, 0.86], [3, 0.836]], point_labels: ['夜间批次 #1226', '夜间批次 #1227', '夜间批次 #1228']}]}],
+    rounds: [],
+  });
+  const labeledHtml = RunCockpit.renderCockpitView(labeledExt, {lens: 'cockpit'});
+  assert.match(labeledHtml, /当前最优（Champion）<\/span><span>夜间批次 #1227<\/span>/);
+  assert.match(labeledHtml, /最新读数（Latest）<\/span><span>夜间批次 #1228<\/span>/);
 });
 

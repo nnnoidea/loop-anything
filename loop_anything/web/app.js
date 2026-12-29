@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const formatVersion = value => { const ver = String(value ?? '').trim(); return ver ? (/^v/i.test(ver) ? ver : 'v' + ver) : ''; };
 const pretty = value => JSON.stringify(value, null, 2);
 
 function hasTextSelection(element){
@@ -166,8 +167,8 @@ async function refresh({initialBoot=false}={}) {
     if(!$('platform-version'))document.querySelector('.topbar').insertAdjacentHTML('beforeend','<small id="platform-version" class="muted"></small>');
     document.querySelector('.brand .version').textContent=platform.service?platform.service.version:'';
     const verEl = $('platform-version');
-    verEl.textContent = platform.service ? `v${platform.service.version}${platform.service.restart_required ? ' · 需重启' : ''}` : '';
-    verEl.title = platform.service ? `v${platform.service.version} · build ${platform.service.build}${platform.service.restart_required ? '（源码已更新，服务需重启）' : ''}` : '';
+    verEl.textContent = platform.service ? `${formatVersion(platform.service.version)}${platform.service.restart_required ? ' · 需重启' : ''}` : '';
+    verEl.title = platform.service ? `${formatVersion(platform.service.version)} · build ${platform.service.build}${platform.service.restart_required ? '（源码已更新，服务需重启）' : ''}` : '';
     renderPower(power);
     showPage();
   } catch (error) { $('engine-status').textContent = '连接断开，重连中…';$('platform-power').className='platform-power unprotected';$('platform-power-status').textContent='暂时连不上后台服务，正在重连…';$('platform-power-switch').disabled=true; }
@@ -273,7 +274,7 @@ function renderRun({preserveSelection=false}={}) {
   const loopName=run.loop_definition.name||run.loop_definition.id;
   const metadata={
     'run-title':run.title??'',
-    'run-key':'v'+run.loop_definition.version,
+    'run-key':formatVersion(run.loop_definition.version),
     'run-id':run.id+' · '+(run.created_by||'未署名')+(run.archived_at?' · 已归档':''),
   };
   for(const [id,text] of Object.entries(metadata)){

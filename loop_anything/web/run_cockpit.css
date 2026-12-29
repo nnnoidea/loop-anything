@@ -821,9 +821,33 @@
 
 .cockpit-ext-topology {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
   gap: 16px;
   align-items: start;
+}
+
+.cockpit-ext-topology > * {
+  min-width: 0;
+}
+
+.cockpit-ext-topology .ext-step-rail-card {
+  position: relative;
+}
+
+.cockpit-ext-topology .ext-step-rail-card::after {
+  content: "";
+  position: absolute;
+  top: 48px;
+  right: 1px;
+  bottom: 10px;
+  width: 32px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--surface));
+  border-radius: 0 0 var(--r-lg) 0;
+}
+
+.cockpit-ext-topology .ext-step-rail {
+  padding-right: 32px;
 }
 
 .cockpit-step-inspector {
@@ -1193,6 +1217,8 @@
 
 :is(#run-cockpit-bar, #run-cockpit-view, .cockpit-topic-shell) .ext-step-rail {
   overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gray-400) var(--surface-3);
 }
 
 .cockpit-round-collapsed.is-focused {

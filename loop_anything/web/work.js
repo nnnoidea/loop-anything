@@ -5,6 +5,25 @@ function resetWorkOverviewCache(){workOverviewSignature='';workOverviewLast=0;}
 
 /* ---------- Helpers for Sanitized Human Summaries & 30s Urgency Triage ---------- */
 
+function formatVersionLabel(value){
+  const ver=String(value??'').trim();
+  return ver?(/^v/i.test(ver)?ver:'v'+ver):'';
+}
+
+function isDuplicateMetricSummary(text,primaryMetric){
+  const line=String(text||'').trim();
+  if(!line||!primaryMetric||primaryMetric.name==null||primaryMetric.value==null)return false;
+  const name=String(primaryMetric.name).trim();
+  if(!name)return false;
+  const escRe=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const m=line.match(new RegExp(`^${escRe(name)}\\s*(?:=|:|\\s)\\s*([^\\s]+)$`,'i'));
+  if(!m)return false;
+  const rawVal=String(primaryMetric.value).trim();
+  if(m[1]===rawVal)return true;
+  const a=Number(m[1]),b=Number(rawVal);
+  return Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<1e-12;
+}
+
 function isBareMachineKvText(text){
   const s=String(text||'').trim();
   if(!s)return false;
@@ -445,11 +464,18 @@ function normalizeOverviewTriageData(runs){
   return {attention,active,completedGroups,standaloneCompleted,totalCompleted:completedGroups.reduce((s,g)=>s+g.topics.length,0)+standaloneCompleted.length};
 }
 
-function triageStatePillHTML(item){
+function triageStatePillHTML(item,isAttention=false){
   const st=item.status||'';
-  if(st==='failed'||st==='fault')return `<span class="five-state-pill is-stopped">🔴 ${esc(item.stateLabel||'执行失败')}</span>`;
+  const inAttention=Boolean(isAttention||item.bucket==='attention');
+  if(['failed','fault','incomplete'].includes(st))return `<span class="five-state-pill is-stopped">🔴 ${esc(item.stateLabel||'执行失败')}</span>`;
   if(st==='stalled')return `<span class="five-state-pill is-stopped">🔴 ${esc(item.stateLabel||'心跳停滞')}</span>`;
-  if(st==='waiting_user'||item.stateBand==='slow')return `<span class="five-state-pill is-slow">🟡 ${esc(item.stateLabel||'待处理')}</span>`;
+  if(st==='waiting_user'||st==='approval'||st==='unresolved'||item.stateBand==='slow')return `<span class="five-state-pill is-slow">🟡 ${esc(item.stateLabel||'待处理')}</span>`;
+  if(inAttention){
+    const isHardErr=/失败|异常|故障|停滞|超时|error|fail|fault|oom/i.test(item.topAnomaly||'');
+    return isHardErr
+      ?`<span class="five-state-pill is-stopped">🔴 ${esc(item.stateLabel||'待处理')}</span>`
+      :`<span class="five-state-pill is-slow">🟡 ${esc(item.stateLabel||'待处理')}</span>`;
+  }
   if(st==='paused')return `<span class="five-state-pill is-prepared">⏸ ${esc(item.stateLabel||'已暂停')}</span>`;
   if(['completed','terminated','continued'].includes(st)||item.stateBand==='completed')return `<span class="five-state-pill is-completed">✅ ${esc(item.stateLabel||'已完成')}</span>`;
   return `<span class="five-state-pill is-healthy">🟢 ${esc(item.stateLabel||'运行中')}</span>`;
@@ -471,11 +497,16 @@ function renderTriageItemHTML(item,isAttention=false){
   const handoffBtn=item.can_migrate_to_loop&&item.timeline_id
     ?`<button type="button" class="btn-ghost companion-mini-btn l1-upgrade-btn" data-handoff-timeline="${esc(item.timeline_id)}">${item.failure_count>=1||isAttention?`✦ 已异常 ${Math.max(1,item.failure_count||1)} 次 · 迁移为原生 Loop`:'✦ 迁移为原生 Loop'}</button>`
     :'';
+  const showProgressLine=Boolean(
+    item.progressLine
+    &&(!isAttention||item.progressLine!==item.topAnomaly)
+    &&!(item.sourceKind==='external_push'&&isDuplicateMetricSummary(item.progressLine,item.primary_metric))
+  );
 
   return `<li class="triage-card ${isAttention?'is-attention':''}">
     <div class="triage-card-top">
       <div class="triage-card-title-group">
-        ${triageStatePillHTML(item)}
+        ${triageStatePillHTML(item,isAttention)}
         <a class="triage-title-link" href="${esc(href)}" data-route-link>${esc(item.title)}</a>
         <span class="topic-source-badge ${item.sourceKind==='external_push'?'is-readonly':'is-managed'}">${esc(item.sourceBadge)}</span>
         ${metaParts?`<small class="overview-run-meta">${esc(metaParts)}</small>`:''}
@@ -489,7 +520,7 @@ function renderTriageItemHTML(item,isAttention=false){
       </div>
     </div>
     ${isAttention&&item.topAnomaly?`<div class="triage-diagnosis-line">🔴 ${esc(item.topAnomaly)}</div>`:''}
-    ${item.progressLine&&(!isAttention||item.progressLine!==item.topAnomaly)?`<p class="triage-summary-line">${esc(item.progressLine)}</p>`:''}
+    ${showProgressLine?`<p class="triage-summary-line">${esc(item.progressLine)}</p>`:''}
   </li>`;
 }
 
@@ -1071,7 +1102,7 @@ function renderTimelineHistoryRunsHTML(others,id,duplicates){
   const cur=Math.min(totalPages-1,Math.max(0,timelineHistoryPages.get(id)||0));
   const slice=others.slice(cur*TIMELINE_HISTORY_PAGE_SIZE,(cur+1)*TIMELINE_HISTORY_PAGE_SIZE);
   const rowHTML=r=>{
-    const ver=r.loop_version?`<span class="tag-chip tag-chip-sm">v${esc(r.loop_version)}</span>`:'';
+    const ver=r.loop_version?`<span class="tag-chip tag-chip-sm">${esc(formatVersionLabel(r.loop_version))}</span>`:'';
     const ts=r.last_activity_at||r.created_at;
     return `<a class="timeline-run-link" href="${esc(routeHash({type:'run',id:r.id}))}" data-route-link>
       <span>${esc(r.title||r.id)}${r.title&&duplicates.has(r.title)?` <code>${esc(r.id)}</code>`:''}</span>
@@ -1092,7 +1123,7 @@ function timelineSections(data,id){
   const titles=new Set(),duplicates=new Set();
   for(const r of runs){if(titles.has(r.title))duplicates.add(r.title);titles.add(r.title);}
   const runLink=r=>{
-    const ver=r.loop_version?` <span class="tag-chip tag-chip-sm">v${esc(r.loop_version)}</span>`:'';
+    const ver=r.loop_version?` <span class="tag-chip tag-chip-sm">${esc(formatVersionLabel(r.loop_version))}</span>`:'';
     return `<a class="timeline-run-link" href="${esc(routeHash({type:'run',id:r.id}))}" data-route-link><span>${esc(r.title||r.id)}${r.title&&duplicates.has(r.title)?` <code>${esc(r.id)}</code>`:''}</span>${ver}${badge(r.status)} <span aria-hidden="true">›</span></a>`;
   };
   const others=runs.filter(r=>r!==active);
@@ -1292,7 +1323,7 @@ async function showWorkTimeline(id,after=0){
     const sectionsHTML=Object.entries(sections).map(([key,html])=>`<div id="${key}">${html}</div>`).join('')+
       `<details class="work-archive"><summary>全部工作记录</summary><div id="work-entries">${entries||'<p class="muted">还没有记录。</p>'}</div></details>`;
     const foldContext=Boolean(innerLayersHTML);
-    const foldLabel=data.source_kind==='external_push'?'目标、限制与工作记录 ▾':'目标、限制、历史 Run 与全部工作记录 ▾';
+    const foldLabel=data.source_kind==='external_push'?'目标、限制与工作记录':'目标、限制、历史 Run 与全部工作记录';
     $('timeline-content').innerHTML=topicLayersHTML+(foldContext
       ?`<details class="topic-context-fold"><summary>${foldLabel}</summary><div class="topic-context-body">${sectionsHTML}</div></details>`
       :sectionsHTML);

@@ -51,6 +51,17 @@
   }
 
   const numFmt = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits: 5});
+  function formatVersion(value){
+    const ver = String(value ?? '').trim();
+    return ver ? (/^v/i.test(ver) ? ver : 'v' + ver) : '';
+  }
+
+  function formatPointLabel(label){
+    const s = String(label ?? '').trim();
+    if(!s)return '';
+    return /^\d+$/.test(s) ? `#${s}` : s;
+  }
+
   function formatMetricValue(v){
     return isFiniteNum(v) ? numFmt.format(v) : (v == null || v === '' ? '—' : String(v));
   }
@@ -243,22 +254,66 @@
     return null;
   }
 
-  function normalizeSeriesPoints(rawPoints){
+  function normalizeSeriesPoints(rawPoints, pointLabels){
+    const labelsArr = Array.isArray(pointLabels) ? pointLabels : null;
     const pts = [];
     for(const [idx, p] of (rawPoints || []).entries()){
+      const extLbl = labelsArr && labelsArr[idx] != null ? String(labelsArr[idx]).trim() : '';
       if(Array.isArray(p) && p.length >= 2){
         const y = toNumeric(p[1]);
         if(y === null)continue;
         const x = toNumeric(p[0]) ?? (idx + 1);
-        pts.push({x, y, label: p[2] ? String(p[2]) : String(p[0])});
+        const explicit = p[2] != null && String(p[2]).trim() !== '' ? String(p[2]).trim() : extLbl;
+        pts.push({x, y, label: explicit || String(p[0]), hasExplicitLabel: Boolean(explicit)});
       }else if(p && typeof p === 'object'){
         const y = toNumeric(p.y ?? p.value);
         if(y === null)continue;
         const x = toNumeric(p.x ?? p.step) ?? (idx + 1);
-        pts.push({x, y, label: String(p.label ?? p.round ?? x), at: toNumeric(p.at)});
+        const rawLbl = p.label ?? p.round;
+        const explicit = rawLbl != null && String(rawLbl).trim() !== '' ? String(rawLbl).trim() : extLbl;
+        pts.push({x, y, label: explicit || String(x), hasExplicitLabel: Boolean(explicit), at: toNumeric(p.at)});
       }
     }
     return pts;
+  }
+
+  function enrichSeriesPointLabels(seriesPool, rounds){
+    const roundList = Array.isArray(rounds) ? rounds : [];
+    const completedRounds = roundList.filter(r => r && r.hasCompletedResult !== false && !r.allCancelled);
+    const isMeaningful = lbl => {
+      const s = String(lbl ?? '').trim();
+      return Boolean(s) && !/^\d+$/.test(s);
+    };
+    for(const series of (seriesPool || [])){
+      const pts = series?.points || [];
+      if(!pts.length)continue;
+      const byStep = new Map();
+      for(const r of roundList){
+        const st = toNumeric(r?.step);
+        if(st !== null && isMeaningful(r.label) && !byStep.has(st))byStep.set(st, String(r.label).trim());
+      }
+      for(const [idx, pt] of pts.entries()){
+        const cur = String(pt.label ?? '').trim();
+        if(pt.hasExplicitLabel && isMeaningful(cur)){
+          pt.label = cur;
+          continue;
+        }
+        let resolved = '';
+        if(byStep.has(pt.x)){
+          resolved = byStep.get(pt.x);
+        }else if(roundList.length === pts.length && isMeaningful(roundList[idx]?.label)){
+          resolved = String(roundList[idx].label).trim();
+        }else if(completedRounds.length === pts.length && isMeaningful(completedRounds[idx]?.label)){
+          resolved = String(completedRounds[idx].label).trim();
+        }else{
+          const candidate = roundList[idx] || completedRounds[idx];
+          if(candidate && isMeaningful(candidate.label) && isFiniteNum(candidate.metrics?.[series.key]) && Math.abs(candidate.metrics[series.key] - pt.y) < 1e-12){
+            resolved = String(candidate.label).trim();
+          }
+        }
+        pt.label = formatPointLabel(resolved || cur);
+      }
+    }
   }
 
   function buildNorthStar(seriesPool, opts){
@@ -329,7 +384,7 @@
     const seen = new Set();
     for(const ch of (run.charts || [])){
       for(const line of (ch.series || [])){
-        const pts = normalizeSeriesPoints(line.points);
+        const pts = normalizeSeriesPoints(line.points, line.point_labels);
         if(!pts.length)continue;
         const label = String(line.label || ch.name || 'metric');
         const key = label;
@@ -381,7 +436,7 @@
 
     for(const ch of (topic.charts || [])){
       for(const line of (ch.series || [])){
-        const pts = normalizeSeriesPoints(line.points);
+        const pts = normalizeSeriesPoints(line.points, line.point_labels);
         if(!pts.length)continue;
         const label = String(line.label || ch.name || 'metric');
         if(seen.has(label))continue;
@@ -712,7 +767,6 @@
     const urgencyTone = mode !== 'needs_action' ? 'none' : (hardFaults.length > 0 ? 'danger' : 'warning');
 
     const seriesPool = extractNativeSeries(run);
-    const northStar = buildNorthStar(seriesPool, {...opts, scopeId: run.id});
 
     // Collect $flow_agent decisions
     const flowDecisions = [];
@@ -850,6 +904,9 @@
       if(match)match.decisions.push(dec);
     }
 
+    enrichSeriesPointLabels(seriesPool, roundList);
+    const northStar = buildNorthStar(seriesPool, {...opts, scopeId: run.id});
+
     // Map primary metric values onto rounds (by matching readout key OR active primary series)
     if(northStar){
       const primaryKey = northStar.metricKey;
@@ -969,10 +1026,16 @@
     const seriesPool = extractExternalSeries(topic);
     const scopeId = topic.timeline_id || topic.topic_id || '';
     const defaultMetric = topic.primary_metric && typeof topic.primary_metric === 'object' ? (topic.primary_metric.name || '') : '';
-    const northStar = buildNorthStar(seriesPool, {...opts, scopeId, defaultMetric});
-
     const rawSteps = Array.isArray(topic.steps) ? topic.steps.filter(s => s && typeof s === 'object' && (s.id || s.label)) : [];
     const rawRounds = Array.isArray(topic.rounds) ? topic.rounds : [];
+    enrichSeriesPointLabels(seriesPool, rawRounds.map(r => ({
+      label: r?.label || r?.id || '',
+      step: r?.step,
+      metrics: r?.metrics && typeof r.metrics === 'object' ? r.metrics : {},
+      hasCompletedResult: !['failed', 'fault', 'cancelled'].includes(r?.status),
+      allCancelled: r?.status === 'cancelled',
+    })));
+    const northStar = buildNorthStar(seriesPool, {...opts, scopeId, defaultMetric});
     let prevCfg = {};
     const roundList = rawRounds.map((r, idx) => {
       const metrics = r?.metrics && typeof r.metrics === 'object' ? r.metrics : {};
@@ -1168,7 +1231,7 @@
     const hotUpdates = model.delivery.hotUpdates || [];
     const lastHot = hotUpdates.at(-1);
     const hotPill = (hotUpdates.length || model.delivery.historicalContracts.length)
-      ? `<span class="cockpit-meta-pill is-violet" title="本次运行中热更新过 Loop 版本">↻ ${esc(lastHot && lastHot.from_version && lastHot.to_version ? `v${lastHot.from_version} → v${lastHot.to_version}` : '已热更新版本')}</span>`
+      ? `<span class="cockpit-meta-pill is-violet" title="本次运行中热更新过 Loop 版本">↻ ${esc(lastHot && lastHot.from_version && lastHot.to_version ? `${formatVersion(lastHot.from_version)} → ${formatVersion(lastHot.to_version)}` : '已热更新版本')}</span>`
       : '';
 
     const showExtRef = state.showExternalRef !== false;
@@ -1222,7 +1285,7 @@
         <div class="cockpit-ns-toolbar">${metricTabs}${polarityBtn}</div>
         <div class="cockpit-ns-grid is-single">
           <div class="cockpit-ns-slot">
-            <div class="cockpit-ns-label"><span>最新读数</span><span>${esc(ns.latest.label)}</span></div>
+            <div class="cockpit-ns-label"><span>最新读数</span><span>${esc(formatPointLabel(ns.latest.label))}</span></div>
             <div class="cockpit-ns-value-row"><strong class="cockpit-ns-value">${esc(formatMetricValue(ns.latest.y) + unitSuffix)}</strong></div>
             <span class="cockpit-ns-foot">当前仅有 1 个采样点，累积 2 个及以上读数后自动对比最优值与走势。</span>
           </div>
@@ -1243,15 +1306,15 @@
       <div class="cockpit-ns-toolbar">${metricTabs}${polarityBtn}</div>
       <div class="cockpit-ns-grid">
         <div class="cockpit-ns-slot is-champion">
-          <div class="cockpit-ns-label"><span>当前最优（Champion）</span><span>${esc(ns.champion.label)}</span></div>
+          <div class="cockpit-ns-label"><span>当前最优（Champion）</span><span>${esc(formatPointLabel(ns.champion.label))}</span></div>
           <div class="cockpit-ns-value-row">
             <strong class="cockpit-ns-value">${esc(formatMetricValue(ns.champion.y) + unitSuffix)}</strong>
             ${champDeltaHTML}
           </div>
-          <span class="cockpit-ns-foot">基线 ${esc(formatMetricValue(ns.baseline.y) + unitSuffix)}（${esc(ns.baseline.label)}） · 共 ${ns.pointCount} 个采样点</span>
+          <span class="cockpit-ns-foot">基线 ${esc(formatMetricValue(ns.baseline.y) + unitSuffix)}（${esc(formatPointLabel(ns.baseline.label))}） · 共 ${ns.pointCount} 个采样点</span>
         </div>
         <div class="cockpit-ns-slot ${ns.regressed ? 'is-regressed' : ''}">
-          <div class="cockpit-ns-label"><span>最新读数（Latest）</span><span>${esc(ns.latest.label)}</span></div>
+          <div class="cockpit-ns-label"><span>最新读数（Latest）</span><span>${esc(formatPointLabel(ns.latest.label))}</span></div>
           <div class="cockpit-ns-value-row">
             <strong class="cockpit-ns-value">${esc(formatMetricValue(ns.latest.y) + unitSuffix)}</strong>
             ${latestDeltaHTML}
@@ -1588,8 +1651,8 @@
     const auditHTML = (hotUpdates.length || contracts.length) ? `<details class="cockpit-audit-drawer" data-cockpit-fold="hot-update-audit">
       <summary>版本热更新审计（${hotUpdates.length || contracts.length} 项记录）</summary>
       <ul class="cockpit-audit-list">
-        ${hotUpdates.map(h => `<li>${h.at ? esc(formatShortTime(h.at)) + ' · ' : ''}版本更新 <strong>${esc(h.from_version ? 'v' + h.from_version : h.from_key)} → ${esc(h.to_version ? 'v' + h.to_version : h.to_key)}</strong></li>`).join('')}
-        ${!hotUpdates.length ? contracts.map(c => `<li>历史契约快照：<code>${esc(c.node_id || c.id)}</code>${c.loop_version ? ` (v${esc(c.loop_version)})` : ''}</li>`).join('') : ''}
+        ${hotUpdates.map(h => `<li>${h.at ? esc(formatShortTime(h.at)) + ' · ' : ''}版本更新 <strong>${esc(h.from_version ? formatVersion(h.from_version) : h.from_key)} → ${esc(h.to_version ? formatVersion(h.to_version) : h.to_key)}</strong></li>`).join('')}
+        ${!hotUpdates.length ? contracts.map(c => `<li>历史契约快照：<code>${esc(c.node_id || c.id)}</code>${c.loop_version ? ` (${esc(formatVersion(c.loop_version))})` : ''}</li>`).join('') : ''}
       </ul>
     </details>` : '';
 
@@ -1750,7 +1813,7 @@
         xPos = (sx(primary.points[afterIdx - 1].x) + sx(primary.points[afterIdx].x)) / 2;
       }
       if(xPos === null)return '';
-      const lbl = hu.from_version && hu.to_version ? `v${hu.from_version}→v${hu.to_version}` : '版本热更新';
+      const lbl = hu.from_version && hu.to_version ? `${formatVersion(hu.from_version)}→${formatVersion(hu.to_version)}` : '版本热更新';
       return `<line class="cockpit-chart-hotupdate" x1="${xPos.toFixed(1)}" y1="${padT}" x2="${xPos.toFixed(1)}" y2="${h - padB}"/>
         <text x="${Math.min(w - padR - 4, xPos + 4).toFixed(1)}" y="${padT + 12}" font-size="12">${esc(lbl)}</text>`;
     }).join('');
@@ -1764,7 +1827,7 @@
         const matchedRound = findRoundForChartPoint(model.rounds, pt);
         const focusAttr = matchedRound ? ` data-cockpit-focus-round="${esc(matchedRound.key)}"` : '';
         return `${isChamp ? `<circle class="cockpit-chart-champion-ring" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7"/>` : ''}
-          <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isChamp ? 4.5 : 3.8}" data-chart-point data-chart-label="${esc(line.label)}" data-chart-position="${esc(pt.label)}" data-chart-value="${esc(formatMetricValue(pt.y))}"${focusAttr}/>`;
+          <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isChamp ? 4.5 : 3.8}" data-chart-point data-chart-label="${esc(line.label)}" data-chart-position="${esc(formatPointLabel(pt.label))}" data-chart-value="${esc(formatMetricValue(pt.y))}"${focusAttr}/>`;
       }).join('');
       return `<g fill="${color}" data-chart-series="${i}">
         <polyline fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="${poly}"/>
@@ -1791,8 +1854,8 @@
             <text x="${padL - 8}" y="${padT + 4}" text-anchor="end" font-size="12">${esc(formatMetricValue(y1))}</text>
             <text x="${padL - 8}" y="${((padT + h - padB) / 2 + 4).toFixed(1)}" text-anchor="end" font-size="12">${esc(formatMetricValue(midY))}</text>
             <text x="${padL - 8}" y="${h - padB + 4}" text-anchor="end" font-size="12">${esc(formatMetricValue(y0))}</text>
-            <text x="${padL}" y="${h - 10}" font-size="12">${esc(primary.points[0].label)}</text>
-            <text x="${w - padR}" y="${h - 10}" text-anchor="end" font-size="12">${esc(primary.points[primary.points.length - 1].label)}</text>
+            <text x="${padL}" y="${h - 10}" font-size="12">${esc(formatPointLabel(primary.points[0].label))}</text>
+            <text x="${w - padR}" y="${h - 10}" text-anchor="end" font-size="12">${esc(formatPointLabel(primary.points[primary.points.length - 1].label))}</text>
           </g>
           ${baselineLine}
           ${hotDividers}
@@ -1801,7 +1864,7 @@
         <output class="chart-tooltip" aria-live="polite" hidden><span class="sr-only" data-chart-description></span><span data-chart-reading></span><small data-chart-time aria-hidden="true"></small></output>
         <figcaption>
           ${lines.map((s, i) => `<span data-chart-legend="${i}" style="color:${CHART_COLORS[i % CHART_COLORS.length]}">● ${esc(s.label)}</span>`).join('')}
-          <span>○ 最优值（Champion）：${esc(formatMetricValue(ns.champion.y))}（${esc(ns.champion.label)}）</span>
+          <span>○ 最优值（Champion）：${esc(formatMetricValue(ns.champion.y))}（${esc(formatPointLabel(ns.champion.label))}）</span>
         </figcaption>
       </figure>
     </section>`;
@@ -1825,7 +1888,7 @@
     const hotUpdates = model.delivery.hotUpdates || [];
     const insertedHot = new Set();
     const hotDividerHTML = hu => {
-      const lbl = hu.from_version && hu.to_version ? `Loop 热更新 v${hu.from_version} → v${hu.to_version}` : 'Loop 版本热更新';
+      const lbl = hu.from_version && hu.to_version ? `Loop 热更新 ${formatVersion(hu.from_version)} → ${formatVersion(hu.to_version)}` : 'Loop 版本热更新';
       return `<div class="cockpit-hot-divider"><span>↻ ${esc(lbl)}${hu.at ? ' · ' + esc(formatShortTime(hu.at)) : ''}</span></div>`;
     };
 
@@ -2312,6 +2375,8 @@
   }
 
   const api = {
+    formatVersion,
+    formatPointLabel,
     isLowerBetterMetric,
     activeRunTasks,
     computeBlastRadius,
