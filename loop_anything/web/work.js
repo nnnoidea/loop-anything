@@ -349,7 +349,7 @@ function normalizeOverviewTriageData(runs){
     }
 
     const progressLine=cleanHumanSummaryText(raw.progress_text||raw.latest_progress||raw.headline||'');
-    const subscribed=Boolean(raw.subscribed||(raw.subscription?.route&&raw.subscription.route!=='workspace'));
+    const subscribed=typeof raw.subscribed==='boolean'?raw.subscribed:(typeof raw.subscription?.subscribed==='boolean'?raw.subscription.subscribed:Boolean(raw.subscription?.route&&raw.subscription.route!=='workspace'));
     const subLabel=raw.subscription_label||raw.subscription?.label||'';
     const skipTags=new Set(['外部上报','外部伴随','external',String(owner||'').trim().toLowerCase()]);
     const meaningfulTag=tags.find(t=>typeof t==='string'&&t.trim()&&!skipTags.has(t.trim().toLowerCase()))||'';
@@ -669,7 +669,7 @@ function timelineCards(items){
     );
     const st=t.external?.status||run?.status||'';
     const isLiveOrBroken=Boolean(t.top_anomaly||['running','executing','waiting','stalled','failed','fault','paused','waiting_user'].includes(st));
-    const isSubscribed=Boolean(t.subscribed||(t.subscription?.route&&t.subscription.route!=='workspace'));
+    const isSubscribed=typeof t.subscribed==='boolean'?t.subscribed:(typeof t.subscription?.subscribed==='boolean'?t.subscription.subscribed:Boolean(t.subscription?.route&&t.subscription.route!=='workspace'));
     const unsubWarn=(!isSubscribed&&isLiveOrBroken&&(isExternal||run||t.active_run_id))
       ?`<span class="topic-unsub-warn" title="当前在途或存在异常，尚未订阅外部通知出口">🔕 未订阅告警</span>`
       :(isSubscribed?`<span class="topic-sub-ok">🔔 ${esc(t.subscription_label||t.subscription?.label||'已订阅')}</span>`:'');
@@ -962,87 +962,100 @@ function observationHTML(data,featured,opts={}){
   }).join('')+'</section>';
 }
 
+let timelineActiveLens='cockpit',timelineSelectedStep='',timelineCockpitMetric='',timelineFocusedRound='',currentTimelineTopicData=null;
+const timelinePolarityOverrides=new Map();
+
+function timelineCockpitSource(data){
+  if(!data)return null;
+  if(data.source_kind==='external_push')return data;
+  if(data.workspace_run)return data.workspace_run;
+  return null;
+}
+
 function renderExternalTopicPanelHTML(data,id){
+  const source=timelineCockpitSource(data);
+  if(!source)return '';
+  if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.renderTopicWorkspace==='function'){
+    const lens=source.source_kind==='external_push'||timelineActiveLens!=='topology'?timelineActiveLens:'cockpit';
+    return RunCockpit.renderTopicWorkspace(source,{
+      lens,
+      selectedStepId:timelineSelectedStep,
+      selectedMetric:timelineCockpitMetric,
+      focusedRound:timelineFocusedRound,
+      polarityOverrides:timelinePolarityOverrides,
+      showSubscription:false,
+      showExternalRef:false,
+    });
+  }
   if(data?.source_kind!=='external_push')return '';
   const st=data.status||'running';
-  const stPill=triageStatePillHTML({status:st,stateLabel:data.status_label||st});
-  const ttlMin=data.heartbeat_ttl_seconds?Math.round(Number(data.heartbeat_ttl_seconds)/60):null;
-  const metricHero=data.primary_metric
-    ?`<div class="companion-metric-hero"><div><small class="muted">${esc(data.primary_metric.name)}</small><strong>${esc(data.primary_metric.value)}</strong></div>${data.sparkline?inlineSparklineSVG(data.sparkline):''}</div>`
-    :'';
-
-  const heroHTML=`<section class="ext-push-hero">
-    <div class="ext-push-hero-main">
-      <div class="ext-push-meta-row">
-        ${stPill}
-        ${data.stage?`<span class="handoff-pill">阶段: ${esc(data.stage)}</span>`:''}
-        ${data.external_key?`<span class="handoff-pill"><code>${esc(data.external_key)}</code></span>`:''}
-        ${ttlMin?`<span class="handoff-pill">心跳看门狗 ${ttlMin}m</span>`:''}
-        ${data.last_activity_at?`<small class="muted mono">最近上报 ${esc(runDate(data.last_activity_at))}</small>`:''}
-      </div>
-      ${data.headline?`<p class="ext-push-headline">${esc(data.headline)}</p>`:''}
-    </div>
-    ${metricHero}
-  </section>`;
-
   const stepRailHTML=renderExternalStepRailHTML(data.steps,data.step_progress);
-
   const incidents=Array.isArray(data.incidents)?data.incidents:[];
   const hasIncident=incidents.length>0||st==='failed'||st==='stalled';
   const incidentHTML=hasIncident?`<section class="ext-push-incident ${st==='stalled'?'is-stalled':''}" id="topic-diagnosis">
-    <div class="ext-push-incident-head">
-      <strong>${st==='stalled'?'⚠️ 外部上报心跳超时停滞':'🔴 外部工作流异常诊断'}</strong>
-      <div class="ext-push-incident-actions">
-        <button type="button" class="primary l1-upgrade-btn" data-handoff-timeline="${esc(id)}">✦ 复制迁移指令给 Agent（升级为可自动重试的原生 Loop）</button>
-        ${st!=='completed'?`<button type="button" class="btn-ghost" data-external-close="${esc(id)}">标记结束</button>`:''}
-      </div>
-    </div>
-    ${(incidents.length?incidents:[{summary:data.headline||'外部进程异常或中断',excerpt:''}]).map(inc=>`<div>
-      <p style="margin:0 0 6px;font-size:13px">${esc(inc.summary||inc.message||'')}</p>
-      ${inc.excerpt?`<details open><summary class="small muted">错误栈底 / 日志摘录</summary><pre class="companion-log-pre">${esc(inc.excerpt)}</pre></details>`:''}
-    </div>`).join('')}
+    <div class="ext-push-incident-head"><strong>${st==='stalled'?'⚠️ 外部上报心跳超时停滞':'🔴 外部工作流异常诊断'}</strong></div>
+    ${(incidents.length?incidents:[{summary:data.headline||'外部进程异常或中断',excerpt:''}]).map(inc=>`<div><p>${esc(inc.summary||inc.message||'')}</p>${inc.excerpt?`<pre class="companion-log-pre">${esc(inc.excerpt)}</pre>`:''}</div>`).join('')}
   </section>`:'';
+  return `<div class="ext-push-stack">${stepRailHTML}${incidentHTML}</div>`;
+}
 
-  const cfgEntries=Object.entries(data.config||{});
-  const configHTML=cfgEntries.length?`<section class="ext-push-config-strip" aria-label="最新上报配置">
-    <small class="muted" style="font-weight:600">最新上报配置（已自动接入横向对比 Diff）</small>
-    ${cfgEntries.map(([k,v])=>`<span class="ext-config-kv"><small>${esc(k)}</small><strong>${esc(v)}</strong></span>`).join('')}
-  </section>`:'';
-
-  const charts=(data.charts||[]).filter(c=>c.series?.length);
-  const chartsHTML=charts.length?`<section class="ext-push-card"><h3>指标趋势 <span>${charts.length}</span></h3>${charts.map(c=>`
-    <div style="margin-bottom:8px">${c.summary?`<p class="small muted" style="margin:0 0 6px">${esc(c.summary)}</p>`:''}${observationFigure(c.series)}</div>
-  `).join('')}</section>`:'';
-
-  const rounds=Array.isArray(data.rounds)?data.rounds:[];
-  const roundsHTML=rounds.length?`<section class="ext-push-card"><h3>已上报轮次 <span>${rounds.length}</span></h3>
-    <div class="ext-rounds-table-wrap"><table class="ext-rounds-table">
-      <thead><tr><th>轮次</th><th>阶段 / 状态</th><th>指标</th><th>配置</th><th>摘要</th></tr></thead>
-      <tbody>${rounds.slice().reverse().map(r=>{
-        const mText=Object.entries(r.metrics||{}).map(([k,v])=>`${k}=${v}`).join(' · ')||'—';
-        const cText=Object.entries(r.config||{}).map(([k,v])=>`${k}=${v}`).join(', ')||'—';
-        return `<tr>
-          <td><strong>${esc(r.label||r.id)}</strong>${r.at?`<br><small class="muted mono">${esc(runDate(r.at))}</small>`:''}</td>
-          <td>${r.stage?`<span class="handoff-pill">${esc(r.stage)}</span> `:''}${badge(r.status||'completed')}</td>
-          <td class="mono">${esc(mText)}</td>
-          <td class="mono small">${esc(cText)}</td>
-          <td>${esc(r.summary||'—')}</td>
-        </tr>`;
-      }).join('')}</tbody>
-    </table></div>
-  </section>`:'';
-
-  const artifacts=Array.isArray(data.artifacts)?data.artifacts:[];
-  const hint=data.source_hint&&typeof data.source_hint==='object'?Object.entries(data.source_hint).filter(([,v])=>v):[];
-  const refsHTML=(artifacts.length||hint.length)?`<section class="ext-push-card"><h3>产物与源码线索</h3>
-    ${artifacts.length?`<ul class="ext-artifacts-list">${artifacts.map(a=>{
-      const isUrl=/^https?:\/\//i.test(a.path||'');
-      return `<li><strong>${esc(a.label)}</strong>${isUrl?`<a href="${esc(a.path)}" target="_blank" rel="noopener noreferrer">${esc(a.path)} ↗</a>`:`<code>${esc(a.path)}</code>`}</li>`;
-    }).join('')}</ul>`:''}
-    ${hint.length?`<div class="ext-push-meta-row" style="margin-top:${artifacts.length?'10px':'0'}">${hint.map(([k,v])=>`<span class="ext-config-kv"><small>${esc(k)}</small><span>${esc(v)}</span></span>`).join('')}</div>`:''}
-  </section>`:'';
-
-  return `<div class="ext-push-stack">${heroHTML}${stepRailHTML}${incidentHTML}${configHTML}${chartsHTML}${roundsHTML}${refsHTML}</div>`;
+function bindTimelineCockpit(layersEl,id){
+  if(!layersEl||typeof RunCockpit==='undefined'||typeof RunCockpit.bindCockpit!=='function')return;
+  const repatch=()=>{
+    const nextHtml=renderExternalTopicPanelHTML(currentTimelineTopicData,id);
+    if(typeof RunCockpit.patchDOM==='function')RunCockpit.patchDOM(layersEl,nextHtml,{preserveSelection:false});
+    else {layersEl.innerHTML=nextHtml;layersEl.lastMarkup=nextHtml;}
+  };
+  RunCockpit.bindCockpit(layersEl,{
+    getRunId:()=>currentTimelineTopicData?.workspace_run?.id||'',
+    onLensChange:lens=>{
+      const src=timelineCockpitSource(currentTimelineTopicData);
+      if(src&&src.source_kind!=='external_push'&&lens==='topology'&&src.id&&typeof navigateTo==='function'){
+        navigateTo({type:'run',id:src.id,lens:'topology'});
+        return;
+      }
+      timelineActiveLens=['cockpit','topology','journal'].includes(lens)?lens:'cockpit';
+      if(activeRoute?.type==='timeline'&&activeRoute.id===id&&typeof history!=='undefined'){
+        const nextRoute={type:'timeline',id,...(timelineActiveLens!=='cockpit'?{lens:timelineActiveLens}:{})};
+        activeRoute=nextRoute;
+        history.replaceState(null,'',routeHash(nextRoute));
+      }
+      repatch();
+    },
+    onMetricChange:key=>{timelineCockpitMetric=key;repatch();},
+    onFlipPolarity:(key,curLower,scopeId)=>{
+      const sKey=scopeId?`${scopeId}::${key}`:key;
+      timelinePolarityOverrides.set(sKey,!curLower);
+      repatch();
+    },
+    onSelectStep:stepId=>{timelineSelectedStep=stepId;repatch();},
+    onFocusTask:(taskId,runId)=>{
+      const targetRun=runId||currentTimelineTopicData?.workspace_run?.id;
+      if(targetRun&&typeof navigateTo==='function'){
+        navigateTo({type:'run',id:targetRun,task:taskId});
+      }
+    },
+    onFocusRound:roundKey=>{
+      timelineFocusedRound=roundKey;
+      repatch();
+      requestAnimationFrame(()=>{
+        const target=layersEl.querySelector(`[data-cockpit-round="${CSS.escape(roundKey)}"]`);
+        if(target){
+          if(target.tagName==='DETAILS')target.open=true;
+          target.scrollIntoView({block:'center',behavior:'smooth'});
+        }
+      });
+    },
+    onRetryTask:(taskId,runId)=>{
+      const targetRun=currentTimelineTopicData?.workspace_run;
+      if(targetRun&&targetRun.tasks?.[taskId]&&typeof openTaskEdit==='function'){
+        openTaskEdit('retry',taskId,targetRun,()=>refreshObservations(true));
+      }else if(runId&&typeof navigateTo==='function'){
+        navigateTo({type:'run',id:runId,task:taskId});
+      }
+    },
+    onMutated:()=>refreshObservations(true),
+  });
 }
 
 function workEntryHTML(e,id,data){
@@ -1118,15 +1131,9 @@ function olderEntriesButton(data,id){
 function renderTimelineModeSwitch(data,id){
   const el=$('timeline-mode-switch');
   if(!el)return;
-  const active=(data.runs||[]).find(r=>r.id===data.timeline?.active_run_id)||data.runs?.[0];
-  // Never display a grayed-out misleading "执行过程（尚未启动 Run）" shell!
-  if(!active){
-    el.innerHTML='';
-    el.hidden=true;
-    return;
-  }
-  el.hidden=false;
-  el.innerHTML=`<nav class="task-view-tabs" aria-label="任务视图"><a class="active" aria-current="page" href="${esc(routeHash({type:'timeline',id}))}" data-route-link>进展与结论</a><a href="${esc(routeHash({type:'run',id:active.id}))}" data-route-link>执行过程 (Run) ${badge(active.status)}</a></nav>`;
+  // Unified Cockpit eliminates the split-brain "进展与结论 | 执行过程 (Run)" toggle bar.
+  el.innerHTML='';
+  el.hidden=true;
 }
 
 function renderTimelineTagsBar(id,tags,editing=false){
@@ -1149,16 +1156,16 @@ function renderTimelineUnifiedChrome(data,id){
   const owner=data.owner||data.timeline?.owner||'';
   const extRef=data.external_ref||data.timeline?.external_ref;
   if(badgesEl){
-    const extBadge=extRef?.url?`<a class="tag-chip tag-chip-sm" href="${esc(extRef.url)}" target="_blank" rel="noopener noreferrer">↗ ${esc(extRef.label||extRef.system||'外部链接')}</a>`:'';
+    const extBadge=extRef?.url&&/^https?:\/\//i.test(String(extRef.url).trim())?`<a class="tag-chip tag-chip-sm" href="${esc(String(extRef.url).trim())}" target="_blank" rel="noopener noreferrer">↗ ${esc(extRef.label||extRef.system||'外部链接')}</a>`:'';
     badgesEl.innerHTML=`<span class="topic-source-badge ${isExt?'is-readonly':(hasRun?'is-managed':'is-pending')}">${isExt?'外部上报':(hasRun?'托管 Loop':'课题')}</span>${owner?`<span class="topic-owner-chip">👤 ${esc(owner)}</span>`:''}${extBadge}`;
   }
   if(barEl){
     const active=(data.runs||[]).find(r=>r.id===data.timeline?.active_run_id)||data.runs?.[0];
     const sub=data.subscription||{};
-    const subOn=Boolean(sub.subscribed||(sub.route&&sub.route!=='workspace'));
+    const subOn=typeof sub.subscribed==='boolean'?sub.subscribed:Boolean(sub.route&&sub.route!=='workspace');
     const canClose=isExt&&['running','stalled','waiting_user','failed'].includes(data.status||'');
     barEl.innerHTML=`<button id="timeline-refresh" class="btn-ghost">刷新</button>
-      ${active?`<a class="button btn-ghost" href="${esc(routeHash({type:'run',id:active.id}))}" data-route-link>活状态机与执行过程 (Run) →</a>`:''}
+      ${active?`<a class="button btn-ghost" href="${esc(routeHash({type:'run',id:active.id,lens:'topology'}))}" data-route-link>拓扑与执行过程 (Run) →</a>`:''}
       ${data.can_migrate_to_loop?`<button type="button" class="primary l1-upgrade-btn" data-handoff-timeline="${esc(id)}">✦ 复制迁移指令给 Agent</button>`:''}
       ${canClose?`<button type="button" class="btn-ghost" data-external-close="${esc(id)}">标记结束</button>`:''}
       <button type="button" class="topic-subscribe-capsule ${subOn?'is-subscribed':'is-neutral'}" data-topic-subscribe="${esc(id)}">${subOn?`🔔 ${esc(sub.label||'已订阅')}`:'🔕 通知订阅'}</button>
@@ -1167,7 +1174,7 @@ function renderTimelineUnifiedChrome(data,id){
 }
 
 async function fetchMergedTimelineTopic(id,after=0){
-  let tlData=null,topicData=null;
+  let tlData=null,topicData=null,workspaceRun=null;
   if(!after&&typeof api==='function'){
     topicData=await api('topics/'+encodeURIComponent(id)).catch(()=>null);
   }
@@ -1179,18 +1186,31 @@ async function fetchMergedTimelineTopic(id,after=0){
       });
     }
   }
-  if(topicData&&tlData){
-    return {
-      ...tlData,
-      ...topicData,
-      timeline:{...(tlData.timeline||{}),...(topicData.timeline||{})},
-      runs:topicData.runs?.length?topicData.runs:(tlData.runs||[]),
-      entries:tlData.entries||topicData.entries||[],
-      has_more:tlData.has_more??topicData.has_more??false,
-      cursor:tlData.cursor??topicData.cursor,
-    };
+  const merged=(topicData&&tlData)?{
+    ...tlData,
+    ...topicData,
+    timeline:{...(tlData.timeline||{}),...(topicData.timeline||{})},
+    runs:topicData.runs?.length?topicData.runs:(tlData.runs||[]),
+    entries:tlData.entries||topicData.entries||[],
+    has_more:tlData.has_more??topicData.has_more??false,
+    cursor:tlData.cursor??topicData.cursor,
+  }:(topicData||tlData);
+  const activeRunId=!after&&(merged?.timeline?.active_run_id||merged?.run_id||merged?.runs?.[0]?.id);
+  if(merged&&merged.source_kind!=='external_push'&&activeRunId&&typeof api==='function'){
+    workspaceRun=await api('runs/'+encodeURIComponent(activeRunId)+'?view=workspace&tab=task-history').catch(()=>null);
+    if(workspaceRun){
+      // Merge non-colliding pre-migration external charts & artifacts read-only onto migrated native Runs
+      const runCharts=Array.isArray(workspaceRun.charts)?workspaceRun.charts:[];
+      const seenChartNames=new Set(runCharts.map(c=>c?.name));
+      const extraCharts=(merged.charts||[]).filter(c=>c&&!seenChartNames.has(c.name));
+      if(extraCharts.length)workspaceRun={...workspaceRun,charts:[...runCharts,...extraCharts]};
+      if(Array.isArray(merged.artifacts)&&merged.artifacts.length){
+        workspaceRun={...workspaceRun,_migrated_artifacts:merged.artifacts};
+      }
+      merged.workspace_run=workspaceRun;
+    }
   }
-  return topicData||tlData;
+  return merged;
 }
 
 let timelinePollAt=0,timelinePolling=false;
@@ -1201,13 +1221,20 @@ async function refreshObservations(force=false){
   try{
     const data=await fetchMergedTimelineTopic(id,0);
     if(!data||page!=='timeline'||activeRoute.id!==id||serial!==workReadSerial)return;
+    currentTimelineTopicData=data;
     $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
     renderTimelineModeSwitch(data,id);
     renderTimelineUnifiedChrome(data,id);
     const layersEl=$('timeline-topic-layers');
     if(layersEl){
       const nextLayers=renderExternalTopicPanelHTML(data,id);
-      if(layersEl.lastMarkup!==nextLayers){layersEl.innerHTML=nextLayers;layersEl.lastMarkup=nextLayers;}
+      layersEl.hidden=!nextLayers;
+      if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.patchDOM==='function'){
+        RunCockpit.patchDOM(layersEl,nextLayers,{preserveSelection:true});
+      }else if(layersEl.lastMarkup!==nextLayers){
+        layersEl.innerHTML=nextLayers;layersEl.lastMarkup=nextLayers;
+      }
+      if(nextLayers)bindTimelineCockpit(layersEl,id);
     }
     const archive=$('work-entries');
     if(archive && data.entries?.length){
@@ -1234,6 +1261,9 @@ async function refreshObservations(force=false){
 async function showWorkTimeline(id,after=0){
   const serial=++workReadSerial;
   if(!after){
+    timelineActiveLens=['cockpit','topology','journal'].includes(activeRoute?.lens)?activeRoute.lens:'cockpit';
+    if(activeRoute?.focus==='diagnosis')timelineActiveLens='cockpit';
+    timelineSelectedStep='';timelineCockpitMetric='';timelineFocusedRound='';
     $('timeline-title').textContent='任务详情';
     if($('timeline-header-badges'))$('timeline-header-badges').innerHTML='';
     if($('timeline-tags'))$('timeline-tags').innerHTML='';
@@ -1242,6 +1272,7 @@ async function showWorkTimeline(id,after=0){
   }
   const data=await fetchMergedTimelineTopic(id,after);
   if(!data||serial!==workReadSerial||page!=='timeline'||activeRoute.id!==id)return;
+  if(!after)currentTimelineTopicData=data;
   $('timeline-title').textContent=data.title||data.timeline?.title||'任务详情';
   if(!after){
     renderTimelineTagsBar(id,data.tags||data.timeline?.tags||[]);
@@ -1250,20 +1281,33 @@ async function showWorkTimeline(id,after=0){
   }
   const entries=(data.entries||[]).map(e=>workEntryHTML(e,id,data)).join('');
   if(!after){
+    const activeRunId=data.workspace_run?.id||data.timeline?.active_run_id||data.run_id||data.runs?.[0]?.id;
+    if(timelineActiveLens==='topology'&&data.source_kind!=='external_push'&&activeRunId&&typeof navigateTo==='function'){
+      await navigateTo({type:'run',id:activeRunId,lens:'topology'},{replace:true});
+      return;
+    }
     const innerLayersHTML=renderExternalTopicPanelHTML(data,id);
-    const topicLayersHTML=innerLayersHTML?`<div id="timeline-topic-layers">${innerLayersHTML}</div>`:'';
+    const topicLayersHTML=`<div id="timeline-topic-layers"${innerLayersHTML?'':' hidden'}>${innerLayersHTML}</div>`;
     const sections=timelineSections(data,id);
     const sectionsHTML=Object.entries(sections).map(([key,html])=>`<div id="${key}">${html}</div>`).join('')+
       `<details class="work-archive"><summary>全部工作记录</summary><div id="work-entries">${entries||'<p class="muted">还没有记录。</p>'}</div></details>`;
-    const foldContext=data.source_kind==='external_push';
+    const foldContext=Boolean(innerLayersHTML);
+    const foldLabel=data.source_kind==='external_push'?'目标、限制与工作记录 ▾':'目标、限制、历史 Run 与全部工作记录 ▾';
     $('timeline-content').innerHTML=topicLayersHTML+(foldContext
-      ?`<details class="topic-context-fold"><summary>目标、限制与工作记录 ▾</summary><div class="topic-context-body">${sectionsHTML}</div></details>`
+      ?`<details class="topic-context-fold"><summary>${foldLabel}</summary><div class="topic-context-body">${sectionsHTML}</div></details>`
       :sectionsHTML);
-    if(innerLayersHTML&&$('timeline-topic-layers'))$('timeline-topic-layers').lastMarkup=innerLayersHTML;
+    const layersEl=$('timeline-topic-layers');
+    if(layersEl){
+      layersEl.lastMarkup=innerLayersHTML;
+      if(innerLayersHTML){
+        if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.refreshLiveTimers==='function')RunCockpit.refreshLiveTimers(layersEl);
+        bindTimelineCockpit(layersEl,id);
+      }
+    }
     for(const [key,html] of Object.entries(sections)){const el=$(key);if(el)el.lastMarkup=html;}
     if($('work-entries'))$('work-entries').latestSequence=data.entries?.[0]?.sequence||0;
     timelinePollAt=Date.now();
-    if(activeRoute.focus==='diagnosis'){
+    if(activeRoute.focus==='diagnosis'&&!$('timeline-page')?.hidden){
       const target=$('topic-diagnosis');
       if(target){target.classList.add('is-focus-target');target.scrollIntoView({block:'center',behavior:'smooth'});}
     }
@@ -1405,6 +1449,7 @@ document.addEventListener('submit',event=>{
         $('topic-sub-dialog').close();
         resetWorkOverviewCache();
         if(page==='timeline'&&activeRoute.id===tid)await showWorkTimeline(tid);
+        else if(page==='runs'&&typeof refreshRunWorkspace==='function')await refreshRunWorkspace();
         else if(page==='overview')await refreshWorkOverview(true);
         else if(page==='timelines')await showWorkLibrary(false);
         toast('通知订阅已保存');

@@ -14,7 +14,8 @@ function rememberRounds(){
 }
 function syncRunTaskRoute(){
   if(page!=='runs'||activeRoute.type!=='run'||activeRoute.id!==run.id)return;
-  const route={type:'run',id:run.id,...(selectedTask?{task:selectedTask}:{})};
+  const lens=typeof activeLens==='string'?activeLens:'cockpit';
+  const route={type:'run',id:run.id,...(selectedTask?{task:selectedTask}:{}),...(lens!=='cockpit'&&!(selectedTask&&lens==='topology')?{lens}:{})};
   if(routeHash(route)===routeHash(activeRoute))return;
   activeRoute=route;
   history.replaceState(null,'',routeHash(route));
@@ -58,152 +59,13 @@ function taskSummary(item){
 function taskFailureText(task,attempt){
   return attempt?.failure_summary||task?.failure_summary||(task?.status==='stale'?'状态待确认，请核对后台进程是否仍在运行。':'本次执行失败，可重试或在对话中让 Agent 排查。');
 }
-function renderRunLiveGraph(value){
-  const nodes=value?.loop_definition?.nodes||{};
-  const nodeIds=Object.keys(nodes).filter(id=>id!=='$flow_agent');
-  if(!nodeIds.length)return '';
-  const attempts=new Map((value.executions||[]).map(e=>[e.id,e]));
-  const tasksByNode=new Map(nodeIds.map(id=>[id,[]]));
-  const flowTasks=Object.values(value.tasks||{}).filter(t=>t.origin?.flow_agent||t.spec?.node==='$flow_agent');
-  const flowDecisionsCount=flowTasks.length;
-  for(const t of Object.values(value.tasks||{})){
-    const nid=t.spec?.node;
-    if(tasksByNode.has(nid))tasksByNode.get(nid).push(t);
+function activeRunTasks(value){
+  if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.activeRunTasks==='function'){
+    return RunCockpit.activeRunTasks(value);
   }
-  const firedRoutes=new Set(value.fired_routes||[]);
-  for(const h of (value.history||[])){
-    if(h.kind==='route_fired'&&h.detail?.route_id)firedRoutes.add(h.detail.route_id);
-  }
-
-  // Collect edges (deterministic plan routes vs on-demand flow_agent routes)
-  const plans=value.loop_definition?.plans||{};
-  const edges=[];
-  const edgeSeen=new Set();
-  for(const nid of nodeIds){
-    const n=nodes[nid];
-    for(const r of (n.routes||[])){
-      if(r.flow_agent){
-        const key=`${nid}::flow::${r.id||r.event}`;
-        if(!edgeSeen.has(key)){
-          edgeSeen.add(key);
-          edges.push({from:nid,to:'$flow_agent',kind:'flow_agent',event:r.event||'completed',label:'按需唤醒 Agent 决策',fired:firedRoutes.has(r.id)||flowDecisionsCount>0});
-        }
-      }else if(r.plan&&plans[r.plan]){
-        const targets=[...new Set(Object.values(plans[r.plan].steps||{}).map(s=>s.node).filter(Boolean))];
-        for(const to of targets){
-          const key=`${nid}->${to}::${r.event}`;
-          if(!edgeSeen.has(key)){
-            edgeSeen.add(key);
-            edges.push({from:nid,to,kind:'rule',event:r.event||'completed',label:r.event||'completed',fired:firedRoutes.has(r.id)||(tasksByNode.get(nid)?.length>0&&tasksByNode.get(to)?.length>0)});
-          }
-        }
-      }
-    }
-    for(const pn of (n.plan_nodes||[])){
-      const key=`${nid}->${pn}::plan_node`;
-      if(nodes[pn]&&!edgeSeen.has(key)){
-        edgeSeen.add(key);
-        edges.push({from:nid,to:pn,kind:'plan_node',event:'schedule',label:'动态排程',fired:tasksByNode.get(pn)?.length>0});
-      }
-    }
-  }
-
-  // Topological sort for crisp left-to-right flow
-  const indeg=new Map(nodeIds.map(id=>[id,0]));
-  const adj=new Map(nodeIds.map(id=>[id,[]]));
-  for(const e of edges){
-    if(e.to&&e.to!==e.from&&indeg.has(e.to)){
-      adj.get(e.from).push(e.to);
-      indeg.set(e.to,indeg.get(e.to)+1);
-    }
-  }
-  const ordered=[];
-  const q=nodeIds.filter(id=>indeg.get(id)===0);
-  const visited=new Set();
-  while(q.length){
-    const u=q.shift();
-    if(visited.has(u))continue;
-    visited.add(u);ordered.push(u);
-    for(const v of adj.get(u)){
-      indeg.set(v,indeg.get(v)-1);
-      if(indeg.get(v)===0)q.push(v);
-    }
-  }
-  for(const id of nodeIds)if(!visited.has(id))ordered.push(id);
-
-  const rankState=status=>({executing:0,fault:1,waiting_user:2,approval:2,decision:3,waiting:4,retrying:4,ready:5,planned:6,completed:7}[status]??8);
-  const cards=ordered.map((nid,idx)=>{
-    const node=nodes[nid];
-    const list=tasksByNode.get(nid)||[];
-    const sorted=[...list].sort((a,b)=>rankState(a.status)-rankState(b.status));
-    const lead=sorted[0]||null;
-    const att=lead&&lead.execution_id?attempts.get(lead.execution_id):null;
-    const extRunning=lead?.status==='waiting'&&att?.implementation?.kind==='external'&&!att.observation_error&&String(att.activity_progress?.external_status||'').toUpperCase()==='RUNNING';
-    const visualStatus=extRunning?'executing':(lead?lead.status:'idle');
-    const badgeLabel=extRunning?'外部运行中':(labels[lead?.status]||'未触发');
-    const impl=att?.implementation||value.implementations?.[nid]?.options?.[value.implementations?.[nid]?.default||'default']||{};
-    const kindTag=impl.kind==='agent'?'Agent':(impl.kind==='external'?'外部作业':(impl.kind==='loop'?'子 Loop':'脚本'));
-    const execTag=impl.executor?` · ${impl.executor}`:'';
-    const readout=lead?taskReadout({tasks:lead,attempts:att?[att]:[]},att)[0]:null;
-    const outEdge=edges.filter(e=>e.from===nid);
-    const arrowHtml=idx<ordered.length-1?(()=>{
-      const nextId=ordered[idx+1];
-      const match=outEdge.find(e=>e.to===nextId)||null;
-      const isAgent=match?.kind==='flow_agent';
-      const isActive=Boolean(match?.fired);
-      return `<div class="live-flow-arrow ${isAgent?'is-agent':'is-rule'} ${isActive?'is-fired':''}" title="${esc(match?match.label:'流转')}">
-        <span class="live-arrow-tag">${isAgent?'✦ Agent 决策':(match?.kind==='plan_node'?'排程':'规则 · '+(match?.event||'next'))}</span>
-        <span class="live-arrow-line" aria-hidden="true">${isAgent?'⇢':'→'}</span>
-      </div>`;
-    })():'';
-    return `<button type="button" class="live-node-card is-${esc(visualStatus)}" data-node="${esc(nid)}" title="点击筛选该节点的所有执行记录">
-      <div class="live-node-top">
-        <span class="live-node-dot"></span>
-        <span class="live-node-kind">${esc(kindTag+execTag)}</span>
-        ${list.length?`<span class="live-node-count">${list.length} 轮</span>`:'<span class="live-node-count">待触发</span>'}
-      </div>
-      <strong class="live-node-name">${esc(node.label||nid)}</strong>
-      <div class="live-node-foot">
-        <span class="badge ${esc(visualStatus)}">${esc(badgeLabel)}</span>
-        ${readout?`<span class="live-node-metric">${esc(readingText(readout))}</span>`:''}
-      </div>
-    </button>${arrowHtml}`;
-  }).join('');
-
-  const agentEdges=edges.filter(e=>e.kind==='flow_agent');
-  let flowAgentHtml='';
-  if(agentEdges.length||flowDecisionsCount>0){
-    const leadFlow=[...flowTasks].sort((a,b)=>rankState(a.status)-rankState(b.status))[0]||null;
-    const fStatus=leadFlow?leadFlow.status:'idle';
-    const fFired=agentEdges.some(e=>e.fired)||flowDecisionsCount>0;
-    flowAgentHtml=`<div class="live-flow-arrow is-agent ${fFired?'is-fired':''}" title="满足事件条件时按需唤醒决策 Agent">
-      <span class="live-arrow-tag">✦ 按需 Agent 路由</span>
-      <span class="live-arrow-line" aria-hidden="true">⇢</span>
-    </div><button type="button" class="live-node-card is-flow-agent is-${esc(fStatus)}" data-node="$flow_agent" title="查看按需唤醒的流程决策记录">
-      <div class="live-node-top">
-        <span class="live-node-dot"></span>
-        <span class="live-node-kind">Flow Agent · 按需唤醒</span>
-        <span class="live-node-count">${flowDecisionsCount?`${flowDecisionsCount} 次`:'待命'}</span>
-      </div>
-      <strong class="live-node-name">流程决策 ($flow_agent)</strong>
-      <div class="live-node-foot">
-        <span class="badge ${esc(fStatus)}">${esc(leadFlow?(labels[leadFlow.status]||leadFlow.status):'按需待命')}</span>
-      </div>
-    </button>`;
-  }
-
-  const ruleCount=edges.filter(e=>e.kind==='rule').length;
-  const agentRouteCount=agentEdges.length;
-  return `<div class="live-graph-header">
-    <div><strong>活状态机流程图</strong><small class="muted">每个节点独立上下文执行 · 确定性规则 ${ruleCount} 条 · 按需 Agent 路由 ${agentRouteCount} 条（点节点筛选上下文）</small></div>
-    <div class="live-graph-legend"><span><i class="leg-dot is-executing"></i>执行中</span><span><i class="leg-dot is-completed"></i>已完成</span><span><i class="leg-dot is-fault"></i>异常</span><span><i class="leg-line is-rule"></i>确定性规则</span><span><i class="leg-line is-agent"></i>Agent 决策</span></div>
-  </div><div class="live-flow-strip">${cards}${flowAgentHtml}</div>`;
-}
-
-function runningNodesHTML(value){
-  if(value.superseded_by||!['running','paused'].includes(value.status))return '';
-  const attempts=new Map(value.executions.map(attempt=>[attempt.id,attempt]));
-  const active=Object.values(value.tasks).filter(task=>{
+  if(!value||value.superseded_by||!['running','paused'].includes(value.status))return [];
+  const attempts=new Map((value.executions||[]).map(attempt=>[attempt.id,attempt]));
+  return Object.values(value.tasks||{}).filter(task=>{
     const attempt=attempts.get(task.execution_id);
     const progress=attempt?.activity_progress;
     if(attempt?.implementation?.kind==='external'&&progress){
@@ -216,6 +78,10 @@ function runningNodesHTML(value){
     if(task.status==='decision')return Boolean(attempt?.worker_active);
     return task.status==='waiting'&&attempt?.implementation?.kind==='loop'&&attempt.child_status==='running';
   });
+}
+
+function runningNodesHTML(value){
+  const active=activeRunTasks(value);
   if(!active.length)return '';
   const name=task=>(task.contract_id&&value.historical_contracts?.[task.contract_id]?.label)||value.loop_definition.nodes[task.spec.node]?.label||task.spec.node;
   return `<h2>运行中的节点</h2><ul>${active.map(task=>{
@@ -227,10 +93,18 @@ function runningNodesHTML(value){
     </a></li>`;
   }).join('')}</ul>`;
 }
-function taskCard(item){
+function currentBlastRadius(){
+  if(!selectedTask||!run?.tasks?.[selectedTask])return null;
+  if(typeof RunCockpit!=='undefined'&&typeof RunCockpit.computeBlastRadius==='function'){
+    return RunCockpit.computeBlastRadius(run,selectedTask);
+  }
+  return null;
+}
+function taskCard(item,blast=null){
   const t=item.tasks,order=taskNumbers.get(t.id),attempt=item.attempts.at(-1),agent=attempt?.implementation.kind==='agent',active=attempt?.worker_active||(run.agent_sessions||[]).some(o=>o.resume_execution===attempt?.id);
   const context=[...(attempt?.input_readout||[]).map(readingText),t.spec.ref].filter(Boolean).join(' · ');
-  return `<article class="process-task ${selectedTask===t.id?'picked':''}" data-status="${esc(t.status)}" data-task-focus="${esc(t.id)}" data-task-row="${esc(t.id)}"><button class="task-card-main" data-task-focus="${esc(t.id)}" aria-pressed="${selectedTask===t.id}" title="${esc([taskLabel(t),context,t.id].filter(Boolean).join(' · '))}"><span class="task-card-top">${taskOrder==='time'?`<small class="task-number">${String(order).padStart(2,'0')}</small>`:''}${taskBadge(item)}${taskChanges.has(t.id)?'<span data-change-mark>已调整</span>':''}</span><span class="task-name">${esc(taskLabel(t))}</span>${context?`<small class="task-card-ref">${esc(context)}</small>`:''}<span class="task-summary">${esc(taskSummary(item))}</span><small class="task-card-time">${esc([item.round,item.started===null&&['skipped','cancelled'].includes(t.status)?'未执行':taskTime(item.started)].filter(Boolean).join(' · '))}</small></button><div class="task-card-actions">${flowDecisionButtons(t,true)}${agent?`<button data-agent-session="${esc(attempt.id)}" ${['completed','terminated','continued'].includes(run.status)&&!active?'disabled title="Run 已结束，可查看结果与会话记录"':''}>${active?'打开会话':'恢复会话'}</button>`:''}</div></article>`;
+  const blastCls=blast?.upstreamSet?.has(t.id)?' is-blast-source':(blast?.downstreamSet?.has(t.id)?' is-blast-target':'');
+  return `<article class="process-task ${selectedTask===t.id?'picked':''}${blastCls}" data-status="${esc(t.status)}" data-task-focus="${esc(t.id)}" data-task-row="${esc(t.id)}"><button class="task-card-main" data-task-focus="${esc(t.id)}" aria-pressed="${selectedTask===t.id}" title="${esc([taskLabel(t),context,t.id].filter(Boolean).join(' · '))}"><span class="task-card-top">${taskOrder==='time'?`<small class="task-number">${String(order).padStart(2,'0')}</small>`:''}${taskBadge(item)}${taskChanges.has(t.id)?'<span data-change-mark>已调整</span>':''}</span><span class="task-name">${esc(taskLabel(t))}</span>${context?`<small class="task-card-ref">${esc(context)}</small>`:''}<span class="task-summary">${esc(taskSummary(item))}</span><small class="task-card-time">${esc([item.round,item.started===null&&['skipped','cancelled'].includes(t.status)?'未执行':taskTime(item.started)].filter(Boolean).join(' · '))}</small></button><div class="task-card-actions">${flowDecisionButtons(t,true)}${agent?`<button data-agent-session="${esc(attempt.id)}" ${['completed','terminated','continued'].includes(run.status)&&!active?'disabled title="Run 已结束，可查看结果与会话记录"':''}>${active?'打开会话':'恢复会话'}</button>`:''}</div></article>`;
 }
 const taskCardWidth=224,taskCardHeight=168,handoffCardHeight=136,roundHeadingHeight=44,graphReferenceHeight=34;
 let showTaskOrigins=false;
@@ -389,16 +263,18 @@ function taskEdgeOffsets(positions,links,endpoint,peer,vertical){
   }
   return offsets;
 }
-function taskGraphSVG(layout,links,vertical=false){
-  const related=link=>(link.tasks||[link]).some(({from,to})=>selectedTask===from||selectedTask===to);
+function taskGraphSVG(layout,links,vertical=false,blast=null){
+  const blastEdgeKeys=new Set((blast?.edges||[]).map(e=>`${e.from}->${e.to}`));
+  const isBlast=link=>(link.tasks||[link]).some(({from,to})=>blastEdgeKeys.has(`${from}->${to}`));
+  const related=link=>(link.tasks||[link]).some(({from,to})=>selectedTask===from||selectedTask===to)||isBlast(link);
   const offsetsFrom=taskEdgeOffsets(layout.positions,links,'from','to',vertical);
   const offsetsTo=taskEdgeOffsets(layout.positions,links,'to','from',vertical);
   const defs=vertical?`<defs>${Object.entries(graphRelations).map(([kind,{color}])=>`<marker id="task-arrow-${kind}" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7" fill="${color}"/></marker>`).join('')}</defs>`:'';
-  const paths=links.map((link,index)=>({link,index,active:related(link)})).sort((a,b)=>Number(a.active)-Number(b.active)).map(({link,index,active})=>{
+  const paths=links.map((link,index)=>({link,index,active:related(link),blastHit:isBlast(link)})).sort((a,b)=>Number(a.active)-Number(b.active)).map(({link,index,active,blastHit})=>{
     const {from,to,kind,tasks}=link,count=tasks?.length??1;
     const start=offsetsFrom.get(link),end=offsetsTo.get(link);
     const path=vertical?rowEdgePath(layout,link,start,end):taskEdgePath(layout,link,index,start,end);
-    return `<path class="${kind} ${active?'related':''}" data-edge-kind="${kind}" data-edge-from="${esc(from)}" data-edge-to="${esc(to)}" d="${path}" marker-end="url(#task-arrow-${kind})"><title>${count} 条${graphRelations[kind].label}</title></path>`;
+    return `<path class="${kind} ${active?'related':''} ${blastHit?'is-blast-edge':''}" data-edge-kind="${kind}" data-edge-from="${esc(from)}" data-edge-to="${esc(to)}" d="${path}" marker-end="url(#task-arrow-${kind})"><title>${count} 条${graphRelations[kind].label}</title></path>`;
   }).join('');
   return `<svg width="${layout.width}" height="${layout.height}" aria-hidden="true">${defs}<g class="dependency-lines${selectedTask?' has-related':''}">${paths}</g></svg>`;
 }
@@ -456,6 +332,7 @@ function taskDependencyGraph(items,filtered){
     if(handoffs.has(link.from))refer(link.from,link);
     if(handoffs.has(link.to))refer(link.to,link);
   }
+  const blast=currentBlastRadius();
   const taskNode=item=>({id:item.tasks.id,item,width:taskCardWidth,height:taskCardHeight});
   const place=(box,content,handoff=false)=>`<div class="process-node${handoff?' graph-handoff':''}" style="left:${box.x}px;top:${box.y}px;width:${box.width}px">${content}</div>`;
   const groups=new Map(graph.nodes.map(node=>{
@@ -464,16 +341,16 @@ function taskDependencyGraph(items,filtered){
     const extra=reference?graphReferenceHeight:0;
     if(item){
       const height=handoff?handoffCardHeight:taskCardHeight;
-      return [id,{...taskNode(item),height:height+extra,handoff,content:taskCard(item)+reference}];
+      return [id,{...taskNode(item),height:height+extra,handoff,content:taskCard(item,blast)+reference}];
     }
     const heading=roundHeading(card,filtered);
     if(!card.open)return [id,{width:taskCardWidth,height:132+extra,content:heading+reference}];
     const children=card.members.map(taskNode),internal=card.links.filter(link=>link.kind==='dependency'||showTaskOrigins);
     const body=layoutTaskGraph(children,taskGraphRanks(children,card.links,true));
-    const cards=children.map(child=>place(body.positions.get(child.id),taskCard(child.item))).join('');
+    const cards=children.map(child=>place(body.positions.get(child.id),taskCard(child.item,blast))).join('');
     const content=`<section class="round-frame" data-round-frame="${esc(card.key)}" aria-label="${esc(taskGroupTitle(card))}">
       ${heading}${reference?'<div class="round-references">'+reference+'</div>':''}
-      <div class="round-body" style="height:${body.height}px">${taskGraphSVG(body,internal)}${cards}</div></section>`;
+      <div class="round-body" style="height:${body.height}px">${taskGraphSVG(body,internal,false,blast)}${cards}</div></section>`;
     return [id,{width:body.width,height:body.height+roundHeadingHeight+extra,members:body.positions,content}];
   }));
   const layout=layoutTaskRows(rows,groups);
@@ -502,7 +379,7 @@ function taskDependencyGraph(items,filtered){
     </div>
     <div class="dependency-scroll" data-graph-run="${esc(run.id)}" tabindex="0" aria-label="节点图画布">
       <div class="process-extent" style="width:${layout.width*zoom}px;height:${layout.height*zoom}px">
-        <div class="process-canvas" style="width:${layout.width}px;height:${layout.height}px;transform:scale(${zoom})">${taskGraphSVG(layout,local,true)}${bands}</div>
+        <div class="process-canvas" style="width:${layout.width}px;height:${layout.height}px;transform:scale(${zoom})">${taskGraphSVG(layout,local,true,blast)}${bands}</div>
       </div>
     </div>
   </div>`;
@@ -626,7 +503,33 @@ $('run-graph-dialog').addEventListener('cancel',event=>{
 window.addEventListener('resize',()=>sizeTaskGraph());
 function taskError(attempt,task){
   if(!attempt?.failure_summary&&!task?.failure_summary&&!['fault','stale'].includes(task?.status))return '';
-  return `<section class="task-error" role="note"><strong>${esc(taskFailureText(task,attempt))}</strong></section>`;
+  const tail=attempt?.error_tail?`<details class="cockpit-log-fold"><summary>展开栈底日志摘录</summary><pre>${esc(attempt.error_tail)}</pre></details>`:'';
+  return `<section class="task-error" role="note"><strong>${esc(taskFailureText(task,attempt))}</strong>${tail}</section>`;
+}
+function taskMonitorRetryHTML(attempt,task){
+  if(!attempt||attempt.observation_error||!attempt.check_error_count||task?.status!=='waiting')return '';
+  const limit=attempt.check_error_limit?` / ${attempt.check_error_limit} 次`:' 次';
+  const wakeEta=(()=>{
+    if(typeof attempt.wake_at!=='number'||!Number.isFinite(attempt.wake_at))return '';
+    const diff=Math.round(attempt.wake_at-Date.now()/1000);
+    if(diff<=0)return '即将重试';
+    const mins=Math.floor(diff/60),secs=diff%60;
+    return mins?`${mins}m ${secs}s 后重试`:`${secs}s 后重试`;
+  })();
+  return `<section class="task-monitor-retry" role="note">
+    <strong>监控检查退避重试中（${esc(attempt.check_error_count)}${esc(limit)}${wakeEta?' · '+esc(wakeEta):''}）</strong>
+    ${attempt.check_error_summary?`<p>${esc(attempt.check_error_summary)}</p>`:''}
+  </section>`;
+}
+function taskBlastSummaryHTML(taskId){
+  if(typeof RunCockpit==='undefined'||typeof RunCockpit.computeBlastRadius!=='function')return '';
+  const blast=RunCockpit.computeBlastRadius(run,taskId);
+  if(!blast.upstream.length&&!blast.downstream.length)return '';
+  const chip=(id,prefix)=>`<button type="button" class="cockpit-blast-chip" data-task-focus="${esc(id)}">${prefix}${esc(taskLabel(run.tasks[id]))}</button>`;
+  return `<section class="task-blast-summary" aria-label="波及面速览">
+    ${blast.upstream.length?`<div class="cockpit-blast-strip"><span>上游依赖（${blast.upstream.length}）：</span>${blast.upstream.slice(0,5).map(id=>chip(id,'← ')).join('')}</div>`:''}
+    ${blast.downstream.length?`<div class="cockpit-blast-strip"><span>下游波及（${blast.downstream.length}）：</span>${blast.downstream.slice(0,5).map(id=>chip(id,'→ ')).join('')}</div>`:''}
+  </section>`;
 }
 function resultFileLink(file,attempt,label){
   const params=new URLSearchParams({execution:attempt.id,output:file.port,path:JSON.stringify(file.path)});
@@ -689,7 +592,7 @@ function taskNeedsDetail(id){
   if(!task)return false;
   const attempts=run.executions.filter(e=>e.task_id===id);
   const attempt=attempts.find(e=>e.id===task.execution_id)||attempts.at(-1);
-  return task.has_node_details||(task.status!=='cancelled'&&needsReplyData(attempt))||Boolean(resultAttempt(attempts,attempt)?.has_result_content);
+  return task.has_node_details||(task.status!=='cancelled'&&needsReplyData(attempt))||Boolean(attempt?.has_error_tail)||Boolean(resultAttempt(attempts,attempt)?.has_result_content);
 }
 function taskFlowHTML(item){
   const id=item.tasks.id,edges=TaskHistory.links(run),incoming=edges.filter(e=>e.to===id),outgoing=edges.filter(e=>e.from===id);
@@ -732,9 +635,10 @@ function taskDetails(item,pending,detailError){
     ${request?`<div class="wait-description"><strong>等待用户处理</strong><p>${esc(request)}</p></div>`:''}
     ${detailError?runViewErrorHTML(detailError):''}
     ${cancelled?`<section class="task-cancellation"><h3>取消原因</h3><p>${esc(taskSummary(item))}</p></section>`:
-      `${taskError(attempt,t)}${taskWaitReasons(t)}
+      `${taskError(attempt,t)}${taskMonitorRetryHTML(attempt,t)}${taskWaitReasons(t)}
        ${pendingReply?(detailError?'':'<p class="small muted" role="status">正在读取等待条件…</p>'):waitDetails(attempt)}
        ${progress.length&&result!==attempt?readingsHTML(progress):''}`}
+    ${taskBlastSummaryHTML(t.id)}
     ${childRunLink(attempt)}
     ${nodeDetailsHTML(t,pending&&!detailError)}
     ${taskResultHTML(result,attempt,pending&&!detailError&&!t.has_node_details&&result?.has_result_content,result===attempt&&t.node_details)}
@@ -788,13 +692,17 @@ function renderTaskHistory(detailError){
   <div class="process-layout"><section class="process-body">${visible.length?(taskOrder==='graph'?taskDependencyGraph(visible,filtered):groups.filter(g=>g.items.length).map(g=>`<details class="task-group" open><summary>${g.round} · ${g.items.length}</summary><div class="process-list">${g.items.map(taskCard).join('')}</div></details>`).join('')):'<p class="empty-inline">没有符合条件的任务</p>'}</section><aside id="task-detail" class="task-detail" ${selected?`data-run="${esc(run.id)}" data-task="${esc(selectedTask)}"`:'hidden'}>${selected?`<button class="close-task-detail" data-close-task aria-label="关闭节点详情">×</button><div id="task-detail-body">${taskDetails(selected,detailPending,detailError)}</div>`:''}</aside></div>`;
 }
 const editDialog=document.createElement('dialog');editDialog.id='task-edit-dialog';editDialog.innerHTML='<div class="dialog-heading"><h2 id="task-edit-title"></h2><button class="close-dialog" aria-label="关闭">×</button></div><div id="task-edit-error" role="alert"></div><form id="task-edit-form"><div id="task-edit-fields"></div><div class="dialog-tasks"><button type="button" class="close-dialog">取消</button><button type="submit" class="primary" id="task-edit-submit">确认操作</button></div></form>';document.body.append(editDialog);
-function openTaskEdit(kind,id=null){
-  if(['completed','terminated','continued'].includes(run.status)){toast('这个 Run 已结束，无法修改任务');return;}
-  const monitorRetry=kind==='retry'&&run.executions.some(e=>e.id===run.tasks[id]?.execution_id&&(e.observation_error||(e.check_error_count&&run.tasks[id]?.status==='waiting')));
-  taskEdit={monitorRetry,kind,id,runId:run.id,key:randomKey()};$('task-edit-error').textContent=(run.agent_sessions||[]).length?'提示：Agent 当前正在推进此 Run，提交时会自动防冲突。':'';
+function openTaskEdit(kind,id=null,targetRun=null,onDone=null){
+  const ctxRun=targetRun||run;
+  if(!ctxRun||!ctxRun.tasks?.[id])return;
+  if(['completed','terminated','continued'].includes(ctxRun.status)){toast('这个 Run 已结束，无法修改任务');return;}
+  const monitorRetry=kind==='retry'&&(ctxRun.executions||[]).some(e=>e.id===ctxRun.tasks[id]?.execution_id&&(e.observation_error||(e.check_error_count&&ctxRun.tasks[id]?.status==='waiting')));
+  const label=(typeof taskNode==='function'&&taskNode(ctxRun.tasks[id],ctxRun)?.label)||ctxRun.loop_definition?.nodes?.[ctxRun.tasks[id].spec?.node]?.label||ctxRun.tasks[id].spec?.node||id;
+  taskEdit={monitorRetry,kind,id,runId:ctxRun.id,key:randomKey(),onDone};
+  $('task-edit-error').textContent=(ctxRun.agent_sessions||[]).length?'提示：Agent 当前正在推进此 Run，提交时会自动防冲突。':'';
   $('task-edit-title').textContent=kind==='cancel'?'取消任务':monitorRetry?'恢复监控':'重试任务';
   $('task-edit-submit').textContent='确认操作';
-  $('task-edit-fields').innerHTML=`<p>${esc(taskLabel(run.tasks[id]))}</p><p>${kind==='retry'?(monitorRetry?'将继续跟踪原来的外部任务，不会重复提交。':'按当前配置和参数重新执行一次。'):'取消此任务，已经发生的外部操作不会被撤销。'}</p><label>备注（可选）<input id="task-edit-reason"></label>`;
+  $('task-edit-fields').innerHTML=`<p>${esc(label)}</p><p>${kind==='retry'?(monitorRetry?'将继续跟踪原来的外部任务，不会重复提交。':'按当前配置和参数重新执行一次。'):'取消此任务，已经发生的外部操作不会被撤销。'}</p><label>备注（可选）<input id="task-edit-reason"></label>`;
   editDialog.showModal();
 }
 function collectTaskEdit(){return [{tool:'change_task',arguments:{task_id:taskEdit.id,operation:taskEdit.kind,reason:$('task-edit-reason').value.trim()||$('task-edit-title').textContent}}];}
@@ -841,6 +749,7 @@ document.addEventListener('click',event=>safely(async()=>{
     if(!el.closest('[data-task-row]')){filterNode=null;taskRound='';taskSearch='';taskStatus='';}
     selectedTask=id;syncRunTaskRoute();
     inspectSignature='';renderInspect();
+    if(typeof renderRunCockpit==='function')renderRunCockpit(true);
     requestAnimationFrame(()=>revealRunTask(id,keepPosition));
   }
   else if(d.graphZoom)sizeTaskGraph(d.graphZoom);
@@ -848,6 +757,7 @@ document.addEventListener('click',event=>safely(async()=>{
   else if(d.closeTask!==undefined){
     const id=selectedTask,position=runTaskReturn,runId=run.id;
     selectedTask=null;runTaskReturn=null;syncRunTaskRoute();inspectSignature='';renderInspect();
+    if(typeof renderRunCockpit==='function')renderRunCockpit(true);
     requestAnimationFrame(()=>{
       if(run?.id!==runId)return;
       const card=document.querySelector(`.process-body [data-task-row="${CSS.escape(id)}"]`);
@@ -874,6 +784,9 @@ document.addEventListener('submit',event=>{
   (async()=>{try{
     $('task-edit-error').textContent='';
     await platformCall('control_run',{action:'submit_request',request_id:taskEdit.key,run_id:taskEdit.runId,operation:'edit_tasks',message:$('task-edit-reason').value,arguments:{changes:collectTaskEdit()}});
-    editDialog.close();await refresh();toast('任务已更新');
+    const done=taskEdit.onDone;
+    editDialog.close();
+    if(typeof done==='function')await done();else await refresh();
+    toast('任务已更新');
   }catch(e){$('task-edit-error').textContent=e.message;}})();
 });

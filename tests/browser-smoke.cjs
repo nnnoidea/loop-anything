@@ -161,9 +161,9 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
     tags: ['distill'],
     status: 'running',
     stage: 'train',
-    headline: 'Round 7 达标 0.842',
-    metrics: {eval_f1: 0.842},
-    round_id: 'round_7_champion',
+    summary: 'Round 7 达标 0.842',
+    metrics: {score: 0.842},
+    round: {id: 'round_7_champion', label: 'Round 7', step: 1, metrics: {score: 0.842}, summary: 'Round 7 达标 0.842'},
     steps: [
       {id: 'prep', label: '数据准备', status: 'completed'},
       {id: 'train', label: '蒸馏训练', status: 'running'},
@@ -174,8 +174,9 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
     external_key: 'distill-1m-smoke',
     status: 'failed',
     stage: 'train',
-    headline: 'FileNotFoundError: Missing teacher weights',
-    incident: {
+    summary: 'FileNotFoundError: Missing teacher weights',
+    error: {
+      key: 'missing_weights',
       summary: 'Missing teacher weights',
       excerpt: 'FileNotFoundError: Missing teacher weights /mnt/shared/missing_teacher.safetensors',
     },
@@ -199,20 +200,25 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   assert.equal(/<link\s+rel="stylesheet"/i.test(bodyHtml), false, 'Expected all <link rel="stylesheet"> tags to reside inside <head>');
   const versionedScriptMatch = indexText.match(/src="(\/app\.js\?v=[\w.-]+)"/);
   assert.ok(versionedScriptMatch, 'Expected versioned /app.js?v=<build> in index.html');
+  const cockpitJsMatch = indexText.match(/src="(\/run_cockpit\.js\?v=[\w.-]+)"/);
+  assert.ok(cockpitJsMatch, 'Expected versioned /run_cockpit.js?v=<build> in index.html');
+  const cockpitCssMatch = headHtml.match(/href="(\/run_cockpit\.css\?v=[\w.-]+)"/);
+  assert.ok(cockpitCssMatch, 'Expected versioned /run_cockpit.css?v=<build> inside <head>');
   const versionedScriptPath = versionedScriptMatch[1];
 
-  const scriptRes = await fetch(url + versionedScriptPath);
-  assert.equal(scriptRes.status, 200);
-  assert.equal(scriptRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
-  const scriptEtag = scriptRes.headers.get('etag');
-  assert.ok(scriptEtag, 'Expected ETag on versioned static script');
-  await scriptRes.text();
-
-  const script304 = await fetch(url + versionedScriptPath, {headers: {'If-None-Match': scriptEtag}});
-  assert.equal(script304.status, 304);
-  assert.equal(script304.headers.get('etag'), scriptEtag);
-  assert.equal(script304.headers.get('cache-control'), 'public, max-age=31536000, immutable');
-  assert.equal((await script304.text()).length, 0);
+  for (const assetPath of [versionedScriptPath, cockpitJsMatch[1], cockpitCssMatch[1]]) {
+    const assetRes = await fetch(url + assetPath);
+    assert.equal(assetRes.status, 200, assetPath);
+    assert.equal(assetRes.headers.get('cache-control'), 'public, max-age=31536000, immutable', assetPath);
+    const assetEtag = assetRes.headers.get('etag');
+    assert.ok(assetEtag, 'Expected ETag on ' + assetPath);
+    await assetRes.text();
+    const asset304 = await fetch(url + assetPath, {headers: {'If-None-Match': assetEtag}});
+    assert.equal(asset304.status, 304, assetPath);
+    assert.equal(asset304.headers.get('etag'), assetEtag, assetPath);
+    assert.equal(asset304.headers.get('cache-control'), 'public, max-age=31536000, immutable', assetPath);
+    assert.equal((await asset304.text()).length, 0, assetPath);
+  }
 
   const unversionedScript = await fetch(url + '/app.js');
   assert.equal(unversionedScript.status, 200);
@@ -231,12 +237,31 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await bucket1.locator('a.triage-title-link', {hasText: '外部蒸馏课题 1M'}).click();
 
   // =========================================================================
-  // ② #work/timelines/<id>: external-push panel & 🔔 subscription modal
+  // ② #work/timelines/<id>: unified Cockpit (external_push & native_run) + 🔔 modal
   // =========================================================================
   await page.locator('#timeline-page:not([hidden]) #timeline-topic-layers').waitFor();
   assert.match(new URL(page.url()).hash, new RegExp(`^#work/timelines/${encodeURIComponent(extTimelineId)}`));
-  await page.locator('#timeline-content #topic-diagnosis').filter({hasText: /FileNotFoundError/}).waitFor();
+  await page.locator('#timeline-content #topic-diagnosis').filter({hasText: /Missing teacher weights/}).waitFor();
   assert.equal(await page.locator('#timeline-toolbar').getByText('Timeline →').count(), 0);
+  // Open log foldout, verify computed font-size >= 12px inside Cockpit, and verify fold survives a live poll tick
+  const extLogFold = page.locator('#timeline-topic-layers details.cockpit-log-fold').first();
+  await extLogFold.locator('summary').click();
+  assert.equal(await extLogFold.evaluate(el => el.open), true, 'Expected external log foldout to open');
+  await page.evaluate(() => refreshObservations(true));
+  assert.equal(await extLogFold.evaluate(el => el.open), true, 'Expected Cockpit <details data-cockpit-fold> to stay open across live poll');
+  const minExtFontPx = await page.evaluate(() => {
+    const els = [...document.querySelectorAll('#timeline-topic-layers *')].filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+    });
+    return els.reduce((min, el) => Math.min(min, parseFloat(getComputedStyle(el).fontSize) || 99), 99);
+  });
+  assert.ok(minExtFontPx >= 12, `Expected >= 12px inside timeline Cockpit, got ${minExtFontPx}px`);
+
+  // Switch to Lens B Step Rail + Sticky Inspector on external_push
+  await page.locator('#timeline-topic-layers [data-cockpit-lens="topology"]').click();
+  await page.locator('#timeline-topic-layers .cockpit-ext-topology .cockpit-step-inspector').waitFor();
+  await page.locator('#timeline-topic-layers [data-cockpit-lens="cockpit"]').click();
 
   // Open 🔔 subscription modal, send test notification, and save subscription
   await page.locator('#timeline-toolbar [data-topic-subscribe]').click();
@@ -256,15 +281,46 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await page.locator('#timeline-toolbar [data-topic-subscribe]').filter({hasText: /🔔.*alice 私聊/}).waitFor();
   assert.deepEqual(errors, []);
 
-  // Native managed Run Timeline renders cleanly
+  // Native managed Run Timeline mounts the exact same Unified Cockpit
   await page.goto(`${url}/#work/timelines/${encodeURIComponent(activeRun.timeline_id)}`);
   await page.locator('#timeline-page:not([hidden]) #timeline-title').filter({hasText: '原生重排多轮实验'}).waitFor();
+  await page.locator('#timeline-topic-layers .cockpit-topic-shell').waitFor();
 
   // =========================================================================
-  // ③ #run/<id>: native Run process graph & node result inspection
+  // ③ #run/<id>: default Cockpit (D+A), pause/resume, poll stability, Lens B, Lens C
   // =========================================================================
   await page.goto(`${url}/#run/${encodeURIComponent(activeRun.run_id)}`);
   await page.locator('#workspace:not([hidden]) #run-title').filter({hasText: '原生重排多轮实验'}).waitFor();
+  await page.locator('#run-cockpit-bar [data-cockpit-lens="cockpit"].is-active').waitFor();
+  await page.locator('#run-cockpit-view .cockpit-stage').waitFor();
+  const minRunFontPx = await page.evaluate(() => {
+    const els = [...document.querySelectorAll('#run-cockpit-bar *, #run-cockpit-view *')].filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+    });
+    return els.reduce((min, el) => Math.min(min, parseFloat(getComputedStyle(el).fontSize) || 99), 99);
+  });
+  assert.ok(minRunFontPx >= 12, `Expected >= 12px inside Run Cockpit, got ${minRunFontPx}px`);
+
+  // Verify pause -> Cockpit ▷ 恢复运行 action works live & open <details> survives 2.5s poll tick
+  await page.locator('#pause-run').click();
+  await page.locator('#run-cockpit-view [data-cockpit-pause-action="resume"]').waitFor();
+  await page.locator('#run-cockpit-view [data-cockpit-pause-action="resume"]').click();
+  await page.locator('#run-status').filter({hasText: '运行中'}).waitFor();
+  const settingsDetails = page.locator('#workspace details.settings-panel');
+  await settingsDetails.locator('summary').click();
+  await page.waitForTimeout(2800);
+  assert.equal(await settingsDetails.evaluate(el => el.open), true, 'Expected open details to survive live 2.5s poll tick');
+
+  // Verify utility tab (执行活动) hides #run-cockpit-view cleanly without overlap
+  await page.locator('#workspace .run-menu summary').click();
+  await page.locator('#workspace .run-menu [data-tab="activity"]').click();
+  await page.locator('#inspect .run-activity-wrap').waitFor();
+  assert.equal(await page.locator('#run-cockpit-view').evaluate(el => el.hidden), true);
+
+  // Switch to Lens B (拓扑与波及面) and inspect 2D DAG + 第 1 轮 + 评估输出 (#task-detail 91.2 %)
+  await page.locator('#run-cockpit-bar [data-cockpit-lens="topology"]').click();
+  await page.locator('#run-cockpit-view .cockpit-topology-banner').waitFor();
   const roundToggle = page.locator('.process-canvas [data-round-toggle="第 1 轮"]');
   await roundToggle.waitFor();
   if ((await roundToggle.getAttribute('aria-expanded')) !== 'true') {
@@ -277,6 +333,10 @@ withPlatform(async ({url, api, tool, key, page, root, errors}) => {
   await page.locator('#task-detail .node-result').getByText('验证准确率', {exact: true}).waitFor();
   assert.match(await page.locator('#task-detail .node-result').innerText(), /91\.2 %/);
   await page.getByRole('button', {name: '关闭节点详情'}).click();
+
+  // Switch to Lens C (轨迹与决策日志) and verify browser Back returns cleanly to Cockpit
+  await page.locator('#run-cockpit-bar [data-cockpit-lens="journal"]').click();
+  await page.locator('#run-cockpit-view .cockpit-rounds-stack').waitFor();
 
   // =========================================================================
   // ④ #loop_definitions read-only Loop catalog/flow & #settings tabs

@@ -11,20 +11,10 @@
 #workspace .run-navigation{padding-block-start:13px;gap:6px 16px}
 #workspace .timeline-intro{margin:14px var(--page-x)}#run-key{overflow-wrap:anywhere}
 #workspace .metrics .metric{padding:12px 16px}#workspace .metrics{margin-bottom:16px}
-.run-summary{display:grid;gap:14px;align-items:start;margin:0 clamp(12px,1.7vw,28px) 14px}
-.run-summary:not(:has(> :not([hidden]))){display:none}
-.run-summary:has(#run-progress:not([hidden])):has(#run-metrics:not([hidden])){grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
-.run-progress{min-width:0;padding:12px 16px;background:var(--success-soft);color:var(--success-text);border:1px solid rgb(23 133 85 / .16);border-radius:var(--panel-radius)}
-.run-progress h2{display:flex;align-items:center;gap:7px;font-size:var(--fs-base);font-weight:650;margin:0 0 4px;color:inherit}
-.run-progress h2::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;animation:badge-pulse 1.8s ease-in-out infinite}
-.run-progress ul{list-style:none;padding:0;margin:0}
-.run-progress li+li{border-top:1px solid rgb(23 133 85 / .14)}
-.run-progress a{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:6px 0;color:inherit;font-size:13px;line-height:1.45;text-decoration:none;overflow-wrap:anywhere}
-.run-progress a:is(:hover,:focus-visible){text-decoration:underline;text-underline-offset:3px}
-.run-progress a small{display:block;margin-top:3px;color:var(--green-600);font-size:11px;font-variant-numeric:tabular-nums}
-@media(max-width:900px){
-  .run-summary:has(#run-progress:not([hidden])):has(#run-metrics:not([hidden])){grid-template-columns:minmax(0,1fr)}
-}
+.task-monitor-retry{background:var(--warning-soft);border:1px solid var(--warning-border);border-left:3px solid var(--warning);border-radius:var(--r-md);padding:12px 14px;margin:14px 0;color:var(--warning-text);font-size:var(--fs-sm);line-height:1.6}
+.task-monitor-retry strong{display:block;font-weight:600;font-variant-numeric:tabular-nums}
+.task-monitor-retry p{margin:6px 0 0;color:var(--text-2);font-family:var(--font-mono);font-size:var(--fs-sm);overflow-wrap:anywhere}
+.task-blast-summary{display:flex;flex-direction:column;gap:8px;margin:14px 0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface-2)}
 @media(max-width:650px){#workspace .run-navigation{padding-inline:18px}}
 .process-layout{position:relative;border-top:1px solid var(--line)}
 .process-body{min-width:0;background:var(--surface-2)}

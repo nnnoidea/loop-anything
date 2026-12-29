@@ -20,6 +20,7 @@ function createWebContext(scripts, extra = {}) {
         hidden: false,
         disabled: false,
         dataset: {},
+        addEventListener() {},
         querySelector: field,
         querySelectorAll: () => [],
         insertAdjacentHTML(_, v) { this.innerHTML += v; },
@@ -177,13 +178,29 @@ test('Timeline library groups by Loop and temporary work, paginates expanded gro
   assert.match(cards, /🔔 👤 alice 飞书私聊/);
 });
 
-test('Unified topic detail renders native Run timelines and external_push step/diagnosis/chart panels without empty Run shells', async () => {
-  // 1. Native Run-backed Timeline retains platform alert diagnostics & saved local results
+test('Unified topic detail renders unified Cockpit for both native Run timelines and external_push while preserving archive & diagnosis', async () => {
+  const RunCockpit = require('../loop_anything/web/run_cockpit.js');
+  // 1. Native Run-backed Timeline mounts unified Cockpit in #timeline-topic-layers & folds archive
   const nativeEnv = createWebContext(['work.js'], {
+    RunCockpit,
     page: 'timeline',
     activeRoute: {type: 'timeline', id: 't1'},
+    api: async url => {
+      if (url === 'topics/t1') return {source_kind: 'native_run', timeline_id: 't1', run_id: 'run1', title: 'Work', status: 'paused', timeline: {id: 't1', active_run_id: 'run1', title: 'Work', objective: 'Goal', constraints: 'Limits'}};
+      if (url.startsWith('runs/run1?view=workspace')) {
+        return {
+          id: 'run1', timeline_id: 't1', title: 'Result', status: 'paused',
+          loop_definition: {id: 'demo', name: 'Demo', version: '1', nodes: {n1: {label: '评估'}}},
+          settings: {objective: 'Goal'},
+          tasks: {a: {id: 'a', status: 'completed', created_at: 1, execution_id: 'e1', spec: {node: 'n1', round: '第 1 轮'}}},
+          executions: [{id: 'e1', task_id: 'a', node: 'n1', status: 'completed', implementation: {kind: 'command'}, output_readout: [{label: 'score', value: 0.91}]}],
+          charts: [], hook_firings: [],
+        };
+      }
+      return null;
+    },
     platformCall: async () => ({
-      timeline: {title: 'Work', objective: 'Goal', constraints: 'Limits'},
+      timeline: {id: 't1', active_run_id: 'run1', title: 'Work', objective: 'Goal', constraints: 'Limits'},
       runs: [{id: 'run1', title: 'Result', status: 'paused'}],
       entries: [
         {at: 2, kind: 'progress', text: 'My <progress>'},
@@ -194,7 +211,11 @@ test('Unified topic detail renders native Run timelines and external_push step/d
     }),
   });
   await nativeEnv.ctx.showWorkTimeline('t1');
-  assert.match(nativeEnv.field('timeline-mode-switch').innerHTML, /执行过程 \(Run\)/);
+  assert.equal(nativeEnv.field('timeline-mode-switch').hidden, true);
+  assert.match(nativeEnv.field('timeline-content').innerHTML, /id="timeline-topic-layers"/);
+  assert.match(nativeEnv.field('timeline-content').innerHTML, /cockpit-topic-shell/);
+  assert.match(nativeEnv.field('timeline-content').innerHTML, /最新读数/);
+  assert.match(nativeEnv.field('timeline-content').innerHTML, /目标、限制、历史 Run 与全部工作记录 ▾/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /href="#run\/run1" data-route-link/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /My &lt;progress&gt;/);
   assert.match(nativeEnv.field('timeline-content').innerHTML, /\[FileNotFoundError\] Missing base weights/);
@@ -204,7 +225,7 @@ test('Unified topic detail renders native Run timelines and external_push step/d
   assert.match(localResHtml, /已保存结果[\s\S]*?data-work-result="a&lt;1"[\s\S]*?data-result-timeline="local"/);
   assert.doesNotMatch(localResHtml, /#run\//);
 
-  // 2. External-push Timeline without native Run hides disabled mode switch, renders step rail/incidents/charts/rounds, and folds context
+  // 2. External-push Timeline mounts unified Cockpit with step rail, #topic-diagnosis, North Star, and folded archive
   const extTopic = {
     source_kind: 'external_push',
     timeline_id: 'tl-ext-1',
@@ -219,20 +240,21 @@ test('Unified topic detail renders native Run timelines and external_push step/d
     timeline: {id: 'tl-ext-1', title: 'Unified Distill Topic', objective: 'Distill 1M student', constraints: 'valid >= 80%', tags: ['distill-v1']},
     runs: [],
     subscription: {route: '', subscribed: false, preset: 'core'},
-    primary_metric: {name: 'F1', value: '0.838'},
+    primary_metric: {name: 'score', value: '0.838'},
     steps: [
       {id: 'prep', label: '数据清洗', status: 'completed', summary: '1M rows'},
       {id: 'train', label: '模型微调', status: 'failed', summary: 'Missing weights'},
     ],
     incidents: [{summary: 'Missing teacher weights', excerpt: 'FileNotFoundError: teacher.safetensors'}],
     config: {lr: '2e-5', batch_size: 32},
-    charts: [{summary: 'eval F1', series: [{label: 'f1', points: [[1, 0.81], [2, 0.838]]}]}],
-    rounds: [{id: 'r1', label: 'Round 1', stage: 'train', status: 'completed', metrics: {f1: 0.838}, config: {lr: '2e-5'}, summary: 'anchor'}],
+    charts: [{summary: 'eval score', series: [{label: 'score', points: [[1, 0.81], [2, 0.838]]}]}],
+    rounds: [{id: 'r1', label: 'Round 1', stage: 'train', status: 'completed', metrics: {score: 0.838}, config: {lr: '2e-5'}, summary: 'anchor'}],
     artifacts: [{label: 'checkpoint', path: '/mnt/shared/distill/ckpt'}],
     entries: [{sequence: 1, at: 20, kind: 'progress', actor: 'platform', text: 'mode · training_dir · overall_status · failed · headline · 缺权重已停摆 6h · path · /mnt/shared/exp'}],
     has_more: false,
   };
   const extEnv = createWebContext(['work.js'], {
+    RunCockpit,
     page: 'timeline',
     activeRoute: {type: 'timeline', id: 'tl-ext-1'},
     api: async url => {
@@ -252,14 +274,13 @@ test('Unified topic detail renders native Run timelines and external_push step/d
   const extHtml = extEnv.field('timeline-content').innerHTML;
   for (const needle of [
     /id="timeline-topic-layers"/,
-    /ext-push-hero/,
+    /cockpit-topic-shell/,
+    /概览驾驶舱/,
     /数据清洗/,
     /id="topic-diagnosis"/,
     /FileNotFoundError: teacher\.safetensors/,
     /2e-5/,
-    /class="observation-chart/,
-    /Round 1/,
-    /\/mnt\/shared\/distill\/ckpt/,
+    /当前最优（Champion）/,
     /目标、限制与工作记录 ▾/,
   ]) {
     assert.match(extHtml, needle);

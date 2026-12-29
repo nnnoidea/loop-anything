@@ -185,7 +185,7 @@ test('Run workspace usability hints surface true idle state, active node links, 
     vm.runInContext(text.slice(text.indexOf(begin), text.indexOf(end, text.indexOf(begin))), ctx);
   };
   loadSlice('settings.js', 'function runIdleHint(', 'function runTaskLink(');
-  loadSlice('workspace.js', 'function runningNodesHTML(', 'function taskCard(');
+  loadSlice('workspace.js', 'function activeRunTasks(', 'function currentBlastRadius(');
 
   const idleVal = {status: 'running', settings: {}, tasks: {a: {status: 'completed'}}};
   assert.match(ctx.runIdleHint(idleVal), /没有自动结束规则/);
@@ -249,7 +249,10 @@ test('Run workspace usability hints surface true idle state, active node links, 
     esc,
     $: field,
     TaskHistory: history,
+    RunCockpit: require('../loop_anything/web/run_cockpit.js'),
     labels: {waiting: '等待中', fault: '失败'},
+    badge: s => `<span class="badge">${esc(s)}</span>`,
+    graphRelations: {dependency: {label: '执行依赖'}, planning: {label: '任务安排'}, recovery: {label: '异常来源'}},
     routeHash: r => `#run/${r.id}`,
     randomKey: () => 'k1',
     toast() {},
@@ -270,15 +273,16 @@ test('Run workspace usability hints surface true idle state, active node links, 
     run: {
       id: 'run-obs',
       status: 'running',
+      task_dependencies: {failed: ['transient']},
       tasks: {
         transient: {id: 'transient', status: 'waiting', execution_id: 'e-trans', spec: {node: 'train'}},
         latched: {id: 'latched', status: 'waiting', execution_id: 'e-latch', spec: {node: 'train'}},
-        failed: {id: 'failed', status: 'fault', execution_id: 'e-fail', spec: {node: 'train'}},
+        failed: {id: 'failed', status: 'fault', execution_id: 'e-fail', spec: {node: 'eval'}},
       },
       executions: [
-        {id: 'e-trans', task_id: 'transient', node: 'train', status: 'waiting', check_error_count: 2, wake_at: 1030, implementation: {kind: 'external'}},
+        {id: 'e-trans', task_id: 'transient', node: 'train', status: 'waiting', check_error_count: 2, check_error_limit: 5, check_error_summary: 'HTTP 503 upstream busy', wake_at: Math.floor(Date.now() / 1000) + 45, implementation: {kind: 'external'}},
         {id: 'e-latch', task_id: 'latched', node: 'train', status: 'waiting', observation_error: true, implementation: {kind: 'external'}},
-        {id: 'e-fail', task_id: 'failed', node: 'train', status: 'fault', implementation: {kind: 'external'}},
+        {id: 'e-fail', task_id: 'failed', node: 'eval', status: 'fault', failure_summary: 'RuntimeError: OOM', error_tail: 'File "eval.py", line 12\nRuntimeError: OOM', implementation: {kind: 'external'}},
       ],
       task_dispositions: {},
       agent_sessions: [],
@@ -286,17 +290,24 @@ test('Run workspace usability hints surface true idle state, active node links, 
   });
   const wsSrc = fs.readFileSync('loop_anything/web/workspace.js', 'utf8');
   vm.runInContext(
-    wsSrc.slice(wsSrc.indexOf('function taskReadout('), wsSrc.indexOf('function renderRunLiveGraph('))
+    wsSrc.slice(wsSrc.indexOf('function taskReadout('), wsSrc.indexOf('function activeRunTasks('))
     + '\n' + wsSrc.slice(wsSrc.indexOf('function taskError('), wsSrc.indexOf('function renderTaskHistory('))
     + '\n' + wsSrc.slice(wsSrc.indexOf('const editDialog='), wsSrc.indexOf('function collectTaskEdit(')),
     wsCtx,
   );
   const transItem = {tasks: wsCtx.run.tasks.transient, attempts: [wsCtx.run.executions[0]]};
   const latchItem = {tasks: wsCtx.run.tasks.latched, attempts: [wsCtx.run.executions[1]]};
+  const failItem = {tasks: wsCtx.run.tasks.failed, attempts: [wsCtx.run.executions[2]]};
   assert.equal(wsCtx.taskSummary(transItem), '监控检查重试中（已失败 2 次）');
   assert.equal(wsCtx.taskSummary(latchItem), '监控采集失败，外部任务可能仍在运行');
-  assert.match(wsCtx.taskDetails(transItem, false, null), /data-task-retry="transient">立即重试监控<\/button>/);
+  const transHtml = wsCtx.taskDetails(transItem, false, null);
+  assert.match(transHtml, /data-task-retry="transient">立即重试监控<\/button>/);
+  assert.match(transHtml, /task-monitor-retry[\s\S]*?2 \/ 5 次[\s\S]*?HTTP 503 upstream busy/);
+  assert.match(transHtml, /下游波及（1）[\s\S]*?data-task-focus="failed"/);
   assert.match(wsCtx.taskDetails(latchItem, false, null), /data-task-retry="latched">恢复监控<\/button>/);
+  const failHtml = wsCtx.taskDetails(failItem, false, null);
+  assert.match(failHtml, /展开栈底日志摘录[\s\S]*?RuntimeError: OOM/);
+  assert.match(failHtml, /上游依赖（1）[\s\S]*?data-task-focus="transient"/);
 
   wsCtx.openTaskEdit('retry', 'transient');
   assert.equal(wsCtx.taskEdit.monitorRetry, true);
@@ -306,7 +317,22 @@ test('Run workspace usability hints surface true idle state, active node links, 
   wsCtx.openTaskEdit('retry', 'failed');
   assert.equal(wsCtx.taskEdit.monitorRetry, false);
   assert.match(field('task-edit-fields').innerHTML, /按当前配置和参数重新执行一次/);
-  assert.equal(modalOpened, 3);
+  // Generalized openTaskEdit supports explicit targetRun & onDone callback (used by Timeline Cockpit)
+  const customRun = {
+    id: 'run-tl-custom',
+    status: 'running',
+    loop_definition: {nodes: {job: {label: '远端作业'}}},
+    tasks: {t9: {id: 't9', status: 'waiting', execution_id: 'e9', spec: {node: 'job'}}},
+    executions: [{id: 'e9', task_id: 't9', node: 'job', status: 'waiting', check_error_count: 1}],
+    agent_sessions: [],
+  };
+  let cbCalled = false;
+  wsCtx.openTaskEdit('retry', 't9', customRun, () => { cbCalled = true; });
+  assert.equal(wsCtx.taskEdit.runId, 'run-tl-custom');
+  assert.equal(wsCtx.taskEdit.monitorRetry, true);
+  wsCtx.taskEdit.onDone();
+  assert.equal(cbCalled, true);
+  assert.equal(modalOpened, 4);
 });
 
 test('computeDecisionDiffs detects output, multi-revision state, file_changes, and semantic planned_tasks diffs without Run-ID or ordering noise', () => {

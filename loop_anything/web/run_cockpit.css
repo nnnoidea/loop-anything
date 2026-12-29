@@ -1,0 +1,1217 @@
+/* ==========================================================================
+   Unified Run & Topic Cockpit (D+A Adaptive Default + Lens B / Lens C)
+   --------------------------------------------------------------------------
+   Consumes style.css Zinc/Geist + Stripe Indigo design tokens exclusively.
+   Zero raw hex colors; >= 12px typography floor; tabular-nums on metrics.
+   ========================================================================== */
+
+#run-cockpit-bar,
+#run-cockpit-view,
+.cockpit-topic-shell {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+#run-cockpit-bar {
+  padding-inline: clamp(12px, 1.7vw, 28px);
+  margin-bottom: 14px;
+}
+
+#run-cockpit-view {
+  padding-inline: clamp(12px, 1.7vw, 28px);
+  margin-bottom: 18px;
+}
+
+#run-cockpit-view:empty,
+#run-cockpit-bar:empty {
+  display: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cockpit-topic-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+/* ---------- Top Lens Switcher Bar ---------- */
+.cockpit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cockpit-lens-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.cockpit-lens-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-height: 30px;
+  padding: 5px 13px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.cockpit-lens-btn:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.cockpit-lens-btn.is-active,
+.cockpit-lens-btn.is-active:hover {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.cockpit-lens-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-lens-btn.is-active .cockpit-lens-count {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cockpit-lens-count.is-danger {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.cockpit-lens-count.is-warning {
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+
+.cockpit-bar-utils {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cockpit-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  min-height: 26px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.cockpit-meta-pill.is-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.cockpit-meta-pill.is-violet {
+  background: var(--violet-soft);
+  border-color: var(--violet-200);
+  color: var(--violet-700);
+}
+
+/* ---------- Calm Editorial Main Column (Default Lens A+D) ---------- */
+.cockpit-stage {
+  max-width: 1120px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cockpit-stage.is-wide {
+  max-width: none;
+}
+
+.cockpit-card {
+  min-width: 0;
+  padding: 18px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-xs);
+}
+
+.cockpit-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.cockpit-card-head h2,
+.cockpit-card-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.cockpit-card-sub {
+  margin: 3px 0 0;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+.cockpit-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-3);
+}
+
+.cockpit-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--gray-400);
+}
+
+.cockpit-dot.is-success { background: var(--success); }
+.cockpit-dot.is-warning { background: var(--warning); }
+.cockpit-dot.is-danger { background: var(--danger); }
+.cockpit-dot.is-accent { background: var(--accent); }
+.cockpit-dot.is-pulse {
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-soft);
+  animation: cockpitPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes cockpitPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.92); }
+}
+
+/* ---------- Mode 1: Intervention Deck (Faults / Soft Gates / Observer Retries) ---------- */
+.cockpit-triage-deck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cockpit-alert-card {
+  min-width: 0;
+  padding: 16px 18px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cockpit-alert-card.is-danger {
+  border-color: var(--danger-border);
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger-soft) 55%, var(--surface));
+}
+
+.cockpit-alert-card.is-warning {
+  border-color: var(--warning-border);
+  border-left: 3px solid var(--warning);
+  background: color-mix(in srgb, var(--warning-soft) 60%, var(--surface));
+}
+
+.cockpit-alert-card.is-gate {
+  border-color: var(--accent-border);
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+}
+
+.cockpit-alert-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.cockpit-alert-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cockpit-alert-kicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-alert-card.is-danger .cockpit-alert-kicker { color: var(--danger-text); }
+.cockpit-alert-card.is-warning .cockpit-alert-kicker { color: var(--warning-text); }
+.cockpit-alert-card.is-gate .cockpit-alert-kicker { color: var(--accent-text); }
+
+.cockpit-alert-title {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cockpit-alert-summary {
+  margin: 0;
+  font-size: var(--fs-base);
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.cockpit-alert-summary.is-mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--danger-text);
+}
+
+.cockpit-alert-card.is-warning .cockpit-alert-summary.is-mono {
+  color: var(--warning-text);
+}
+
+.cockpit-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.cockpit-alert-actions button,
+.cockpit-alert-actions a.button {
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+}
+
+.cockpit-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cockpit-kv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-kv-chip small {
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+}
+
+.cockpit-blast-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+
+.cockpit-blast-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  min-height: 24px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.cockpit-blast-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cockpit-log-fold {
+  margin: 0;
+}
+
+.cockpit-log-fold > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  color: var(--text-3);
+  padding: 2px 0;
+}
+
+.cockpit-log-pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- North Star Hero (Champion vs Latest) ---------- */
+.cockpit-northstar {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cockpit-ns-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.cockpit-ns-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cockpit-metric-tab {
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.cockpit-metric-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.cockpit-metric-tab.is-active {
+  background: var(--gray-900);
+  border-color: var(--gray-900);
+  color: var(--text-inverse);
+}
+
+.cockpit-polarity-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.cockpit-polarity-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cockpit-ns-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  gap: 14px 20px;
+  align-items: center;
+}
+
+.cockpit-ns-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cockpit-ns-slot {
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cockpit-ns-slot.is-champion {
+  background: color-mix(in srgb, var(--success-soft) 45%, var(--surface));
+  border-color: var(--success-border);
+}
+
+.cockpit-ns-slot.is-regressed {
+  background: color-mix(in srgb, var(--warning-soft) 65%, var(--surface));
+  border-color: var(--warning-border);
+}
+
+.cockpit-ns-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  color: var(--text-3);
+}
+
+.cockpit-ns-value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cockpit-ns-value {
+  font-size: var(--fs-2xl);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-delta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-delta-pill.is-good {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.cockpit-delta-pill.is-regressed {
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  border: 1px solid var(--warning-border);
+}
+
+.cockpit-delta-pill.is-flat {
+  background: var(--surface-3);
+  color: var(--text-3);
+}
+
+.cockpit-ns-foot {
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cockpit-ns-spark {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.cockpit-ns-spark svg {
+  display: block;
+  color: var(--accent);
+}
+
+.cockpit-ns-spark.is-regressed svg {
+  color: var(--warning);
+}
+
+.cockpit-ns-spark button {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: var(--fs-sm);
+}
+
+/* ---------- Mode 2: Live Pulse & Latest $flow_agent Decision ---------- */
+.cockpit-pulse-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 12px;
+}
+
+.cockpit-pulse-item {
+  min-width: 0;
+  padding: 13px 15px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cockpit-pulse-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cockpit-pulse-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cockpit-pulse-bar {
+  height: 6px;
+  width: 100%;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.cockpit-pulse-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transition: width var(--dur) var(--ease);
+}
+
+.cockpit-pulse-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-decision-card {
+  border-color: var(--violet-200);
+  border-left: 3px solid var(--violet-500);
+  background: color-mix(in srgb, var(--violet-soft) 50%, var(--surface));
+}
+
+.cockpit-decision-body {
+  display: grid;
+  gap: 8px;
+  font-size: var(--fs-base);
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.cockpit-decision-body strong {
+  color: var(--text);
+}
+
+.cockpit-decision-next {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--violet-200);
+  font-size: var(--fs-sm);
+  color: var(--violet-700);
+}
+
+/* ---------- Mode 3: Delivery & Audit ---------- */
+.cockpit-delivery-banner {
+  border-color: var(--success-border);
+  border-left: 3px solid var(--success);
+  background: color-mix(in srgb, var(--success-soft) 45%, var(--surface));
+}
+
+.cockpit-delivery-banner.is-terminated {
+  border-color: var(--border-strong);
+  border-left-color: var(--text-3);
+  background: var(--surface-2);
+}
+
+.cockpit-delivery-reason {
+  margin: 0;
+  font-size: var(--fs-md);
+  line-height: 1.6;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cockpit-artifact-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.cockpit-artifact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: var(--fs-base);
+}
+
+.cockpit-artifact-row code {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.cockpit-audit-drawer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cockpit-audit-drawer > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.cockpit-audit-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Lens B: Spatial Topology + Blast Radius & External Step Inspector ---------- */
+.cockpit-topology-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.cockpit-topology-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+
+.cockpit-legend-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--r-xs);
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+.cockpit-legend-swatch.is-source { background: var(--accent); }
+.cockpit-legend-swatch.is-target { background: var(--warning); }
+
+.cockpit-ext-topology {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(280px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.cockpit-step-inspector {
+  position: sticky;
+  top: 16px;
+  padding: 16px 18px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cockpit-step-inspector h3 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  color: var(--text);
+}
+
+.cockpit-step-btn {
+  cursor: pointer;
+  text-align: left;
+}
+
+.ext-step-node.is-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: var(--ring);
+}
+
+/* Bidirectional Blast-Radius Highlights inside workspace.js 2D DAG */
+.process-task.is-blast-source {
+  border-color: var(--accent-border);
+  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-sm);
+}
+
+.process-task.is-blast-target {
+  border-color: var(--warning-border);
+  box-shadow: inset 3px 0 0 var(--warning), var(--shadow-sm);
+}
+
+.dependency-lines path.is-blast-edge {
+  stroke-width: 2.6;
+  opacity: 1;
+}
+
+.dependency-lines.has-related path.is-blast-edge {
+  opacity: 0.92;
+}
+
+/* ---------- Lens C: Trajectory Chart + Curated Round Narrative ---------- */
+.cockpit-chart-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cockpit-trajectory-figure {
+  position: relative;
+  margin: 0;
+  padding: 14px 14px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--chart-label);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.cockpit-trajectory-figure svg {
+  display: block;
+  width: 100%;
+  min-width: 460px;
+  height: auto;
+  max-height: 280px;
+  overflow: visible;
+}
+
+.cockpit-trajectory-figure svg text {
+  font-size: var(--fs-sm);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  fill: var(--chart-label);
+}
+
+.cockpit-trajectory-figure figcaption {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-chart-baseline {
+  stroke: var(--gray-400);
+  stroke-dasharray: 4 4;
+  stroke-width: 1.25;
+}
+
+.cockpit-chart-hotupdate {
+  stroke: var(--violet-500);
+  stroke-dasharray: 5 3;
+  stroke-width: 1.5;
+}
+
+.cockpit-chart-champion-ring {
+  fill: none;
+  stroke: var(--success);
+  stroke-width: 2;
+}
+
+.cockpit-rounds-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cockpit-round-card {
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.cockpit-round-card.is-champion {
+  border-color: var(--success-border);
+  border-left: 3px solid var(--success);
+}
+
+.cockpit-round-card.is-improved {
+  border-left: 3px solid var(--accent);
+}
+
+.cockpit-round-card.is-engineering_fault {
+  border-color: var(--danger-border);
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger-soft) 35%, var(--surface));
+}
+
+.cockpit-round-card.is-cancelled {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.cockpit-round-card.is-focused {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.cockpit-round-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.cockpit-round-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cockpit-round-title strong {
+  font-size: var(--fs-md);
+  font-weight: 650;
+  color: var(--text);
+}
+
+.cockpit-outcome-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-outcome-pill.is-champion {
+  background: var(--success-soft);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
+}
+
+.cockpit-outcome-pill.is-improved {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cockpit-outcome-pill.is-engineering_fault {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.cockpit-outcome-pill.is-cancelled {
+  background: var(--surface-3);
+  color: var(--text-3);
+}
+
+.cockpit-outcome-pill.is-non_improving,
+.cockpit-outcome-pill.is-baseline,
+.cockpit-outcome-pill.is-active {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.cockpit-round-collapsed {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.cockpit-round-collapsed > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.cockpit-round-collapsed > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cockpit-round-collapsed > summary:hover {
+  background: var(--surface-hover);
+}
+
+.cockpit-round-collapsed-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cockpit-hot-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--violet-700);
+  padding: 2px 0;
+}
+
+.cockpit-hot-divider::before,
+.cockpit-hot-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--violet-200);
+}
+
+/* ---------- Mode 1 Dimmed Background Active Ribbon ---------- */
+.cockpit-bg-ribbon {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+
+.cockpit-bg-ribbon > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  color: var(--text-3);
+}
+
+.cockpit-bg-ribbon > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cockpit-bg-ribbon > summary:hover {
+  color: var(--text-2);
+  background: var(--surface-hover);
+}
+
+.cockpit-bg-ribbon-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+
+/* ---------- Soft-Gate Adjust Dialog ---------- */
+.cockpit-gate-dialog {
+  width: min(520px, calc(100vw - 32px));
+  padding: 22px 24px;
+}
+
+.cockpit-gate-ref-box {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cockpit-gate-ref-box[hidden] {
+  display: none;
+}
+
+.cockpit-gate-dialog textarea {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  margin-top: 6px;
+}
+
+.cockpit-gate-error {
+  margin: 8px 0 0;
+  color: var(--danger-text);
+  font-size: var(--fs-sm);
+}
+
+/* ---------- Enforce >= 12px Typography Floor Inside Cockpit ---------- */
+:is(#run-cockpit-bar, #run-cockpit-view, .cockpit-topic-shell) :is(
+  .ext-step-node-top,
+  .ext-step-id,
+  .ext-step-summary,
+  .ext-step-icon,
+  .ext-step-fail-note,
+  .step-progress-pill,
+  .badge,
+  small
+) {
+  font-size: var(--fs-sm);
+}
+
+:is(#run-cockpit-bar, #run-cockpit-view, .cockpit-topic-shell) .ext-step-icon {
+  width: 20px;
+  height: 20px;
+}
+
+:is(#run-cockpit-bar, #run-cockpit-view, .cockpit-topic-shell) .ext-step-rail {
+  overscroll-behavior-x: contain;
+}
+
+.cockpit-round-collapsed.is-focused {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 900px) {
+  .cockpit-ns-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cockpit-ns-spark {
+    align-items: flex-start;
+  }
+  .cockpit-ext-topology {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cockpit-step-inspector {
+    position: static;
+  }
+}

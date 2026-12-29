@@ -1098,33 +1098,14 @@
   .overview-run-state small { white-space: nowrap; }
 }
 
-/* ===== M4 Mainline Visualizations: Live State-Machine Graph, Tag Pulse, Loop Evolution & Diffs ===== */
-.run-live-graph{background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:12px;padding:14px 16px;margin-bottom:14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
-.live-graph-header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.live-graph-header strong{font-size:14px;margin-right:8px}
-.live-graph-legend{display:flex;gap:12px;font-size:12px;color:var(--muted,#64748b);align-items:center;flex-wrap:wrap}
-.live-graph-legend span{display:inline-flex;align-items:center;gap:5px}
-.leg-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
-.leg-dot.is-executing{background:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,.2)}
-.leg-dot.is-completed{background:#2563eb}
-.leg-dot.is-fault{background:#ef4444}
-.leg-line{width:16px;height:2px;display:inline-block}
-.leg-line.is-rule{background:#0ea5e9}
-.leg-line.is-agent{border-top:2px dashed #f59e0b;height:0}
+/* ===== Loop Reader Flow Strip, Tag Pulse, Loop Evolution & Diffs ===== */
 .live-flow-strip{display:flex;align-items:center;gap:8px;overflow-x:auto;padding:4px 2px 6px}
 .live-node-card{min-width:168px;max-width:220px;text-align:left;background:var(--bg,#f8fafc);border:1.5px solid var(--border,#cbd5e1);border-radius:10px;padding:10px 12px;cursor:pointer;transition:transform .12s,border-color .15s,box-shadow .15s;flex-shrink:0}
 .live-node-card:hover{transform:translateY(-1px);border-color:#2563eb;box-shadow:0 4px 12px rgba(37,99,235,.1)}
-.live-node-card.is-executing{border-color:#10b981;background:linear-gradient(135deg,#ecfdf5,#fff);box-shadow:0 0 0 3px rgba(16,185,129,.12)}
 .live-node-card.is-completed{border-color:#93c5fd;background:#eff6ff}
-.live-node-card.is-fault{border-color:#fca5a5;background:#fef2f2}
-.live-node-card.is-waiting,.live-node-card.is-waiting_user,.live-node-card.is-decision{border-color:#fcd34d;background:#fffbeb}
 .live-node-top{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted,#64748b);margin-bottom:4px}
 .live-node-dot{width:7px;height:7px;border-radius:50%;background:#94a3b8;flex-shrink:0}
-.live-node-card.is-executing .live-node-dot{background:#10b981;animation:livePulse 1.6s infinite}
 .live-node-card.is-completed .live-node-dot{background:#2563eb}
-.live-node-card.is-fault .live-node-dot{background:#ef4444}
-.live-node-card.is-waiting .live-node-dot,.live-node-card.is-decision .live-node-dot{background:#f59e0b}
-@keyframes livePulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.55)}70%{box-shadow:0 0 0 7px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
 .live-node-count{margin-left:auto;font-variant-numeric:tabular-nums}
 .live-node-name{display:block;font-size:13px;font-weight:600;color:var(--fg,#0f172a);margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .live-node-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap}

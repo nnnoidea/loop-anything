@@ -666,5 +666,313 @@ call('finish',{})
                 validate_implementation(bad)
 
 
+class RunWorkspaceCockpitPayloadTests(unittest.TestCase):
+    def setUp(self):
+        self.base = RuntimeFixture()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.store = self.base.store
+        self.engine = self.base.engine
+
+    def test_failure_summary_stack_bottom_and_cockpit_workspace_fields(self):
+        from loop_anything.interfaces.run_workspace import _extract_error_root_cause, failure_summary, read_workspace
+        from loop_anything.runtime import flow_agent, timelines, work
+        from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS
+
+        # 1. Stack-bottom extraction skips caret/tilde underline noise; plain errors keep first line
+        tb = (
+            'Traceback (most recent call last):\n'
+            '  File "/workspace/eval_job.py", line 88, in main\n'
+            '    result = runner.execute(batch)\n'
+            '             ^^^^^^^^^^^^^^^^^^^^^\n'
+            'RuntimeError: Worker out of memory (limit=16GiB)\n'
+        )
+        self.assertEqual(
+            _extract_error_root_cause(tb),
+            'RuntimeError: Worker out of memory (limit=16GiB)',
+        )
+        self.assertEqual(
+            failure_summary({'error': tb}),
+            'RuntimeError: Worker out of memory (limit=16GiB)',
+        )
+        self.assertEqual(
+            failure_summary({'error': 'Plain first line error\nsecond context line'}),
+            'Plain first line error',
+        )
+
+        # 2. Prepare a Run with flow_agent, deliverable file output, chart, soft gate, hot update, fault & transient check error
+        bp = {
+            'schema_version': 2,
+            'id': 'cockpit-demo',
+            'version': '4',
+            'name': 'Cockpit Demo',
+            'entry': 'init',
+            'handbook': {'instructions': 'Run demo.'},
+            'flow_agent': {'kind': 'agent', 'command': [sys.executable, '-c', 'print(1)']},
+            'records': {
+                'report': {
+                    'type': 'object',
+                    'properties': {
+                        'score': {'type': 'number', 'title': 'Score'},
+                        'artifact': {'type': 'string', 'format': 'file', 'title': 'Summary Report'},
+                    },
+                },
+            },
+            'nodes': {
+                'init': node({}, {'report': 'report'}),
+                'worker': node({}, {'report': 'report'}),
+            },
+            'seed': task_spec('init', 'init', {}, {'report': 'init.report'}),
+            'rules': [],
+        }
+        impl = {
+            'init': {'options': {'default': {'kind': 'command', 'command': [sys.executable, '-c', 'print(1)']}}, 'default': 'default'},
+            'worker': {'options': {'default': {'kind': 'external', 'command': [sys.executable, '-c', 'print(1)']}}, 'default': 'default'},
+        }
+        key_v4 = self.store.publish(bp, impl)['key']
+        bp_v5 = copy.deepcopy(bp)
+        bp_v5['version'] = '5'
+        key_v5 = self.store.publish(bp_v5, impl)['key']
+
+        self.store.notification_channels(
+            {'team-hook': {'label': 'Team Alerts', 'webhook_url': 'https://example.com/hook'}},
+            revision=0,
+        )
+        created = self.store.create(key_v5, 'Cockpit Run')
+        run_id = created['id']
+        tl_id = created['timeline_id']
+
+        with work.transaction(self.store) as db:
+            tl = timelines.get(db, tl_id)
+            tl['tags'] = ['project:cockpit', 'ab-test']
+            tl['owner'] = 'alice'
+            tl['external_ref'] = {'label': 'PR #42', 'url': 'https://example.com/pr/42'}
+            tl['subscription'] = {'route': 'team-hook', 'preset': 'core', 'highlight': True}
+            timelines.save(db, tl)
+        PlatformTools(self.store).call('observations', {
+            'action': 'put_view',
+            'run_id': run_id,
+            'name': 'Primary Metric',
+            'view': {
+                'summary': 'Improved across 2 rounds',
+                'series': [{'label': 'quality_score', 'points': [[1, 0.72], [2, 0.85]]}],
+            },
+        })
+
+        with self.store.edit(run_id) as r:
+            r['created_at'] = 900.0
+            r['attention_error'] = 'Node worker failed'
+            r['completion'] = {'reason': 'Target reached', 'at': 1200.0, 'settings_revision': 2}
+            r['historical_contracts'] = {
+                'hc-v4': {
+                    'node_id': 'worker',
+                    'loop_key': key_v4,
+                    'loop_version': '4',
+                    'node': bp['nodes']['worker'],
+                    'schemas': bp['records'],
+                },
+            }
+            self.store.log(r, 'method_updated', 'Applied Loop version to future work', detail={'previous': key_v4, 'key': key_v5})
+            r['tasks']['t-fault'] = {
+                'id': 't-fault', 'status': 'fault', 'created_at': 910.0, 'execution_id': 'e-fault',
+                'spec': {'id': 't-fault', 'node': 'worker', 'round': 'R1', 'inputs': {}, 'outputs': {'report': {'id': 'r1'}}},
+                'origin': {},
+            }
+            r['tasks']['t-retry'] = {
+                'id': 't-retry', 'status': 'waiting', 'created_at': 920.0, 'execution_id': 'e-retry',
+                'spec': {'id': 't-retry', 'node': 'worker', 'round': 'R2', 'inputs': {}, 'outputs': {'report': {'id': 'r2'}}},
+                'origin': {},
+            }
+            r['tasks']['t-flow'] = {
+                'id': 't-flow', 'status': 'completed', 'created_at': 930.0, 'execution_id': 'e-flow',
+                'spec': {'id': 't-flow', 'node': flow_agent.NODE, 'round': 'R2', 'inputs': {}, 'outputs': {'decision': {'id': 'd1'}}},
+                'origin': {'flow_agent': {'task_id': 't-retry'}},
+            }
+            r['tasks']['t-done'] = {
+                'id': 't-done', 'status': 'completed', 'created_at': 940.0, 'execution_id': 'e-done',
+                'spec': {'id': 't-done', 'node': 'init', 'round': 'R2', 'inputs': {}, 'outputs': {'report': {'id': 'r3'}}},
+                'origin': {},
+            }
+            r['executions'].extend([
+                {
+                    'id': 'e-fault', 'task_id': 't-fault', 'node': 'worker', 'attempt': 1, 'status': 'fault',
+                    'created_at': 910.0, 'started_at': 911.0, 'completed_at': 915.0,
+                    'implementation': {'kind': 'external'}, 'error': tb, 'inputs': {}, 'outputs': {},
+                },
+                {
+                    'id': 'e-retry', 'task_id': 't-retry', 'node': 'worker', 'attempt': 1, 'status': 'waiting',
+                    'created_at': 920.0, 'started_at': 921.0, 'activity_progress_at': 925.0,
+                    'activity_progress': {'phase': 'polling', 'external_status': 'RUNNING'},
+                    'implementation': {'kind': 'external'}, 'inputs': {}, 'outputs': {},
+                    'check_error_count': 2, 'wake_at': 960.0,
+                    'last_check_error': 'HTTP 503 https://api.example.com/status?token=secret123&sig=xyz Bearer tok_abc',
+                },
+                {
+                    'id': 'e-flow', 'task_id': 't-flow', 'node': flow_agent.NODE, 'attempt': 1, 'status': 'completed',
+                    'created_at': 930.0, 'started_at': 931.0, 'completed_at': 933.0,
+                    'implementation': {'kind': 'agent'}, 'inputs': {},
+                    'outputs': {'decision': {'conclusion': 'Switch to schedule B', 'next_step': 'Run R3', 'rationale': 'R2 converged faster'}},
+                },
+                {
+                    'id': 'e-done', 'task_id': 't-done', 'node': 'init', 'attempt': 1, 'status': 'completed',
+                    'created_at': 940.0, 'started_at': 941.0, 'completed_at': 942.0,
+                    'implementation': {'kind': 'command'}, 'inputs': {},
+                    'outputs': {'report': {'score': 0.85, 'artifact': '/private/dir/report.md'}},
+                },
+            ])
+            r['hook_firings'].append({
+                'id': 'pre_burn_gate:t-retry:r1', 'hook': 'pre_burn_gate', 'tasks': 't-retry',
+                'action': 'soft_gate', 'status': 'held', 'at': 950.0, 'expires_at': 1850.0,
+                'paused_at': None, 'seconds': 900.0, 'ref': 'r-abc/gate-R2', 'title': 'R2 Worker',
+                'why_pivoted': 'Verify high-cost batch before launch', 'recipe_diff': ['batch_size=64'],
+            })
+
+        ws = read_workspace(self.store, self.engine.timeline_runtime, run_id, {})
+        self.assertEqual(ws['created_at'], 900.0)
+        self.assertEqual(ws['attention_error'], 'Node worker failed')
+        self.assertEqual(ws['completion'], {'reason': 'Target reached', 'at': 1200.0, 'settings_revision': 2})
+        self.assertEqual(len(ws['charts']), 1)
+        self.assertEqual(ws['charts'][0]['name'], 'Primary Metric')
+        self.assertEqual(len(ws['hot_updates']), 1)
+        self.assertEqual((ws['hot_updates'][0]['from_version'], ws['hot_updates'][0]['to_version']), ('4', '5'))
+
+        # Enriched timeline metadata + normalized subscription
+        self.assertEqual(ws['timeline']['tags'], ['project:cockpit', 'ab-test'])
+        self.assertEqual(ws['timeline']['owner'], 'alice')
+        self.assertEqual(ws['timeline']['external_ref']['label'], 'PR #42')
+        self.assertEqual(ws['timeline']['subscription']['route'], 'team-hook')
+        self.assertTrue(ws['timeline']['subscription']['subscribed'])
+        self.assertEqual(ws['timeline']['subscription']['label'], 'Team Alerts')
+
+        # Held hook_firings exposed on default task-history tab AND hooks tab
+        self.assertEqual(len(ws['hook_firings']), 1)
+        hf = ws['hook_firings'][0]
+        self.assertEqual(hf['action'], 'soft_gate')
+        self.assertEqual(hf['why_pivoted'], 'Verify high-cost batch before launch')
+        self.assertEqual(hf['recipe_diff'], ['batch_size=64'])
+        ws_hooks = read_workspace(self.store, self.engine.timeline_runtime, run_id, {'tab': 'hooks'})
+        self.assertEqual(ws_hooks['hook_firings'][0]['ref'], 'r-abc/gate-R2')
+
+        # Attempt projections: stack-bottom fault + lazy redacted error_tail, sanitized check_error_summary (no last_check_error), flow_agent decision_summary, result_files
+        by_id = {e['id']: e for e in ws['executions']}
+        self.assertEqual(by_id['e-fault']['failure_summary'], 'RuntimeError: Worker out of memory (limit=16GiB)')
+        self.assertTrue(by_id['e-fault']['has_error_tail'])
+        self.assertNotIn('error_tail', by_id['e-fault'])
+        ws_fault = read_workspace(self.store, self.engine.timeline_runtime, run_id, {'task': 't-fault'})
+        self.assertEqual(ws_fault['workspace_view']['task'], 't-fault')
+        fault_detail = next(e for e in ws_fault['executions'] if e['id'] == 'e-fault')
+        self.assertIn('File "/workspace/eval_job.py"', fault_detail['error_tail'])
+        self.assertEqual(by_id['e-retry']['activity_progress_at'], 925.0)
+        self.assertEqual(by_id['e-retry']['check_error_limit'], len(CHECK_ERROR_BACKOFF_SECONDS))
+        self.assertNotIn('last_check_error', by_id['e-retry'])
+        self.assertIn('https://api.example.com/status', by_id['e-retry']['check_error_summary'])
+        self.assertNotIn('secret123', by_id['e-retry']['check_error_summary'])
+        self.assertNotIn('tok_abc', by_id['e-retry']['check_error_summary'])
+        self.assertEqual(by_id['e-flow']['decision_summary'], {
+            'conclusion': 'Switch to schedule B',
+            'next_step': 'Run R3',
+            'rationale': 'R2 converged faster',
+        })
+        self.assertEqual(by_id['e-done']['result_files'], [
+            {'label': 'Summary Report', 'file': {'port': 'report', 'path': ['artifact'], 'name': 'report.md'}},
+        ])
+
+    def test_secret_redaction_before_truncation_soft_gate_privacy_resume_shift_and_unfrozen_hot_updates(self):
+        from loop_anything.interfaces.run_workspace import _redact_secrets, failure_summary, read_workspace
+
+        # 1. Pre-truncation redaction catches access_token, quoted api_key, Basic auth, URL userinfo/query
+        long_prefix = 'A' * 170
+        raw_secret_err = (
+            f'{long_prefix} access_token=tok_hidden_999 api_key="quoted secret key" '
+            'Basic dXNlcjpwYXNz https://alice:pw123@api.example.com/v1?sig=s99'
+        )
+        redacted = _redact_secrets(raw_secret_err)
+        for leak in ('tok_hidden_999', 'quoted secret key', 'dXNlcjpwYXNz', 'alice:pw123', 'sig=s99'):
+            self.assertNotIn(leak, redacted)
+        summary = failure_summary({'error': 'HTTP 401 Basic dXNlcjpwYXNz api_key="secret val" ' + ('x' * 220)})
+        self.assertNotIn('dXNlcjpwYXNz', summary)
+        self.assertNotIn('secret val', summary)
+
+        # 2. Protected failure kinds (command_start / agent_command / observation_error) NEVER emit error_tail or has_error_tail
+        bp = {
+            'schema_version': 2, 'id': 'sec-demo', 'version': '1', 'name': 'Sec Demo', 'entry': 'init',
+            'handbook': {'instructions': 'Demo.'}, 'records': {'text': {'type': 'string'}},
+            'nodes': {
+                'init': {
+                    **node({'visible_in': {'type': 'string'}, 'private_secret': {'type': 'string'}}, {'out': 'text'}),
+                    'readout': [{'path': 'inputs.visible_in', 'label': 'Visible Input'}],
+                },
+            },
+            'seed': task_spec('init', 'init', {'visible_in': {'literal': 'pub-1'}, 'private_secret': {'literal': 'super-secret-val'}}, {'out': 'init.out'}),
+            'rules': [],
+        }
+        impl = {'init': {'options': {'default': {'kind': 'command', 'command': [sys.executable, '-c', 'print(1)']}}, 'default': 'default'}}
+        k1 = self.store.publish(bp, impl)['key']
+        bp2 = copy.deepcopy(bp)
+        bp2['version'] = '2'
+        k2 = self.store.publish(bp2, impl)['key']
+        created = self.store.create(k2, 'Sec Run')
+        run_id = created['id']
+
+        with self.store.edit(run_id) as r:
+            # Hot update logged with NO historical_contracts yet
+            self.store.log(r, 'method_updated', 'Applied Loop version', detail={'previous': k1, 'key': k2})
+            r['tasks']['t-cmd'] = {'id': 't-cmd', 'status': 'fault', 'created_at': 10.0, 'execution_id': 'e-cmd', 'spec': {'id': 't-cmd', 'node': 'init', 'inputs': {}, 'outputs': {}}, 'origin': {}}
+            r['tasks']['t-sec'] = {'id': 't-sec', 'status': 'fault', 'created_at': 11.0, 'execution_id': 'e-sec', 'spec': {'id': 't-sec', 'node': 'init', 'inputs': {}, 'outputs': {}}, 'origin': {}}
+            r['executions'].extend([
+                {
+                    'id': 'e-cmd', 'task_id': 't-cmd', 'node': 'init', 'attempt': 1, 'status': 'fault',
+                    'failure_kind': 'command_start', 'implementation': {'kind': 'command'},
+                    'error': 'argv=["/bin/secret", "--token=abc"]\nFileNotFoundError', 'inputs': {}, 'outputs': {},
+                },
+                {
+                    'id': 'e-sec', 'task_id': 't-sec', 'node': 'init', 'attempt': 1, 'status': 'fault',
+                    'implementation': {'kind': 'command'},
+                    'error': 'Traceback (most recent call last):\n  File "a.py", line 1\n    call(access_token="xyz_secret")\nRuntimeError: auth_token=leak_me Basic Zm9vOmJhcg==',
+                    'inputs': {}, 'outputs': {},
+                },
+            ])
+            # Trigger _apply_soft_gate with undeclared private input + sensitive param
+            r['tasks']['init']['spec']['parameters'] = {'api_key': 'raw_param_secret'}
+            self.engine.timeline_runtime._apply_soft_gate(r, r['tasks']['init'], 'pre_burn_gate', {'seconds': 600})
+
+        # Overview hides error_tail, omits has_error_tail on command_start, returns hot_updates even with empty historical_contracts
+        ws = read_workspace(self.store, self.engine.timeline_runtime, run_id, {})
+        self.assertEqual(len(ws['hot_updates']), 1)
+        self.assertEqual((ws['hot_updates'][0]['from_version'], ws['hot_updates'][0]['to_version']), ('1', '2'))
+        by_id = {e['id']: e for e in ws['executions']}
+        self.assertNotIn('has_error_tail', by_id['e-cmd'])
+        self.assertNotIn('error_tail', by_id['e-cmd'])
+        self.assertTrue(by_id['e-sec']['has_error_tail'])
+        self.assertNotIn('error_tail', by_id['e-sec'])
+        self.assertNotIn('leak_me', by_id['e-sec']['failure_summary'])
+        self.assertNotIn('Zm9vOmJhcg==', by_id['e-sec']['failure_summary'])
+
+        # Auto-derived recipe_diff uses declared input readings ONLY (never private_secret or api_key)
+        self.assertEqual(len(ws['hook_firings']), 1)
+        diff = ws['hook_firings'][0]['recipe_diff']
+        self.assertIn('Visible Input=pub-1', diff)
+        self.assertFalse(any('super-secret-val' in x or 'raw_param_secret' in x for x in diff))
+
+        # Selecting t-cmd still omits error_tail; selecting t-sec returns redacted error_tail
+        ws_cmd = read_workspace(self.store, self.engine.timeline_runtime, run_id, {'task': 't-cmd'})
+        self.assertNotIn('error_tail', next(e for e in ws_cmd['executions'] if e['id'] == 'e-cmd'))
+        ws_sec = read_workspace(self.store, self.engine.timeline_runtime, run_id, {'task': 't-sec'})
+        sec_tail = next(e for e in ws_sec['executions'] if e['id'] == 'e-sec')['error_tail']
+        self.assertNotIn('xyz_secret', sec_tail)
+        self.assertNotIn('leak_me', sec_tail)
+        self.assertNotIn('Zm9vOmJhcg==', sec_tail)
+
+        # Pause -> Resume shifts soft-gate expires_at forward by paused duration
+        before_exp = ws['hook_firings'][0]['expires_at']
+        self.engine.command(run_id, 'pause')
+        with self.store.edit(run_id) as r:
+            r['hook_firings'][0]['paused_at'] = time.time() - 120.0
+        self.engine.command(run_id, 'resume')
+        after_ws = read_workspace(self.store, self.engine.timeline_runtime, run_id, {})
+        self.assertGreaterEqual(after_ws['hook_firings'][0]['expires_at'], before_exp + 115.0)
+        self.assertNotIn('paused_at', after_ws['hook_firings'][0])
+
+
 if __name__ == '__main__':
     unittest.main()

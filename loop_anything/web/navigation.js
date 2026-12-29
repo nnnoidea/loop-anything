@@ -8,7 +8,12 @@ function routeHash(route){
   if(route.type==='settings')return '#settings/'+(route.tab||'general');
   if(route.type==='overview'||route.type==='home')return '#work/overview'+(route.filter?'?filter='+encodeURIComponent(route.filter):'');
   if(route.type==='timelines')return '#work/timelines'+(route.tag?'?tag='+encodeURIComponent(route.tag):'');
-  if(route.type==='timeline')return '#work/timelines/'+encodeURIComponent(route.id)+(route.focus?'?focus='+encodeURIComponent(route.focus):'');
+  if(route.type==='timeline'){
+    const pairs=[];
+    if(route.focus)pairs.push('focus='+encodeURIComponent(route.focus));
+    if(route.lens&&route.lens!=='cockpit')pairs.push('lens='+encodeURIComponent(route.lens));
+    return '#work/timelines/'+encodeURIComponent(route.id)+(pairs.length?'?'+pairs.join('&'):'');
+  }
   if(route.type==='compare'){
     const pairs=[];
     if(route.tag)pairs.push('tag='+encodeURIComponent(route.tag));
@@ -32,7 +37,15 @@ function routeHash(route){
     if(route.tab==='review')return '#edit/'+encodeURIComponent(route.id)+'/review'+(route.tag?'?tag='+encodeURIComponent(route.tag):'');
     return '#edit/'+encodeURIComponent(route.id)+(route.node?'/node/'+encodeURIComponent(route.node)+(route.implementation?'/implementation/'+encodeURIComponent(route.implementation):''):'');
   }
-  if(route.type==='run')return '#run/'+encodeURIComponent(route.id)+(route.task?'/task/'+encodeURIComponent(route.task):'');
+  if(route.type==='run'){
+    const base='#run/'+encodeURIComponent(route.id)+(route.task?'/task/'+encodeURIComponent(route.task):'');
+    const lens=route.lens&&['cockpit','topology','journal'].includes(route.lens)?route.lens:'';
+    const wantLens=lens&&(route.task?lens!=='topology':lens!=='cockpit');
+    const pairs=[];
+    if(wantLens)pairs.push('lens='+encodeURIComponent(lens));
+    if(route.focus)pairs.push('focus='+encodeURIComponent(route.focus));
+    return base+(pairs.length?'?'+pairs.join('&'):'');
+  }
   return '#work/overview';
 }
 
@@ -49,6 +62,8 @@ function parseHashQuery(qs){
   return map;
 }
 
+const validLens=v=>['cockpit','topology','journal'].includes(v)?v:'';
+
 function parseRoute(hash){
   const raw=hash.replace(/^#/,'');
   const qIndex=raw.indexOf('?');
@@ -57,7 +72,10 @@ function parseRoute(hash){
   const parts=pathPart.split('/');
   if(parts[0]==='settings')return {type:'settings',tab:Object.hasOwn(settingsLabels,parts[1])?parts[1]:'general'};
   if(parts[0]==='work'){
-    if(parts[1]==='timelines'&&parts[2])return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{})};
+    if(parts[1]==='timelines'&&parts[2]){
+      const lens=validLens(query.lens);
+      return {type:'timeline',id:decodeURIComponent(parts[2]),...(query.focus?{focus:query.focus}:{}),...(lens?{lens}:{})};
+    }
     if(parts[1]==='timelines')return query.tag?{type:'timelines',tag:query.tag}:{type:'timelines'};
     if(parts[1]==='compare'){
       const tag=query.tag||'',loopId=query.loop||'',timelines=(query.timelines||'').split(',').filter(Boolean),focus=query.focus||'';
@@ -78,7 +96,10 @@ function parseRoute(hash){
     if(parts[2]==='review')return {type:'editor',id,tab:'review',...(query.tag?{tag:query.tag}:{})};
     return {type:'editor',id,...(parts[2]==='node'&&parts[3]?{node:decodeURIComponent(parts[3]),...(parts[4]==='implementation'&&parts[5]?{implementation:decodeURIComponent(parts[5])}:{})}:{})};
   }
-  if(parts[0]==='run'&&parts[1])return {type:'run',id:decodeURIComponent(parts[1]),...(parts[2]==='task'&&parts[3]?{task:decodeURIComponent(parts[3])}:{})};
+  if(parts[0]==='run'&&parts[1]){
+    const lens=validLens(query.lens);
+    return {type:'run',id:decodeURIComponent(parts[1]),...(parts[2]==='task'&&parts[3]?{task:decodeURIComponent(parts[3])}:{}),...(lens?{lens}:{}),...(query.focus?{focus:query.focus}:{})};
+  }
   return {type:'home'};
 }
 
@@ -169,20 +190,30 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
       if(typeof renderEditorTabs==='function')renderEditorTabs();
     }else if(route.type==='run'){
       if(previous.type!=='run')runReturns.set(route.id,structuredClone(previous));
-      if(previous.type!=='run'||previous.id!==route.id){document.querySelector('.run-menu').open=false;taskOrder='graph';taskRound='';restoreRounds(route.id);}
-      if(previous.type!=='run'||previous.id!==route.id||previous.task!==route.task||route.task){
+      const runChanged=previous.type!=='run'||previous.id!==route.id;
+      if(runChanged){document.querySelector('.run-menu').open=false;taskOrder='graph';taskRound='';cockpitMetric='';cockpitFocusedRound='';restoreRounds(route.id);}
+      if(runChanged||previous.task!==route.task||route.task){
         if(route.task){taskOrder=nextRun.tasks[route.task]?.origin?.flow_agent?'time':'graph';taskRound='';}
-        selectedTask=route.task || null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';liveGraphSignature='';
+        selectedTask=route.task || null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';
       }
+      activeLens=route.lens?route.lens:(route.task?'topology':'cockpit');
       selected=route.id;run=nextRun;filterNode=null;page='runs';renderRun();
     }else{page='overview';refreshWorkOverview(true);}
     if(serial!==navigationSerial)return false;
     showPage();
     updateNavigationUI();
-    window.scrollTo(0,routeScroll.get(routeHash(route))||0);
+    if(route.focus){
+      requestAnimationFrame(()=>{
+        if(serial!==navigationSerial)return;
+        const target=$(route.focus==='diagnosis'?'topic-diagnosis':'topic-'+route.focus);
+        if(target){target.classList.add('is-focus-target');target.scrollIntoView({block:'center',behavior:'smooth'});}
+      });
+    }else{
+      window.scrollTo(0,routeScroll.get(routeHash(route))||0);
+    }
     if(page==='runs')requestAnimationFrame(()=>{
       if(serial!==navigationSerial)return;
-      if(typeof sizeTaskGraph==='function')sizeTaskGraph();
+      if(activeLens==='topology'&&typeof sizeTaskGraph==='function')sizeTaskGraph();
       if(route.task&&nextRun.tasks[route.task])revealRunTask(route.task);
     });
     return true;
@@ -226,9 +257,8 @@ function updateNavigationUI(){
     if(run.title)crumbs.push(esc(run.title));
     const backLink=origin&&!fromTimeline&&routeHash(origin)!==routeHash({type:'timelines'})
       ?navLink(origin,'← 返回来源页面'):navLink({type:'timelines'},'← 全部课题');
-    const viewSwitch=`<nav class="task-view-tabs" aria-label="任务视图">${run.timeline_id?`<a href="${esc(routeHash({type:'timeline',id:run.timeline_id}))}" data-route-link>进展与结论</a>`:''}<a class="active" aria-current="page" href="${esc(routeHash({type:'run',id:run.id}))}" data-route-link>执行过程 (Run)</a></nav>`;
     updateMarkup($('run-navigation'),
-      `<div class="run-nav-left">${backLink}${viewSwitch}</div><div class="run-nav-right">${navLink(asset,'Loop 定义')}${run.superseded_by&&latest&&latest!==run.id?navLink({type:'run',id:latest},'查看接续 Run'):''}</div>`);
+      `<div class="run-nav-left">${backLink}</div><div class="run-nav-right">${run.timeline_id?navLink({type:'timeline',id:run.timeline_id},'所属 Timeline 档案'):''}${navLink(asset,'Loop 定义')}${run.superseded_by&&latest&&latest!==run.id?navLink({type:'run',id:latest},'查看接续 Run'):''}</div>`);
   }
   updateMarkup($('breadcrumbs'),crumbs.join('<span> / </span>'));
 }

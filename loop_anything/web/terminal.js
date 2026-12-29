@@ -14,16 +14,31 @@ function terminalSend(view,body){
     return api(view.url,{session_id:session,...body});
   }).catch(error=>{if(terminalView===view){view.canInput=false;view.term.options.disableStdin=true;$('terminal-error').textContent=error.message;}});
 }
-async function openTerminal(executionId,sessionId=null){
+function resolveTerminalRun(runId){
+  if(runId&&typeof run!=='undefined'&&run?.id===runId)return run;
+  if(runId&&typeof currentTimelineTopicData!=='undefined'&&currentTimelineTopicData?.workspace_run?.id===runId){
+    return currentTimelineTopicData.workspace_run;
+  }
+  if(!runId&&typeof run!=='undefined'&&run)return run;
+  if(!runId&&typeof currentTimelineTopicData!=='undefined'&&currentTimelineTopicData?.workspace_run){
+    return currentTimelineTopicData.workspace_run;
+  }
+  return null;
+}
+async function openTerminal(executionId,sessionId=null,runId=null){
   closeTerminal();
-  const attempt=run.executions.find(e=>e.id===executionId);if(!attempt)return;
-  $('terminal-title').textContent=`${attemptNode(attempt)?.label || nodeLabel(attempt.node)} · 第 ${attempt.attempt} 次执行`;
+  const targetRun=resolveTerminalRun(runId);
+  const resolvedRunId=runId||targetRun?.id||'';
+  if(!resolvedRunId)return;
+  const attempt=targetRun?.executions?.find(e=>e.id===executionId)||null;
+  const titleNode=attempt?(attemptNode(attempt,targetRun)?.label||targetRun?.loop_definition?.nodes?.[attempt.node]?.label||attempt.node):executionId;
+  $('terminal-title').textContent=attempt?`${titleNode} · 第 ${attempt.attempt} 次执行`:`执行终端 · ${executionId}`;
   $('terminal-status').textContent='连接中…';$('terminal-error').textContent='';$('terminal-screen').replaceChildren();$('terminal-session').replaceChildren();$('terminal-interrupt').disabled=true;$('terminal-recover').hidden=true;
   terminalDialog.showModal();
-  const term=new Terminal({convertEol:!attempt.implementation.terminal,disableStdin:true,cursorBlink:true,fontSize:13,scrollback:10000,theme:{background:'#151923',foreground:'#e4e8ef'},linkHandler:{activate:()=>{}}});
+  const term=new Terminal({convertEol:!(attempt?.implementation?.terminal),disableStdin:true,cursorBlink:true,fontSize:13,scrollback:10000,theme:{background:'#151923',foreground:'#e4e8ef'},linkHandler:{activate:()=>{}}});
   for(const prefix of ['', '?', '>'])for(const final of ['n','c'])term.parser.registerCsiHandler({prefix,final},()=>true);
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open($('terminal-screen'));fit.fit();
-  const view={term,fit,url:`runs/${encodeURIComponent(run.id)}/executions/${encodeURIComponent(executionId)}/terminal`,session:sessionId,cursor:0,writes:Promise.resolve(),canInput:false,timer:null,executionId};terminalView=view;
+  const view={term,fit,url:`runs/${encodeURIComponent(resolvedRunId)}/executions/${encodeURIComponent(executionId)}/terminal`,session:sessionId,cursor:0,writes:Promise.resolve(),canInput:false,timer:null,executionId,runId:resolvedRunId};terminalView=view;
   view.observer=new ResizeObserver(()=>{if(terminalView===view){fit.fit();terminalSend(view,{cols:term.cols,rows:term.rows});}});view.observer.observe($('terminal-screen'));
   term.onData(data=>{if(view.canInput)for(let i=0;i<data.length;i+=4000)terminalSend(view,{data:data.slice(i,i+4000)});});
   async function poll(){
@@ -50,10 +65,10 @@ async function openTerminal(executionId,sessionId=null){
   }
   poll();
 }
-$('terminal-session').onchange=()=>{if(terminalView)openTerminal(terminalView.executionId,$('terminal-session').value);};
+$('terminal-session').onchange=()=>{if(terminalView)openTerminal(terminalView.executionId,$('terminal-session').value,terminalView.runId);};
 $('terminal-recover').onclick=()=>safely(async()=>{const view=terminalView;if(!view)return;await api(view.url,{action:'confirm_stopped',session_id:view.session,confirmed_stopped:true});$('terminal-recover').hidden=true;toast('已记录进程停止，可以重新恢复会话');});
 $('terminal-interrupt').onclick=()=>{if(terminalView)terminalSend(terminalView,{data:'\x03'});};
-document.addEventListener('click',event=>{const button=event.target.closest('[data-open-terminal]');if(button)safely(()=>openTerminal(button.dataset.openTerminal));});
+document.addEventListener('click',event=>{const button=event.target.closest('[data-open-terminal]');if(button)safely(()=>openTerminal(button.dataset.openTerminal,null,button.dataset.openTerminalRun||null));});
 
 const resumeDialog=document.createElement('dialog');resumeDialog.id='resume-agent-dialog';resumeDialog.className='external-connect-dialog';
 resumeDialog.innerHTML=`<div class="dialog-heading"><h2>接续 / 恢复 Agent 会话</h2><button type="button" id="resume-agent-close" aria-label="关闭恢复会话">×</button></div>
@@ -90,9 +105,12 @@ $('resume-copy-handoff').onclick=()=>safely(async()=>{
   const ok=typeof copyTextReliable==='function'?await copyTextReliable($('resume-handoff-prompt').value):false;
   toast(ok?'Agent 交接指令已复制':'请手动选中指令复制');
 });
-async function openAgentSession(executionId){
-  const runId=run.id,info=await api(`runs/${encodeURIComponent(runId)}/executions/${encodeURIComponent(executionId)}/session`);
-  if(info.active_session){await openTerminal(executionId,info.active_session);return;}
+async function openAgentSession(executionId,explicitRunId=null){
+  const targetRun=resolveTerminalRun(explicitRunId);
+  const runId=explicitRunId||targetRun?.id||'';
+  if(!runId)throw new Error('找不到对应的 Run 上下文');
+  const info=await api(`runs/${encodeURIComponent(runId)}/executions/${encodeURIComponent(executionId)}/session`);
+  if(info.active_session){await openTerminal(executionId,info.active_session,runId);return;}
   resumeTarget={runId,executionId,revision:info.revision,native:info.native_session};
   $('resume-agent-notice').textContent=info.notice||'';
   $('resume-shell-block').hidden=!info.shell_command;
@@ -116,10 +134,10 @@ $('resume-agent-provider').onchange=()=>{
 };
 $('resume-agent-form').onsubmit=async event=>{
   event.preventDefault();$('resume-agent-submit').disabled=true;
-  try{const value=await api(`runs/${encodeURIComponent(resumeTarget.runId)}/executions/${encodeURIComponent(resumeTarget.executionId)}/resume`,{revision:resumeTarget.revision,previous_native_session:resumeTarget.native,provider:$('resume-agent-provider').value,native_session_id:$('resume-agent-id').value.trim(),command:readArgv($('resume-agent-command').value),message:$('resume-agent-message').value,...($('resume-agent-cwd').value.trim()?{cwd:$('resume-agent-cwd').value.trim()}:{})});resumeDialog.close();await openTerminal(resumeTarget.executionId,value.session_id);if(value.attached&&terminalView){terminalView.notice='此会话已在运行，本次要求尚未发送。请在终端输入：'+$('resume-agent-message').value;$('terminal-error').textContent=terminalView.notice;}}
+  try{const value=await api(`runs/${encodeURIComponent(resumeTarget.runId)}/executions/${encodeURIComponent(resumeTarget.executionId)}/resume`,{revision:resumeTarget.revision,previous_native_session:resumeTarget.native,provider:$('resume-agent-provider').value,native_session_id:$('resume-agent-id').value.trim(),command:readArgv($('resume-agent-command').value),message:$('resume-agent-message').value,...($('resume-agent-cwd').value.trim()?{cwd:$('resume-agent-cwd').value.trim()}:{})});resumeDialog.close();await openTerminal(resumeTarget.executionId,value.session_id,resumeTarget.runId);if(value.attached&&terminalView){terminalView.notice='此会话已在运行，本次要求尚未发送。请在终端输入：'+$('resume-agent-message').value;$('terminal-error').textContent=terminalView.notice;}}
   catch(error){$('resume-agent-error').textContent=error.message;const current=await api(runWorkspacePath(resumeTarget.runId));resumeTarget.revision=current.revision;}
   finally{$('resume-agent-submit').disabled=false;}
 };
 document.addEventListener('click',event=>{const button=event.target.closest('button');if(!button)return;const d=button.dataset;
-  if(d.agentSession)safely(()=>openAgentSession(d.agentSession));
+  if(d.agentSession)safely(()=>openAgentSession(d.agentSession,d.agentSessionRun||null));
 });

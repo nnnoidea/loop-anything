@@ -943,6 +943,7 @@ const ctx = vm.createContext({
 });
 const appSrc = fs.readFileSync('loop_anything/web/app.js', 'utf8');
 vm.runInContext(appSrc.slice(appSrc.indexOf('const nodeLabel ='), appSrc.indexOf('async function api(')), ctx);
+vm.runInContext(fs.readFileSync('loop_anything/web/run_cockpit.js', 'utf8'), ctx);
 const wsSrc = fs.readFileSync('loop_anything/web/workspace.js', 'utf8');
 vm.runInContext(wsSrc.slice(wsSrc.indexOf('const taskTime='), wsSrc.indexOf('function taskCard(')), ctx);
 const lgSrc = fs.readFileSync('loop_anything/web/loop_graph.js', 'utf8');
@@ -972,11 +973,11 @@ vm.runInContext(`
   const nHtml = notificationCards();
   assert.ok(nHtml.includes('旧评估 v4'));
 
-  // Live graph must NOT include deleted v4 nodes
-  const liveGraph = renderRunLiveGraph(wsApprove);
-  assert.ok(!liveGraph.includes('旧评估 v4'));
-  assert.ok(!liveGraph.includes('旧审批 v4'));
-  assert.ok(liveGraph.includes('data-node="train"'));
+  // Unified Cockpit preserves historical v4 contract labels on legacy tasks and exposes historical_contracts audit
+  const cockpitModel = RunCockpit.adaptRunToCockpit(wsApprove);
+  assert.ok(cockpitModel.delivery.historicalContracts.length > 0);
+  assert.ok(cockpitModel.hardFaults.some(f => f.taskId === 'approve_active' && f.title === '旧审批 v4'));
+  assert.ok(!cockpitModel.livePulse.activeTasks.some(t => t.label === '旧评估 v4'));
 
   // Hooks tab noticeScheduleHTML must NOT render ghost rows for deleted v4 nodes
   const hooksHtml = noticeScheduleHTML(wsHooks, wsHooks.settings.bindings || {});

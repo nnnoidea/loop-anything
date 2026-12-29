@@ -1,14 +1,28 @@
 """Read the Run page and only the detail panels requested by its browser."""
 
 import json
+import re
 
 from loop_anything.interfaces.agent_tasks import task_list
 from loop_anything.interfaces.run_results import display_results
-from loop_anything.runtime import node_details, timelines
+from loop_anything.runtime import monitoring, node_details, notifications, timelines, topic_view
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime.timeline_plan import task_dependencies
 from loop_anything.runtime.timeline_runtime import declared_readings
 from loop_anything.runtime.timelines import public_status
+from loop_anything.runtime.transitions import CHECK_ERROR_BACKOFF_SECONDS
+
+_extract_error_root_cause = topic_view.extract_error_root_cause
+_URL_QUERY_RE = re.compile(r'(https?://[^\s?#\'"]+)\?[^\s\'"]+')
+_URL_USERINFO_RE = re.compile(r'(https?://)[^/\s@]+@')
+_AUTH_HEADER_RE = re.compile(r'(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+')
+_SECRET_KV_RE = re.compile(r'(?i)\b([A-Za-z0-9_.-]*(?:token|api[_-]?key|secret|password|passwd|auth(?:orization)?))(\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;\'"&]+)')
+_PROTECTED_FAILURE_KINDS = frozenset({'command_start', 'agent_command'})
+
+HELD_FIRING_FIELDS = (
+    'id', 'hook', 'tasks', 'action', 'status', 'at', 'expires_at',
+    'paused_at', 'seconds', 'ref', 'title', 'why_pivoted', 'recipe_diff',
+)
 
 
 HISTORY_PAGE_SIZE = 50
@@ -96,6 +110,71 @@ def cancellation_reasons(db, run):
     return reasons
 
 
+def _redact_secrets(text):
+    value = str(text or '')
+    if not value:
+        return ''
+    value = _URL_USERINFO_RE.sub(r'\1***@', value)
+    value = _URL_QUERY_RE.sub(r'\1', value)
+    value = _AUTH_HEADER_RE.sub(r'\1[redacted]', value)
+    value = _SECRET_KV_RE.sub(r'\1\2[redacted]', value)
+    return value
+
+
+def _sanitize_check_error(error):
+    line = _extract_error_root_cause(error, limit=None)
+    if not line:
+        return ''
+    line = ' '.join(_redact_secrets(line).split())
+    return line if len(line) <= 160 else line[:159] + '…'
+
+
+def _compact_error_tail(error, summary):
+    text = str(error or '').strip()
+    if not text:
+        return ''
+    lines = [_redact_secrets(ln.rstrip()) for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ''
+    if len(lines) <= 1 and len(lines[0]) <= len(summary or ''):
+        return ''
+    tail = '\n'.join(lines[-8:])
+    return tail if len(tail) <= 800 else '…' + tail[-799:]
+
+
+def _flow_agent_decision_summary(node, outputs):
+    if not isinstance(node, dict) or node.get('builtin') != 'flow_agent':
+        return None
+    decision = (outputs or {}).get('decision')
+    if decision is None:
+        return None
+    result = {}
+    if isinstance(decision, dict):
+        conclusion = decision.get('conclusion') or decision.get('summary')
+        next_step = decision.get('next_step')
+        rationale = decision.get('rationale') or decision.get('reason')
+        for key, raw in (('conclusion', conclusion), ('next_step', next_step), ('rationale', rationale)):
+            if isinstance(raw, str) and raw.strip():
+                clean = raw.strip()
+                result[key] = clean if len(clean) <= 300 else clean[:299] + '…'
+    elif isinstance(decision, str) and decision.strip():
+        clean = decision.strip()
+        result['conclusion'] = clean if len(clean) <= 300 else clean[:299] + '…'
+    return result or None
+
+
+def held_hook_firings(run):
+    items = []
+    for firing in (run.get('hook_firings') or []):
+        if not isinstance(firing, dict) or firing.get('status') != 'held':
+            continue
+        proj = pick(firing, *HELD_FIRING_FIELDS)
+        if isinstance(proj.get('recipe_diff'), list):
+            proj['recipe_diff'] = [_redact_secrets(str(x)) for x in proj['recipe_diff']]
+        items.append(proj)
+    return items
+
+
 def failure_summary(attempt):
     if attempt.get('observation_error'):
         return '采集异常，外部任务状态待确认。'
@@ -106,7 +185,7 @@ def failure_summary(attempt):
     error = attempt.get('error')
     if not error:
         return ''
-    line = str(error).strip().splitlines()[0].strip()
+    line = _redact_secrets(_extract_error_root_cause(error, limit=None))
     return line if len(line) <= 200 else line[:199] + '…'
 
 
@@ -137,8 +216,8 @@ def workspace_rounds(run):
 
 def attempt_summary(attempt, node, records, allow_approval=False, include_content=False):
     result = pick(attempt, 'id', 'node', 'task_id', 'attempt', 'status', 'created_at', 'started_at',
-                  'completed_at', 'worker_active', 'activity_progress', 'child_run_id', 'child_status',
-                  'contract_id')
+                  'completed_at', 'worker_active', 'activity_progress', 'activity_progress_at',
+                  'child_run_id', 'child_status', 'contract_id')
     implementation = attempt['implementation']
     result['implementation'] = pick(implementation, 'kind', 'terminal', 'event', 'agent_model')
     readings, content = display_results(node, records, attempt.get('outputs'))
@@ -148,19 +227,37 @@ def attempt_summary(attempt, node, records, allow_approval=False, include_conten
         result['input_readout'] = inputs
     if content:
         result['has_result_content'] = True
+        result_files = [item for item in content if isinstance(item, dict) and item.get('file')]
+        if result_files:
+            result['result_files'] = result_files
         if include_content:
             result['result_content'] = content
+    decision_summary = _flow_agent_decision_summary(node, attempt.get('outputs'))
+    if decision_summary:
+        result['decision_summary'] = decision_summary
     if isinstance(attempt.get('wait'), dict):
         result['wait'] = pick(attempt['wait'], 'key', 'until', 'deadline')
     if attempt.get('observation_error'):
         result['observation_error'] = True
     elif attempt.get('check_error_count'):
         result['check_error_count'] = attempt['check_error_count']
+        result['check_error_limit'] = len(CHECK_ERROR_BACKOFF_SECONDS)
         if attempt.get('wake_at') is not None:
             result['wake_at'] = attempt['wake_at']
+        check_summary = _sanitize_check_error(attempt.get('last_check_error'))
+        if check_summary:
+            result['check_error_summary'] = check_summary
     summary = failure_summary(attempt)
     if summary:
         result['failure_summary'] = summary
+    if (attempt.get('status') == 'fault' and attempt.get('error')
+            and not attempt.get('observation_error')
+            and attempt.get('failure_kind') not in _PROTECTED_FAILURE_KINDS):
+        tail = _compact_error_tail(attempt.get('error'), summary)
+        if tail:
+            result['has_error_tail'] = True
+            if include_content:
+                result['error_tail'] = tail
     if allow_approval and attempt['status'] == 'approval' and implementation['kind'] == 'approval':
         result.update(pick(attempt, 'token'))
     return result
@@ -230,8 +327,7 @@ def notification_view(view, run):
             item['sender'] = pick(notice['sender'], 'label')
         view['notifications'].append(item)
     view['events'] = [pick(event, 'name', 'key') for event in run['events']]
-    view['hook_firings'] = [pick(firing, 'id', 'status', 'tasks') for firing in run['hook_firings']
-                            if firing['status'] == 'held']
+    view['hook_firings'] = held_hook_firings(run)
 
 
 def read_workspace(store, runtime, run_id, query):
@@ -268,10 +364,60 @@ def read_workspace(store, runtime, run_id, query):
         attempt = next((e for e in run['executions'] if e['id'] == task.get('execution_id')), None) if task else None
         config = configs.get((attempt or {}).get('contract_id') or task.get('contract_id') or task['spec']['node']) if task else None
         details = node_details.project(db, run_id, attempt, config) if (attempt and config) else None
+        charts = monitoring.run_charts(db, {'id': run['id'], 'title': run.get('title', ''), 'timeline_id': run.get('timeline_id')})
+        hot_updates = []
+        hrows = [json.loads(r[0]) for r in db.execute(
+            """SELECT document FROM timeline_parts
+               WHERE run_id=? AND section='history' AND json_extract(document, '$.kind')='method_updated'
+               ORDER BY position ASC""", (run_id,))]
+        if hrows:
+            ver_by_key = {run.get('loop_key', ''): (run.get('loop_definition') or {}).get('version', '')}
+            for entry in (run.get('historical_contracts') or {}).values():
+                if isinstance(entry, dict) and entry.get('loop_key') and entry.get('loop_version'):
+                    ver_by_key.setdefault(entry['loop_key'], entry['loop_version'])
+            missing_keys = {
+                k for h in hrows if isinstance(h.get('detail'), dict)
+                for k in (h['detail'].get('previous'), h['detail'].get('key'))
+                if isinstance(k, str) and k and k not in ver_by_key
+            }
+            if missing_keys:
+                for krow in db.execute(
+                    "SELECT key, json_extract(document, '$.version') FROM loop_definitions WHERE key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(missing_keys)),),
+                ):
+                    if krow[1]:
+                        ver_by_key[krow[0]] = krow[1]
+            for h in hrows:
+                detail = h.get('detail') if isinstance(h.get('detail'), dict) else {}
+                from_key = str(detail.get('previous') or '')
+                to_key = str(detail.get('key') or '')
+                hot_updates.append({
+                    'at': h.get('at'),
+                    'from_key': from_key,
+                    'to_key': to_key,
+                    'from_version': str(ver_by_key.get(from_key) or ''),
+                    'to_version': str(ver_by_key.get(to_key) or ''),
+                })
+        tl_raw = run.get('timeline') or {}
+        raw_sub = tl_raw.get('subscription')
+        if not isinstance(raw_sub, dict):
+            n_rt = (run.get('settings') or {}).get('notification_route') or ''
+            raw_sub = {'route': n_rt if n_rt not in ('user', 'default') else '', 'preset': 'core', 'highlight': False}
+        tl_owner = str(tl_raw.get('owner') or run.get('created_by') or '').strip()
+        tl_sub = notifications.normalize_topic_subscription(store, raw_sub, owner=tl_owner, _db=db)
 
     view = pick(run, 'id', 'title', 'revision', 'status', 'timeline_id', 'loop_key', 'created_by',
-                'archived_at', 'last_activity_at', 'superseded_by', 'follow_loop_updates')
-    view['timeline'] = pick(run.get('timeline') or {}, 'active_run_id', 'title', 'objective')
+                'created_at', 'attention_error', 'archived_at', 'last_activity_at', 'superseded_by',
+                'follow_loop_updates')
+    if isinstance(run.get('completion'), dict):
+        view['completion'] = pick(run['completion'], 'reason', 'at', 'settings_revision')
+    view['charts'] = charts
+    if hot_updates:
+        view['hot_updates'] = hot_updates
+    view['timeline'] = dict(
+        pick(tl_raw, 'active_run_id', 'title', 'objective', 'tags', 'owner', 'external_ref'),
+        subscription=pick(tl_sub, 'route', 'preset', 'highlight', 'subscribed', 'label'),
+    )
     view['recovery'] = dict(repair_policy, guardian=recovery_guardian.status(store.filename),
                             latest=dict(repair_event) if repair_event else None,
                             loop_owned=bool(run['settings'].get('fallback_node') or run['settings'].get('global_agent_node')))
@@ -298,7 +444,7 @@ def read_workspace(store, runtime, run_id, query):
                     e['implementation']['kind'] in ('approval', 'event') and e['status'] in ('approval', 'waiting')), None)
     view['loop_definition'] = dict(
         pick(loop, 'id', 'name', 'version'),
-        nodes={key: pick(node, 'label', 'description', 'readout', 'outputs', 'routes', 'plan_nodes') for key, node in nodes.items()},
+        nodes={key: pick(node, 'label', 'description', 'readout', 'outputs', 'routes', 'plan_nodes', 'builtin') for key, node in nodes.items()},
         plans={
             pname: {'steps': {sname: {'node': step.get('node')} for sname, step in (pdef.get('steps') or {}).items() if isinstance(step, dict)}}
             for pname, pdef in (loop.get('plans') or {}).items() if isinstance(pdef, dict)
@@ -350,9 +496,9 @@ def read_workspace(store, runtime, run_id, query):
     view['executions'] = [attempt_summary(e, timelines.node_for_attempt(run, e), timelines.schemas_for_attempt(run, e),
                                           allow_approval=e['id'] == selected_execution, include_content=e['task_id'] == task_id)
                           for e in run['executions']]
-    if config or waiting or any(e.get('result_content') for e in view['executions']):
+    if config or waiting or any(e.get('result_content') or e.get('error_tail') for e in view['executions']):
         view['workspace_view']['task'] = task_id
-    view.update(notifications=[], events=[], hook_firings=[])
+    view.update(notifications=[], events=[], hook_firings=held_hook_firings(run))
     if tab == 'hooks':
         notification_view(view, run)
     return view

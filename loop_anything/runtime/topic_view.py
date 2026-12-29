@@ -1,9 +1,51 @@
 """Canonical unified Topic view directly over `work_timelines` (native Loop Runs + external Push Timelines)."""
 import json
+import re
 
 from loop_anything.runtime.model import Invalid
 from loop_anything.runtime import external_reports, notifications, timelines, work
 from loop_anything.runtime.topic_alerts import STATUS_LABELS
+
+_TRACEBACK_RE = re.compile(r'Traceback \(most recent call last\):|File "[^"]+", line \d+')
+_UNDERLINE_NOISE_RE = re.compile(r'^[\s^~`|=\-]+$')
+
+
+def extract_error_root_cause(error, limit=200):
+    """Extract the most informative single line from an error string.
+
+    For stack traces (Python Traceback / File "...", line N), pick the bottom-most
+    meaningful line (skipping caret/tilde underline noise). For plain errors, pick
+    the first non-empty line. Pass limit=None to skip truncation (for pre-truncation redaction).
+    """
+    text = str(error or '').strip()
+    if not text:
+        return ''
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ''
+    if _TRACEBACK_RE.search(text):
+        picked = ''
+        for line in reversed(lines):
+            if not _UNDERLINE_NOISE_RE.match(line):
+                picked = line
+                break
+        line = picked or lines[-1]
+    else:
+        line = lines[0]
+    if limit is None or len(line) <= limit:
+        return line
+    return line[:limit - 1] + '…'
+
+
+def _sanitize_incident(incident):
+    if not isinstance(incident, dict):
+        return incident
+    summary = incident.get('summary')
+    if isinstance(summary, str) and _TRACEBACK_RE.search(summary):
+        excerpt = incident.get('excerpt')
+        source = excerpt if (isinstance(excerpt, str) and excerpt.strip()) else summary
+        return dict(incident, summary=extract_error_root_cause(source))
+    return incident
 
 
 def _extract_sparkline(charts):
@@ -61,9 +103,13 @@ def read_unified_topic(store, target_id, *, engine=None):
             primary_metric = ext.get('primary_metric') or (
                 {'name': sparkline['label'], 'value': sparkline['latest']} if sparkline else None
             )
-            incidents = list((ext.get('active_incidents') or {}).values())
+            incidents = [_sanitize_incident(inc) for inc in (ext.get('active_incidents') or {}).values()]
             if not incidents and ext.get('last_error') and st == 'failed':
-                incidents = [ext['last_error']]
+                incidents = [_sanitize_incident(ext['last_error'])]
+            headline = ext.get('headline') or tl.get('objective') or ''
+            if isinstance(headline, str) and _TRACEBACK_RE.search(headline):
+                inc_sum = next((inc.get('summary') for inc in incidents if isinstance(inc, dict) and inc.get('summary')), '')
+                headline = inc_sum or extract_error_root_cause(headline)
             resolved_steps = external_reports.resolve_steps(ext)
             step_progress = external_reports.summarize_steps(resolved_steps)
             return {
@@ -73,6 +119,9 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'source_kind': 'external_push',
                 'external_key': tl.get('external_key') or '',
                 'title': tl.get('title') or tl_id,
+                'objective': tl.get('objective') or '',
+                'constraints': tl.get('constraints') or '',
+                'created_at': float(tl.get('created_at') or 0.0),
                 'owner': tl.get('owner') or '',
                 'tags': list(tl.get('tags') or []),
                 'external_ref': tl.get('external_ref'),
@@ -81,7 +130,7 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'stage': ext.get('stage') or '',
                 'steps': resolved_steps,
                 'step_progress': step_progress,
-                'headline': ext.get('headline') or tl.get('objective') or '',
+                'headline': headline,
                 'primary_metric': primary_metric,
                 'sparkline': sparkline,
                 'rounds': rounds,
@@ -94,6 +143,7 @@ def read_unified_topic(store, target_id, *, engine=None):
                 'observed_failure_modes': list(ext.get('observed_failure_modes') or []),
                 'failure_count': int(ext.get('failure_count') or 0),
                 'heartbeat_ttl_seconds': ext.get('heartbeat_ttl_seconds'),
+                'stall_deadline_at': ext.get('stall_deadline_at'),
                 'dormant': bool(ext.get('dormant')),
                 'charts': charts,
                 'subscription': sub,

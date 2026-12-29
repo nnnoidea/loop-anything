@@ -37,7 +37,8 @@ $('platform-power-switch').onchange=()=>safely(async()=>{
   finally{powerPending=false;await refresh();}
 });
 let promptDefaults={};
-let progressSignature = '', liveGraphSignature = '', listSignature = '', inspectSignature = '';
+let activeLens = 'cockpit', cockpitMetric = '', cockpitFocusedRound = '', listSignature = '', inspectSignature = '';
+const cockpitPolarityOverrides = new Map();
 let runViewRequest=null, runViewFailure=null;
 const runViewTimeout=25000;
 const time = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12:false});
@@ -79,7 +80,7 @@ function runWorkspacePath(id,{tab='task-history',task=''}={}){
   return 'runs/'+encodeURIComponent(id)+'?'+query;
 }
 function visibleRunView(){
-  return {tab:activeTab,task:activeTab==='task-history'&&taskNeedsDetail(selectedTask)?selectedTask:''};
+  return {tab:activeTab,task:activeTab==='task-history'&&activeLens==='topology'&&taskNeedsDetail(selectedTask)?selectedTask:''};
 }
 async function fetchRunView(path,controller){
   return api(path,undefined,{signal:controller.signal,timeout:runViewTimeout});
@@ -175,6 +176,98 @@ async function refresh({initialBoot=false}={}) {
 async function selectRun(id) {
   await navigateTo({type:'run',id});
 }
+function pickPriorityTaskForTopology(value){
+  const tasks=Object.values(value?.tasks||{});
+  if(!tasks.length)return null;
+  const attempts=new Map((value.executions||[]).map(e=>[e.id,e]));
+  const heldTask=(value.hook_firings||[]).find(f=>f.status==='held'&&f.tasks&&value.tasks[f.tasks])?.tasks;
+  if(heldTask)return heldTask;
+  const prio=[
+    t=>['fault','stale','approval','waiting_user','unresolved'].includes(t.status)||attempts.get(t.execution_id)?.observation_error,
+    t=>t.status==='waiting'&&Number(attempts.get(t.execution_id)?.check_error_count)>0,
+    t=>['executing','waiting','decision'].includes(t.status),
+    t=>t.status==='completed'&&t.spec?.node!=='$flow_agent',
+  ];
+  for(const match of prio){
+    const hit=tasks.find(match);
+    if(hit)return hit.id;
+  }
+  return tasks[0]?.id||null;
+}
+
+function setRunLens(lens,{syncRoute=true}={}){
+  const next=['cockpit','topology','journal'].includes(lens)?lens:'cockpit';
+  activeLens=next;
+  activeTab='task-history';
+  if(next==='topology'&&!selectedTask&&run){
+    selectedTask=pickPriorityTaskForTopology(run);
+  }
+  inspectSignature='';
+  if(syncRoute&&page==='runs'&&run){
+    const route={type:'run',id:run.id,...(next==='topology'&&selectedTask?{task:selectedTask}:{}),...(next!=='cockpit'?{lens:next}:{})};
+    activeRoute=route;
+    history.replaceState(null,'',routeHash(route));
+  }
+  if(run){
+    renderRun({preserveSelection:true});
+    if(next==='topology')requestAnimationFrame(()=>{
+      if(typeof sizeTaskGraph==='function')sizeTaskGraph();
+      if(selectedTask&&run?.tasks?.[selectedTask]&&typeof revealRunTask==='function')revealRunTask(selectedTask,true);
+    });
+  }
+}
+
+function syncRunWorkspaceLayout(){
+  const main=document.querySelector('#workspace .tasks-main');
+  const viewEl=$('run-cockpit-view');
+  const utilityOpen=activeTab!=='task-history';
+  if(main)main.hidden=!utilityOpen&&activeLens!=='topology';
+  if(viewEl)viewEl.hidden=utilityOpen;
+}
+
+function renderRunCockpit(preserveSelection=false){
+  const barEl=$('run-cockpit-bar'), viewEl=$('run-cockpit-view');
+  if(!barEl||!viewEl||!run||typeof RunCockpit==='undefined')return;
+  const model=RunCockpit.adaptRunToCockpit(run,{
+    selectedMetric:cockpitMetric,
+    polarityOverrides:cockpitPolarityOverrides,
+  });
+  const utilityTabActive=activeTab!=='task-history';
+  const state={lens:activeLens,selectedTask,focusedRound:cockpitFocusedRound,showSubscription:true,utilityTabActive};
+  const barHtml=RunCockpit.renderCockpitBar(model,state);
+  const viewHtml=RunCockpit.renderCockpitView(model,state);
+  RunCockpit.patchDOM(barEl,barHtml,{preserveSelection});
+  if(!utilityTabActive)RunCockpit.patchDOM(viewEl,viewHtml,{preserveSelection});
+  RunCockpit.bindCockpit($('workspace'),{
+    getRunId:()=>run?.id||'',
+    onLensChange:lens=>setRunLens(lens),
+    onMetricChange:key=>{cockpitMetric=key;renderRunCockpit(false);},
+    onFlipPolarity:(key,curLower,scopeId)=>{
+      const sKey=scopeId?`${scopeId}::${key}`:key;
+      cockpitPolarityOverrides.set(sKey,!curLower);
+      renderRunCockpit(false);
+    },
+    onFocusTask:taskId=>{
+      if(!run?.tasks?.[taskId])return;
+      selectedTask=taskId;
+      setRunLens('topology');
+    },
+    onFocusRound:roundKey=>{
+      cockpitFocusedRound=roundKey;
+      renderRunCockpit(false);
+      requestAnimationFrame(()=>{
+        const target=viewEl.querySelector(`[data-cockpit-round="${CSS.escape(roundKey)}"]`);
+        if(target){
+          if(target.tagName==='DETAILS')target.open=true;
+          target.scrollIntoView({block:'center',behavior:'smooth'});
+        }
+      });
+    },
+    onMutated:()=>refresh(),
+  });
+  syncRunWorkspaceLayout();
+}
+
 function renderRun({preserveSelection=false}={}) {
   updateNavigationUI();
   const loopName=run.loop_definition.name||run.loop_definition.id;
@@ -196,21 +289,7 @@ function renderRun({preserveSelection=false}={}) {
   $('pause-run').textContent = run.status === 'paused' ? '▷ 恢复' : 'Ⅱ 暂停';
   $('pause-run').hidden = $('stop-run').hidden = Boolean(run.superseded_by);
   $('pause-run').disabled = $('stop-run').disabled = ended;
-  if(typeof renderRunLiveGraph==='function'){
-    const liveHtml=renderRunLiveGraph(run);
-    const liveEl=$('run-live-graph');
-    if(liveEl&&liveGraphSignature!==liveHtml&&(!preserveSelection||!hasTextSelection(liveEl))){
-      liveEl.innerHTML=liveHtml;
-      liveEl.hidden=!liveHtml;
-      liveGraphSignature=liveHtml;
-    }
-  }
-  const progress=runningNodesHTML(run);
-  if(progressSignature!==progress&&(!preserveSelection||!hasTextSelection($('run-progress')))){
-    $('run-progress').innerHTML=progress;
-    $('run-progress').hidden=!progress;
-    progressSignature=progress;
-  }
+  renderRunCockpit(preserveSelection);
   renderTimelineSettings(preserveSelection);
   if (!['TEXTAREA','INPUT','SELECT'].includes(document.activeElement?.tagName) || !document.activeElement.closest('#inspect')) renderInspect({preserveSelection});
   loadSettings(preserveSelection);
@@ -237,8 +316,6 @@ function renderInspect({preserveSelection=false}={}) {
   if(preserveSelection&&hasTextSelection($('inspect')))return;
   const error=runViewFailure?.path===path&&runViewFailure.serial===navigationSerial?runViewFailure.message:'';
   const ready=!run.workspace_view||Object.keys(wanted).every(key=>run.workspace_view[key]===wanted[key]);
-  const signature = pretty([run.id,filterNode,wanted,ready,error,run.executions,run.changed_tasks,run.settings.revision,run.tasks,run.agent_sessions,run.task_dependencies,run.agent_tasks,run.task_dispositions,run.notifications,run.events,run.hook_firings,run.controls_available]);
-  if(inspectSignature===signature)return;inspectSignature=signature;
   const issues=runAttentionItems(run);
   $('run-task-count').textContent=issues.length||'';
   document.querySelectorAll('.run-tabs [data-tab]').forEach(el=>{
@@ -247,7 +324,15 @@ function renderInspect({preserveSelection=false}={}) {
     el.setAttribute('aria-pressed',String(selected));
     if(el.dataset.tab==='tasks')el.hidden=!selected&&!issues.length;
     if(el.dataset.tab==='hooks')el.hidden=!selected&&!run.controls_available;
+    if(el.dataset.tab==='activity')el.hidden=!selected;
   });
+  syncRunWorkspaceLayout();
+  if(activeTab==='task-history'&&activeLens!=='topology'){
+    inspectSignature='';
+    return;
+  }
+  const signature = pretty([run.id,filterNode,wanted,ready,error,run.executions,run.changed_tasks,run.settings.revision,run.tasks,run.agent_sessions,run.task_dependencies,run.agent_tasks,run.task_dispositions,run.notifications,run.events,run.hook_firings,run.controls_available,run.history,run.history_total]);
+  if(inspectSignature===signature)return;inspectSignature=signature;
   const detailError=!ready&&wanted.task?error:'';
   const content=!ready&&activeTab!=='task-history'
     ?(error?'':'<p class="empty-inline" role="status">正在读取…</p>')
@@ -261,12 +346,14 @@ document.addEventListener('click',event=>safely(async()=>{
   if(button.classList.contains('close-dialog')){button.closest('dialog').close();return;}
   const d=button.dataset;
   if(d.run){await selectRun(d.run);return;}
-  if(d.node){filterNode=d.node;activeTab='task-history';inspectSignature='';renderInspect();return;}
+  if(d.node){filterNode=d.node;activeLens='topology';activeTab='task-history';inspectSignature='';renderRun();return;}
   if(d.tab){
-    activeTab=d.tab;renderInspect();
     const menu=button.closest('.run-menu');
     if(menu)menu.open=false;
-    if(menu||button.closest('#attention'))document.querySelector('.run-tabs').scrollIntoView({block:'start'});
+    if(d.tab==='task-history'){setRunLens('topology');return;}
+    activeTab=d.tab;
+    renderRunCockpit(true);renderInspect();
+    if(menu||button.closest('#attention')||button.closest('#run-cockpit-view'))document.querySelector('.run-tabs')?.scrollIntoView({block:'start'});
     return;
   }
   if(d.retryRunView!==undefined){runViewFailure=null;renderInspect();await refreshRunWorkspace();return;}

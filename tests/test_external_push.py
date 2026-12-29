@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class ExternalPushTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
+        td_kwargs = {'ignore_cleanup_errors': True} if (os.name == 'nt' and sys.version_info >= (3, 10)) else {}
+        self.tmp = tempfile.TemporaryDirectory(**td_kwargs)
         self.db_path = Path(self.tmp.name) / 'test.sqlite3'
         self.store = Store(self.db_path)
         self.tools = PlatformTools(self.store)
@@ -385,7 +386,8 @@ class ExternalPushTests(unittest.TestCase):
 
 class AuditHardeningTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == 'nt'))
+        td_kwargs = {'ignore_cleanup_errors': True} if (os.name == 'nt' and sys.version_info >= (3, 10)) else {}
+        self.tmp = tempfile.TemporaryDirectory(**td_kwargs)
         self.db_path = Path(self.tmp.name) / 'audit.sqlite3'
         self.store = Store(str(self.db_path))
         self.tools = PlatformTools(self.store)
@@ -990,6 +992,41 @@ console.log('WEB_STEP_RAIL_OK');
         proc = subprocess.run(['node', '-e', script], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn('WEB_STEP_RAIL_OK', proc.stdout)
+
+    def test_topic_view_exposes_cockpit_metadata_and_sanitizes_incident_traceback(self):
+        res = external_reports.report(self.store, {
+            'external_key': 'cockpit:ext-meta',
+            'title': 'External Cockpit Meta',
+            'objective': 'Reach target benchmark',
+            'constraints': 'Keep runtime under 2h',
+            'status': 'running',
+            'stage': 'eval',
+            'heartbeat_ttl_seconds': 600,
+        })
+        tl_id = res['timeline_id']
+        raw_tb = (
+            'Traceback (most recent call last):\n'
+            '  File "/runner/job.py", line 17, in run\n'
+            '    step()\n'
+            '    ^^^^^^\n'
+            'ValueError: Invalid batch checksum\n'
+        )
+        truncated_summary = 'Traceback (most recent call last):\n  File "/runner/job.py", line 17, in run'
+        external_reports.report(self.store, {
+            'external_key': 'cockpit:ext-meta',
+            'status': 'failed',
+            'stage': 'eval',
+            'summary': raw_tb,
+            'error': {'key': 'checksum', 'summary': truncated_summary, 'excerpt': raw_tb},
+        })
+        topic = topic_view.read_unified_topic(self.store, tl_id)
+        self.assertEqual(topic['objective'], 'Reach target benchmark')
+        self.assertEqual(topic['constraints'], 'Keep runtime under 2h')
+        self.assertIsInstance(topic['created_at'], float)
+        self.assertGreater(topic['created_at'], 0)
+        self.assertIn('stall_deadline_at', topic)
+        self.assertEqual(topic['incidents'][0]['summary'], 'ValueError: Invalid batch checksum')
+        self.assertEqual(topic['headline'], 'ValueError: Invalid batch checksum')
 
 
 if __name__ == '__main__':

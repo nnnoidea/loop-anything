@@ -5,6 +5,7 @@ The module contains no application names, simulated outcomes or domain policies.
 import copy
 from loop_anything.runtime.agent_prompt import task_context, mask_prompt
 import json
+import re
 import sqlite3
 import time
 import math
@@ -302,10 +303,19 @@ class TimelineRuntime:
             recipe_diff = [str(x) for x in raw_diff[:4] if str(x).strip()]
         else:
             params = tasks['spec'].get('parameters') or {}
-            recipe_diff = [f'{k}={v}' for k, v in params.items() if k != 'rationale' and isinstance(v, (str, int, float, bool))][:4]
+            sensitive_re = re.compile(r'(?i)(?:token|api[_-]?key|secret|password|passwd|auth)')
+            recipe_diff = [
+                f'{k}={v}' for k, v in params.items()
+                if k != 'rationale' and not sensitive_re.search(str(k)) and isinstance(v, (str, int, float, bool))
+            ][:4]
             if not recipe_diff:
                 resolved_vals = self.resolve_inputs(run, tasks)[0]
-                recipe_diff = [f'{k}={v}' for k, v in resolved_vals.items() if isinstance(v, (str, int, float, bool))][:4]
+                recipe_diff = [
+                    f"{r['label']}={r['value']}"
+                    for r in declared_readings(node_doc, 'inputs', resolved_vals)
+                    if r.get('label') and not sensitive_re.search(str(r.get('label', '')))
+                    and isinstance(r.get('value'), (str, int, float, bool))
+                ][:4]
 
         firing = {
             'id': key,
@@ -1631,10 +1641,13 @@ class TimelineRuntime:
                     if f.get('status') == 'held' and f.get('action') == 'soft_gate':
                         f['paused_at'] = now_ts
             if action == 'resume':
+                now_ts = time.time()
                 run['agent_failures'] = 0
                 for f in run.get('hook_firings') or []:
                     if f.get('status') == 'held':
-                        f.pop('paused_at', None)
+                        paused_at = f.pop('paused_at', None)
+                        if paused_at is not None and f.get('action') == 'soft_gate' and isinstance(f.get('expires_at'), (int, float)):
+                            f['expires_at'] = float(f['expires_at']) + max(0.0, now_ts - float(paused_at))
                 for task in run['tasks'].values():
                     task.pop('agent_failures', None)
             if action == 'terminate':
