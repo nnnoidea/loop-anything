@@ -239,7 +239,7 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 self.send({'executors': engine.executors.list()})
                 return
             if len(parts) == 6 and parts[:2] == ['api', 'runs'] and parts[3] == 'executions' and parts[5] in ('terminal','session'):
-                engine.execution(store.get(parts[2]), parts[4])
+                store.execution_status(parts[2], parts[4])
                 if parts[5]=='session':
                     from loop_anything.runtime.native_sessions import preparation
                     self.send(preparation(engine,parts[2],parts[4]));return
@@ -387,7 +387,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                 source = None
                 try:
                     query = parse_qs(urlsplit(self.path).query)
-                    run = store.get(parts[2])
+                    run = store.get(
+                        parts[2], include_history=False, include_arrangements=False,
+                        include_business_state=False, include_records=False,
+                    )
                     attempt = engine.execution(run, query['execution'][0])
                     target = resolve_artifact_file(store, run, attempt, query['output'][0], json.loads(query.get('path', ['[]'])[0]))
                     mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
@@ -426,7 +429,10 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         return
             elif len(parts) == 4 and parts[:2] == ['api', 'runs'] and parts[3] == 'tasks':
                 from loop_anything.interfaces.agent_tasks import task_list
-                self.send(task_list(store.get(parts[2]), engine.timeline_runtime))
+                self.send(task_list(
+                    store.get(parts[2], include_history=False, include_arrangements=False, include_business_state=False),
+                    engine.timeline_runtime,
+                ))
             elif len(parts) == 5 and parts[:2] == ['api', 'runs'] and parts[3] == 'snapshot':
                 run = store.get(parts[2])
                 execution = engine.execution(run, parts[4])
@@ -725,7 +731,13 @@ def serve(store, engine, port, initial_run=None, protection=None, open_browser=F
                         if body.get('tool') == 'list':
                             from loop_anything.interfaces.agent_tasks import require_owner
                             if body.get('token') is not None:
-                                require_owner(store.get(run_id), body['token'])
+                                require_owner(
+                                    store.get(
+                                        run_id, include_history=False, include_arrangements=False,
+                                        include_business_state=False, include_records=False,
+                                    ),
+                                    body['token'],
+                                )
                             self.send(session.definitions())
                             return
                         arguments=dict(body.get('arguments',{}),run_id=run_id)

@@ -162,7 +162,7 @@ class Executors:
             if job['state'] not in FINAL or job.get('applied'):raise Conflict('Only an unresolved execution receipt needs stop confirmation')
             meta=job['metadata']
             if meta.get('kind') in ('task','resume'):
-                run=self.store._load(db,meta['run_id']);attempt=self.engine.execution(run,meta['execution_id'])
+                run=self.store._load(db,meta['run_id'],include_history=False,include_arrangements=False,include_business_state=False,include_records=False);attempt=self.engine.execution(run,meta['execution_id'])
                 if attempt.get('worker_active')==ident:
                     owners=[o for o in run.get('agent_sessions',[]) if o.get('resume_session')==ident or not o.get('resume_session') and o.get('execution_id')==attempt['id']]
                     for owner in owners:recover_owner(self.store,run['id'],owner['token'],confirmed_stopped=True,_db=db)
@@ -239,9 +239,8 @@ class Executors:
             reason=session.check()
             if reason:self.control(ident,reason=reason)
         elif job['metadata'].get('kind')=='task':
-            meta=job['metadata'];current=self.store.get(meta['run_id'])
-            attempt=self.engine.execution(current,meta['execution_id'])
-            if current['status']=='terminated' or attempt['status'] in ('cancelled','stale'):
+            meta=job['metadata'];st=self.store.execution_status(meta['run_id'],meta['execution_id'])
+            if st['status']=='terminated' or st['execution']['status'] in ('cancelled','stale'):
                 self.control(ident,reason='revoked')
 
     def sync_job(self, root, job):
@@ -366,12 +365,12 @@ def reattach_resume(engine, job):
     """Reattach the existing process receipt; never launch another CLI on recovery."""
     from loop_anything.interfaces.agent_tasks import owner_for,release_in_run
     metadata=job['metadata'];run_id=metadata['run_id'];execution_id=metadata['execution_id']
-    current=engine.store.get(run_id)
+    current=engine.store.execution_status(run_id)
     owner=next((o for o in current.get('agent_sessions',[]) if o.get('resume_session')==job['id']),None)
     token=owner['token'] if owner else None
     session=engine.terminals.attach(job['id'],[token] if token else [])
     def check():
-        latest=engine.store.get(run_id)
+        latest=engine.store.execution_status(run_id)
         if not token or not owner_for(latest,token):return 'finished'
         if latest['status'] in ('completed','terminated'):return 'revoked'
     session.check=check

@@ -20,7 +20,12 @@ def object_schema(properties, required=None):
             'additionalProperties': False}
 
 def agent_calls(run):
-    return sum(h['kind'] == 'agent_acquired' and h['detail']['kind'] == 'background' for h in run['history'])
+    ctx = Store.edit_context_for(run)
+    base = ctx['persisted_agent_calls'] if ctx is not None else 0
+    return base + sum(
+        h['kind'] == 'agent_acquired' and h['detail']['kind'] == 'background'
+        for h in run['history']
+    )
 
 
 def node_for(run, node_id):
@@ -171,7 +176,7 @@ def task_list(run, runtime, owner=None):
                 'items': [], 'waiting': [], 'has_tasks': False, 'state': run['status'],
                 'owners': [{k: v for k, v in o.items() if k != 'token'} for o in run.get('agent_sessions', [])]}
     # Readiness updates pending Task fields and may append a diagnostic to history.
-    view = dict(run, tasks=run['tasks'].copy(), history=run['history'].copy())
+    view = dict(run, tasks=run['tasks'].copy(), history=[])
     for ident, task in run['tasks'].items():
         if task['status'] not in PENDING:
             continue
@@ -248,7 +253,7 @@ def execution(run, execution_id):
     return next(e for e in run['executions'] if e['id'] == execution_id)
 
 
-def change_task_in_run(run, arguments, actor=None):
+def change_task_in_run(run, arguments, actor=None, *, store=None):
     tasks = run['tasks'].get(arguments['task_id'])
     if not tasks:
         raise Invalid('Unknown business Task')
@@ -277,7 +282,25 @@ def change_task_in_run(run, arguments, actor=None):
         current.pop('last_check_error', None)
         current.pop('error', None)
         if current.get('lifecycle_state') in TERMINAL:
-            last_check = next(h for h in reversed(run['history']) if h.get('execution') == current['id'] and h['kind'] == 'transition' and h.get('detail', {}).get('event') == 'check_error')
+            last_check = next(
+                (h for h in reversed(run['history'])
+                 if h.get('execution') == current['id']
+                 and h['kind'] == 'transition'
+                 and h.get('detail', {}).get('event') == 'check_error'),
+                None,
+            )
+            if last_check is None:
+                ctx = Store.edit_context_for(run)
+                if ctx is not None:
+                    last_check = ctx['history_lookup']('last_check_error', current['id'])
+                elif store is not None and run.get('id'):
+                    with store.connection() as db:
+                        db.execute('BEGIN')
+                        last_check = store.last_transition(
+                            db, run['id'], current['id'], event='check_error', terminal_only=True,
+                        )
+            if last_check is None:
+                raise StopIteration
             current['lifecycle_state'] = last_check['detail']['from']
         revoke_execution_token(current)
         current.update(status='waiting', wake_at=time.time(), token=uid('attempt'))
@@ -327,13 +350,13 @@ def change_task_in_run(run, arguments, actor=None):
     Store.log(run, 'agent_action_change', arguments['reason'], detail={'tasks': tasks['id'], 'operation': op, 'before_revision': before_revision, 'after_revision': tasks.get('revision'), 'actor': actor, 'before': before, 'after': copy.deepcopy(tasks['spec'])})
 
 
-def apply_task_edit(run, tool, arguments, origin, owner=None):
+def apply_task_edit(run, tool, arguments, origin, owner=None, *, store=None):
     from loop_anything.runtime.timeline_plan import add_task, build_plan
     if run['status'] in ('completed', 'terminated'):
         raise Conflict('Run ended')
     if tool == 'change_task':
         guard_write(run, owner['token'] if owner else None, arguments['task_id'])
-        change_task_in_run(run, arguments, owner)
+        change_task_in_run(run, arguments, owner, store=store)
         return {'updated': True, 'task_id': arguments['task_id'], 'task_revision': run['tasks'][arguments['task_id']].get('revision')}
     work_key=arguments.get('work_key') if tool=='build_plan' else None
     if work_key is not None:
@@ -447,7 +470,7 @@ def apply_task_changes(store, run, changes, token=None):
             raise Invalid('Unknown task edit')
         contract(change.get('arguments'), TASK_EDIT_SCHEMAS[tool], 'arguments')
         origin = {'agent': owner.get('execution_id') or 'interactive'} if owner else {'user': True}
-        result = apply_task_edit(run, tool, change['arguments'], origin, owner)
+        result = apply_task_edit(run, tool, change['arguments'], origin, owner, store=store)
         omitted.extend(dict(item, plan=change['arguments']['name']) for item in result.get('omitted', []))
     return omitted
 
@@ -456,7 +479,7 @@ def apply_task_changes(store, run, changes, token=None):
 def edit_tasks(store, run_id, changes, token=None, preview=False):
     if preview:
         from loop_anything.runtime.timeline_plan import validate_task_dependencies
-        run = store.get(run_id)
+        run = store.get(run_id, include_history=False, include_business_state=False)
         before = copy.deepcopy(run['tasks'])
         omitted = apply_task_changes(store,run,changes,token)
         validate_task_dependencies(run)
@@ -464,7 +487,7 @@ def edit_tasks(store, run_id, changes, token=None, preview=False):
                             for k, v in run['tasks'].items() if v != before.get(k)]}
     with store.edit(run_id) as run:
         apply_task_changes(store,run,changes,token)
-    return store.get(run_id)
+    return store.get(run_id, include_history=False, include_business_state=False, include_records=False)
 
 
 class RunTools:
@@ -544,7 +567,7 @@ class RunTools:
                     raise Conflict('Use the execution identity supplied by the platform to edit or preview tasks')
                 result = edit_tasks(self.store, self.run_id, arguments['changes'], self.token, arguments.get('preview', False))
                 if arguments.get('preview', False):
-                    return dict(result, run_id=self.run_id, revision=self.store.get(self.run_id)['revision'], preview=True)
+                    return dict(result, run_id=self.run_id, revision=self.store.execution_status(self.run_id)['revision'], preview=True)
                 # The internal UI writer returns a full Run, which includes operation credentials.
                 return {'run_id': self.run_id, 'revision': result['revision'], 'applied': True}
             action = arguments['action']
@@ -554,14 +577,48 @@ class RunTools:
                 if not self.token:
                     raise Conflict('Use the execution identity supplied by the platform to edit or preview tasks')
                 result = edit_tasks(self.store, self.run_id, [{'tool': action, 'arguments': sub}], self.token, True)
-                return dict(result, run_id=self.run_id, revision=self.store.get(self.run_id)['revision'], preview=True)
+                return dict(result, run_id=self.run_id, revision=self.store.execution_status(self.run_id)['revision'], preview=True)
             with self.store.edit(self.run_id) as run:
                 owner = require_owner(run, self.token)
                 if run['status'] in ('terminated', 'completed'):
                     raise Conflict('Run ended')
                 return apply_task_edit(run, action, sub, {'agent': owner.get('execution_id') or 'interactive'}, owner)
         if definitions[name]['annotations']['readOnlyHint']:
-            run = self.store.get(self.run_id)
+            if name == 'read_run':
+                view = arguments.get('view', 'snapshot')
+                if view == 'full':
+                    run = self.store.get(self.run_id)
+                elif view == 'snapshot':
+                    run = self.store.get(
+                        self.run_id, include_history=False,
+                        include_business_state=False, include_records=False,
+                    )
+                elif view == 'next':
+                    run = self.store.get(
+                        self.run_id, include_history=False,
+                        include_arrangements=False, include_business_state=False,
+                    )
+                else:
+                    run = self.store.get(
+                        self.run_id, include_history=False, include_arrangements=False,
+                        include_business_state=False, include_records=False,
+                    )
+            elif name == 'read_task':
+                run = self.store.get(
+                    self.run_id, include_history=False,
+                    include_arrangements=False, include_business_state=False,
+                )
+            elif name == 'read_timeline':
+                run = self.store.get(
+                    self.run_id, include_history=False, include_arrangements=False,
+                )
+            elif name == 'read_timeline_data':
+                run = self.store.get(
+                    self.run_id, include_history=False, include_arrangements=False,
+                    include_business_state=False, include_records=False,
+                )
+            else:
+                run = self.store.get(self.run_id)
             owner = require_owner(run, self.token) if self.token else None
             return self._read(run, name, arguments, owner)
         arguments = copy.deepcopy(arguments)
@@ -787,11 +844,8 @@ class RunTools:
         if name == 'read_timeline_data':
             coll = arguments.get('collection', 'results')
             if coll == 'results' and 'id' in arguments and not any(k in arguments for k in ('type', 'offset', 'limit')):
-                from loop_anything.runtime.timeline_runtime import record_version
-                record = record_version(run, arguments['id'], arguments.get('revision'))
-                if record is None:
-                    raise Invalid('Record not found')
-                return {'timeline_id': run['timeline_id'], 'record': record}
+                from loop_anything.runtime.business_state import read_result
+                return read_result(self.store, run['timeline_id'], arguments['id'], arguments.get('revision'))
             from loop_anything.runtime.business_state import read
             return read(self.store, timeline_id=run['timeline_id'], collection=coll,
                         **{k: arguments[k] for k in ('type', 'id', 'revision', 'offset', 'limit') if k in arguments})
@@ -821,8 +875,12 @@ class RunTools:
                 impl_options = options(run['implementations'].get(tasks['spec']['node']))
             execution_state = {k: attempt[k] for k in ('id', 'task_revision', 'task_spec', 'lifecycle_state', 'external_id', 'child_run_id', 'child_status', 'child_revision', 'wake_at', 'wait_deadline', 'activity_progress', 'activity_progress_at', 'last_progress_at', 'observation_error', 'check_error_count', 'last_check_error', 'retry', 'wait', 'native_session', 'worker_active') if k in attempt}
             last_transition = next((h for h in reversed(run['history']) if h['kind'] == 'transition' and h['execution'] == attempt.get('id')), None)
+            if last_transition is None and attempt.get('id'):
+                with self.store.connection() as db:
+                    db.execute('BEGIN')
+                    last_transition = self.store.last_transition(db, run['id'], attempt['id'])
             return {'flow_decisions': decisions(run, tasks['id']), 'flow_trigger': tasks.get('origin', {}).get('flow_agent'),
-                    'route_receipts': route_receipts(run, tasks['id']),
+                    'route_receipts': route_receipts(run, tasks['id'], store=self.store),
                     'lifecycle': lifecycle, 'execution_state': execution_state, 'last_transition': last_transition, 'task': tasks, 'task_revision': tasks.get('revision'), 'inputs': values, 'sources': sources, 'missing': missing,
                     'parameter_schema': node.get('parameter_schema'),
                     'implementation_id': impl_id, 'implementation': config,
@@ -854,7 +912,13 @@ def main():
         tools = RunTools(store, args.run_id, args.token)
         if args.tool == 'list':
             if args.token is not None:
-                require_owner(store.get(args.run_id), args.token)
+                require_owner(
+                    store.get(
+                        args.run_id, include_history=False, include_arrangements=False,
+                        include_business_state=False, include_records=False,
+                    ),
+                    args.token,
+                )
             result = tools.definitions()
         else:
             from loop_anything.interfaces.platform_tools import PlatformTools

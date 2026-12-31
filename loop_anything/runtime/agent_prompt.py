@@ -203,7 +203,7 @@ def task_material(store, run, execution):
                       if not n.get('builtin')}
         context.update(flow_trigger=trigger, available_nodes=candidates, available_plans=list(run['loop_definition'].get('plans', {})),
                        settings={k: run['settings'][k] for k in ('revision', 'hooks', 'completion_rule', 'termination_signal')},
-                       hook_firings=run['hook_firings'], route_receipts=route_receipts(run, trigger['task_id']),
+                       hook_firings=run['hook_firings'], route_receipts=route_receipts(run, trigger['task_id'], store=store),
                        arrangements=[{'id': t['id'], 'node': t['spec']['node'], 'status': t['status']}
                                      for t in run['tasks'].values()])
         records = {}

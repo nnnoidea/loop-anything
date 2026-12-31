@@ -32,7 +32,14 @@ class ServiceHost:
         callbacks = [('local', self.tick, .75)]
         if self.mailbox:
             self.engine.executors.root = self.mailbox.root
-            callbacks.extend([('executors', self.engine.executors.sync, .75), ('mailbox', self.mailbox.tick, .5)])
+            callbacks.append(('executors', self.engine.executors.sync, .75))
+            if hasattr(self.mailbox, 'tick_reads') and hasattr(self.mailbox, 'tick_writes'):
+                callbacks.extend([
+                    ('mailbox-read', self.mailbox.tick_reads, .25),
+                    ('mailbox-write', self.mailbox.tick_writes, .5),
+                ])
+            else:
+                callbacks.append(('mailbox', self.mailbox.tick, .5))
         for name, callback, interval in callbacks:
             def safe(fn=callback):
                 try:
@@ -59,4 +66,6 @@ class ServiceHost:
             self.engine.wake()
         for thread in self.threads:
             thread.join(timeout=5)
+        if self.mailbox and hasattr(self.mailbox, 'close'):
+            self.mailbox.close()
         self.engine.close()

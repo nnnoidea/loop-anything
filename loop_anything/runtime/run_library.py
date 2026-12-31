@@ -257,7 +257,7 @@ def delete_run(store, run_id, metadata_revision=None, _db=None):
     from contextlib import nullcontext
     with (nullcontext(_db) if _db is not None else store.connection()) as db:
         if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
-        run=store._load(db,run_id)
+        run=store._load(db,run_id,include_history=False,include_arrangements=False,include_business_state=False,include_records=False)
         if metadata_revision is not None and metadata_revision != run.get('metadata_revision', 0):
             raise Conflict('Run metadata changed; reload and try again')
         if run['status'] not in ('completed','terminated') or any(process_active(e) for e in run['executions']):

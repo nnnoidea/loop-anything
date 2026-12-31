@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 from loop_anything.runtime.model import Invalid, Conflict, digest
 from loop_anything.runtime import observations, recovery, recovery_guardian, timelines
+from loop_anything.runtime.store import emit_slow_lock, slow_lock_threshold_ms
 
 
 def initialize(db):
@@ -27,10 +28,46 @@ def rows(db, kind):
 
 @contextmanager
 def transaction(store):
-    with store.connection() as db:
-        db.execute('BEGIN IMMEDIATE')
-        yield db
-        db.commit()
+    t_start = time.monotonic()
+    wait_ms = 0.0
+    body_ms = 0.0
+    commit_ms = 0.0
+    t_acquired = None
+    outcome = 'commit'
+    try:
+        with store.connection() as db:
+            t_w0 = time.monotonic()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+            finally:
+                t_w1 = time.monotonic()
+                wait_ms = (t_w1 - t_w0) * 1000.0
+            t_acquired = t_w1
+            t_b0 = t_acquired
+            yield db
+            body_ms = (time.monotonic() - t_b0) * 1000.0
+            t_c0 = time.monotonic()
+            db.commit()
+            commit_ms = (time.monotonic() - t_c0) * 1000.0
+    except Exception as exc:
+        outcome = 'busy' if recovery.sqlite_busy(exc) else 'error'
+        raise
+    finally:
+        t_end = time.monotonic()
+        total_ms = (t_end - t_start) * 1000.0
+        hold_ms = (t_end - t_acquired) * 1000.0 if t_acquired is not None else 0.0
+        threshold = slow_lock_threshold_ms()
+        if outcome == 'busy' or (threshold > 0.0 and total_ms >= threshold):
+            emit_slow_lock(
+                'work.transaction',
+                outcome=outcome,
+                wait_ms=wait_ms,
+                body_ms=body_ms,
+                commit_ms=commit_ms,
+                hold_ms=hold_ms,
+                total_ms=total_ms,
+                nested=False,
+            )
 
 
 def start_run(store, a):
@@ -46,14 +83,14 @@ def start_run(store, a):
         if timeline_id and not source:
             source = timelines.get(db, timeline_id).get('active_run_id')
         if source:
-            old = store._load(db, source)
+            old = store._load(db, source, include_history=False, include_arrangements=False, include_business_state=False, include_records=False)
             if timeline_id and timeline_id != old['timeline_id']:
                 raise Invalid('Continuation must retain the original Timeline')
             timeline_id = old['timeline_id']
         if timeline_id:
             timeline = timelines.get(db, timeline_id)
             if timeline.get('active_run_id'):
-                current = store._load(db, timeline['active_run_id'])
+                current = store._load(db, timeline['active_run_id'], include_history=False, include_arrangements=False, include_business_state=False, include_records=False)
                 if current['status'] not in ('completed', 'terminated') and source != current['id']:
                     raise Conflict('This Timeline already has a Run; explicitly continue that Run after interruption')
         if a.get('agent_executor') not in (None, ''):

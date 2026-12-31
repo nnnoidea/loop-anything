@@ -97,8 +97,16 @@ def observed_seconds(db, run_id, attempt, config):
           AND json_extract(document, '$.detail.accepted')=1
           AND json_extract(document, ?)=?
         """, (run_id, attempt['id'], '$.detail.detail.' + config['key'], config['value'])).fetchone()
+    span_key = config['key'] + '=' + str(config['value'])
+    span = (attempt.get('observation_spans') or {}).get(span_key)
+    if isinstance(span, dict):
+        s_first, s_last = span.get('first'), span.get('last')
+        if number(s_first):
+            first = s_first if not number(first) else min(first, s_first)
+        if number(s_last):
+            last = s_last if not number(last) else max(last, s_last)
     end = attempt.get('completed_at') if attempt['status'] == 'completed' else last
-    return elapsed(first, end) if first != end else None
+    return elapsed(first, end) if number(first) and number(end) and first != end else None
 
 
 def read_source(context, key):

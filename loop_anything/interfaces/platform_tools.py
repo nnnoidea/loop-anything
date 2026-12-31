@@ -266,7 +266,10 @@ class PlatformTools:
             return None
         if not isinstance(caller_run_id, str) or not caller_run_id.strip() or not isinstance(caller_token, str) or not caller_token.strip():
             raise Invalid('caller_run_id and caller_token must both be nonempty strings')
-        run = self.store.get(caller_run_id.strip())
+        run = self.store.get(
+            caller_run_id.strip(), include_history=False, include_arrangements=False,
+            include_business_state=False, include_records=False,
+        )
         from loop_anything.interfaces.agent_tasks import require_owner
         owner = require_owner(run, caller_token.strip())
         return {'run': run, 'owner': owner, 'draft_only': bool(run.get('draft_only'))}

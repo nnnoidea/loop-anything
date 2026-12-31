@@ -201,9 +201,8 @@ class Session:
             if native:self.doc['native_session']=native
         if self.doc['run_id']:
             try:
-                run=self.manager.store.get(self.doc['run_id'])
-                attempt=next(e for e in run['executions'] if e['id']==self.doc['execution_id'])
-                if attempt.get('native_session'):self.doc['native_session']=attempt['native_session']
+                st=self.manager.store.execution_status(self.doc['run_id'], self.doc['execution_id'])
+                if st['execution'].get('native_session'):self.doc['native_session']=st['execution']['native_session']
             except (Invalid,StopIteration):pass
         if (self.has_native_history() and not self.doc.get('native_session_error') and
                 self.doc['state']=='exited' and self.doc.get('returncode')==0):

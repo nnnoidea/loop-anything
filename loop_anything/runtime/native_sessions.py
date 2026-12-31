@@ -125,14 +125,16 @@ def active_native(db, provider, ident, store):
         if doc['state'] not in ('starting','running','interrupted'):continue
         if not native:
             try:
-                run=store._load(db,doc['run_id'])
+                run=store._load(db,doc['run_id'],include_history=False,include_arrangements=False,include_business_state=False,include_records=False)
                 native=next((e.get('native_session') or {} for e in run['executions'] if e['id']==doc['execution_id']),{})
             except Invalid:continue
         if (native.get('provider'),native.get('id'))==(provider,ident):return doc
     for row in db.execute('SELECT id,document FROM runs'):
         root=json.loads(row['document'])
         owners={o['token'] for o in root.get('agent_sessions',[])}
-        run=store._load(db,row['id'])
+        if not owners:
+            continue
+        run=store._load(db,row['id'],include_history=False,include_arrangements=False,include_business_state=False,include_records=False)
         for execution in run.get('executions',[]):
             native=execution.get('native_session') or {}
             if (native.get('provider'),native.get('id'))!=(provider,ident):continue
@@ -156,7 +158,7 @@ def confirm_stopped(engine, run_id, execution_id, session_id):
             doc=json.loads(row[0])
             if doc['state']!='interrupted':raise Conflict('Only an interrupted session needs stop confirmation')
             # Reuse the existing explicit process recovery protocol for any retained operation scope.
-            run=engine.store._load(db,run_id)
+            run=engine.store._load(db,run_id,include_history=False,include_arrangements=False,include_business_state=False,include_records=False)
             owners=[o for o in run.get('agent_sessions',[]) if o.get('resume_session')==session_id or (not o.get('resume_session') and o.get('execution_id')==execution_id)]
             doc.update(state='released',error=None,stop_confirmed_at=time.time())
             for owner in owners:recover_owner(engine.store,run_id,owner['token'],confirmed_stopped=True,_db=db)
@@ -168,7 +170,10 @@ def confirm_stopped(engine, run_id, execution_id, session_id):
 
 
 def preparation(engine, run_id, execution_id):
-    run = engine.store.get(run_id)
+    run = engine.store.get(
+        run_id, include_history=False, include_arrangements=False,
+        include_business_state=False, include_records=False,
+    )
     execution = engine.execution(run, execution_id)
     if execution['implementation']['kind'] != 'agent':raise Invalid('Only Agent executions have CLI sessions')
     native = execution.get('native_session')
@@ -282,7 +287,10 @@ def resume(engine, run_id, execution_id, arguments):
         error=None;deferred=False
         try:
             config=engine.implementation(dict(execution['implementation'],command=command,cwd=cwd))
-            current=engine.store.get(run_id)
+            current=engine.store.get(
+                run_id, include_history=False, include_arrangements=False,
+                include_business_state=False, include_records=False,
+            )
             active_owner = owner_for(current,token)
             if not active_owner:raise Conflict('Resume ownership expired before startup')
             from loop_anything.paths import platform_skill_directory
@@ -299,7 +307,7 @@ def resume(engine, run_id, execution_id, arguments):
             prompt = process_prompt(config, context, 'Respond to user_message in this saved session.\nRun context:\n{{context}}')
             session.native_id=ident
             def state():
-                latest=engine.store.get(run_id)
+                latest=engine.store.execution_status(run_id)
                 if not owner_for(latest,token):return 'finished'
                 if latest['status'] in ('terminated','completed'):return 'revoked'
             session.check=state

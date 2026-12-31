@@ -71,7 +71,7 @@ def call(store, name, args):
     if not engine:
         raise Invalid('Connect to the running service for execution sessions')
     run_id, execution_id = sub['run_id'], sub['execution_id']
-    engine.execution(store.get(run_id), execution_id)
+    store.execution_status(run_id, execution_id)
     from loop_anything.runtime.native_sessions import preparation, resume, confirm_stopped
     if action == 'read_session':
         if sub.get('prepare'):

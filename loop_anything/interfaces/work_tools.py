@@ -410,7 +410,10 @@ def call(store, name, a, *, engine=None, base_url=''):
         from loop_anything.interfaces.agent_tasks import guard_write
         if action == 'put_view':
             with work.transaction(store) as db:
-                run = store._load(db, sub['run_id'])
+                run = store._load(
+                    db, sub['run_id'], include_history=False, include_arrangements=False,
+                    include_business_state=False, include_records=False,
+                )
                 if sub.get('token'):
                     guard_write(run, sub['token'])
                 return obs_runtime.put_view(db, run, sub['name'], sub['view'])

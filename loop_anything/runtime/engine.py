@@ -140,22 +140,17 @@ class Engine:
         return self.timeline_runtime.tick(run_id)
 
     def change_settings(self, run_id, revision, change, operator_token=None):
-        self.current(run_id)
         return self.timeline_runtime.change_settings(run_id, revision, change, operator_token)
 
     def command(self, run_id, action, execution_id=None, **options):
-        self.current(run_id)
-        self.timeline_runtime.command(run_id, action, execution_id, **options)
-        return self.store.get(run_id)
+        return self.timeline_runtime.command(run_id, action, execution_id, **options)
 
     def submit(self, run_id, execution_id, token, envelope):
-        self.current(run_id)
         result = self.timeline_runtime.submit(run_id, execution_id, token, envelope)
         self.wake(run_id)
         return result
 
     def event(self, run_id, event_id, name, payload, key=None):
-        self.current(run_id)
         from loop_anything.runtime.notifications import receive_event
         with self.store.edit(run_id) as run:
             receive_event(run, event_id, name, payload, key)
@@ -169,8 +164,8 @@ class Engine:
         pending = [j for j in claims if j['state'] != 'unknown']
         self.remote_recovery = {j['id']: j for j in pending}
         self.terminals.recover(self.remote_recovery)
-        for summary in self.store.list():
-            with self.store.edit(summary['id']) as run:
+        for run_id in self.store.recoverable_run_ids():
+            with self.store.edit(run_id) as run:
                 self.timeline_runtime.recover(run)
         for job in pending:
             self.spawn(self.executors.complete, job)
@@ -178,7 +173,7 @@ class Engine:
     def resume_remote(self, job):
         metadata = job['metadata']
         if metadata['kind'] == 'task':
-            run = self.store.get(metadata['run_id'])
+            run = self.store.get(metadata['run_id'], include_history=False)
             execution = self.execution(run, metadata['execution_id'])
             self.timeline_runtime.execute(run['id'], execution, run, metadata.get('observe', False), job['id'], True)
         else:

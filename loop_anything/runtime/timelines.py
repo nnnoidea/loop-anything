@@ -577,7 +577,7 @@ def persist(db, run):
 def continue_from(store, db, run, source_id):
     """Reuse committed work; in-flight actions remain observed at their original identities."""
     from loop_anything.runtime.task_scope import process_active, owner_for
-    source=store._load(db,source_id)
+    source=store._load(db,source_id,include_history=False)
     if source.get('superseded_by'):raise Conflict('Run already continued by '+source['superseded_by'])
     for task in source['tasks'].values():
         if not (task['spec']['node']=='$flow_agent' or task['origin'].get('flow_agent') or task['origin'].get('entry')):continue
@@ -661,7 +661,7 @@ def continue_from(store, db, run, source_id):
     source['superseded_by']=run['id']
     if any(t.get('continuation_source') for t in run['tasks'].values()):source['status']='running'
     source['settings']['termination_signal']='';source['settings']['completion_rule']=None
-    store._save(db,source)
+    store._save(db,source,save_history=False)
     value=get(db,run['timeline_id']);value['active_run_id']=run['id'];save(db,value)
     append(db,value['id'],'continue:'+run['id'],'新 Run 接续已有进度；在途工作沿原执行身份观察。','action',
            [{'run_id':run['id'],'source_run_id':source_id}],actor='platform')
@@ -689,7 +689,7 @@ def advance_continuations(store, run, runtime):
     for task in list(run['tasks'].values()):
         ref=task.get('continuation_source')
         if not ref or task['status']!='waiting':continue
-        source=store.get(ref['run_id']);old=source['tasks'][ref['task_id']]
+        source=store.get(ref['run_id'],include_history=False,include_arrangements=False,include_business_state=False);old=source['tasks'][ref['task_id']]
         attempt=next((e for e in source['executions'] if e['id']==old.get('execution_id')), {})
         if old['status']=='completed':
             committed=output_records(source,old)

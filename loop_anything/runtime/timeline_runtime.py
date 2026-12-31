@@ -36,7 +36,44 @@ PENDING = {'planned', 'ready', 'blocked', 'held'}
 IN_FLIGHT = {'executing', 'decision', 'approval', 'waiting'}
 END = {'completed', 'cancelled', 'stale', 'skipped'}
 
+MAX_EPHEMERAL_REPORTS = 64
+
 _PRE_BURN_GATE_KEYS = {'enabled', 'seconds', 'nodes', 'tasks', 'gate_label', 'why_pivoted', 'rationale', 'recipe_diff', 'route'}
+
+
+def _copy_execution_for_job(attempt):
+    return {k: copy.deepcopy(v) for k, v in attempt.items() if k != 'reports'}
+
+
+def _slim_timeline_for_script(snapshot):
+    slim_execs = [
+        {k: v for k, v in ex.items() if k not in ('reports', 'prompt_text')}
+        for ex in snapshot.get('executions', [])
+    ]
+    return dict(snapshot, history=[], executions=slim_execs)
+
+
+def _has_matching_transition_hook(run, task, event, from_state, to_state):
+    for hook in run['settings'].get('hooks', []):
+        if not hook.get('enabled', True) or hook.get('phase') != 'transition':
+            continue
+        target_sel = hook.get('target') or {}
+        if target_sel.get('node') and target_sel['node'] != task['spec']['node']:
+            continue
+        if target_sel.get('tasks') and target_sel['tasks'] != task['id']:
+            continue
+        if hook.get('event') and hook['event'] != event:
+            continue
+        if hook.get('from') and hook['from'] != from_state:
+            continue
+        if hook.get('to') and hook['to'] != to_state:
+            continue
+        if hook.get('frequency') == 'once' and any(
+            f.get('hook') == hook.get('id') for f in run.get('hook_firings', [])
+        ):
+            continue
+        return True
+    return False
 
 
 def validate_pre_burn_gate(pbg, nodes):
@@ -594,10 +631,10 @@ class TimelineRuntime:
                             )
                         elif implementation.get('observe') and e.get('wake_at') is not None and e['wake_at'] <= now:
                             e['status'] = tasks['status'] = 'executing'
-                            jobs.append((copy.deepcopy(e), True))
+                            jobs.append((_copy_execution_for_job(e), True))
                     elif e.get('wake_at') is not None and e['wake_at'] <= time.time():
                         e['status'] = tasks['status'] = 'executing'
-                        jobs.append((copy.deepcopy(e), True))
+                        jobs.append((_copy_execution_for_job(e), True))
                 candidates = sorted(run['tasks'].values(), key=lambda task: scope_for(run, task) is not None)
                 for tasks in candidates:
                     if run.get('superseded_by'):break
@@ -648,7 +685,7 @@ class TimelineRuntime:
                     elif implementation['kind'] == 'agent' and not implementation.get('command'):
                         e['status'] = 'decision'
                     else:
-                        jobs.append((copy.deepcopy(e), False))
+                        jobs.append((_copy_execution_for_job(e), False))
                     if e['status'] in ('decision', 'approval', 'waiting'):
                         e['started_at'] = time.time()
                     tasks['status'] = e['status']
@@ -705,14 +742,12 @@ class TimelineRuntime:
                 notification.pop('next_retry_at', None)
                 notification.update(status='sending', token=uid('delivery'), attempt=notification['attempt'] + 1)
                 deliveries.append(copy.deepcopy(notification))
-            if jobs or deliveries:
-                snapshot = copy.deepcopy(run)
-                deliveries = [(notification, snapshot) for notification in deliveries]
-                jobs = [(e, snapshot, observe) for e, observe in jobs]
-        for e, snapshot, observe in jobs:
-            self.engine.spawn(self.execute, run_id, e, snapshot, observe)
-        for notification, snapshot in deliveries:
-            self.engine.spawn(self.deliver, run_id, notification, snapshot)
+        if jobs or deliveries:
+            snapshot = run
+            for e, observe in jobs:
+                self.engine.spawn(self.execute, run_id, e, snapshot, observe)
+            for notification in deliveries:
+                self.engine.spawn(self.deliver, run_id, notification, snapshot)
         self.engine.prune_futures()
 
     def end_run(self, run, reason):
@@ -1024,23 +1059,77 @@ class TimelineRuntime:
                     message='Event expanded plan: ' + firing['plan']
                 Store.log(run, 'route_' + firing['status'], message, e['id'],
                           dict(firing, task_id=task['id'], report_id=report['report_id'], event=event))
+        detail_payload = report.get('detail', {})
+        obs_first_match = False
+        if matched and isinstance(detail_payload, dict):
+            node_def = timelines.node_for_attempt(run, e)
+            details_panels = node_def.get('details') if isinstance(node_def, dict) else None
+            if isinstance(details_panels, list):
+                for panel in details_panels:
+                    obs = panel.get('observation') if isinstance(panel, dict) else None
+                    if not isinstance(obs, dict) or not obs.get('key'):
+                        continue
+                    try:
+                        actual = path(detail_payload, obs['key'])
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        continue
+                    if actual == obs.get('value'):
+                        span_key = obs['key'] + '=' + str(obs['value'])
+                        spans = e.setdefault('observation_spans', {})
+                        span = spans.get(span_key)
+                        if span is None:
+                            spans[span_key] = {'first': now, 'last': now}
+                            obs_first_match = True
+                        else:
+                            span['last'] = now
+        routine_progress = (
+            matched and event == 'progress' and state == target
+            and check_errors == 0 and not notices and not route_firings
+            and not _has_matching_transition_hook(run, task, event, state, target)
+        )
+        prev_progress = e.get('activity_progress') or {}
+        first_progress = e.get('last_progress_at') is None
+        progress_fields = (
+            {k: detail_payload[k] for k in ('external_status', 'classification', 'phase', 'progress', 'metrics')
+             if k in detail_payload}
+            if isinstance(detail_payload, dict) else {}
+        )
+        status_changed = any(
+            k in progress_fields and progress_fields[k] != prev_progress.get(k)
+            for k in ('external_status', 'classification')
+        )
+        should_log_transition = (not routine_progress) or first_progress or status_changed or obs_first_match
         detail = {'from': state, 'event': event, 'to': target, 'source': source, 'accepted': matched,
-                  'report_id': report['report_id'], 'detail': copy.deepcopy(report.get('detail', {})),
-                  'rule': copy.deepcopy(rule), 'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
-                  'matching_rules': copy.deepcopy(matches)}
+                  'report_id': report['report_id'], 'detail': copy.deepcopy(detail_payload),
+                  'rule': copy.deepcopy(rule), 'attempt': e['attempt'], 'task_revision': e.get('task_revision')}
+        if not matched:
+            detail['matching_rules'] = copy.deepcopy(matches)
         if external_id:
             detail['external_id'] = external_id
         if event == 'check_error':
             detail['check_error_count'] = e.get('check_error_count', 0)
             detail['observation_paused'] = bool(e.get('observation_error'))
-        Store.log(run, 'transition', event if matched else e['error'], e['id'], detail)
+        if should_log_transition:
+            Store.log(run, 'transition', event if matched else e['error'], e['id'], detail)
         if matched and event == 'progress':
             e['last_progress_at'] = now
-            detail_payload = report.get('detail', {})
+            e['progress_count'] = e.get('progress_count', 0) + 1
+            progress_changed = False
+            if progress_fields:
+                prev_clean = {k: v for k, v in prev_progress.items() if k != 'outputs'}
+                progress_changed = (prev_clean != progress_fields)
+                merged = dict(progress_fields)
+                if 'outputs' in prev_progress and (not isinstance(detail_payload, dict) or 'outputs' not in detail_payload):
+                    merged['outputs'] = prev_progress['outputs']
+                e['activity_progress'] = copy.deepcopy(merged)
+                e['activity_progress_at'] = now
             if isinstance(detail_payload, dict) and 'outputs' in detail_payload:
+                if prev_progress.get('outputs') != detail_payload['outputs']:
+                    progress_changed = True
                 e.setdefault('activity_progress', {})['outputs'] = copy.deepcopy(detail_payload['outputs'])
                 e['activity_progress_at'] = now
-            run['last_activity_at'] = now
+            if progress_changed or source != 'monitor' or first_progress:
+                run['last_activity_at'] = now
         if matched:
             for index,notice in enumerate(notices):enqueue(self.store,run,'transition:'+e['id']+':'+report['report_id']+':'+str(index),notice,task['id'],e['id'])
             self.apply_hooks(run,task,'transition',detail)
@@ -1052,7 +1141,15 @@ class TimelineRuntime:
             receipt['routes'] = route_firings
         if not matched:
             receipt['issue'] = e['error']
-        reports[report['report_id']] = {'fingerprint': fingerprint, 'receipt': receipt}
+        report_entry = {'fingerprint': fingerprint, 'receipt': receipt}
+        if routine_progress:
+            report_entry['ephemeral'] = True
+        reports[report['report_id']] = report_entry
+        if routine_progress:
+            ephemeral_keys = [k for k, v in reports.items() if isinstance(v, dict) and v.get('ephemeral')]
+            excess = len(ephemeral_keys) - MAX_EPHEMERAL_REPORTS
+            for old_key in ephemeral_keys[:max(0, excess)]:
+                reports.pop(old_key, None)
         if e.get('worker_active'):
             e['call_reported'] = True
         return receipt
@@ -1108,7 +1205,10 @@ class TimelineRuntime:
             if prior_snap is None and reconnect:
                 prior_snap = file_snapshots.read_execution_snapshot(self.store, run_id, e['id'], 'before')
             if prior_snap is not None:
-                latest_run = self.store.get(run_id)
+                latest_run = self.store.get(
+                    run_id, include_history=False, include_arrangements=False,
+                    include_business_state=False, include_records=False,
+                )
                 latest_attempt = self.engine.execution(latest_run, e['id'])
                 file_snapshots.capture_execution_snapshot(
                     self.store, latest_run, latest_attempt, 'after',
@@ -1350,7 +1450,7 @@ class TimelineRuntime:
                 request = {'workspace_id':self.engine.workspace_id,'run_id': run_id, 'execution_id': e['id'], 'task_id': e['task_id'], 'token': e['token'],
                            'attempt': e['attempt'], 'task_revision': e.get('task_revision'),
                            'inputs': e['inputs'], 'parameters': e['parameters'], 'external_id': e.get('external_id'),
-                           'timeline': snapshot, 'handbook': handbook,
+                           'timeline': _slim_timeline_for_script(snapshot), 'handbook': handbook,
                            'node_instructions': node.get('instructions', ''), 'output_contract': node['outputs'],
                            'resources': resolve_resources(self.store, node),
                            'platform_url': platform_url,
@@ -1372,7 +1472,8 @@ class TimelineRuntime:
                     current['worker_active'] = invocation
                     current['call_reported'] = False
                     if observe:
-                        Store.log(current_run, 'observation', 'Checking external task', e['id'], {'external_id': current.get('external_id'), 'invocation_id': invocation})
+                        current['last_observed_at'] = time.time()
+                        current['observation_count'] = current.get('observation_count', 0) + 1
                     if current.get('started_at') is None:
                         current['started_at'] = time.time()
                     if implementation['kind'] == 'agent':
@@ -1392,11 +1493,10 @@ class TimelineRuntime:
                 if reconnect:session.on_started=None
                 def session_state():
                     if e.get('assistance_resume') and session.doc.get('native_session_error'):return 'revoked'
-                    current_run = self.store.get(run_id)
-                    current = self.engine.execution(current_run, e['id'])
-                    if not owner_for(current_run, e['token']):
+                    st = self.store.execution_status(run_id, e['id'])
+                    if not owner_for(st, e['token']):
                         return 'finished'
-                    if current_run['status'] == 'terminated' or current.get('token') != e['token']:
+                    if st['status'] == 'terminated' or st['execution'].get('token') != e['token']:
                         return 'revoked'
                 session.check = session_state
             if implementation['kind'] == 'agent' and not reconnect and not observe:

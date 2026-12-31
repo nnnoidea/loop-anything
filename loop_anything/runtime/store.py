@@ -1,7 +1,10 @@
 """SQLite transtasks serialize run mutations across scheduler and UI."""
 import json
 import copy
+import os
 import sqlite3
+import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -10,6 +13,101 @@ from loop_anything.runtime.model import Conflict, Invalid, validate
 
 
 _UNSET = object()
+_DEFAULT_SLOW_LOCK_MS = 200.0
+_ACTIVE_EDIT_CONTEXT = threading.local()
+_TELEMETRY_SKIP_MODULES = frozenset({
+    'loop_anything.runtime.store',
+    'loop_anything.runtime.work',
+    'loop_anything.runtime.tool_mailbox',
+    'contextlib',
+})
+
+
+def slow_lock_threshold_ms():
+    """Return slow write-lock telemetry threshold in ms (<= 0 disables)."""
+    raw = os.environ.get('LOOP_SLOW_LOCK_MS')
+    if raw is None or not raw.strip():
+        return _DEFAULT_SLOW_LOCK_MS
+    try:
+        value = float(raw)
+    except ValueError:
+        return _DEFAULT_SLOW_LOCK_MS
+    return value if value > 0 else 0.0
+
+
+def _is_sqlite_busy(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 255) in (5, 6)
+    text = str(error).lower()
+    return (
+        text in ('database is locked', 'database is busy')
+        or text.startswith('database table is locked')
+        or text.startswith('database schema is locked')
+    )
+
+
+def _find_caller(skip_modules=_TELEMETRY_SKIP_MODULES):
+    try:
+        frame = sys._getframe(1)
+    except (AttributeError, ValueError):
+        return None
+    while frame is not None:
+        mod = frame.f_globals.get('__name__', '')
+        if mod not in skip_modules:
+            return f'{Path(frame.f_code.co_filename).name}:{frame.f_lineno}:{frame.f_code.co_name}'
+        frame = frame.f_back
+    return None
+
+
+def emit_slow_lock(
+    op,
+    *,
+    run_id=None,
+    outcome='commit',
+    wait_ms=0.0,
+    load_ms=0.0,
+    body_ms=0.0,
+    save_ms=0.0,
+    commit_ms=0.0,
+    hold_ms=0.0,
+    total_ms=0.0,
+    new_history_count=0,
+    written_parts=0,
+    serialized_bytes=0,
+    nested=False,
+    caller=None,
+):
+    """Emit a single structured JSON slow write-lock telemetry line to stderr."""
+    try:
+        payload = {
+            'op': op,
+            'run_id': run_id,
+            'thread': threading.current_thread().name,
+            'caller': caller if caller is not None else _find_caller(),
+            'outcome': outcome,
+            'wait_ms': round(float(wait_ms), 2),
+            'load_ms': round(float(load_ms), 2),
+            'body_ms': round(float(body_ms), 2),
+            'save_ms': round(float(save_ms), 2),
+            'commit_ms': round(float(commit_ms), 2),
+            'hold_ms': round(float(hold_ms), 2),
+            'total_ms': round(float(total_ms), 2),
+            'new_history_count': int(new_history_count),
+            'written_parts': int(written_parts),
+            'serialized_bytes': int(serialized_bytes),
+            'nested': bool(nested),
+        }
+        sys.stderr.write('[loop-slow-lock] ' + json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
 def uid(prefix):
@@ -464,16 +562,178 @@ class Store:
             db.execute('BEGIN')
             return [self._load(db, row[0]) for row in db.execute('SELECT id FROM runs ORDER BY rowid DESC')]
 
-    def get(self, run_id):
+    def get(self, run_id, *, include_history=True, include_arrangements=True,
+            include_business_state=True, include_records=True):
         with self.connection() as db:
             db.execute('BEGIN')
-            return self._load(db, run_id)
+            return self._load(
+                db, run_id,
+                include_history=include_history,
+                include_arrangements=include_arrangements,
+                include_business_state=include_business_state,
+                include_records=include_records,
+            )
 
     # Timeline partitions share one SQLite transaction; task attempts and history
     # remain separate from the current task arrangements.
     PARTS = {'tasks': 'tasks', 'executions': 'attempts',
              'history': 'history', 'events': 'events',
              'notifications': 'notifications', 'hook_firings': 'hook_firings'}
+    _INTERNAL_RUN_KEYS = frozenset({'_new_records', '_state_updates'})
+    _NON_HEADER_KEYS = frozenset(PARTS) | frozenset({
+        'loop_definition', 'implementations', 'timeline',
+        'business_state', 'records', 'arrangements',
+    }) | _INTERNAL_RUN_KEYS
+
+    @staticmethod
+    def edit_context_for(run):
+        """Return active Store.edit() lookup context for this exact in-flight run dict, or None."""
+        by_id = getattr(_ACTIVE_EDIT_CONTEXT, 'by_obj_id', None)
+        if not by_id or not isinstance(run, dict):
+            return None
+        return by_id.get(id(run))
+
+    @classmethod
+    def _serialize_header(cls, run):
+        header = {k: v for k, v in run.items() if k not in cls._NON_HEADER_KEYS}
+        header['settings'] = {k: v for k, v in run['settings'].items() if k not in ('objective', 'constraints')}
+        return json.dumps(header, ensure_ascii=False, allow_nan=False)
+
+    @staticmethod
+    def count_background_agent_calls(db, run_id):
+        row = db.execute(
+            "SELECT count(*) FROM timeline_parts "
+            "WHERE run_id=? AND section='history' "
+            "AND json_extract(document,'$.kind')='agent_acquired' "
+            "AND json_extract(document,'$.detail.kind')='background'",
+            (run_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def history_tail(db, run_id, limit=2):
+        if limit <= 0:
+            return []
+        rows = db.execute(
+            "SELECT document FROM timeline_parts "
+            "WHERE run_id=? AND section='history' ORDER BY position DESC LIMIT ?",
+            (run_id, int(limit)),
+        ).fetchall()
+        return [json.loads(r[0]) for r in reversed(rows)]
+
+    @staticmethod
+    def last_transition(db, run_id, execution_id, *, event=None, terminal_only=False):
+        if not execution_id:
+            return None
+        if terminal_only:
+            sql = (
+                "SELECT document FROM timeline_parts "
+                "WHERE run_id=? AND section='history' "
+                "AND json_extract(document,'$.kind')='transition' "
+                "AND (json_extract(document,'$.detail.to') IN ('fault','retry','agent') "
+                "     OR json_extract(document,'$.detail.accepted')=0) "
+                "AND json_extract(document,'$.execution')=?"
+            )
+            args = [run_id, execution_id]
+            if event is not None:
+                sql += " AND json_extract(document,'$.detail.event')=?"
+                args.append(event)
+            sql += " ORDER BY json_extract(document,'$.at') DESC, position DESC LIMIT 1"
+            row = db.execute(sql, args).fetchone()
+            if row is not None:
+                return json.loads(row[0])
+        sql = (
+            "SELECT document FROM timeline_parts "
+            "WHERE run_id=? AND section='history' "
+            "AND json_extract(document,'$.kind')='transition' "
+            "AND json_extract(document,'$.execution')=?"
+        )
+        args = [run_id, execution_id]
+        if event is not None:
+            sql += " AND json_extract(document,'$.detail.event')=?"
+            args.append(event)
+        sql += " ORDER BY position DESC LIMIT 1"
+        row = db.execute(sql, args).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
+    @staticmethod
+    def route_receipts(db, run_id, task_id):
+        rows = db.execute(
+            "SELECT document FROM timeline_parts "
+            "WHERE run_id=? AND section='history' "
+            "AND json_extract(document,'$.kind') IN ('route_fired','route_skipped') "
+            "AND json_extract(document,'$.detail.task_id')=? "
+            "ORDER BY position ASC",
+            (run_id, task_id),
+        ).fetchall()
+        return [json.loads(r[0])['detail'] for r in rows]
+
+    def execution_status(self, run_id, execution_id=None):
+        """Fast PK point lookup of Run status/owners and optional attempt status/token."""
+        with self.connection() as db:
+            db.execute('BEGIN')
+            row = db.execute(
+                "SELECT json_extract(document,'$.status') AS status, "
+                "json_extract(document,'$.agent_sessions') AS agent_sessions, "
+                "json_extract(document,'$.revision') AS revision "
+                "FROM runs WHERE id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise Invalid('Unknown Run')
+            result = {
+                'run_id': run_id,
+                'status': row['status'],
+                'revision': row['revision'],
+                'agent_sessions': json.loads(row['agent_sessions']) if row['agent_sessions'] else [],
+            }
+            if execution_id is not None:
+                erow = db.execute(
+                    "SELECT json_extract(document,'$.status','$.token','$.task_id','$.native_session') "
+                    "FROM timeline_parts WHERE run_id=? AND section='attempts' AND item=?",
+                    (run_id, execution_id),
+                ).fetchone()
+                if erow is None:
+                    raise Invalid('Unknown execution')
+                e_status, e_token, e_task_id, e_native = json.loads(erow[0])
+                result['execution'] = {
+                    'id': execution_id,
+                    'status': e_status,
+                    'token': e_token,
+                    'task_id': e_task_id,
+                    'native_session': e_native,
+                }
+            return result
+
+    def recoverable_run_ids(self):
+        """Return only Run IDs that may have in-flight work, sessions, or sending notices."""
+        with self.connection() as db:
+            db.execute('BEGIN')
+            clauses = [
+                "SELECT id AS run_id FROM runs "
+                "WHERE json_array_length(coalesce(json_extract(document,'$.agent_sessions'),'[]')) > 0",
+                "SELECT DISTINCT run_id FROM timeline_parts "
+                "WHERE section='attempts' AND ("
+                "  json_extract(document,'$.worker_active') IS NOT NULL"
+                "  OR json_extract(document,'$.status')='executing'"
+                "  OR (json_extract(document,'$.status')='waiting'"
+                "      AND json_extract(document,'$.implementation.kind')='external'"
+                "      AND coalesce(json_type(document,'$.implementation.observe'),'null')='null')"
+                ")",
+                "SELECT DISTINCT run_id FROM timeline_parts "
+                "WHERE section='notifications' AND json_extract(document,'$.status')='sending'",
+            ]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_sessions'").fetchone():
+                clauses.append(
+                    "SELECT DISTINCT run_id FROM execution_sessions "
+                    "WHERE json_extract(document,'$.state') IN ('starting','running','interrupted')"
+                )
+            sql = (
+                "SELECT r.id FROM runs r WHERE r.id IN ("
+                + " UNION ".join(clauses)
+                + ") ORDER BY r.rowid DESC"
+            )
+            return [row[0] for row in db.execute(sql).fetchall()]
 
     @staticmethod
     def load_method(db,run):
@@ -502,7 +762,7 @@ class Store:
         from loop_anything.runtime.flow_agent import materialize
         materialize(run, run.get('configuration', {}).get('package_root'))
 
-    def _load(self, db, run_id, *, include_history=True, include_arrangements=True, include_business_state=True, include_records=True):
+    def _load(self, db, run_id, *, include_history=True, include_arrangements=True, include_business_state=True, include_records=True, _loaded_parts=None):
         row = db.execute('SELECT document FROM runs WHERE id=?', (run_id,)).fetchone()
         if row is None:
             raise Invalid('Unknown Run')
@@ -514,8 +774,16 @@ class Store:
             if field == 'history' and not include_history:
                 run[field] = []
                 continue
-            rows = [json.loads(r[0]) for r in db.execute(
-                'SELECT document FROM timeline_parts WHERE run_id=? AND section=? ORDER BY position', (run_id, section))]
+            if _loaded_parts is not None:
+                raw_rows = db.execute(
+                    'SELECT item, position, document FROM timeline_parts WHERE run_id=? AND section=? ORDER BY position',
+                    (run_id, section),
+                ).fetchall()
+                _loaded_parts[field] = {r[0]: (r[1], r[2]) for r in raw_rows}
+                rows = [json.loads(r[2]) for r in raw_rows]
+            else:
+                rows = [json.loads(r[0]) for r in db.execute(
+                    'SELECT document FROM timeline_parts WHERE run_id=? AND section=? ORDER BY position', (run_id, section))]
             if field == 'tasks':
                 run[field] = {v['id']: v for v in rows}
             else:
@@ -541,50 +809,115 @@ class Store:
                 run['arrangements']=business_state.arrangements(db,run['timeline_id'],run['tasks'])
         return run
 
-    def _save(self, db, run):
+    def _save(self, db, run, *, _part_diffs=None, _append_history_from=None,
+              _persist_timeline=True, _save_results=True, _save_arrangements=True,
+              save_history=True, _stats=None):
         if not db.in_transaction: db.execute('BEGIN IMMEDIATE')
         if not db.execute('SELECT 1 FROM loop_definitions WHERE key=?',(run['loop_key'],)).fetchone():
             raise Conflict('Loop version was deleted before this Run could be saved')
         from loop_anything.runtime import timelines
-        timelines.persist(db, run)
+        if _persist_timeline:
+            timelines.persist(db, run)
         from loop_anything.runtime import business_state
-        business_state.save_results(db,run,self)
-        business_state.save_arrangements(db,run)
-        header = {k: v for k, v in run.items() if k not in self.PARTS and k not in ('loop_definition', 'implementations', 'timeline', 'business_state', 'records', 'arrangements')}
-        header['settings'] = {k:v for k,v in run['settings'].items() if k not in ('objective','constraints')}
-        for field, section in self.PARTS.items():
-            values = run.get(field, [])
-            if field == 'tasks':
-                values = list(values.values())
-            old = {r[0]: (r[1], r[2]) for r in db.execute(
-                'SELECT item, position, document FROM timeline_parts WHERE run_id=? AND section=?', (run['id'], section))}
-            retained = set()
-            for position, value in enumerate(values):
-                key = value['id']
-                retained.add(key)
-                document = json.dumps(value, ensure_ascii=False, allow_nan=False)
-                if field == 'history' and key not in old and value.get('kind') in ('committed','agent_action_change','completed','terminated'):
-                    timelines.append(db,run['timeline_id'],'execution:'+run['id']+':'+key,value['message'],'action',
-                                     [{'run_id':run['id'],'execution_id':value.get('execution'),'detail':value.get('detail')}],actor='platform')
-                if field=='hook_firings' and key not in old and value.get('action')=='signal':
-                    from loop_anything.runtime.events import emit
-                    emit(db,'signal',run['timeline_id'],run['id'],value['signal'],{'task_id':value['tasks'],'phase':value['phase']})
-                if field=='tasks' and old.get(key) != (position,document):
-                    previous=json.loads(old[key][1]) if key in old else {}
-                    if value.get('status') == 'fault' and previous.get('status') != 'fault':
-                        from loop_anything.runtime.recovery import record_task_fault
-                        record_task_fault(db, run, value)
-                    if any(value.get(k)!=previous.get(k) for k in ('status','revision','execution_id')):
+        if _save_results:
+            business_state.save_results(db,run,self)
+        if _save_arrangements:
+            business_state.save_arrangements(db,run)
+        written_parts = 0
+        new_history_count = 0
+        serialized_bytes = 0
+        if _part_diffs is not None:
+            for field, (upserts, deletes) in _part_diffs.items():
+                section = self.PARTS[field]
+                for key, position, document, value, old_doc in upserts:
+                    if field == 'hook_firings' and old_doc is None and value.get('action') == 'signal':
                         from loop_anything.runtime.events import emit
-                        emit(db,'task',run['timeline_id'],run['id'],key,{'node':value['spec']['node'],
-                             'status':value['status'],'previous':previous.get('status'),'revision':value.get('revision')})
-                if old.get(key) != (position, document):
+                        emit(db, 'signal', run['timeline_id'], run['id'], value['signal'],
+                             {'task_id': value['tasks'], 'phase': value['phase']})
+                    if field == 'tasks':
+                        previous = json.loads(old_doc) if old_doc is not None else {}
+                        if value.get('status') == 'fault' and previous.get('status') != 'fault':
+                            from loop_anything.runtime.recovery import record_task_fault
+                            record_task_fault(db, run, value)
+                        if any(value.get(k) != previous.get(k) for k in ('status', 'revision', 'execution_id')):
+                            from loop_anything.runtime.events import emit
+                            emit(db, 'task', run['timeline_id'], run['id'], key, {
+                                'node': value['spec']['node'],
+                                'status': value['status'],
+                                'previous': previous.get('status'),
+                                'revision': value.get('revision'),
+                            })
                     db.execute('INSERT OR REPLACE INTO timeline_parts VALUES (?,?,?,?,?)',
                                (run['id'], section, key, position, document))
-            for key in set(old) - retained:
-                db.execute('DELETE FROM timeline_parts WHERE run_id=? AND section=? AND item=?', (run['id'], section, key))
+                    written_parts += 1
+                    serialized_bytes += len(document.encode('utf-8'))
+                for key in deletes:
+                    db.execute('DELETE FROM timeline_parts WHERE run_id=? AND section=? AND item=?',
+                               (run['id'], section, key))
+                    written_parts += 1
+            if save_history and _append_history_from is not None:
+                for offset, value in enumerate(run.get('history') or []):
+                    key = value['id']
+                    position = _append_history_from + offset
+                    document = json.dumps(value, ensure_ascii=False, allow_nan=False)
+                    if value.get('kind') in ('committed', 'agent_action_change', 'completed', 'terminated'):
+                        timelines.append(
+                            db, run['timeline_id'], 'execution:' + run['id'] + ':' + key, value['message'], 'action',
+                            [{'run_id': run['id'], 'execution_id': value.get('execution'), 'detail': value.get('detail')}],
+                            actor='platform',
+                        )
+                    db.execute('INSERT OR REPLACE INTO timeline_parts VALUES (?,?,?,?,?)',
+                               (run['id'], 'history', key, position, document))
+                    written_parts += 1
+                    new_history_count += 1
+                    serialized_bytes += len(document.encode('utf-8'))
+        else:
+            for field, section in self.PARTS.items():
+                if field == 'history' and not save_history:
+                    continue
+                values = run.get(field, [])
+                if field == 'tasks':
+                    values = list(values.values())
+                old = {r[0]: (r[1], r[2]) for r in db.execute(
+                    'SELECT item, position, document FROM timeline_parts WHERE run_id=? AND section=?', (run['id'], section))}
+                retained = set()
+                for position, value in enumerate(values):
+                    key = value['id']
+                    retained.add(key)
+                    document = json.dumps(value, ensure_ascii=False, allow_nan=False)
+                    if field == 'history' and key not in old and value.get('kind') in ('committed','agent_action_change','completed','terminated'):
+                        timelines.append(db,run['timeline_id'],'execution:'+run['id']+':'+key,value['message'],'action',
+                                         [{'run_id':run['id'],'execution_id':value.get('execution'),'detail':value.get('detail')}],actor='platform')
+                    if field=='hook_firings' and key not in old and value.get('action')=='signal':
+                        from loop_anything.runtime.events import emit
+                        emit(db,'signal',run['timeline_id'],run['id'],value['signal'],{'task_id':value['tasks'],'phase':value['phase']})
+                    if field=='tasks' and old.get(key) != (position,document):
+                        previous=json.loads(old[key][1]) if key in old else {}
+                        if value.get('status') == 'fault' and previous.get('status') != 'fault':
+                            from loop_anything.runtime.recovery import record_task_fault
+                            record_task_fault(db, run, value)
+                        if any(value.get(k)!=previous.get(k) for k in ('status','revision','execution_id')):
+                            from loop_anything.runtime.events import emit
+                            emit(db,'task',run['timeline_id'],run['id'],key,{'node':value['spec']['node'],
+                                 'status':value['status'],'previous':previous.get('status'),'revision':value.get('revision')})
+                    if old.get(key) != (position, document):
+                        db.execute('INSERT OR REPLACE INTO timeline_parts VALUES (?,?,?,?,?)',
+                                   (run['id'], section, key, position, document))
+                        written_parts += 1
+                        if field == 'history' and key not in old:
+                            new_history_count += 1
+                        serialized_bytes += len(document.encode('utf-8'))
+                for key in set(old) - retained:
+                    db.execute('DELETE FROM timeline_parts WHERE run_id=? AND section=? AND item=?', (run['id'], section, key))
+                    written_parts += 1
+        header_doc = self._serialize_header(run)
         db.execute('INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document',
-                   (run['id'], json.dumps(header, ensure_ascii=False, allow_nan=False)))
+                   (run['id'], header_doc))
+        serialized_bytes += len(header_doc.encode('utf-8'))
+        if _stats is not None:
+            _stats['written_parts'] = written_parts
+            _stats['new_history_count'] = new_history_count
+            _stats['serialized_bytes'] = serialized_bytes
 
     def scheduling_list(self):
         """No definition, record values or attempt archives needed for scheduling."""
@@ -606,20 +939,190 @@ class Store:
 
     @contextmanager
     def edit(self, run_id, _db=None):
-        with (self.connection() if _db is None else nullcontext(_db)) as db:
-            if _db is None:
-                db.execute('BEGIN IMMEDIATE')
-            run = self._load(db, run_id)
-            before = copy.deepcopy(run)
-            yield run
-            if run == before:
-                if _db is None:
-                    db.rollback()
-                return
-            if {k: (v['spec'], v.get('execution_id')) for k, v in run['tasks'].items()} != {k: (v['spec'], v.get('execution_id')) for k, v in before['tasks'].items()}:
-                from loop_anything.runtime.timeline_plan import validate_task_dependencies
-                validate_task_dependencies(run)
-            run['revision'] += 1
-            self._save(db, run)
-            if _db is None:
-                db.commit()
+        nested = _db is not None
+        t_start = time.monotonic()
+        wait_ms = 0.0
+        load_ms = 0.0
+        body_ms = 0.0
+        save_ms = 0.0
+        commit_ms = 0.0
+        t_acquired = None
+        outcome = 'commit'
+        save_stats = {'written_parts': 0, 'new_history_count': 0, 'serialized_bytes': 0}
+        run = None
+        try:
+            with (self.connection() if _db is None else nullcontext(_db)) as db:
+                if not nested:
+                    t_wait0 = time.monotonic()
+                    try:
+                        db.execute('BEGIN IMMEDIATE')
+                    finally:
+                        t_wait1 = time.monotonic()
+                        wait_ms = (t_wait1 - t_wait0) * 1000.0
+                    t_acquired = t_wait1
+                else:
+                    t_acquired = time.monotonic()
+
+                t_load0 = time.monotonic()
+                loaded_parts = {}
+                run = self._load(db, run_id, include_history=False, _loaded_parts=loaded_parts)
+                history_next_pos = db.execute(
+                    "SELECT coalesce(max(position), -1) + 1 FROM timeline_parts "
+                    "WHERE run_id=? AND section='history'",
+                    (run_id,),
+                ).fetchone()[0]
+                persisted_agent_calls = self.count_background_agent_calls(db, run_id)
+
+                def _history_lookup(kind, arg=None):
+                    if kind == 'last_check_error':
+                        return self.last_transition(db, run_id, arg, event='check_error', terminal_only=True)
+                    if kind == 'tail':
+                        return self.history_tail(db, run_id, int(arg or 2))
+                    return None
+
+                before_header_json = self._serialize_header(run)
+                before_tl_obj = run['timeline']['objective']
+                before_tl_con = run['timeline']['constraints']
+                before_arrangements = {
+                    k: json.dumps(v, ensure_ascii=False, allow_nan=False)
+                    for k, v in run.get('arrangements', {}).items()
+                    if isinstance(v, dict) and v.get('run_id') == run['id']
+                }
+                t_load1 = time.monotonic()
+                load_ms = (t_load1 - t_load0) * 1000.0
+
+                by_obj_id = getattr(_ACTIVE_EDIT_CONTEXT, 'by_obj_id', None)
+                if by_obj_id is None:
+                    by_obj_id = {}
+                    _ACTIVE_EDIT_CONTEXT.by_obj_id = by_obj_id
+                run_obj_id = id(run)
+                by_obj_id[run_obj_id] = {
+                    'run_id': run_id,
+                    'persisted_agent_calls': persisted_agent_calls,
+                    'history_lookup': _history_lookup,
+                }
+                t_body0 = t_load1
+                try:
+                    yield run
+                finally:
+                    by_obj_id.pop(run_obj_id, None)
+                t_body1 = time.monotonic()
+                body_ms = (t_body1 - t_body0) * 1000.0
+
+                after_header_json = self._serialize_header(run)
+                header_dirty = after_header_json != before_header_json
+                if header_dirty and _canonical_json(json.loads(after_header_json)) == _canonical_json(json.loads(before_header_json)):
+                    header_dirty = False
+                tl_semantics_dirty = (
+                    run['settings'].get('objective') != before_tl_obj
+                    or run['settings'].get('constraints') != before_tl_con
+                )
+                state_updates_dirty = bool(run.get('_state_updates'))
+                new_records_dirty = bool(run.get('_new_records'))
+                after_arrangements = {
+                    k: json.dumps(v, ensure_ascii=False, allow_nan=False)
+                    for k, v in run.get('arrangements', {}).items()
+                    if isinstance(v, dict) and v.get('run_id') == run['id']
+                }
+                arrangements_dirty = after_arrangements != before_arrangements
+                new_history = run.get('history') or []
+                history_dirty = bool(new_history)
+
+                part_diffs = {}
+                tasks_deps_changed = False
+                any_part_dirty = False
+                for field, section in self.PARTS.items():
+                    if field == 'history':
+                        continue
+                    old_map = loaded_parts.get(field, {})
+                    values = list(run.get(field, {}).values()) if field == 'tasks' else run.get(field, [])
+                    retained = set()
+                    upserts = []
+                    for position, value in enumerate(values):
+                        key = value['id']
+                        retained.add(key)
+                        document = json.dumps(value, ensure_ascii=False, allow_nan=False)
+                        prev = old_map.get(key)
+                        if prev is not None and prev[0] == position and prev[1] == document:
+                            continue
+                        if prev is not None and prev[0] == position:
+                            if field == 'tasks' or '\\u' in prev[1] or '":' in prev[1]:
+                                old_obj = json.loads(prev[1])
+                                if _canonical_json(old_obj) == _canonical_json(value):
+                                    continue
+                                if field == 'tasks' and not tasks_deps_changed:
+                                    if (old_obj.get('spec') != value.get('spec')
+                                            or old_obj.get('execution_id') != value.get('execution_id')):
+                                        tasks_deps_changed = True
+                        else:
+                            if field == 'tasks' and not tasks_deps_changed:
+                                if prev is None:
+                                    tasks_deps_changed = True
+                                else:
+                                    old_obj = json.loads(prev[1])
+                                    if (old_obj.get('spec') != value.get('spec')
+                                            or old_obj.get('execution_id') != value.get('execution_id')):
+                                        tasks_deps_changed = True
+                        upserts.append((key, position, document, value, prev[1] if prev is not None else None))
+                    deletes = [k for k in old_map if k not in retained]
+                    if field == 'tasks' and deletes:
+                        tasks_deps_changed = True
+                    if upserts or deletes:
+                        any_part_dirty = True
+                        part_diffs[field] = (upserts, deletes)
+
+                dirty = (
+                    header_dirty or tl_semantics_dirty or state_updates_dirty
+                    or new_records_dirty or arrangements_dirty or any_part_dirty or history_dirty
+                )
+                if not dirty:
+                    outcome = 'rollback'
+                    if not nested:
+                        db.rollback()
+                    return
+
+                if tasks_deps_changed:
+                    from loop_anything.runtime.timeline_plan import validate_task_dependencies
+                    validate_task_dependencies(run)
+                run['revision'] += 1
+                t_save0 = time.monotonic()
+                self._save(
+                    db, run,
+                    _part_diffs=part_diffs,
+                    _append_history_from=history_next_pos,
+                    _persist_timeline=(tl_semantics_dirty or state_updates_dirty),
+                    _save_results=new_records_dirty,
+                    _save_arrangements=arrangements_dirty,
+                    _stats=save_stats,
+                )
+                t_save1 = time.monotonic()
+                save_ms = (t_save1 - t_save0) * 1000.0
+                if not nested:
+                    t_c0 = time.monotonic()
+                    db.commit()
+                    commit_ms = (time.monotonic() - t_c0) * 1000.0
+        except Exception as exc:
+            outcome = 'busy' if _is_sqlite_busy(exc) else 'error'
+            raise
+        finally:
+            t_end = time.monotonic()
+            total_ms = (t_end - t_start) * 1000.0
+            hold_ms = (t_end - t_acquired) * 1000.0 if t_acquired is not None else 0.0
+            threshold = slow_lock_threshold_ms()
+            if outcome == 'busy' or (threshold > 0.0 and total_ms >= threshold):
+                emit_slow_lock(
+                    'store.edit',
+                    run_id=run_id,
+                    outcome=outcome,
+                    wait_ms=wait_ms,
+                    load_ms=load_ms,
+                    body_ms=body_ms,
+                    save_ms=save_ms,
+                    commit_ms=commit_ms,
+                    hold_ms=hold_ms,
+                    total_ms=total_ms,
+                    new_history_count=save_stats['new_history_count'],
+                    written_parts=save_stats['written_parts'],
+                    serialized_bytes=save_stats['serialized_bytes'],
+                    nested=nested,
+                )

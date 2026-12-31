@@ -88,6 +88,12 @@ def decisions(run, task_id):
             for task in run['tasks'].values() if task.get('origin', {}).get('flow_agent', {}).get('task_id') == task_id]
 
 
-def route_receipts(run, task_id):
-    return [h['detail'] for h in run['history']
-            if h['kind'] in ('route_fired','route_skipped') and h['detail'].get('task_id') == task_id]
+def route_receipts(run, task_id, store=None):
+    if store is not None and run.get('id'):
+        with store.connection() as db:
+            db.execute('BEGIN')
+            persisted = store.route_receipts(db, run['id'], task_id)
+        if persisted:
+            return persisted
+    return [h['detail'] for h in run.get('history', [])
+            if h['kind'] in ('route_fired', 'route_skipped') and h['detail'].get('task_id') == task_id]
