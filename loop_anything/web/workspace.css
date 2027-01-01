@@ -18,7 +18,7 @@
 @media(max-width:650px){#workspace .run-navigation{padding-inline:18px}}
 .process-layout{position:relative;border-top:1px solid var(--line)}
 .process-body{min-width:0;background:var(--surface-2)}
-.task-card-main,.round-card,.round-heading{-webkit-user-select:text;user-select:text}
+.task-card-main,.round-card-main,.round-heading{-webkit-user-select:text;user-select:text}
 .history-label{font-size:11px;font-weight:400;color:var(--gray-500);margin-left:10px}
 .process-controls{display:flex;align-items:center;gap:8px 12px;padding:10px clamp(12px,2vw,20px);flex-wrap:wrap;background:var(--surface)}
 .process-controls label{margin:0;min-width:0;flex:0 0 auto}.process-controls .task-round-filter{min-width:128px;max-width:240px}.process-controls .task-search-label{margin-left:auto;width:210px;flex:0 1 210px}.process-controls .task-status-label{width:140px;min-width:132px;flex:0 0 auto}
@@ -51,10 +51,24 @@
 .graph-reference-list li small{display:block;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 .graph-reference-list li>div{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px}
 .graph-reference-list button{text-align:left;overflow-wrap:anywhere}
-.round-card{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:6px;width:100%;height:132px;padding:12px 15px;text-align:left;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--r-md);background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm);transition:border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
-.round-card:hover{background:var(--surface);border-color:var(--accent-border);border-left-color:var(--accent);box-shadow:var(--shadow-md)}.round-card strong{width:100%;font-size:15px;line-height:1.4;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.round-card>span,.round-card>small{font-size:12px;color:var(--text-3);font-variant-numeric:tabular-nums}.round-card small{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.round-card .round-action{margin-top:auto;color:var(--accent-text);font-size:var(--fs-sm);font-weight:600;display:flex;gap:8px;align-items:center}
+.round-card{display:flex;flex-direction:column;align-items:stretch;width:100%;height:148px;padding:0;overflow:hidden;text-align:left;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--r-md);background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm);transition:border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease),opacity var(--dur) var(--ease)}
+.round-card:hover{background:var(--surface);border-color:var(--accent-border);border-left-color:var(--accent);box-shadow:var(--shadow-md)}
+.round-card.picked,.round-frame.picked{outline:2px solid var(--accent);outline-offset:2px;border-color:var(--accent-border);box-shadow:var(--ring)}
+.round-card.is-blast-source{border-color:var(--accent-border);border-left:3px solid var(--accent);box-shadow:var(--shadow-md)}
+.round-card.is-blast-target{border-color:var(--warning-border);border-left:3px solid var(--warning);box-shadow:var(--shadow-md)}
+.round-card.is-missing-upstream,.process-task.is-missing-upstream{border-style:dashed;border-color:var(--warning-border)}
+.round-card.is-missing-upstream{border-left:3px dashed var(--warning)}
+.round-frame.is-missing-upstream{box-shadow:inset 0 0 0 1px var(--warning-border);outline:1px dashed var(--warning-border)}
+.round-card-main{display:flex;flex-direction:column;align-items:flex-start;gap:4px;flex:1;min-height:0;width:100%;padding:10px 13px 7px;border:0;border-radius:0;background:transparent;color:inherit;text-align:left;box-shadow:none;cursor:pointer}
+.round-card-main:hover{background:transparent}
+.round-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:6px;width:100%}
+.round-card-main strong{flex:1;min-width:0;font-size:14px;line-height:1.35;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.round-card-main small{max-width:100%;font-size:12px;color:var(--text-3);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.round-card-summary{color:var(--text-2)}
+.round-card-footer{display:flex;align-items:center;justify-content:flex-end;padding:4px 10px;border-top:1px solid var(--border-subtle);background:var(--surface-2)}
+.round-expand-btn{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;min-height:24px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--accent-text);font-size:var(--fs-sm);font-weight:600;cursor:pointer}
+.round-expand-btn:hover{background:var(--accent-soft);color:var(--accent-hover)}
+.topo-missing-dep-badge{flex:none;display:inline-flex;align-items:center;padding:1px 6px;border-radius:var(--r-pill);background:var(--warning-soft);border:1px dashed var(--warning-border);color:var(--warning-text);font-size:10px;font-weight:600;line-height:1.4;white-space:nowrap}
 .round-frame{border-radius:var(--r-lg);background:var(--surface-3);box-shadow:inset 0 0 0 1px var(--border)}
 .round-frame .round-heading{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;width:100%;height:44px;padding:0 13px;text-align:left;border:0;border-radius:var(--r-lg) var(--r-lg) 0 0;background:var(--surface);color:var(--text);box-shadow:inset 0 -1px var(--border),inset 3px 0 0 var(--accent)}
 .round-frame button.round-heading:hover{background:var(--surface-hover)}
@@ -63,13 +77,17 @@
 .round-heading small,.round-heading>span{white-space:nowrap;font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums}
 .round-heading>span{margin-left:auto;font-weight:600}
 .round-body{position:relative}
-.round-card:focus-visible,.round-heading:focus-visible,.task-card-main:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.round-card-main:focus-visible,.round-expand-btn:focus-visible,.round-heading:focus-visible,.task-card-main:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.process-canvas.has-focus :is(.round-card,.process-task):not(.picked):not(.is-blast-source):not(.is-blast-target){opacity:.38}
+.process-canvas.has-focus .round-frame.picked .process-task{opacity:1}
 .process-canvas .task-card-top .badge{margin-left:0}
 .task-card-ref{display:block;min-height:14px;line-height:14px;font-size:11px;color:var(--gray-600);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .task-detail{position:relative}.task-detail-heading{padding-right:28px}.close-task-detail{position:absolute;right:15px;top:15px;padding:0;width:30px;height:30px;font-size:18px;line-height:26px;color:var(--text-4);border-color:transparent;background:transparent}.close-task-detail:hover{color:var(--text);background:var(--surface-3)}
-.dependency-lines path{stroke:#5277a4;stroke-width:1.5;fill:none}
+.dependency-lines path{stroke:#5277a4;stroke-width:1.5;fill:none;stroke-linecap:round;stroke-linejoin:round;transition:opacity var(--dur) var(--ease),stroke-width var(--dur) var(--ease)}
 .dependency-lines .planning{stroke:#8960b7;stroke-dasharray:6 4}.dependency-lines .recovery{stroke:#b26353;stroke-dasharray:2 4}
-.dependency-lines .related{stroke-width:2.5}.dependency-lines.has-related path:not(.related){opacity:.18}
+.dependency-lines path.edge-skip,.dependency-lines path.edge-back,.dependency-lines path.edge-same-row{stroke-width:1.25;opacity:.42}
+.dependency-lines path:hover{opacity:1;stroke-width:2.5}
+.dependency-lines .related{stroke-width:2.5;opacity:1}.dependency-lines.has-related path:not(.related):not(.is-blast-edge){opacity:.14}
 .process-task{position:relative;width:100%;height:124px;text-align:left;display:flex;flex-direction:column;align-items:stretch;gap:7px;padding:12px 14px;border:1px solid var(--border);box-shadow:var(--shadow-sm);border-radius:var(--r-md);background:var(--surface);transition:box-shadow var(--dur) var(--ease),border-color var(--dur) var(--ease)}
 .process-task:hover{border-color:var(--accent-border);box-shadow:var(--shadow-md);background:var(--surface)}
 .process-task.picked{outline:2px solid var(--accent);outline-offset:2px;border-color:var(--accent-border);background:var(--surface);box-shadow:var(--ring)}

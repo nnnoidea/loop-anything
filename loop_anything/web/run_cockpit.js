@@ -1714,31 +1714,120 @@
 
   /* ---------- Lens B: Topology & Blast Radius / External Step Inspector ---------- */
 
+  function resolveTaskHistory(){
+    if(root.TaskHistory)return root.TaskHistory;
+    if(typeof require==='function'){
+      try{ return require('./task_history.js'); }catch(_){}
+    }
+    return null;
+  }
+
+  function graphNodeLabel(run, node){
+    if(!node)return '';
+    if(node.card){
+      if(node.card.round)return node.card.round;
+      const ref = node.card.members?.findLast?.(m => m.tasks?.spec?.ref)?.tasks?.spec?.ref;
+      if(ref)return ref;
+      const labels = [...new Set((node.card.members || []).map(m => taskLabelFor(run, m.tasks)).filter(Boolean))];
+      return labels.join(' · ') || node.id;
+    }
+    return taskLabelFor(run, node.item?.tasks) || node.id;
+  }
+
+  function resolveBusinessTaskIdFor(run, taskId){
+    if(!run?.tasks?.[taskId])return '';
+    const seen = new Set();
+    let cur = taskId;
+    while(run.tasks[cur]?.origin?.flow_agent?.task_id && !seen.has(cur)){
+      seen.add(cur);
+      cur = run.tasks[cur].origin.flow_agent.task_id;
+    }
+    return run.tasks[cur] ? cur : '';
+  }
+
   function renderTopologyLensHTML(model, state = {}){
     if(model.sourceKind === 'native_run'){
       const selectedId = state.selectedTask || '';
-      const blast = selectedId ? computeBlastRadius(model.raw, selectedId) : null;
+      const selectedGraphId = !selectedId ? (state.selectedGraphNode || '') : '';
       const run = model.raw;
       const focusedTask = selectedId ? run?.tasks?.[selectedId] : null;
-      const upChips = blast?.upstream.slice(0, 4).map(tid =>
-        `<button type="button" class="cockpit-blast-chip" data-cockpit-focus-task="${esc(tid)}">← ${esc(taskLabelFor(run, run?.tasks?.[tid]) || tid)}</button>`
-      ).join('') || '';
-      const downChips = blast?.downstream.slice(0, 4).map(tid =>
-        `<button type="button" class="cockpit-blast-chip" data-cockpit-focus-task="${esc(tid)}">${esc(taskLabelFor(run, run?.tasks?.[tid]) || tid)} →</button>`
-      ).join('') || '';
+      const resolvedTaskId = selectedId ? (resolveBusinessTaskIdFor(run, selectedId) || selectedId) : '';
+      const TH = resolveTaskHistory();
+      const business = TH && typeof TH.businessGraph === 'function' ? TH.businessGraph(run) : null;
+      const graph = business && typeof TH.roundGraph === 'function'
+        ? TH.roundGraph(business, state.expandedRounds instanceof Set ? state.expandedRounds : new Set(), resolvedTaskId || null, Boolean(state.filtered))
+        : null;
+      const missingCount = graph && typeof TH.missingUpstreamNodes === 'function'
+        ? TH.missingUpstreamNodes(graph, business.links).size
+        : 0;
+
+      let summaryHTML = '<strong>任务拓扑与波及面</strong> · 点击任意节点或折叠轮次卡高亮完整上下游依赖链，点击「展开节点」查看轮次内部任务。';
+      let chipsHTML = '';
+
+      if(focusedTask){
+        let upIds = [], downIds = [];
+        if(business && TH && typeof TH.tracePath === 'function'){
+          const trace = TH.tracePath(business, [resolvedTaskId], {includeRecovery: Boolean(state.showTaskOrigins)});
+          upIds = [...trace.upstreamSet];
+          downIds = [...trace.downstreamSet];
+        }else{
+          const blast = computeBlastRadius(run, selectedId);
+          upIds = blast.upstream;
+          downIds = blast.downstream;
+        }
+        const upSet = new Set(upIds), downSet = new Set(downIds);
+        const biIds = upIds.filter(id => downSet.has(id));
+        const upOnly = upIds.filter(id => !downSet.has(id));
+        const downOnly = downIds.filter(id => !upSet.has(id));
+        const taskChip = (tid, prefix, suffix) =>
+          `<button type="button" class="cockpit-blast-chip" data-cockpit-focus-task="${esc(tid)}">${prefix}${esc(taskLabelFor(run, run?.tasks?.[tid]) || tid)}${suffix}</button>`;
+        const displayTask = run?.tasks?.[resolvedTaskId] || focusedTask;
+        summaryHTML = `<strong>当前聚焦：${esc(taskLabelFor(run, displayTask))}</strong> · 上游依赖 ${upIds.length} · 下游波及 ${downIds.length}`;
+        chipsHTML = biIds.slice(0, 3).map(tid => taskChip(tid, '⇄ ', '')).join('')
+          + upOnly.slice(0, 4).map(tid => taskChip(tid, '← ', '')).join('')
+          + downOnly.slice(0, 4).map(tid => taskChip(tid, '', ' →')).join('');
+      }else if(selectedGraphId && graph && typeof TH.tracePath === 'function'){
+        const focusedNode = graph.nodes.find(n => n.id === selectedGraphId);
+        if(focusedNode){
+          const seedIds = focusedNode.card
+            ? focusedNode.card.members.map(m => m.tasks.id)
+            : [focusedNode.item.tasks.id];
+          const trace = TH.tracePath(business, seedIds, {includeRecovery: Boolean(state.showTaskOrigins)});
+          const peerNodes = set => graph.nodes.filter(n => n.id !== focusedNode.id && (n.card
+            ? n.card.members.some(m => set.has(m.tasks.id))
+            : set.has(n.item.tasks.id)));
+          const upNodes = peerNodes(trace.upstreamSet);
+          const downNodes = peerNodes(trace.downstreamSet);
+          const upNodeIds = new Set(upNodes.map(n => n.id));
+          const downNodeIds = new Set(downNodes.map(n => n.id));
+          const biNodes = upNodes.filter(n => downNodeIds.has(n.id));
+          const upOnlyNodes = upNodes.filter(n => !downNodeIds.has(n.id));
+          const downOnlyNodes = downNodes.filter(n => !upNodeIds.has(n.id));
+          const title = graphNodeLabel(run, focusedNode);
+          const nodeChip = (peer, prefix, suffix) => peer.card
+            ? `<button type="button" class="cockpit-blast-chip" data-cockpit-focus-graph-node="${esc(peer.id)}">${prefix}${esc(graphNodeLabel(run, peer))}${suffix}</button>`
+            : `<button type="button" class="cockpit-blast-chip" data-cockpit-focus-task="${esc(peer.id)}">${prefix}${esc(graphNodeLabel(run, peer))}${suffix}</button>`;
+          const expandBtn = focusedNode.card && !focusedNode.card.open
+            ? `<button type="button" class="cockpit-blast-chip" data-cockpit-expand-round="${esc(focusedNode.card.key)}">展开本轮 ›</button>`
+            : '';
+          const clearBtn = `<button type="button" class="cockpit-blast-chip" data-cockpit-clear-focus="1">清除高亮</button>`;
+          summaryHTML = `<strong>当前聚焦轮次：${esc(title)}</strong>（${seedIds.length} 个节点） · 上游依赖 ${upNodes.length} 组 · 下游波及 ${downNodes.length} 组`;
+          chipsHTML = biNodes.slice(0, 3).map(n => nodeChip(n, '⇄ ', '')).join('')
+            + upOnlyNodes.slice(0, 4).map(n => nodeChip(n, '← ', '')).join('')
+            + downOnlyNodes.slice(0, 4).map(n => nodeChip(n, '', ' →')).join('')
+            + expandBtn + clearBtn;
+        }
+      }
 
       return `<div class="cockpit-stage is-wide">
         <div class="cockpit-topology-banner" role="region" aria-label="拓扑与波及面说明">
-          <div>
-            ${focusedTask
-              ? `<strong>当前聚焦：${esc(taskLabelFor(run, focusedTask))}</strong> · 上游依赖 ${blast.upstream.length} · 下游波及 ${blast.downstream.length}`
-              : '<strong>任务拓扑与波及面</strong> · 点击任意节点高亮其完整上下游依赖链，并在右侧检视日志、输入输出与操作。'}
-          </div>
+          <div>${summaryHTML}</div>
           <div class="cockpit-topology-legend">
             <span><i class="cockpit-legend-swatch is-source"></i>上游来源</span>
             <span><i class="cockpit-legend-swatch is-target"></i>下游波及</span>
+            ${missingCount ? `<span><i class="cockpit-legend-swatch is-missing"></i>未记录上游依赖（${missingCount}）</span>` : ''}
           </div>
-          ${(upChips || downChips) ? `<div class="cockpit-blast-strip" style="flex-basis:100%">${upChips}${downChips}</div>` : ''}
+          ${chipsHTML ? `<div class="cockpit-blast-strip" style="flex-basis:100%">${chipsHTML}</div>` : ''}
         </div>
       </div>`;
     }
@@ -2067,6 +2156,9 @@
       ['cockpitMetric', 'data-cockpit-metric'],
       ['cockpitStep', 'data-cockpit-step'],
       ['cockpitFocusTask', 'data-cockpit-focus-task'],
+      ['cockpitFocusGraphNode', 'data-cockpit-focus-graph-node'],
+      ['cockpitExpandRound', 'data-cockpit-expand-round'],
+      ['cockpitClearFocus', 'data-cockpit-clear-focus'],
       ['cockpitFocusRound', 'data-cockpit-focus-round'],
       ['cockpitReleaseGate', 'data-cockpit-release-gate'],
       ['cockpitAdjustGate', 'data-cockpit-adjust-gate'],
@@ -2224,7 +2316,7 @@
 
     rootEl.addEventListener('click', event => runSafely(async () => {
       const h = getHandlers();
-      const target = event.target?.closest?.('[data-cockpit-lens],[data-cockpit-metric],[data-cockpit-flip-polarity],[data-cockpit-focus-task],[data-cockpit-focus-round],[data-cockpit-step],[data-cockpit-release-gate],[data-cockpit-adjust-gate],[data-cockpit-pause-run],[data-cockpit-retry-task],[data-cockpit-copy],[data-cockpit-copy-url]');
+      const target = event.target?.closest?.('[data-cockpit-lens],[data-cockpit-metric],[data-cockpit-flip-polarity],[data-cockpit-focus-task],[data-cockpit-focus-graph-node],[data-cockpit-expand-round],[data-cockpit-clear-focus],[data-cockpit-focus-round],[data-cockpit-step],[data-cockpit-release-gate],[data-cockpit-adjust-gate],[data-cockpit-pause-run],[data-cockpit-retry-task],[data-cockpit-copy],[data-cockpit-copy-url]');
       if(!target)return;
       const d = target.dataset || {};
 
@@ -2245,6 +2337,18 @@
       }
       if(d.cockpitFocusTask){
         if(typeof h.onFocusTask === 'function')h.onFocusTask(d.cockpitFocusTask, d.cockpitRunId || '');
+        return;
+      }
+      if(d.cockpitFocusGraphNode){
+        if(typeof h.onFocusGraphNode === 'function')h.onFocusGraphNode(d.cockpitFocusGraphNode);
+        return;
+      }
+      if(d.cockpitExpandRound){
+        if(typeof h.onExpandRound === 'function')h.onExpandRound(d.cockpitExpandRound);
+        return;
+      }
+      if(d.cockpitClearFocus){
+        if(typeof h.onClearTopologyFocus === 'function')h.onClearTopologyFocus();
         return;
       }
       if(d.cockpitFocusRound){

@@ -938,6 +938,8 @@ class RunWorkspaceCockpitPayloadTests(unittest.TestCase):
 
         # Overview hides error_tail, omits has_error_tail on command_start, returns hot_updates even with empty historical_contracts
         ws = read_workspace(self.store, self.engine.timeline_runtime, run_id, {})
+        self.assertTrue(ws['tasks']['init']['origin'].get('entry'))
+        self.assertNotIn('entry', ws['tasks']['t-sec']['origin'])
         self.assertEqual(len(ws['hot_updates']), 1)
         self.assertEqual((ws['hot_updates'][0]['from_version'], ws['hot_updates'][0]['to_version']), ('1', '2'))
         by_id = {e['id']: e for e in ws['executions']}

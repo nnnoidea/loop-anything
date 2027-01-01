@@ -312,10 +312,10 @@ async function navigateTo(route,{replace=false,external=false,capture=true,skipC
     }else if(route.type==='run'){
       if(previous.type!=='run')runReturns.set(route.id,structuredClone(previous));
       const runChanged=previous.type!=='run'||previous.id!==route.id;
-      if(runChanged){document.querySelector('.run-menu').open=false;taskOrder='graph';taskRound='';cockpitMetric='';cockpitFocusedRound='';restoreRounds(route.id);}
+      if(runChanged){document.querySelector('.run-menu').open=false;taskOrder='graph';taskRound='';cockpitMetric='';cockpitFocusedRound='';if(typeof selectedGraphNode!=='undefined')selectedGraphNode=null;restoreRounds(route.id);}
       if(runChanged||previous.task!==route.task||route.task){
         if(route.task){taskOrder=nextRun.tasks[route.task]?.origin?.flow_agent?'time':'graph';taskRound='';}
-        selectedTask=route.task || null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';
+        selectedTask=route.task || null;if(typeof selectedGraphNode!=='undefined')selectedGraphNode=null;activeTab='task-history';taskStatus='';taskSearch='';inspectSignature='';
       }
       activeLens=route.lens?route.lens:(route.task?'topology':'cockpit');
       selected=route.id;run=nextRun;filterNode=null;page='runs';

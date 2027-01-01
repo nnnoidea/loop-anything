@@ -153,51 +153,256 @@
     }
     return {nodes,links:[...links.values()],membership};
   }
+  function missingUpstreamNodes(graph,businessLinks=graph.links){
+    const missing=new Set();
+    if(!graph?.nodes?.length)return missing;
+    const hasIncoming=new Set(),hasOutgoing=new Set();
+    for(const {from,to} of graph.links||[]){
+      if(!from||!to||from===to)continue;
+      hasOutgoing.add(from);
+      hasIncoming.add(to);
+    }
+    const isEntry=node=>node.item
+      ?Boolean(node.item.tasks?.origin?.entry)
+      :Boolean(node.card?.members?.some(m=>m.tasks?.origin?.entry));
+    const hasEntryInRun=graph.nodes.some(isEntry);
+    if(!hasEntryInRun&&!(businessLinks&&businessLinks.length))return missing;
+    const roots=graph.nodes.filter(node=>!hasIncoming.has(node.id));
+    if(!hasEntryInRun&&roots.length<=1)return missing;
+    const implicitRoot=hasEntryInRun
+      ?null
+      :(roots.find(node=>hasOutgoing.has(node.id))||roots[0]||null);
+    for(const node of roots){
+      if(isEntry(node)||node===implicitRoot)continue;
+      missing.add(node.id);
+    }
+    return missing;
+  }
+  function graphRanks(nodes,links,opts=false){
+    const includePlanning=typeof opts==='boolean'?opts:Boolean(opts?.includePlanning);
+    const missingUpstream=typeof opts==='object'&&opts?opts.missingUpstream||null:null;
+    const order=new Map(nodes.map((node,index)=>[node.id,index]));
+    const parentSets=new Map(nodes.map(node=>[node.id,new Set()]));
+    for(const {from,to,kind} of links||[]){
+      if(from===to||!parentSets.has(from)||!parentSets.has(to))continue;
+      if(kind==='dependency'||(includePlanning&&kind==='planning'))parentSets.get(to).add(from);
+    }
+    const parents=new Map([...parentSets].map(([id,set])=>[id,[...set]]));
+    const levels=new Map(),pending=new Set(parents.keys());
+    const pendingSourceScc=pendingSet=>{
+      const pOut=new Map(),pIn=new Map();
+      for(const id of pendingSet){pOut.set(id,[]);pIn.set(id,[]);}
+      for(const id of pendingSet){
+        for(const from of parents.get(id)){
+          if(pendingSet.has(from)){pOut.get(from).push(id);pIn.get(id).push(from);}
+        }
+      }
+      const seen=new Set(),finish=[];
+      for(const start of pendingSet){
+        if(seen.has(start))continue;
+        seen.add(start);
+        const stack=[[start,0]];
+        while(stack.length){
+          const frame=stack[stack.length-1];
+          const outs=pOut.get(frame[0]);
+          if(frame[1]<outs.length){
+            const nxt=outs[frame[1]++];
+            if(!seen.has(nxt)){seen.add(nxt);stack.push([nxt,0]);}
+          }else{
+            finish.push(frame[0]);
+            stack.pop();
+          }
+        }
+      }
+      const compId=new Map();
+      let compCount=0;
+      for(let i=finish.length-1;i>=0;i--){
+        const root=finish[i];
+        if(compId.has(root))continue;
+        const cid=compCount++,q=[root];
+        compId.set(root,cid);
+        for(let qi=0;qi<q.length;qi++){
+          for(const prev of pIn.get(q[qi])){
+            if(!compId.has(prev)){compId.set(prev,cid);q.push(prev);}
+          }
+        }
+      }
+      const hasIn=new Array(compCount).fill(false);
+      for(const id of pendingSet){
+        const cid=compId.get(id);
+        for(const prev of pIn.get(id)){
+          if(compId.get(prev)!==cid){hasIn[cid]=true;break;}
+        }
+      }
+      const sources=[];
+      for(const id of pendingSet)if(!hasIn[compId.get(id)])sources.push(id);
+      return sources.length?sources:[...pendingSet];
+    };
+    while(pending.size){
+      const ready=[...pending].filter(id=>parents.get(id).every(from=>levels.has(from)));
+      let batch=ready;
+      if(!batch.length){
+        // Restrict cycle breaking to source SCCs of pending so acyclic sinks never outrank cycle members.
+        let pick=null,pickScore=null;
+        for(const id of pendingSourceScc(pending)){
+          const list=parents.get(id);
+          let resolved=0,unresolved=0;
+          for(const from of list){if(levels.has(from))resolved++;else unresolved++;}
+          const score=[resolved>0?0:1,unresolved,order.get(id)??0];
+          if(!pickScore||score[0]<pickScore[0]||(score[0]===pickScore[0]&&(score[1]<pickScore[1]||(score[1]===pickScore[1]&&score[2]<pickScore[2])))){
+            pick=id;pickScore=score;
+          }
+        }
+        batch=[pick];
+      }
+      for(const id of batch){
+        const previous=parents.get(id).filter(from=>levels.has(from));
+        levels.set(id,Math.max(0,...previous.map(from=>levels.get(from)+1)));
+        pending.delete(id);
+      }
+    }
+    // Pull unanchored (missing-upstream) components down uniformly to align above anchored targets.
+    if(missingUpstream&&missingUpstream.size){
+      const fwdChildren=new Map(nodes.map(node=>[node.id,[]]));
+      const fwdParents=new Map(nodes.map(node=>[node.id,[]]));
+      for(const [to,list] of parents){
+        for(const from of list){
+          if(levels.get(from)<levels.get(to)){
+            fwdChildren.get(from).push(to);
+            fwdParents.get(to).push(from);
+          }
+        }
+      }
+      const anchored=new Set(),queue=[];
+      for(const {id} of nodes){
+        if(!fwdParents.get(id).length&&!missingUpstream.has(id)){
+          anchored.add(id);queue.push(id);
+        }
+      }
+      for(let i=0;i<queue.length;i++){
+        for(const child of fwdChildren.get(queue[i])){
+          if(!anchored.has(child)){anchored.add(child);queue.push(child);}
+        }
+      }
+      const seen=new Set();
+      for(const {id} of nodes){
+        if(anchored.has(id)||seen.has(id))continue;
+        const comp=[id];seen.add(id);
+        for(let i=0;i<comp.length;i++){
+          const cur=comp[i];
+          for(const peer of [...fwdChildren.get(cur),...fwdParents.get(cur)]){
+            if(!anchored.has(peer)&&!seen.has(peer)){seen.add(peer);comp.push(peer);}
+          }
+        }
+        let shift=Infinity;
+        for(const u of comp){
+          for(const v of fwdChildren.get(u)){
+            if(anchored.has(v))shift=Math.min(shift,levels.get(v)-levels.get(u)-1);
+          }
+        }
+        if(Number.isFinite(shift)&&shift>0){
+          for(const u of comp)levels.set(u,levels.get(u)+shift);
+        }
+      }
+    }
+    return {parents,levels};
+  }
   function parallelRows(nodes,links,levels){
     const order=new Map(nodes.map((node,index)=>[node.id,index]));
-    const peers=new Map(nodes.map(node=>[node.id,[]])),first=new Map();
-    const join=(key,id)=>{
-      const peer=first.get(key);
-      if(peer===undefined)first.set(key,id);
-      else if(peer!==id){peers.get(id).push(peer);peers.get(peer).push(id);}
-    };
-    for(const {from,to,kind} of links){
-      const before=levels.get(from),after=levels.get(to);
-      if(kind==='recovery'||before>=after)continue;
-      // Slots at the same depth share a row when they meet at recorded work.
-      join(JSON.stringify(['from',from,after]),to);
-      join(JSON.stringify(['to',to,before]),from);
-    }
-    const visited=new Set(),rows=[];
-    for(const {id} of nodes){
-      if(visited.has(id))continue;
-      visited.add(id);
-      const row=[id];
-      for(const task of row)for(const peer of peers.get(task)){
-        if(visited.has(peer))continue;
-        visited.add(peer);row.push(peer);
+    const connected=new Set();
+    const fwdParents=new Map(nodes.map(node=>[node.id,[]]));
+    const fwdChildren=new Map(nodes.map(node=>[node.id,[]]));
+    for(const {from,to,kind} of links||[]){
+      if(kind==='recovery'||!order.has(from)||!order.has(to)||from===to)continue;
+      connected.add(from);connected.add(to);
+      if(levels.get(from)<levels.get(to)){
+        if(!fwdParents.get(to).includes(from))fwdParents.get(to).push(from);
+        if(!fwdChildren.get(from).includes(to))fwdChildren.get(from).push(to);
       }
-      rows.push(row.sort((a,b)=>order.get(a)-order.get(b)));
     }
-    const rowOf=new Map(),before=rows.map(()=>new Set()),after=rows.map(()=>new Set());
-    rows.forEach((row,index)=>row.forEach(id=>rowOf.set(id,index)));
-    for(const {from,to,kind} of links){
-      if(kind==='recovery'||levels.get(from)>=levels.get(to))continue;
-      const source=rowOf.get(from),target=rowOf.get(to);
-      before[target].add(source);
-      after[source].add(target);
+    const byLevel=new Map(),isolated=[];
+    for(const {id} of nodes){
+      if(!connected.has(id)){isolated.push(id);continue;}
+      const lvl=levels.get(id)??0;
+      if(!byLevel.has(lvl))byLevel.set(lvl,[]);
+      byLevel.get(lvl).push(id);
     }
-    const pending=new Set(rows.keys()),ordered=[];
-    let previous=null;
-    while(pending.size){
-      const ready=[...pending].filter(index=>!before[index].size);
-      const next=ready.find(index=>after[previous]?.has(index))??ready[0];
-      pending.delete(next);
-      ordered.push(rows[next]);
-      for(const target of after[next])before[target].delete(next);
-      previous=next;
+    const sortedLevels=[...byLevel.keys()].sort((a,b)=>a-b);
+    const rows=sortedLevels.map(lvl=>byLevel.get(lvl).sort((a,b)=>order.get(a)-order.get(b)));
+    const pos=new Map(),rowLen=new Map();
+    const indexPositions=()=>{
+      for(const row of rows){
+        const len=row.length||1;
+        row.forEach((id,idx)=>{pos.set(id,(idx+0.5)/len);rowLen.set(id,len);});
+      }
+    };
+    const barycenter=(id,neighbors,requireMulti=false)=>{
+      let sum=0,count=0;
+      for(const n of neighbors){
+        if(!pos.has(n))continue;
+        if(requireMulti&&(rowLen.get(n)||1)<=1)continue;
+        sum+=pos.get(n);count++;
+      }
+      return count?sum/count:null;
+    };
+    const sortRow=(row,primaryMap,fallbackMap,unparentedTail=false)=>{
+      const base=new Map(row.map((id,idx)=>[id,(idx+0.5)/(row.length||1)]));
+      const score=id=>{
+        const p=barycenter(id,primaryMap.get(id)||[]);
+        if(p!==null)return p;
+        const f=fallbackMap?barycenter(id,fallbackMap.get(id)||[],unparentedTail):null;
+        if(f!==null)return f;
+        return unparentedTail?1.01:base.get(id);
+      };
+      const scores=new Map(row.map(id=>[id,score(id)]));
+      row.sort((a,b)=>{
+        const diff=scores.get(a)-scores.get(b);
+        return Math.abs(diff)>1e-9?diff:order.get(a)-order.get(b);
+      });
+    };
+    if(rows.length>1){
+      indexPositions();
+      for(let r=1;r<rows.length;r++){sortRow(rows[r],fwdParents,null,true);indexPositions();}
+      for(let r=rows.length-2;r>=0;r--){sortRow(rows[r],fwdChildren,fwdParents,false);indexPositions();}
+      for(let r=1;r<rows.length;r++){sortRow(rows[r],fwdParents,fwdChildren,true);indexPositions();}
     }
-    return ordered;
+    if(isolated.length){
+      isolated.sort((a,b)=>order.get(a)-order.get(b));
+      const maxCols=Math.max(4,...rows.map(r=>r.length));
+      for(let i=0;i<isolated.length;i+=maxCols)rows.push(isolated.slice(i,i+maxCols));
+    }
+    return rows;
+  }
+  function tracePath(business,seedTaskIds,{includeRecovery=false}={}){
+    const seedSet=new Set((seedTaskIds||[]).filter(Boolean));
+    const upstreamSet=new Set(),downstreamSet=new Set(),edgeKeys=new Set();
+    if(!business||!seedSet.size)return {seedSet,upstreamSet,downstreamSet,edgeKeys};
+    const outAdj=new Map(),inAdj=new Map();
+    for(const edge of business.links||[]){
+      if(!includeRecovery&&edge.kind==='recovery')continue;
+      if(!outAdj.has(edge.from))outAdj.set(edge.from,[]);
+      outAdj.get(edge.from).push(edge);
+      if(!inAdj.has(edge.to))inAdj.set(edge.to,[]);
+      inAdj.get(edge.to).push(edge);
+    }
+    const walk=(adj,nextField,targetSet)=>{
+      const visited=new Set(seedSet),queue=[...seedSet];
+      for(let i=0;i<queue.length;i++){
+        const cur=queue[i];
+        for(const edge of adj.get(cur)||[]){
+          edgeKeys.add(`${edge.from}->${edge.to}::${edge.kind}`);
+          const next=edge[nextField];
+          if(!visited.has(next)){
+            visited.add(next);
+            if(!seedSet.has(next))targetSet.add(next);
+            queue.push(next);
+          }
+        }
+      }
+    };
+    walk(inAdj,'from',upstreamSet);
+    walk(outAdj,'to',downstreamSet);
+    return {seedSet,upstreamSet,downstreamSet,edgeKeys};
   }
   function readings(fields, progress={}, outputs={}) {
     const scalar=v=>Number.isFinite(v)||typeof v==='boolean'||(typeof v==='string'&&v.trim().length>0);
@@ -219,5 +424,5 @@
     metrics.push(['阶段',progress.phase]);
     return metrics.filter(([,v])=>scalar(v)).map(([label,value])=>({label,value,source:'progress'}));
   }
-  const api={rows,groups,startTime,links,businessGraph,roundGraph,parallelRows,readings};if(typeof module!=='undefined' && module.exports)module.exports=api;else root.TaskHistory=api;
+  const api={rows,groups,startTime,links,businessGraph,roundGraph,missingUpstreamNodes,graphRanks,parallelRows,tracePath,readings};if(typeof module!=='undefined' && module.exports)module.exports=api;else root.TaskHistory=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

@@ -818,6 +818,7 @@
 
 .cockpit-legend-swatch.is-source { background: var(--accent); }
 .cockpit-legend-swatch.is-target { background: var(--warning); }
+.cockpit-legend-swatch.is-missing { background: var(--warning-soft); border: 1px dashed var(--warning); }
 
 .cockpit-ext-topology {
   display: grid;

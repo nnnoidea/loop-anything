@@ -494,3 +494,418 @@ test('eval runs, read-only cases, diagnostic review, errored replays, and A/B pa
   assert.match(threshHtml, /复用基线沙盒 1 文件[\s\S]*?验收标准已变/);
   assert.doesNotMatch(threshHtml, /✕ 退化/);
 });
+
+test('graphRanks, parallelRows, missingUpstreamNodes, and tracePath align multi-track levels, break contraction cycles, and flag unlinked history', () => {
+  // 1. Multi-track parallel Run (Track A R1-R5, Track B R1-R5, Track C R1-R3) with interleaved timestamps
+  const trackNodes = [
+    'entry',
+    'A1', 'B1', 'C1',
+    'B2', 'C2', 'A2',
+    'C3', 'A3', 'B3',
+    'B4', 'A4',
+    'A5', 'B5',
+  ].map(id => ({id}));
+  const trackLinks = [
+    ['entry', 'A1', 'planning'], ['entry', 'B1', 'planning'], ['entry', 'C1', 'planning'],
+    ['A1', 'A2', 'dependency'], ['A2', 'A3', 'dependency'], ['A3', 'A4', 'dependency'], ['A4', 'A5', 'dependency'],
+    ['B1', 'B2', 'dependency'], ['B2', 'B3', 'dependency'], ['B3', 'B4', 'dependency'], ['B4', 'B5', 'dependency'],
+    ['C1', 'C2', 'dependency'], ['C2', 'C3', 'dependency'],
+  ].map(([from, to, kind]) => ({from, to, kind}));
+  const trackRanks = history.graphRanks(trackNodes, trackLinks, {includePlanning: true});
+  const trackRows = history.parallelRows(trackNodes, trackLinks, trackRanks.levels);
+  assert.deepEqual(trackRows, [
+    ['entry'],
+    ['A1', 'B1', 'C1'],
+    ['A2', 'B2', 'C2'],
+    ['A3', 'B3', 'C3'],
+    ['A4', 'B4'],
+    ['A5', 'B5'],
+  ]);
+
+  // 2. Contraction cycle-breaking preserves resolved upstream ordering + unanchored component uniform slack shift
+  const cycNodes = ['root', 'r1', 'r2', 'r3', 'r4', 'hist1', 'hist2'].map(id => ({id}));
+  const cycLinks = [
+    ['root', 'r1', 'dependency'],
+    ['r1', 'r2', 'dependency'],
+    ['r2', 'r3', 'dependency'],
+    ['r3', 'r2', 'dependency'], // contraction back-edge cycle between r2 and r3
+    ['r3', 'r4', 'dependency'],
+    ['hist1', 'hist2', 'dependency'],
+    ['hist2', 'r4', 'dependency'], // missing-upstream chain feeding r4 (level 4)
+  ].map(([from, to, kind]) => ({from, to, kind}));
+  const cycRanks = history.graphRanks(cycNodes, cycLinks, {
+    includePlanning: true,
+    missingUpstream: new Set(['hist1']),
+  });
+  assert.equal(cycRanks.levels.get('root'), 0);
+  assert.equal(cycRanks.levels.get('r1'), 1);
+  assert.equal(cycRanks.levels.get('r2'), 2);
+  assert.equal(cycRanks.levels.get('r3'), 3);
+  assert.equal(cycRanks.levels.get('r4'), 4);
+  // hist1 -> hist2 -> r4(L4) shifts uniformly from L0->L1 to L2->L3 (adjacent above r4!)
+  assert.equal(cycRanks.levels.get('hist1'), 2);
+  assert.equal(cycRanks.levels.get('hist2'), 3);
+
+  // 3. Isolated node chunking keeps width bounded when >4 isolated historical nodes exist
+  const isoNodes = ['a', 'b', 'iso1', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6'].map(id => ({id}));
+  const isoLinks = [{from: 'a', to: 'b', kind: 'dependency'}];
+  const isoLevels = new Map([['a', 0], ['b', 1], ['iso1', 0], ['iso2', 0], ['iso3', 0], ['iso4', 0], ['iso5', 0], ['iso6', 0]]);
+  assert.deepEqual(history.parallelRows(isoNodes, isoLinks, isoLevels), [
+    ['a'], ['b'], ['iso1', 'iso2', 'iso3', 'iso4'], ['iso5', 'iso6'],
+  ]);
+
+  // 4. missingUpstreamNodes: all 6 edge cases
+  const makeCardNode = (id, entry = false) => ({id, card: {id, members: [{tasks: {id: id + '_t', origin: entry ? {entry: true} : {}}}]}});
+  const makeItemNode = (id, entry = false) => ({id, item: {tasks: {id, origin: entry ? {entry: true} : {}}}});
+
+  // Case A: Run with origin.entry -> planned children OK, orphan & isolated marked, even if orphan appears before entry
+  const withEntry = {
+    nodes: [makeCardNode('early_orphan'), makeCardNode('entry_r', true), makeCardNode('child_a'), makeCardNode('child_b'), makeItemNode('iso')],
+    links: [
+      {from: 'entry_r', to: 'child_a', kind: 'planning'},
+      {from: 'entry_r', to: 'child_b', kind: 'planning'},
+      {from: 'early_orphan', to: 'child_b', kind: 'dependency'},
+    ],
+  };
+  assert.deepEqual([...history.missingUpstreamNodes(withEntry)], ['early_orphan', 'iso']);
+
+  // Case B: Run without origin.entry, single root -> zero false positives
+  const singleRoot = {nodes: [makeCardNode('r1')], links: []};
+  assert.deepEqual([...history.missingUpstreamNodes(singleRoot, [{from: 't1', to: 't2', kind: 'dependency'}])], []);
+
+  // Case C: Flat Run with neither origin.entry nor any recorded edges -> zero false positives
+  const flatNoEdges = {nodes: [makeItemNode('t1'), makeItemNode('t2'), makeItemNode('t3')], links: []};
+  assert.deepEqual([...history.missingUpstreamNodes(flatNoEdges, [])], []);
+
+  // Case D: Legacy multi-root Run without origin.entry but with recorded edges -> earliest connected root exempt, others marked
+  const legacyMulti = {
+    nodes: [makeCardNode('r1'), makeCardNode('r2'), makeCardNode('orphan_chain'), makeCardNode('iso_round')],
+    links: [
+      {from: 'r1', to: 'r2', kind: 'dependency'},
+      {from: 'orphan_chain', to: 'r2', kind: 'dependency'},
+    ],
+  };
+  assert.deepEqual([...history.missingUpstreamNodes(legacyMulti)], ['orphan_chain', 'iso_round']);
+
+  // Case E: Recovery-only incoming edge counts as recorded upstream origin
+  const recoveryOnly = {
+    nodes: [makeCardNode('entry_r', true), makeItemNode('fallback_t')],
+    links: [{from: 'entry_r', to: 'fallback_t', kind: 'recovery'}],
+  };
+  assert.deepEqual([...history.missingUpstreamNodes(recoveryOnly)], []);
+
+  // 5. tracePath handles $flow_agent-folded edges and multi-source collapsed rounds
+  const flowRun = {
+    tasks: {
+      t0: {id: 't0', status: 'completed', spec: {node: 'work', round: 'R0', inputs: {}, outputs: {}}, origin: {entry: true}},
+      f0: {id: 'f0', status: 'completed', spec: {node: '$flow_agent', round: 'R0', inputs: {}, outputs: {}}, origin: {flow_agent: {task_id: 't0'}, execution: 'e0'}},
+      t1a: {id: 't1a', status: 'completed', spec: {node: 'work', round: 'R1', inputs: {}, outputs: {}}, origin: {agent: 'ef0'}},
+      t1b: {id: 't1b', status: 'completed', spec: {node: 'work', round: 'R1', inputs: {}, outputs: {}, after: ['t1a']}, origin: {}},
+      t2: {id: 't2', status: 'completed', spec: {node: 'work', round: 'R2', inputs: {}, outputs: {}, after: ['t1b']}, origin: {}},
+      tOther: {id: 'tOther', status: 'completed', spec: {node: 'work', round: 'R_other', inputs: {}, outputs: {}}, origin: {}},
+    },
+    executions: [{id: 'e0', task_id: 't0', started_at: 1}, {id: 'ef0', task_id: 'f0', started_at: 2}],
+  };
+  const biz = history.businessGraph(flowRun);
+  const trace = history.tracePath(biz, ['t1a', 't1b']);
+  assert.deepEqual([...trace.upstreamSet], ['t0']);
+  assert.deepEqual([...trace.downstreamSet], ['t2']);
+  assert.ok(trace.edgeKeys.has('t0->t1a::planning'));
+  assert.ok(trace.edgeKeys.has('t1b->t2::dependency'));
+  assert.equal(trace.upstreamSet.has('tOther'), false);
+});
+
+test('taskDependencyGraph renders all cross-round edges obstacle-free, separates collapsed round focus vs expand, and marks missing upstream', () => {
+  const wsSrc = fs.readFileSync('loop_anything/web/workspace.js', 'utf8');
+  const fields = new Map();
+  const field = id => {
+    if (!fields.has(id)) fields.set(id, {id, innerHTML: '', textContent: '', value: '', open: false, addEventListener() {}});
+    return fields.get(id);
+  };
+  const run = {
+    id: 'run-topo',
+    status: 'running',
+    loop_definition: {nodes: {step: {label: '实验步骤'}}},
+    task_dependencies: {
+      a1: ['e0'], b1: ['e0'],
+      a2: ['a1'], b2: ['b1'],
+      a3: ['a2'], a3_skip: ['e0'], // multi-row skip edge 入口轮 (row 0) -> 分支A-R3 (row 3)
+      b3: ['b2'],
+      a1_back: ['a2'], // contraction back-edge from Track A R2 -> Track A R1 (true contraction cycle)
+      m1: ['a3', 'b3', 'h1'], // handoff merge from 3 external rounds (incl. missing-upstream hist round)
+    },
+    tasks: {
+      e0: {id: 'e0', status: 'completed', created_at: 1, execution_id: 'ee0', spec: {node: 'step', round: '入口轮'}, origin: {entry: true}},
+      a1: {id: 'a1', status: 'completed', created_at: 2, execution_id: 'ea1', spec: {node: 'step', round: '分支A-R1'}, origin: {}},
+      a1_back: {id: 'a1_back', status: 'completed', created_at: 10, execution_id: 'ea1b', spec: {node: 'step', round: '分支A-R1'}, origin: {}},
+      b1: {id: 'b1', status: 'completed', created_at: 3, execution_id: 'eb1', spec: {node: 'step', round: '分支B-R1'}, origin: {}},
+      a2: {id: 'a2', status: 'completed', created_at: 4, execution_id: 'ea2', spec: {node: 'step', round: '分支A-R2'}, origin: {}},
+      b2: {id: 'b2', status: 'completed', created_at: 5, execution_id: 'eb2', spec: {node: 'step', round: '分支B-R2'}, origin: {}},
+      a3: {id: 'a3', status: 'completed', created_at: 6, execution_id: 'ea3', spec: {node: 'step', round: '分支A-R3'}, origin: {}},
+      a3_skip: {id: 'a3_skip', status: 'completed', created_at: 6.5, execution_id: 'ea3s', spec: {node: 'step', round: '分支A-R3'}, origin: {}},
+      b3: {id: 'b3', status: 'completed', created_at: 7, execution_id: 'eb3', spec: {node: 'step', round: '分支B-R3'}, origin: {}},
+      h1: {id: 'h1', status: 'completed', created_at: 8, execution_id: 'eh1', spec: {node: 'step', round: '历史补录'}, origin: {}},
+      iso: {id: 'iso', status: 'completed', created_at: 9, execution_id: 'eiso', spec: {node: 'step', round: '孤立历史'}, origin: {}},
+      m1: {id: 'm1', status: 'completed', created_at: 11, execution_id: 'em1', spec: {node: 'step', round: '汇总轮'}, origin: {}},
+    },
+    executions: [
+      'e0', 'a1', 'a1_back', 'b1', 'a2', 'b2', 'a3', 'a3_skip', 'b3', 'h1', 'iso', 'm1',
+    ].map((tid, idx) => ({id: 'e' + tid, task_id: tid, node: 'step', started_at: idx + 1, completed_at: idx + 2, implementation: {kind: 'command'}})),
+    agent_sessions: [],
+    task_dispositions: {},
+  };
+  const wsCtx = vm.createContext({
+    esc,
+    $: field,
+    CSS: {escape: s => String(s)},
+    TaskHistory: history,
+    RunCockpit: require('../loop_anything/web/run_cockpit.js'),
+    labels: {completed: '已完成', running: '运行中', cancelled: '已取消', skipped: '已跳过'},
+    taskNode: t => run.loop_definition.nodes[t.spec.node],
+    attemptNode: a => run.loop_definition.nodes[a.node],
+    routeHash: r => `#run/${r.id}`,
+    activeRoute: {type: 'run', id: run.id},
+    page: 'runs',
+    activeLens: 'topology',
+    history: {state: null, replaceState() {}},
+    sessionStorage: {getItem: () => '[]', setItem() {}},
+    document: {
+      createElement: () => ({id: '', innerHTML: '', showModal() {}, addEventListener() {}}),
+      body: {append() {}},
+      addEventListener() {},
+      querySelector: () => null,
+    },
+    window: {addEventListener() {}, matchMedia: () => ({matches: false})},
+    run,
+  });
+  vm.runInContext(wsSrc, wsCtx);
+
+  const items = history.rows(run);
+  const html = wsCtx.taskDependencyGraph(items, false);
+
+  // 1. ALL cross-round edges rendered as SVG <path> (including skip edge 入口轮 -> 分支A-R3 and back-edge 分支B-R2 -> 分支A-R1!)
+  const biz = history.businessGraph(run, items);
+  const contracted = history.roundGraph(biz, new Set(), null, false);
+  const pathEdges = [...html.matchAll(/data-edge-from="([^"]+)" data-edge-to="([^"]+)"/g)].map(m => `${m[1]}->${m[2]}`);
+  assert.equal(pathEdges.length, contracted.links.length, 'Every cross-group edge must render as a visible SVG path');
+  assert.ok(pathEdges.includes('$round:入口轮->$round:分支A-R3'), 'Multi-row skip edge must be rendered');
+  assert.ok(pathEdges.includes('$round:分支A-R2->$round:分支A-R1'), 'Contraction back-edge must be rendered');
+  assert.match(html, /data-edge-route="skip"/);
+  assert.match(html, /data-edge-route="back"/);
+
+  // 2. Collapsed rounds expose separate focus button vs expand toggle button
+  assert.match(html, /data-round-focus="\$round:分支B-R2"/);
+  assert.match(html, /data-round-toggle="分支B-R2" aria-expanded="false"/);
+
+  // 3. Missing-upstream badge ONLY on 历史补录 and 孤立历史 (NOT on 入口轮 or connected rounds)
+  const missingCards = [...html.matchAll(/class="round-card[^"]*is-missing-upstream" data-round-card="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(missingCards.sort(), ['历史补录', '孤立历史']);
+  assert.match(html, /虚线框为未记录上游依赖 \(2\)/);
+
+  // 4. Verify skip/back edge vertical channels clear ALL intermediate card bounding boxes
+  const ranks = wsCtx.taskGraphRanks(contracted.nodes, contracted.links, {
+    includePlanning: true,
+    missingUpstream: history.missingUpstreamNodes(contracted, biz.links),
+  });
+  const rows = history.parallelRows(contracted.nodes, contracted.links, ranks.levels);
+  const nodeBoxes = new Map(contracted.nodes.map(n => [n.id, {width: 224, height: 148}]));
+  const layout = wsCtx.layoutTaskRows(rows, nodeBoxes, contracted.links, ranks.levels);
+  const offF = wsCtx.taskEdgeOffsets(layout.positions, contracted.links, 'from', 'to', true);
+  const offT = wsCtx.taskEdgeOffsets(layout.positions, contracted.links, 'to', 'from', true);
+  const plans = wsCtx.planRowEdges(layout, contracted.links, offF, offT);
+  for (const [link, plan] of plans) {
+    if (plan.routeKind !== 'skip' && plan.routeKind !== 'back') continue;
+    const rf = layout.positions.get(link.from).row;
+    const rt = layout.positions.get(link.to).row;
+    const r0 = plan.routeKind === 'skip' ? rf + 1 : rt;
+    const r1 = plan.routeKind === 'skip' ? rt - 1 : rf;
+    for (let r = r0; r <= r1; r++) {
+      for (const id of layout.rows[r].ids) {
+        const b = layout.positions.get(id);
+        const insideCard = plan.channelX > b.x - 4 && plan.channelX < b.x + b.width + 4;
+        assert.equal(insideCard, false, `Channel x=${plan.channelX} for ${link.from}->${link.to} must clear card ${id} [${b.x}, ${b.x + b.width}]`);
+      }
+    }
+  }
+
+  // 5. Clicking a collapsed round highlights full path without expanding internal nodes
+  vm.runInContext('selectedGraphNode = "$round:分支B-R2";', wsCtx);
+  const focusedHtml = wsCtx.taskDependencyGraph(items, false);
+  assert.match(focusedHtml, /class="process-canvas has-focus"/);
+  assert.match(focusedHtml, /class="round-card picked" data-round-card="分支B-R2"/);
+  assert.match(focusedHtml, /class="round-card is-blast-source" data-round-card="分支B-R1"/);
+  assert.match(focusedHtml, /class="round-card is-blast-source" data-round-card="入口轮"/);
+  assert.match(focusedHtml, /class="round-card is-blast-target" data-round-card="分支B-R3"/);
+  assert.match(focusedHtml, /class="process-task  is-blast-target"[^>]*data-task-row="m1"|class="process-task is-blast-target"[^>]*data-task-row="m1"/);
+  assert.doesNotMatch(focusedHtml, /data-round-frame="分支B-R2"/, 'Focusing collapsed round must NOT expand it');
+});
+
+test('Audit regressions (M1/M2/M3/M4/M5/F3): source-SCC cycle break, filter-safe missingUpstream, flow_agent focus, expanded picked CSS, and roundToggle anchoring', () => {
+  // F3: Acyclic sink T (R->T, B->T) MUST NOT beat source-SCC cycle {A<->B} (R->A) during stall breaking
+  const sccNodes = ['R', 'A', 'B', 'T'].map(id => ({id}));
+  const sccLinks = [
+    {from: 'R', to: 'A', kind: 'dependency'},
+    {from: 'R', to: 'T', kind: 'dependency'},
+    {from: 'A', to: 'B', kind: 'dependency'},
+    {from: 'B', to: 'A', kind: 'dependency'},
+    {from: 'B', to: 'T', kind: 'dependency'},
+  ];
+  const sccRanks = history.graphRanks(sccNodes, sccLinks, {includePlanning: true});
+  assert.equal(sccRanks.levels.get('R'), 0);
+  assert.equal(sccRanks.levels.get('A'), 1);
+  assert.equal(sccRanks.levels.get('B'), 2);
+  assert.equal(sccRanks.levels.get('T'), 3, 'Acyclic sink T must sit strictly below cycle node B');
+
+  // Also verify 3-node cycle A->B->C->A with sink T (R->T, C->T) where T appears earlier in nodes order
+  const scc3Nodes = ['R', 'T', 'A', 'B', 'C'].map(id => ({id}));
+  const scc3Links = [
+    {from: 'R', to: 'T', kind: 'dependency'},
+    {from: 'A', to: 'B', kind: 'dependency'},
+    {from: 'B', to: 'C', kind: 'dependency'},
+    {from: 'C', to: 'A', kind: 'dependency'},
+    {from: 'C', to: 'T', kind: 'dependency'},
+  ];
+  const scc3Ranks = history.graphRanks(scc3Nodes, scc3Links, {includePlanning: true});
+  assert.ok(scc3Ranks.levels.get('T') > scc3Ranks.levels.get('C'), 'Sink T must not be placed before source SCC {A,B,C}');
+
+  // M1, M3, M4, M5 via VM workspace.js
+  const wsSrc = fs.readFileSync('loop_anything/web/workspace.js', 'utf8');
+  const wsCss = fs.readFileSync('loop_anything/web/workspace.css', 'utf8');
+  // M2: expanded picked round keeps internal .process-task cards full opacity
+  assert.match(wsCss, /\.process-canvas\.has-focus \.round-frame\.picked \.process-task\{opacity:1\}/);
+
+  const run = {
+    id: 'run-audit-fix',
+    status: 'running',
+    loop_definition: {nodes: {step: {label: '步骤'}, $flow_agent: {label: '流程决策', builtin: 'flow_agent'}}},
+    task_dependencies: {
+      a1: ['e0'], b1: ['e0'], c1: ['e0'],
+      a2: ['a1'], a3: ['a2'],
+    },
+    tasks: {
+      e0: {id: 'e0', status: 'completed', created_at: 1, execution_id: 'ee0', spec: {node: 'step', round: '入口'}, origin: {entry: true}},
+      a1: {id: 'a1', status: 'completed', created_at: 2, execution_id: 'ea1', spec: {node: 'step', round: '分支A-R1'}, origin: {}},
+      fa1: {id: 'fa1', status: 'completed', created_at: 2.5, execution_id: 'efa1', spec: {node: '$flow_agent', round: '分支A-R1'}, origin: {flow_agent: {task_id: 'a1'}, execution: 'ea1'}},
+      b1: {id: 'b1', status: 'completed', created_at: 3, execution_id: 'eb1', spec: {node: 'step', round: '分支B-R1'}, origin: {}},
+      c1: {id: 'c1', status: 'completed', created_at: 4, execution_id: 'ec1', spec: {node: 'step', round: '分支C-R1'}, origin: {}},
+      a2: {id: 'a2', status: 'fault', created_at: 5, execution_id: 'ea2', spec: {node: 'step', round: '分支A-R2'}, origin: {}},
+      a3: {id: 'a3', status: 'completed', created_at: 6, execution_id: 'ea3', spec: {node: 'step', round: '分支A-R3'}, origin: {}},
+      hist: {id: 'hist', status: 'completed', created_at: 7, execution_id: 'ehist', spec: {node: 'step', round: '历史补录'}, origin: {}},
+    },
+    executions: [
+      {id: 'ee0', task_id: 'e0', node: 'step', started_at: 1, implementation: {kind: 'command'}},
+      {id: 'ea1', task_id: 'a1', node: 'step', started_at: 2, implementation: {kind: 'command'}},
+      {id: 'efa1', task_id: 'fa1', node: '$flow_agent', started_at: 2.5, implementation: {kind: 'agent'}},
+      {id: 'eb1', task_id: 'b1', node: 'step', started_at: 3, implementation: {kind: 'command'}},
+      {id: 'ec1', task_id: 'c1', node: 'step', started_at: 4, implementation: {kind: 'command'}},
+      {id: 'ea2', task_id: 'a2', node: 'step', started_at: 5, implementation: {kind: 'command'}},
+      {id: 'ea3', task_id: 'a3', node: 'step', started_at: 6, implementation: {kind: 'command'}},
+      {id: 'ehist', task_id: 'hist', node: 'step', started_at: 7, implementation: {kind: 'command'}},
+    ],
+    agent_sessions: [],
+    task_dispositions: {},
+    history: [],
+  };
+  let cockpitRenders = 0;
+  let lastAnchorCall = null;
+  const docListeners = new Map();
+  const fields = new Map();
+  const field = id => {
+    if (!fields.has(id)) fields.set(id, {id, innerHTML: '', textContent: '', value: '', open: false, dataset: {}, addEventListener() {}});
+    return fields.get(id);
+  };
+  const wsCtx = vm.createContext({
+    esc,
+    $: field,
+    CSS: {escape: s => String(s)},
+    TaskHistory: history,
+    RunCockpit: require('../loop_anything/web/run_cockpit.js'),
+    labels: {completed: '已完成', fault: '失败', cancelled: '已取消', skipped: '已跳过'},
+    taskNode: t => run.loop_definition.nodes[t.spec.node],
+    attemptNode: a => run.loop_definition.nodes[a.node],
+    routeHash: r => `#run/${r.id}`,
+    activeRoute: {type: 'run', id: run.id},
+    page: 'runs',
+    activeLens: 'topology',
+    activeTab: 'task-history',
+    filterNode: null,
+    inspectSignature: '',
+    renderInspect() {},
+    renderRunCockpit() { cockpitRenders++; },
+    hasTextSelection: () => false,
+    safely: fn => fn(),
+    requestAnimationFrame: fn => fn(),
+    history: {state: null, replaceState() {}},
+    sessionStorage: {getItem: () => '[]', setItem() {}},
+    document: {
+      activeElement: null,
+      createElement: () => ({id: '', innerHTML: '', showModal() {}, addEventListener() {}}),
+      body: {append() {}},
+      addEventListener: (t, fn) => {
+        if (!docListeners.has(t)) docListeners.set(t, []);
+        docListeners.get(t).push(fn);
+      },
+      querySelector: sel => {
+        if (sel.includes('data-round-card="分支A-R1"')) return {tag: 'card-anchor'};
+        if (sel.includes('data-round-frame="分支A-R1"')) return {tag: 'frame-anchor'};
+        return null;
+      },
+    },
+    window: {addEventListener() {}, matchMedia: () => ({matches: false})},
+    run,
+  });
+  vm.runInContext(wsSrc, wsCtx);
+
+  const allItems = history.rows(run);
+
+  // M1a: Status filter hiding faulted 分支A-R2 MUST NOT falsely badge completed 分支A-R3 as 未记录上游依赖
+  const completedOnly = allItems.filter(i => i.tasks.status === 'completed');
+  const statusFilteredHtml = wsCtx.taskDependencyGraph(completedOnly, true, allItems);
+  assert.doesNotMatch(statusFilteredHtml, /round-frame[^"]*is-missing-upstream" data-round-frame="分支A-R3"/);
+  assert.match(statusFilteredHtml, /round-frame[^"]*is-missing-upstream" data-round-frame="历史补录"/);
+
+  // M1b: Search filter hiding 入口 entry round MUST NOT falsely badge 分支B-R1 / 分支C-R1 as 未记录上游依赖
+  const branchOnly = allItems.filter(i => (i.round || '').includes('分支'));
+  const searchFilteredHtml = wsCtx.taskDependencyGraph(branchOnly, true, allItems);
+  assert.doesNotMatch(searchFilteredHtml, /is-missing-upstream/);
+
+  // M4: Focusing $flow_agent task fa1 resolves to parent a1, highlights a1 (picked) + 入口 (source) + a2/a3 (target) instead of dimming everything
+  vm.runInContext('selectedTask = "fa1"; selectedGraphNode = null;', wsCtx);
+  const flowFocusHtml = wsCtx.taskDependencyGraph(allItems, false, allItems);
+  assert.match(flowFocusHtml, /class="process-canvas has-focus"/);
+  assert.match(flowFocusHtml, /class="process-task picked"[^>]*data-task-row="a1"/);
+  assert.match(flowFocusHtml, /class="round-card is-blast-source" data-round-card="入口"/);
+  assert.match(flowFocusHtml, /class="round-card is-blast-target" data-round-card="分支A-R2"/);
+  assert.match(flowFocusHtml, /class="round-card is-blast-target" data-round-card="分支A-R3"/);
+
+  // M3: Switching to time order clears selectedGraphNode and refreshes cockpit; empty visible clears selectedGraphNode
+  vm.runInContext('selectedTask = null; selectedGraphNode = "$round:分支A-R1"; taskSearch = "no-match-xyz";', wsCtx);
+  wsCtx.renderTaskHistory();
+  assert.equal(vm.runInContext('selectedGraphNode', wsCtx), null, 'Empty visible filter must clear selectedGraphNode');
+
+  vm.runInContext('taskSearch = ""; selectedGraphNode = "$round:分支A-R1";', wsCtx);
+  cockpitRenders = 0;
+  const clickHandlers = docListeners.get('click') || [];
+  for (const fn of clickHandlers) {
+    fn({target: {closest: sel => (sel === 'button' ? {dataset: {taskOrder: 'time'}} : null)}});
+  }
+  assert.equal(vm.runInContext('selectedGraphNode', wsCtx), null, 'Switching to time order must clear selectedGraphNode');
+  assert.ok(cockpitRenders >= 1, 'Switching task order must refresh cockpit banner');
+
+  // M5: data-round-toggle anchors on outer [data-round-card]/[data-round-frame] top-left rather than footer button
+  vm.runInContext('positionGraph = (el, pt) => { lastAnchorCall = {el, pt}; };', wsCtx);
+  wsCtx.lastAnchorCall = null;
+  const outerCard = {getBoundingClientRect: () => ({left: 100, top: 200})};
+  const toggleBtn = {
+    dataset: {roundToggle: '分支A-R1'},
+    getAttribute: k => (k === 'aria-expanded' ? 'false' : null),
+    getBoundingClientRect: () => ({left: 230, top: 318}),
+    closest: sel => (sel.includes('[data-round-card]') ? outerCard : null),
+  };
+  for (const fn of clickHandlers) {
+    fn({target: {closest: sel => (sel === 'button' ? toggleBtn : null)}});
+  }
+  const anchor = vm.runInContext('lastAnchorCall', wsCtx);
+  assert.deepEqual({...anchor.pt}, {x: 100, y: 200}, 'roundToggle must anchor to outer card/frame top-left, not footer button');
+  assert.equal(anchor.el.tag, 'card-anchor');
+});

@@ -194,7 +194,7 @@ def task_summary(task):
     result = pick(task, 'id', 'status', 'created_at', 'execution_id', 'contract_id')
     result['spec'] = pick(task['spec'], 'node', 'round', 'ref')
     origin = task.get('origin') or {}
-    result['origin'] = pick(origin, 'execution', 'agent', 'fallback')
+    result['origin'] = pick(origin, 'entry', 'execution', 'agent', 'fallback')
     if isinstance(origin.get('flow_agent'), dict):
         result['origin']['flow_agent'] = pick(origin['flow_agent'], 'task_id')
     if origin.get('issues'):

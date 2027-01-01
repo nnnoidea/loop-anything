@@ -584,3 +584,138 @@ test('Regression: Lens C round ordering keeps unexecuted cancelled tasks from sh
   assert.equal(model.northStar.latest.label, 'R5');
 });
 
+test('Topology banner supports collapsed round focus, upstream/downstream group chips, expand/clear controls, and missing-upstream legend', async () => {
+  const run = {
+    id: 'run-topo-banner',
+    title: 'Multi-Track Topology',
+    status: 'running',
+    loop_definition: {id: 'mt', name: 'MultiTrack', version: '1', nodes: {work: {label: '步骤'}}},
+    task_dependencies: {b1: ['e0'], b2: ['b1'], b3: ['b2']},
+    tasks: {
+      e0: {id: 'e0', status: 'completed', created_at: 1, execution_id: 'ee0', spec: {node: 'work', round: '入口'}, origin: {entry: true}},
+      b1: {id: 'b1', status: 'completed', created_at: 2, execution_id: 'eb1', spec: {node: 'work', round: '分支B-R1'}, origin: {}},
+      b2a: {id: 'b2a', status: 'completed', created_at: 3, execution_id: 'eb2a', spec: {node: 'work', round: '分支B-R2', after: ['b1']}, origin: {}},
+      b2: {id: 'b2', status: 'completed', created_at: 4, execution_id: 'eb2', spec: {node: 'work', round: '分支B-R2'}, origin: {}},
+      b3: {id: 'b3', status: 'running', created_at: 5, execution_id: 'eb3', spec: {node: 'work', round: '分支B-R3'}, origin: {}},
+      orphan: {id: 'orphan', status: 'completed', created_at: 6, execution_id: 'eo', spec: {node: 'work', round: '历史补录'}, origin: {}},
+    },
+    executions: [
+      {id: 'ee0', task_id: 'e0', node: 'work', started_at: 1, implementation: {kind: 'command'}},
+      {id: 'eb1', task_id: 'b1', node: 'work', started_at: 2, implementation: {kind: 'command'}},
+      {id: 'eb2a', task_id: 'b2a', node: 'work', started_at: 3, implementation: {kind: 'command'}},
+      {id: 'eb2', task_id: 'b2', node: 'work', started_at: 4, implementation: {kind: 'command'}},
+      {id: 'eb3', task_id: 'b3', node: 'work', started_at: 5, implementation: {kind: 'command'}},
+      {id: 'eo', task_id: 'orphan', node: 'work', started_at: 6, implementation: {kind: 'command'}},
+    ],
+    hook_firings: [],
+  };
+
+  const model = RunCockpit.adaptRunToCockpit(run);
+  const bannerHtml = RunCockpit.renderCockpitView(model, {
+    lens: 'topology',
+    selectedGraphNode: '$round:分支B-R2',
+  });
+  assert.match(bannerHtml, /当前聚焦轮次：分支B-R2<\/strong>（2 个节点） · 上游依赖 2 组 · 下游波及 1 组/);
+  assert.match(bannerHtml, /data-cockpit-focus-graph-node="\$round:分支B-R1"/);
+  assert.match(bannerHtml, /data-cockpit-focus-graph-node="\$round:分支B-R3"/);
+  assert.match(bannerHtml, /data-cockpit-expand-round="分支B-R2"/);
+  assert.match(bannerHtml, /data-cockpit-clear-focus="1"/);
+  assert.match(bannerHtml, /cockpit-legend-swatch is-missing[\s\S]*?未记录上游依赖（1）/);
+
+  // bindCockpit dispatches the 3 topology round handlers cleanly
+  const listeners = new Map();
+  const root = {addEventListener: (t, fn) => listeners.set(t, fn)};
+  const calls = [];
+  RunCockpit.bindCockpit(root, {
+    onFocusGraphNode: id => calls.push(['focus', id]),
+    onExpandRound: key => calls.push(['expand', key]),
+    onClearTopologyFocus: () => calls.push(['clear']),
+  });
+  const click = listeners.get('click');
+  await click({target: {closest: () => ({dataset: {cockpitFocusGraphNode: '$round:分支B-R1'}})}});
+  await click({target: {closest: () => ({dataset: {cockpitExpandRound: '分支B-R2'}})}});
+  await click({target: {closest: () => ({dataset: {cockpitClearFocus: '1'}})}});
+  assert.deepEqual(calls, [['focus', '$round:分支B-R1'], ['expand', '分支B-R2'], ['clear']]);
+
+  // F4, F5, F2 (filtered auto-expand), F11 (focusDescriptor preservation)
+  const cycRun = {
+    id: 'run-topo-audit',
+    title: 'Topology Audit',
+    status: 'running',
+    loop_definition: {id: 'ta', name: 'TA', version: '1', nodes: {work: {label: '步骤'}, $flow_agent: {label: '流程决策', builtin: 'flow_agent'}}},
+    task_dependencies: {b1: ['a1'], a2: ['b1'], c1: ['b1']},
+    tasks: {
+      a1: {id: 'a1', status: 'completed', created_at: 1, execution_id: 'ea1', spec: {node: 'work', round: '甲'}, origin: {entry: true}},
+      f1: {id: 'f1', status: 'completed', created_at: 1.5, execution_id: 'ef1', spec: {node: '$flow_agent', round: '甲'}, origin: {flow_agent: {task_id: 'a1'}, execution: 'ea1'}},
+      b1: {id: 'b1', status: 'completed', created_at: 2, execution_id: 'eb1', spec: {node: 'work', round: '乙'}, origin: {agent: 'ef1'}},
+      a2: {id: 'a2', status: 'completed', created_at: 3, execution_id: 'ea2', spec: {node: 'work', round: '甲'}, origin: {}},
+      c1: {id: 'c1', status: 'completed', created_at: 4, execution_id: 'ec1', spec: {node: 'work', round: '丙'}, origin: {}},
+      rec: {id: 'rec', status: 'completed', created_at: 5, execution_id: 'erec', spec: {node: 'work', round: '恢复轮'}, origin: {fallback: true, issues: [{task_id: 'b1'}]}},
+    },
+    executions: [
+      {id: 'ea1', task_id: 'a1', node: 'work', started_at: 1, implementation: {kind: 'command'}},
+      {id: 'ef1', task_id: 'f1', node: '$flow_agent', started_at: 1.5, implementation: {kind: 'agent'}},
+      {id: 'eb1', task_id: 'b1', node: 'work', started_at: 2, implementation: {kind: 'command'}},
+      {id: 'ea2', task_id: 'a2', node: 'work', started_at: 3, implementation: {kind: 'command'}},
+      {id: 'ec1', task_id: 'c1', node: 'work', started_at: 4, implementation: {kind: 'command'}},
+      {id: 'erec', task_id: 'rec', node: 'work', started_at: 5, implementation: {kind: 'command'}},
+    ],
+    hook_firings: [],
+  };
+  const cycModel = RunCockpit.adaptRunToCockpit(cycRun);
+
+  // F4: Bidirectional cycle peer 甲 (a1 -> b1 -> a2) counts in BOTH upstream AND downstream and renders ⇄ chip
+  const cycRoundBanner = RunCockpit.renderCockpitView(cycModel, {
+    lens: 'topology',
+    selectedGraphNode: '$round:乙',
+    showTaskOrigins: false,
+  });
+  assert.match(cycRoundBanner, /上游依赖 1 组 · 下游波及 2 组/);
+  assert.match(cycRoundBanner, /data-cockpit-focus-graph-node="\$round:甲">⇄ 甲<\/button>/);
+  assert.match(cycRoundBanner, /data-cockpit-focus-graph-node="\$round:丙">丙 →<\/button>/);
+
+  // F2/L3: When filtered=true (auto-expanded on canvas), banner omits redundant 展开本轮 button
+  const filteredBanner = RunCockpit.renderCockpitView(cycModel, {
+    lens: 'topology',
+    selectedGraphNode: '$round:乙',
+    filtered: true,
+  });
+  assert.doesNotMatch(filteredBanner, /data-cockpit-expand-round/);
+
+  // F5: Task-focus banner traces businessGraph -> omits dead $flow_agent chip f1 and hides recovery rec unless showTaskOrigins=true
+  const taskBannerHidden = RunCockpit.renderCockpitView(cycModel, {
+    lens: 'topology',
+    selectedTask: 'b1',
+    showTaskOrigins: false,
+  });
+  assert.doesNotMatch(taskBannerHidden, /data-cockpit-focus-task="f1"/);
+  assert.doesNotMatch(taskBannerHidden, /data-cockpit-focus-task="rec"/);
+  assert.match(taskBannerHidden, /data-cockpit-focus-task="a1"/);
+  const taskBannerOrigins = RunCockpit.renderCockpitView(cycModel, {
+    lens: 'topology',
+    selectedTask: 'b1',
+    showTaskOrigins: true,
+  });
+  assert.match(taskBannerOrigins, /data-cockpit-focus-task="rec"/);
+
+  // F11: patchDOM preserves focus on new topology banner controls across live polls
+  let focusedEl = null;
+  const oldFocusBtn = {dataset: {cockpitExpandRound: '乙'}};
+  const newFocusBtn = {dataset: {cockpitExpandRound: '乙'}, focus() { focusedEl = 'expand-乙'; }};
+  const savedDoc = global.document;
+  global.document = {activeElement: oldFocusBtn};
+  try {
+    const patchHost = {
+      innerHTML: 'old',
+      lastMarkup: 'old',
+      contains: el => el === oldFocusBtn,
+      querySelectorAll: () => [],
+      querySelector: sel => (sel === '[data-cockpit-expand-round="乙"]' ? newFocusBtn : null),
+    };
+    RunCockpit.patchDOM(patchHost, '<div>updated</div>');
+    assert.equal(focusedEl, 'expand-乙');
+  } finally {
+    global.document = savedDoc;
+  }
+});
+

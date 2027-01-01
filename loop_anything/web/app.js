@@ -468,7 +468,8 @@ function setRunLens(lens,{syncRoute=true,focusTask=false}={}){
   const next=['cockpit','topology','journal'].includes(lens)?lens:'cockpit';
   activeLens=next;
   activeTab='task-history';
-  if(next==='topology'&&!selectedTask&&run){
+  const focusedGraphNode=typeof selectedGraphNode==='string'?selectedGraphNode:null;
+  if(next==='topology'&&!selectedTask&&!focusedGraphNode&&run){
     selectedTask=pickPriorityTaskForTopology(run);
   }
   inspectSignature='';
@@ -498,7 +499,12 @@ function renderRunCockpit(preserveSelection=false){
   const barEl=$('run-cockpit-bar'), viewEl=$('run-cockpit-view');
   if(!barEl||!viewEl||!run||typeof RunCockpit==='undefined')return false;
   const utilityTabActive=activeTab!=='task-history';
-  const stateKey=`${activeLens}|${selectedTask||''}|${cockpitFocusedRound}|${cockpitMetric}|${utilityTabActive}|${cockpitPrefRev}`;
+  const currentTaskOrder=typeof taskOrder==='string'?taskOrder:'graph';
+  const focusedGraphNode=currentTaskOrder==='graph'&&typeof selectedGraphNode==='string'?selectedGraphNode:null;
+  const openRoundsKey=typeof expandedRounds!=='undefined'&&expandedRounds instanceof Set?[...expandedRounds].sort().join(','):'';
+  const showOriginsFlag=typeof showTaskOrigins==='boolean'?showTaskOrigins:false;
+  const isGraphFiltered=Boolean((typeof filterNode!=='undefined'&&filterNode)||(typeof taskStatus==='string'&&taskStatus)||(typeof taskSearch==='string'&&taskSearch.trim()));
+  const stateKey=`${activeLens}|${currentTaskOrder}|${selectedTask||''}|${focusedGraphNode||''}|${openRoundsKey}|${showOriginsFlag}|${isGraphFiltered}|${cockpitFocusedRound}|${cockpitMetric}|${utilityTabActive}|${cockpitPrefRev}`;
   if(run===lastCockpitRunRef&&stateKey===lastCockpitStateKey){
     if(typeof RunCockpit.refreshLiveTimers==='function')RunCockpit.refreshLiveTimers($('workspace'));
     syncRunWorkspaceLayout();
@@ -508,7 +514,17 @@ function renderRunCockpit(preserveSelection=false){
     selectedMetric:cockpitMetric,
     polarityOverrides:cockpitPolarityOverrides,
   });
-  const state={lens:activeLens,selectedTask,focusedRound:cockpitFocusedRound,showSubscription:true,utilityTabActive};
+  const state={
+    lens:activeLens,
+    selectedTask,
+    selectedGraphNode:focusedGraphNode,
+    expandedRounds:typeof expandedRounds!=='undefined'&&expandedRounds instanceof Set?expandedRounds:new Set(),
+    showTaskOrigins:showOriginsFlag,
+    filtered:isGraphFiltered,
+    focusedRound:cockpitFocusedRound,
+    showSubscription:true,
+    utilityTabActive,
+  };
   const barHtml=RunCockpit.renderCockpitBar(model,state);
   const viewHtml=RunCockpit.renderCockpitView(model,state);
   RunCockpit.patchDOM(barEl,barHtml,{preserveSelection});
@@ -531,8 +547,36 @@ function renderRunCockpit(preserveSelection=false){
     onFocusTask:taskId=>{
       if(!run?.tasks?.[taskId])return;
       const fromOtherLens=activeLens!=='topology';
+      if(typeof selectedGraphNode!=='undefined')selectedGraphNode=null;
       selectedTask=taskId;
       setRunLens('topology',{focusTask:fromOtherLens});
+    },
+    onFocusGraphNode:nodeId=>{
+      if(typeof taskOrder!=='undefined')taskOrder='graph';
+      filterNode=null;
+      if(typeof taskRound!=='undefined')taskRound='';
+      if(typeof taskSearch!=='undefined')taskSearch='';
+      if(typeof taskStatus!=='undefined')taskStatus='';
+      if(typeof selectedGraphNode!=='undefined')selectedGraphNode=nodeId||null;
+      selectedTask=null;
+      if(typeof syncRunTaskRoute==='function')syncRunTaskRoute();
+      inspectSignature='';renderInspect();renderRunCockpit(true);
+      if(nodeId&&typeof graphElement==='function'&&typeof positionGraph==='function'){
+        requestAnimationFrame(()=>positionGraph(graphElement('data-round-node',nodeId),null,false,{nearestVertical:true}));
+      }
+    },
+    onExpandRound:roundKey=>{
+      if(!roundKey||typeof expandedRounds==='undefined')return;
+      if(typeof taskOrder!=='undefined')taskOrder='graph';
+      expandedRounds.add(roundKey);
+      if(typeof rememberRounds==='function')rememberRounds();
+      inspectSignature='';renderInspect();renderRunCockpit(true);
+    },
+    onClearTopologyFocus:()=>{
+      if(typeof selectedGraphNode!=='undefined')selectedGraphNode=null;
+      selectedTask=null;
+      if(typeof syncRunTaskRoute==='function')syncRunTaskRoute();
+      inspectSignature='';renderInspect();renderRunCockpit(true);
     },
     onFocusRound:roundKey=>{
       cockpitFocusedRound=roundKey;
